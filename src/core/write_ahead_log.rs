@@ -1,11 +1,11 @@
+use serde::{Deserialize, Serialize};
+use serde_json;
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
     io::{self, BufWriter, Write},
     path::Path,
 };
-use serde::{Deserialize, Serialize};
-use serde_json;
 
 use super::{
     alter::Alteration,
@@ -45,7 +45,7 @@ impl WriteAheadLog {
             .append(true)
             .open(log_path)?;
         keep_as_private(database, &file);
-        
+
         Ok(WriteAheadLog {
             writer: BufWriter::new(file),
         })

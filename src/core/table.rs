@@ -26,7 +26,7 @@ pub enum Constraint {
         ref_table: String,
         ref_column: String,
     },
-    Check(String),  // Expression to check
+    Check(String), // Expression to check
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -44,7 +44,11 @@ impl Constraint {
             Constraint::ForeignKey {
                 ref_table,
                 ref_column,
-            } => format!("REFERENCES {} ({})", sql_name(ref_table), sql_name(ref_column)),
+            } => format!(
+                "REFERENCES {} ({})",
+                sql_name(ref_table),
+                sql_name(ref_column)
+            ),
             other => other.to_string(),
         }
     }
@@ -68,8 +72,8 @@ impl std::fmt::Display for Constraint {
 
 impl ColumnSchema {
     pub fn new(name: String, data_type: String) -> Self {
-        ColumnSchema { 
-            name, 
+        ColumnSchema {
+            name,
             data_type,
             constraints: Vec::new(),
         }
