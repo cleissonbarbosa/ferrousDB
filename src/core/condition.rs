@@ -483,7 +483,11 @@ impl Condition {
     pub(crate) fn test<'r, R: Record<'r>>(&self, row: R) -> Result<Option<bool>, FerrousDBError> {
         Ok(match self {
             Condition::Compare(left, comparison, right) => {
-                match (left.eval(row)?, right.eval(row)?) {
+                let (left, right) = match (left.simple(row), right.simple(row)) {
+                    (Some(left), Some(right)) => (left, right),
+                    _ => (left.eval(row)?, right.eval(row)?),
+                };
+                match (left, right) {
                     (Some(left), Some(right)) => {
                         compare(&left, &right).map(|ordering| comparison.holds(ordering))
                     }

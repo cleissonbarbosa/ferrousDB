@@ -91,6 +91,7 @@ impl Column {
         }
     }
 
+    #[inline]
     fn value<'a, R: Record<'a>>(&self, row: R) -> Option<Cow<'a, DataType>> {
         row.at(self.slot?)
     }
@@ -114,6 +115,7 @@ pub(crate) trait Record<'a>: Copy {
 }
 
 impl<'a> Record<'a> for &'a Row {
+    #[inline]
     fn at(self, slot: Slot) -> Option<Cow<'a, DataType>> {
         Row::at(self, slot)
     }
@@ -295,6 +297,7 @@ impl Operator {
         };
         let (left, right) = match (left, right) {
             (DataType::Text(left), DataType::Text(right)) if self == Concatenate => {
+                check_length("||", left.len() + right.len())?;
                 return Ok(DataType::Text(format!("{left}{right}")));
             }
             (DataType::Integer(left), DataType::Integer(right)) if self != Concatenate => {
@@ -503,7 +506,13 @@ impl Function {
                 [DataType::Text(text), DataType::Text(from), DataType::Text(to)],
             ) => DataType::Text(match from.is_empty() {
                 true => text.clone(),
-                false => text.replace(from.as_str(), to),
+                false => {
+                    let found = text.matches(from.as_str()).count();
+                    let added = found.saturating_mul(to.len());
+                    let length = (text.len() - found * from.len()).saturating_add(added);
+                    check_length("REPLACE", length)?;
+                    text.replace(from.as_str(), to)
+                }
             }),
             (Function::Abs, [DataType::Integer(number)]) => {
                 DataType::Integer(number.checked_abs().ok_or_else(|| {
@@ -523,6 +532,19 @@ impl Function {
             }
         })
     }
+}
+
+/// Longest text that is made, in bytes. A short expression could otherwise ask
+/// for more memory than there is: `REPLACE` inside `REPLACE` multiplies.
+const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
+
+fn check_length(what: &str, bytes: usize) -> Result<(), FerrousDBError> {
+    if bytes > MAX_TEXT_BYTES {
+        return Err(FerrousDBError::Evaluation(format!(
+            "{what} would make a text of more than {MAX_TEXT_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 fn length(count: usize) -> DataType {
@@ -864,8 +886,36 @@ impl Scalar {
         }
     }
 
+    /// Its value for a row, if it is just that of a column or one that was
+    /// written.
+    #[inline(always)]
+    pub(crate) fn simple<'a, 'r: 'a, R: Record<'r>>(
+        &'a self,
+        row: R,
+    ) -> Option<Option<Cow<'a, DataType>>> {
+        match self {
+            Scalar::Column(column) => Some(column.value(row)),
+            Scalar::Value(value) => Some(Some(Cow::Borrowed(value))),
+            _ => None,
+        }
+    }
+
     /// Its value for a row, where `None` is NULL.
+    #[inline(always)]
     pub(crate) fn eval<'a, 'r: 'a, R: Record<'r>>(
+        &'a self,
+        row: R,
+    ) -> Result<Option<Cow<'a, DataType>>, FerrousDBError> {
+        // Most are one of these, for every row there is.
+        match self {
+            Scalar::Column(column) => Ok(column.value(row)),
+            Scalar::Value(value) => Ok(Some(Cow::Borrowed(value))),
+            _ => self.compute(row),
+        }
+    }
+
+    #[inline(never)]
+    fn compute<'a, 'r: 'a, R: Record<'r>>(
         &'a self,
         row: R,
     ) -> Result<Option<Cow<'a, DataType>>, FerrousDBError> {

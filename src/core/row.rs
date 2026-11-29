@@ -239,10 +239,12 @@ pub(crate) enum Slot {
 
 impl Row {
     /// The value of the column at `position` of the schema, unless it is NULL.
+    #[inline]
     pub fn get(&self, position: usize) -> Option<&DataType> {
         self.values.get(position)?.as_ref()
     }
 
+    #[inline]
     pub(crate) fn at(&self, slot: Slot) -> Option<Cow<'_, DataType>> {
         match slot {
             Slot::Column(position) => self.get(position).map(Cow::Borrowed),

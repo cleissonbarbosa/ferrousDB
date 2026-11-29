@@ -1308,19 +1308,32 @@ impl Plan {
                 left_out -= 1;
                 continue;
             }
-            let values = self.outputs.iter().map(|output| output.eval(record));
-            let values = values.collect::<Result<Vec<_>, _>>()?;
-            if self.distinct {
-                if !seen.insert(values.clone()) {
-                    continue;
+            if !self.distinct {
+                let mut row = Vec::with_capacity(self.outputs.len());
+                for output in &self.outputs {
+                    row.push(output.eval(record)?.map(Cow::into_owned));
                 }
-                if left_out > 0 {
-                    left_out -= 1;
-                    continue;
-                }
+                rows.push(row);
+                continue;
             }
-            let values = values.into_iter().map(|value| value.map(Cow::into_owned));
-            rows.push(values.collect());
+            let mut values = Vec::with_capacity(self.outputs.len());
+            for output in &self.outputs {
+                values.push(output.eval(record)?);
+            }
+            if seen.contains(&values) {
+                continue;
+            }
+            if left_out > 0 {
+                left_out -= 1;
+            } else {
+                rows.push(
+                    values
+                        .iter()
+                        .map(|value| value.as_deref().cloned())
+                        .collect(),
+                );
+            }
+            seen.insert(values);
         }
         Ok(rows)
     }
@@ -1394,8 +1407,13 @@ impl Grouping {
         }
 
         for row in rows {
-            let values = self.keys.iter().map(|key| key.eval(row));
-            let values = values.collect::<Result<Group<'a>, _>>()?;
+            let mut values = Group::with_capacity(self.keys.len() + self.aggregates.len());
+            for key in &self.keys {
+                values.push(match key.simple(row) {
+                    Some(value) => value,
+                    None => key.eval(row)?,
+                });
+            }
             let position = *positions.entry(values).or_insert_with(|| {
                 totals.push(new_totals());
                 totals.len() - 1

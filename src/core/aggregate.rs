@@ -215,7 +215,11 @@ impl<'a> Total<'a> {
             return Ok(());
         };
         // Aggregates of a column leave out the rows without a value for it.
-        let Some(value) = on.eval(row)? else {
+        let value = match on.simple(row) {
+            Some(value) => value,
+            None => on.eval(row)?,
+        };
+        let Some(value) = value else {
             return Ok(());
         };
         if self.aggregate.distinct && !self.seen.insert(value.clone()) {

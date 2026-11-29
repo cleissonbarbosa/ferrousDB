@@ -174,6 +174,9 @@ fn evaluation(detail: &str) -> String {
     if let Some((count, _)) = between(detail, "SUBSTR cannot take ", " characters") {
         return format!("O SUBSTR não pode pegar {count} caracteres.");
     }
+    if let Some((what, _)) = between(detail, "", " would make a text of more than ") {
+        return format!("O texto que {what} faria é grande demais.");
+    }
     if detail.starts_with("a LIKE pattern ends") {
         return "O padrão do LIKE termina no caractere do ESCAPE, sem nada depois dele."
             .to_string();

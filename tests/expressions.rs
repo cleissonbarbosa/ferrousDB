@@ -145,6 +145,28 @@ fn what_has_no_value_fails_the_statement() {
     assert_eq!(rows(&db, sql), ["4"]);
 }
 
+#[test]
+fn a_short_expression_does_not_ask_for_all_the_memory() {
+    let mut db = items();
+    let many = "a".repeat(2000);
+    let mut text = "'a'".to_string();
+    for _ in 0..30 {
+        text = format!("REPLACE({text}, 'a', '{many}')");
+    }
+    for sql in [
+        format!("SELECT {text}"),
+        format!("SELECT LENGTH({text})"),
+        format!("INSERT INTO items (id, name) VALUES (9, {text})"),
+        format!("UPDATE items SET name = {text}"),
+        format!("SELECT id FROM items WHERE name = {text}"),
+    ] {
+        refused(&mut db, &[(&sql, "REPLACE would make a text of more than")]);
+    }
+    let sql = "SELECT LENGTH(REPLACE(REPLACE(REPLACE('aaaaaaaaaa', 'a', 'bbbbbbbbbb'), 'b', \
+               'cccccccccc'), 'c', 'dddddddddd'))";
+    assert_eq!(rows(&db, sql), ["10000"]);
+}
+
 // ------------------------------------------------------------------ checks
 
 #[test]

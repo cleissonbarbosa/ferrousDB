@@ -263,7 +263,8 @@ the items of a `SELECT`, in `WHERE`, `ON`, `GROUP BY`, `HAVING`, `ORDER BY` and 
 - Types are checked before any row is read: `name + 1` fails with
   `+ takes INTEGER or REAL, and name is TEXT`. Nothing is converted without `CAST`.
 - What has no value is an error, and not `NULL`: a division by zero, an `INTEGER` that does
-  not fit 64 bits, a `REAL` that would be infinite, and a `CAST` of a text that is not a number.
+  not fit 64 bits, a `REAL` that would be infinite, a text of more than 256 MiB, and a `CAST` of
+  a text that is not a number.
   The message is `Evaluation error: 10 / 0 divides by zero`. The statement changes nothing.
   `AND` and `OR` stop at what decides them, so `n <> 0 AND 10 / n > 1` is safe.
 - `CAST` does not round: `CAST(2.5 AS INTEGER)` is an error and `CAST(2.0 AS INTEGER)` is 2.

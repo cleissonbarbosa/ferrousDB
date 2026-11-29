@@ -78,9 +78,10 @@ pub const KEYWORDS: [&str; 54] = [
     "TEXT",
     "TRUE",
 ];
-const MORE_KEYWORDS: [&str; 14] = [
-    "AFTER", "EXISTS", "FIRST", "IF", "MODIFY", "RENAME", "TO", "UNIQUE", "UPDATE", "VALUES",
-    "USING", "VIEW", "WHERE", "WITH",
+const MORE_KEYWORDS: [&str; 25] = [
+    "AFTER", "CASE", "CAST", "CROSS", "ELSE", "END", "ESCAPE", "EXISTS", "FIRST", "IF", "ILIKE",
+    "INNER", "LEFT", "MODIFY", "RENAME", "THEN", "TO", "UNIQUE", "UPDATE", "VALUES", "USING",
+    "VIEW", "WHEN", "WHERE", "WITH",
 ];
 
 pub fn keywords() -> impl Iterator<Item = &'static str> {
