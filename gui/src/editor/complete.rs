@@ -53,6 +53,8 @@ pub struct TableNames {
     pub name: String,
     /// Name and type of each column.
     pub columns: Vec<(String, String)>,
+    /// Whether it is a view, which can only be read.
+    pub is_view: bool,
 }
 
 /// What can be written at a place, and how much of it already is.
@@ -73,9 +75,11 @@ const STARTS: &[&[&str]] = &[
     &["DELETE", "FROM"],
     &["CREATE", "TABLE"],
     &["CREATE", "INDEX"],
+    &["CREATE", "VIEW"],
     &["ALTER", "TABLE"],
     &["DROP", "TABLE"],
     &["DROP", "INDEX"],
+    &["DROP", "VIEW"],
     &["BEGIN"],
     &["COMMIT"],
     &["ROLLBACK"],
@@ -116,8 +120,10 @@ const CLAUSES: &[&[&str]] = &[
 /// What can come in the columns of a new table.
 const DEFINITIONS: &[&[&str]] = &[
     &["INTEGER"],
+    &["REAL"],
     &["TEXT"],
     &["BOOLEAN"],
+    &["BLOB"],
     &["PRIMARY", "KEY"],
     &["NOT", "NULL"],
     &["UNIQUE"],
@@ -138,7 +144,7 @@ const CHANGES: &[&[&str]] = &[
 /// Where a column of a table that is changed can go.
 const PLACES: &[&[&str]] = &[&["FIRST"], &["AFTER"]];
 
-const FUNCTIONS: [&str; 4] = ["COUNT", "SUM", "MIN", "MAX"];
+const FUNCTIONS: [&str; 5] = ["COUNT", "SUM", "AVG", "MIN", "MAX"];
 
 /// What can be written at `cursor`, a position in characters. With `asked`,
 /// the person wants to see it whatever was typed; otherwise only once a word
@@ -196,7 +202,11 @@ struct Context<'a> {
 enum Wanted<'a> {
     /// The beginning of a statement.
     Start,
+    /// Tables, but no views.
     Tables,
+    /// What can be read: tables and views.
+    Sources,
+    Views,
     Indexes,
     /// The columns of one table, after its name and a dot.
     Columns(&'a TableNames),
@@ -250,7 +260,11 @@ impl<'a> Context<'a> {
         let column = |table: &TableNames, column: &(String, String)| {
             Suggestion::name(&column.0, format!("{}, {}", table.name, column.1))
         };
-        let table = |table: &TableNames| Suggestion::name(&table.name, "tabela");
+        let table = |table: &TableNames| {
+            let kind = if table.is_view { "view" } else { "tabela" };
+            Suggestion::name(&table.name, kind)
+        };
+        let only = |views: bool| (catalog.tables.iter()).filter(move |one| one.is_view == views);
         match &self.wanted {
             Wanted::Nothing => {}
             Wanted::Start => STARTS.iter().map(phrase).for_each(add),
@@ -263,7 +277,9 @@ impl<'a> Context<'a> {
             }
             Wanted::Changes => CHANGES.iter().map(phrase).for_each(add),
             Wanted::Word(word) => add(phrase(word)),
-            Wanted::Tables => catalog.tables.iter().map(table).for_each(add),
+            Wanted::Tables => only(false).map(table).for_each(add),
+            Wanted::Views => only(true).map(table).for_each(add),
+            Wanted::Sources => catalog.tables.iter().map(table).for_each(add),
             Wanted::Indexes => (catalog.indexes.iter())
                 .map(|name| Suggestion::name(name, "índice"))
                 .for_each(add),
@@ -435,15 +451,23 @@ fn wanted<'a>(
     if of.is("INDEX") && first_is("DROP") {
         return Wanted::Indexes;
     }
-    if of.is("TABLE") {
-        return if first_is("DROP") {
-            Wanted::Tables
-        } else {
-            Wanted::Nothing
+    if of.is("TABLE") || of.is("VIEW") {
+        return match first_is("DROP") {
+            true if of.is("VIEW") => Wanted::Views,
+            true => Wanted::Tables,
+            false => Wanted::Nothing,
         };
+    }
+    let creates_view = first_is("CREATE") && before.get(1).is_some_and(|word| word.is("VIEW"));
+    let has_select = before.iter().any(|token| token.is("SELECT"));
+    if creates_view && !has_select && last.is("AS") {
+        return Wanted::Word(&["SELECT"]);
     }
     if of.is("INDEX") || last.is("AS") {
         return Wanted::Nothing;
+    }
+    if last.is("FROM") && !first_is("DELETE") {
+        return Wanted::Sources;
     }
     if ["FROM", "INTO", "UPDATE", "REFERENCES"]
         .iter()
@@ -566,6 +590,7 @@ mod tests {
             columns: (columns.iter())
                 .map(|column| (column.to_string(), "TEXT".to_string()))
                 .collect(),
+            is_view: name.starts_with("so_"),
         };
         Catalog {
             tables: vec![
@@ -597,7 +622,10 @@ mod tests {
     #[test]
     fn a_statement_starts_with_what_the_engine_runs() {
         assert_eq!(typed("SE|"), ["SELECT"]);
-        assert_eq!(typed("CR|"), ["CREATE TABLE", "CREATE INDEX"]);
+        assert_eq!(
+            typed("CR|"),
+            ["CREATE TABLE", "CREATE INDEX", "CREATE VIEW"]
+        );
         assert_eq!(typed("SELECT 1; in|"), ["insert into"]);
         assert!(asked("|").contains(&"SELECT".to_string()));
         assert_eq!(typed("al|"), ["alter table"]);
@@ -666,6 +694,47 @@ mod tests {
     }
 
     #[test]
+    fn views_come_where_they_can_be_read() {
+        let mut catalog = catalog();
+        catalog.tables.push(TableNames {
+            name: "recentes".to_string(),
+            columns: vec![("quando".to_string(), "TEXT".to_string())],
+            is_view: true,
+        });
+        let asked = |marked: &str| {
+            let cursor = marked.chars().position(|c| c == '|').unwrap();
+            let found = completion(&marked.replace('|', ""), cursor, &catalog, true);
+            let items = found.map_or_else(Vec::new, |found| found.items);
+            items.into_iter().map(|one| one.text).collect::<Vec<_>>()
+        };
+        let has = |marked: &str| asked(marked).contains(&"recentes".to_string());
+        for yes in [
+            "SELECT * FROM |",
+            "CREATE VIEW v AS SELECT * FROM |",
+            "SELECT re|",
+            "DROP VIEW |",
+            "DROP VIEW IF EXISTS |",
+        ] {
+            assert!(has(yes), "{yes}");
+        }
+        for no in [
+            "INSERT INTO |",
+            "UPDATE |",
+            "DELETE FROM |",
+            "ALTER TABLE |",
+            "DROP TABLE |",
+            "CREATE INDEX ON |",
+            "CREATE TABLE x (a INT REFERENCES |",
+            "CREATE VIEW |",
+        ] {
+            assert!(!has(no), "{no}");
+        }
+        assert_eq!(asked("DROP VIEW |"), ["recentes"]);
+        assert_eq!(asked("CREATE VIEW v AS |"), ["SELECT"]);
+        assert_eq!(asked("SELECT qu| FROM recentes"), ["quando"]);
+    }
+
+    #[test]
     fn columns_are_those_of_the_tables_of_the_statement() {
         assert_eq!(typed("SELECT ci| FROM clientes"), ["cidade"]);
         assert!(typed("SELECT ci| FROM pedidos").is_empty());
@@ -698,7 +767,10 @@ mod tests {
         assert_eq!(typed("SELECT * FROM pedidos GR|"), ["GROUP BY"]);
         assert_eq!(typed("select * from pedidos or|"), ["or", "order by"]);
         assert_eq!(typed("SELECT COU|"), ["COUNT"]);
-        for missing in ["JO|", "LIK|", "AV|", "UNIO|", "BETW|", "CASE|"] {
+        assert_eq!(typed("SELECT AV|"), ["AVG"]);
+        assert_eq!(typed("CREATE TABLE x (a RE|"), ["REAL", "REFERENCES"]);
+        assert_eq!(typed("CREATE TABLE x (a BL|"), ["BLOB"]);
+        for missing in ["JO|", "LIK|", "MED|", "UNIO|", "BETW|", "CASE|"] {
             let text = format!("SELECT * FROM pedidos {missing}");
             assert!(typed(&text).is_empty(), "{missing}");
         }

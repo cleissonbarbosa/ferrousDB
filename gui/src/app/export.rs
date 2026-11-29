@@ -23,11 +23,15 @@ use ferrous_db::FerrousDB;
 pub enum Source {
     Table {
         name: String,
-        rows: usize,
+        /// How many they are, when it is known.
+        rows: Option<usize>,
         /// The rows that are shown, in their order, when they are not all of
         /// them in their own; and the database they are rows of.
         view: Option<Arc<Vec<usize>>>,
         of: Weak<FerrousDB>,
+        /// The rows of a view, if it is one, when they were read.
+        is_view: bool,
+        own: Option<Arc<FerrousDB>>,
         /// Changes that were not written.
         pending: usize,
     },
@@ -45,8 +49,8 @@ pub enum Source {
 impl Source {
     fn formats(&self) -> &'static [Format] {
         match self {
-            Source::Table { .. } => &[Format::Csv, Format::Json, Format::Sql],
-            Source::Result { .. } => &[Format::Csv, Format::Json],
+            Source::Table { is_view: false, .. } => &[Format::Csv, Format::Json, Format::Sql],
+            Source::Table { .. } | Source::Result { .. } => &[Format::Csv, Format::Json],
             Source::Database { .. } => &[Format::Sql],
         }
     }
@@ -123,9 +127,10 @@ pub fn show(ui: &Ui, state: &mut ExportState, fresh: bool) -> Option<Answer> {
         ui.set_width(460.0_f32.min(ui.ctx().content_rect().width() - 80.0));
         ui.spacing_mut().item_spacing = vec2(8.0, 12.0);
         let (title, told) = match &state.source {
-            Source::Table { name, rows, .. } => {
-                (format!("Exportar {name}"), count(*rows, "linha", "linhas"))
-            }
+            Source::Table { name, rows, .. } => (
+                format!("Exportar {name}"),
+                rows.map_or_else(String::new, |rows| count(rows, "linha", "linhas")),
+            ),
             Source::Result { rows, .. } => (
                 "Exportar resultado".to_string(),
                 count(rows.len(), "linha", "linhas"),
@@ -163,7 +168,7 @@ pub fn show(ui: &Ui, state: &mut ExportState, fresh: bool) -> Option<Answer> {
             ui.horizontal(|ui| {
                 caption(ui, t, "Linhas");
                 let shown = format!("As que aparecem ({})", thousands(view.len()));
-                let all = format!("Todas ({})", thousands(*rows));
+                let all = format!("Todas ({})", thousands(rows.unwrap_or(0)));
                 let names = [shown.as_str(), all.as_str()];
                 let chosen = usize::from(!state.only_view);
                 if let Some(at) = segments(ui, t, "Linhas", &names, chosen) {
@@ -194,7 +199,7 @@ pub fn show(ui: &Ui, state: &mut ExportState, fresh: bool) -> Option<Answer> {
             }
             Format::Json => {}
             Format::Sql if is_database => {
-                check_box(ui, t, &mut options.create, "Tabelas e índices");
+                check_box(ui, t, &mut options.create, "Tabelas, índices e views");
                 check_box(ui, t, &mut options.rows, "Linhas");
             }
             Format::Sql => {

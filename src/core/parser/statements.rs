@@ -13,8 +13,9 @@ use std::collections::{HashMap, HashSet};
 use sqlparser::{
     ast::{
         AlterTableOperation, Assignment, AssignmentTarget, ColumnDef, ColumnOptionDef, CreateIndex,
-        Delete, Expr, FromTable, Ident, Insert, MySQLColumnPosition, ObjectName, ObjectType,
-        OrderByExpr, Query, SetExpr, Statement, TableFactor, TableWithJoins, Value, Values,
+        CreateTableOptions, Delete, Expr, FromTable, Ident, Insert, MySQLColumnPosition,
+        ObjectName, ObjectType, OrderByExpr, Query, SetExpr, Statement, TableFactor,
+        TableWithJoins, Value, Values, ViewColumnDef,
     },
     keywords::Keyword,
     parser::Parser,
@@ -29,6 +30,7 @@ use crate::{
         error_handling::FerrousDBError,
         index::IndexType,
         names,
+        query::Select,
     },
     DataType,
 };
@@ -388,7 +390,7 @@ pub(super) fn drop(statement: &Statement) -> Result<SQLCommand, FerrousDBError> 
         temporary,
     } = statement
     else {
-        return Err(error("DROP needs a table or an index"));
+        return Err(error("DROP needs a table, an index or a view"));
     };
     let if_exists = *if_exists;
     refuse(
@@ -406,8 +408,65 @@ pub(super) fn drop(statement: &Statement) -> Result<SQLCommand, FerrousDBError> 
     match object_type {
         ObjectType::Table => Ok(SQLCommand::DropTable { name, if_exists }),
         ObjectType::Index => Ok(SQLCommand::DropIndex { name, if_exists }),
+        ObjectType::View => Ok(SQLCommand::DropView { name, if_exists }),
         other => Err(unsupported(format!("DROP {}", other))),
     }
+}
+
+/// Reads a [`Statement::CreateView`], whose text is `sql`.
+pub(super) fn create_view(statement: &Statement, sql: &str) -> Result<SQLCommand, FerrousDBError> {
+    let Statement::CreateView {
+        or_replace,
+        materialized,
+        name,
+        columns,
+        query,
+        options,
+        cluster_by,
+        comment,
+        with_no_schema_binding,
+        if_not_exists,
+        temporary,
+        to,
+    } = statement
+    else {
+        return Err(error("CREATE VIEW needs a view"));
+    };
+    refuse(
+        "CREATE VIEW",
+        &[
+            (*or_replace, "OR REPLACE"),
+            (*materialized, "MATERIALIZED"),
+            (*options != CreateTableOptions::None, "WITH or OPTIONS"),
+            (!cluster_by.is_empty(), "CLUSTER BY"),
+            (comment.is_some(), "COMMENT"),
+            (*with_no_schema_binding, "WITH NO SCHEMA BINDING"),
+            (*temporary, "TEMPORARY"),
+            (to.is_some(), "TO"),
+        ],
+    )?;
+    let columns = columns.iter().map(|column| {
+        let ViewColumnDef {
+            name,
+            data_type,
+            options,
+        } = column;
+        match (data_type, options) {
+            (None, None) => Ok(name.value.clone()),
+            _ => Err(unsupported(format!("{column} as a column of a view"))),
+        }
+    });
+    let columns = columns.collect::<Result<_, _>>()?;
+    refuse_forgotten_words(sql, |parser| {
+        let statements = parser.parse_statements()?;
+        Ok(statements.iter().map(Statement::to_string).collect())
+    })?;
+    Ok(SQLCommand::CreateView {
+        name: names::plain(name),
+        columns,
+        query: Select::from_ast(query)?,
+        if_not_exists: *if_not_exists,
+    })
 }
 
 /// Reads a [`Statement::AlterTable`], whose text is `sql`.

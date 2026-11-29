@@ -93,18 +93,15 @@ fn large(rows: usize) -> FerrousDB {
     let columns = sample.columns();
     let table = db.tables.get_mut("clientes").unwrap();
     for row in 0..rows {
-        let mut data = std::collections::HashMap::new();
-        for (c, column) in columns.iter().enumerate() {
-            if let Some(text) = sample.cell(row, c) {
-                let value = match column.data_type.as_str() {
-                    "INTEGER" => DataType::Integer(text.parse().unwrap()),
-                    "BOOLEAN" => DataType::Boolean(text == "true"),
-                    _ => DataType::Text(text),
-                };
-                data.insert(column.name.clone(), value);
-            }
-        }
-        table.rows.push(ferrous_db::Row { data });
+        let values = columns.iter().enumerate().map(|(c, column)| {
+            let text = sample.cell(row, c)?;
+            Some(match column.data_type.as_str() {
+                "INTEGER" => DataType::Integer(text.parse().unwrap()),
+                "BOOLEAN" => DataType::Boolean(text == "true"),
+                _ => DataType::Text(text),
+            })
+        });
+        table.add_row(values.collect()).unwrap();
     }
     for n in 0..300 {
         db.execute(&format!("CREATE TABLE outra_{n:03} (a INTEGER)"))

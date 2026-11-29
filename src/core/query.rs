@@ -1,14 +1,14 @@
 //! `SELECT` statements: reading them from the parsed SQL, running them over a
 //! table and printing their result.
 //!
-//! What standard SQL leaves open, or this database has no type for:
+//! What standard SQL leaves open:
 //!
 //! - `NULL` sorts as the smallest value: first in `ASC` and last in `DESC`,
 //!   unless `NULLS FIRST` or `NULLS LAST` says otherwise.
 //! - Without `ORDER BY`, rows come in insertion order and groups in the order
 //!   of their first row.
-//! - `SUM` adds without a limit and fails if the total does not fit an
-//!   `INTEGER`. `AVG` is refused, as there is no decimal type to hold it.
+//! - `SUM` is of the type of its column. It adds whole numbers without a limit
+//!   and fails if the total does not fit. `AVG` is a `REAL`.
 //! - Text is compared by code point, and names are case sensitive.
 
 use std::{
@@ -24,8 +24,8 @@ use sqlparser::{ast, keywords::ALL_KEYWORDS};
 use super::{
     condition::Condition,
     error_handling::FerrousDBError,
-    row::{DataType, Row},
-    table::{canonical_type, ColumnSchema, Table},
+    row::{DataType, Real, Row, Slot},
+    table::{ColumnSchema, Table},
 };
 
 /// What a statement produced.
@@ -101,11 +101,12 @@ impl ResultSet {
     /// Whether the column holds numbers and nothing else but `NULL`.
     fn is_numeric(&self, column: usize) -> bool {
         let mut values = self.rows.iter().filter_map(|row| row[column].as_ref());
-        values
-            .next()
-            .is_some_and(|value| matches!(value, DataType::Integer(_)))
-            && values.all(|value| matches!(value, DataType::Integer(_)))
+        values.next().is_some_and(is_number) && values.all(is_number)
     }
+}
+
+fn is_number(value: &DataType) -> bool {
+    matches!(value, DataType::Integer(_) | DataType::Real(_))
 }
 
 fn write_line(
@@ -201,6 +202,7 @@ pub struct Aggregate {
 pub enum AggregateFunction {
     Count,
     Sum,
+    Avg,
     Min,
     Max,
 }
@@ -254,6 +256,7 @@ impl Aggregate {
         let function = match self.function {
             AggregateFunction::Count => "COUNT",
             AggregateFunction::Sum => "SUM",
+            AggregateFunction::Avg => "AVG",
             AggregateFunction::Min => "MIN",
             AggregateFunction::Max => "MAX",
         };
@@ -668,7 +671,7 @@ fn column(expr: &ast::Expr, source: &Source) -> Result<String, FerrousDBError> {
         ast::Expr::Identifier(name) => Ok(name.value.clone()),
         ast::Expr::CompoundIdentifier(parts) => source.column(parts),
         _ => Err(unsupported(format!(
-            "the expression {}: use columns and COUNT, SUM, MIN or MAX of a column",
+            "the expression {}: use columns and COUNT, SUM, AVG, MIN or MAX of a column",
             expr
         ))),
     }
@@ -698,11 +701,7 @@ fn aggregate(function: &ast::Function, source: &Source) -> Result<Aggregate, Fer
         "SUM" => AggregateFunction::Sum,
         "MIN" => AggregateFunction::Min,
         "MAX" => AggregateFunction::Max,
-        "AVG" => {
-            return Err(unsupported(
-                "AVG, as there is no decimal type to hold it: use SUM and COUNT",
-            ))
-        }
+        "AVG" => AggregateFunction::Avg,
         _ => return Err(unsupported(format!("the function {}", name))),
     };
     let wrong_arguments = || unsupported(format!("{}{}", name, args));
@@ -857,6 +856,14 @@ fn unqualify(operand: &mut ast::Expr, source: &Source) -> Result<(), FerrousDBEr
 
 /// Runs `select` on `table`.
 pub(crate) fn run(select: &Select, table: &Table) -> Result<ResultSet, FerrousDBError> {
+    run_typed(select, table).map(|(result, _)| result)
+}
+
+/// Runs `select` on `table`, and says the type of each column of the result.
+pub(crate) fn run_typed(
+    select: &Select,
+    table: &Table,
+) -> Result<(ResultSet, Vec<String>), FerrousDBError> {
     let filter = select
         .condition
         .as_deref()
@@ -888,6 +895,7 @@ pub(crate) fn run(select: &Select, table: &Table) -> Result<ResultSet, FerrousDB
             .any(|term| matches!(term, Term::Aggregate(_)));
     let rows = if is_grouped {
         let mut grouping = Grouping {
+            table,
             keys,
             aggregates: Vec::new(),
         };
@@ -903,24 +911,30 @@ pub(crate) fn run(select: &Select, table: &Table) -> Result<ResultSet, FerrousDB
         }
         plan.rows(groups.iter().map(Vec::as_slice))
     } else {
-        let columns: Vec<&str> = table.schema.iter().map(|col| col.name.as_str()).collect();
         let plan = Plan::new(select, &outputs, &order, |term| {
             let name = term.to_string();
-            columns
-                .iter()
-                .position(|column| *column == name)
-                .ok_or(FerrousDBError::ColumnNotFound(name))
+            match table.slot(&name) {
+                Some(Slot::Column(position)) => Ok(position),
+                Some(Slot::RowId) => Ok(table.schema.len()),
+                None => Err(FerrousDBError::ColumnNotFound(name)),
+            }
         })?;
         plan.rows(rows.map(|row| TableRow {
-            columns: &columns,
+            columns: table.schema.len(),
             row,
         }))
     };
 
-    Ok(ResultSet {
+    let types = outputs.iter().map(|output| {
+        let data_type = term_type(&output.term, table)?;
+        Ok(data_type.to_string())
+    });
+    let types = types.collect::<Result<_, FerrousDBError>>()?;
+    let result = ResultSet {
         columns: outputs.into_iter().map(|output| output.name).collect(),
         rows,
-    })
+    };
+    Ok((result, types))
 }
 
 /// A column of the result.
@@ -950,11 +964,9 @@ fn outputs(items: &[SelectItem], table: &Table) -> Result<Vec<OutputColumn>, Fer
     Ok(outputs)
 }
 
-fn schema_column<'a>(name: &str, table: &'a Table) -> Result<&'a ColumnSchema, FerrousDBError> {
+fn slot(name: &str, table: &Table) -> Result<Slot, FerrousDBError> {
     table
-        .schema
-        .iter()
-        .find(|col| col.name == name)
+        .slot(name)
         .ok_or_else(|| FerrousDBError::ColumnNotFound(name.to_string()))
 }
 
@@ -968,17 +980,26 @@ fn term_type<'a>(term: &Term, table: &'a Table) -> Result<&'a str, FerrousDBErro
             None => return Ok("INTEGER"),
         },
     };
-    let declared = &schema_column(column, table)?.data_type;
-    let stored = canonical_type(declared).unwrap_or(declared);
+    let slot = slot(column, table)?;
+    let stored = match (table.type_at(slot), slot) {
+        (None, Slot::Column(position)) => &table.schema[position].data_type,
+        (stored, _) => stored.unwrap_or("INTEGER"),
+    };
     match term {
         Term::Aggregate(Aggregate {
             function: AggregateFunction::Count,
             ..
         }) => Ok("INTEGER"),
         Term::Aggregate(Aggregate {
-            function: AggregateFunction::Sum,
+            function: AggregateFunction::Sum | AggregateFunction::Avg,
             ..
-        }) if stored != "INTEGER" => Err(FerrousDBError::TypeMismatch(column.clone())),
+        }) if !matches!(stored, "INTEGER" | "REAL") => {
+            Err(FerrousDBError::TypeMismatch(column.clone()))
+        }
+        Term::Aggregate(Aggregate {
+            function: AggregateFunction::Avg,
+            ..
+        }) => Ok("REAL"),
         _ => Ok(stored),
     }
 }
@@ -1031,17 +1052,15 @@ fn group_column(
 ) -> Result<String, FerrousDBError> {
     let term = match key {
         Key::Position(position) => output_at(*position, outputs)?.clone(),
-        Key::Name(name) if schema_column(name, table).is_err() => {
-            match output_named(name, outputs)? {
-                Some(term) => term.clone(),
-                None => return Err(FerrousDBError::ColumnNotFound(name.clone())),
-            }
-        }
+        Key::Name(name) if table.slot(name).is_none() => match output_named(name, outputs)? {
+            Some(term) => term.clone(),
+            None => return Err(FerrousDBError::ColumnNotFound(name.clone())),
+        },
         Key::Name(name) => Term::Column(name.clone()),
         Key::Term(term) => term.clone(),
     };
     match term {
-        Term::Column(name) => Ok(schema_column(&name, table)?.name.clone()),
+        Term::Column(name) => slot(&name, table).map(|_| name),
         Term::Aggregate(aggregate) => Err(parse_error(format!(
             "{} cannot be used in GROUP BY",
             aggregate
@@ -1051,19 +1070,22 @@ fn group_column(
 
 /// A row of the table or a group of rows, with its values in numbered slots.
 trait Record<'a>: Copy {
-    fn value(self, slot: usize) -> Option<&'a DataType>;
+    fn value(self, slot: usize) -> Option<Cow<'a, DataType>>;
 }
 
-/// A row, with a slot for each column of the schema.
+/// A row, with a slot for each column of the schema and then one for its id.
 #[derive(Clone, Copy)]
 struct TableRow<'a> {
-    columns: &'a [&'a str],
+    columns: usize,
     row: &'a Row,
 }
 
 impl<'a> Record<'a> for TableRow<'a> {
-    fn value(self, slot: usize) -> Option<&'a DataType> {
-        self.row.data.get(self.columns[slot])
+    fn value(self, slot: usize) -> Option<Cow<'a, DataType>> {
+        self.row.at(match slot < self.columns {
+            true => Slot::Column(slot),
+            false => Slot::RowId,
+        })
     }
 }
 
@@ -1071,8 +1093,8 @@ impl<'a> Record<'a> for TableRow<'a> {
 type Group<'a> = Vec<Option<Cow<'a, DataType>>>;
 
 impl<'a> Record<'a> for &'a [Option<Cow<'_, DataType>>] {
-    fn value(self, slot: usize) -> Option<&'a DataType> {
-        self[slot].as_deref()
+    fn value(self, slot: usize) -> Option<Cow<'a, DataType>> {
+        self[slot].as_deref().map(Cow::Borrowed)
     }
 }
 
@@ -1148,7 +1170,8 @@ impl Plan {
         // A stable sort, so that equal records stay in insertion order.
         sorted.sort_by(|&a, &b| {
             let keys = self.order.iter().enumerate();
-            keys.map(|(n, key)| key.compare(values[a * width + n], values[b * width + n]))
+            let value = |record: usize, n: usize| values[record * width + n].as_deref();
+            keys.map(|(n, key)| key.compare(value(a, n), value(b, n)))
                 .find(|ordering| ordering.is_ne())
                 .unwrap_or(Ordering::Equal)
         });
@@ -1167,7 +1190,10 @@ impl Plan {
             .filter(|record| !self.distinct || seen.insert(values(*record).collect::<Vec<_>>()))
             .skip(self.offset)
             .take(self.limit.unwrap_or(usize::MAX))
-            .map(|record| values(record).map(Option::<&DataType>::cloned).collect())
+            .map(|record| {
+                let values = values(record);
+                values.map(|value| value.map(Cow::into_owned)).collect()
+            })
             .collect()
     }
 }
@@ -1186,12 +1212,13 @@ impl SortKey {
 }
 
 /// How rows are grouped and what is computed for each group.
-struct Grouping {
+struct Grouping<'t> {
+    table: &'t Table,
     keys: Vec<String>,
     aggregates: Vec<Aggregate>,
 }
 
-impl Grouping {
+impl Grouping<'_> {
     /// Where a group keeps the value of `term`, which is computed for every
     /// group from now on.
     fn slot(&mut self, term: &Term) -> Result<usize, FerrousDBError> {
@@ -1219,7 +1246,14 @@ impl Grouping {
         &self,
         rows: impl Iterator<Item = &'a Row>,
     ) -> Result<Vec<Group<'a>>, FerrousDBError> {
-        let mut positions: HashMap<Vec<Option<&DataType>>, usize> = HashMap::new();
+        let keys = self.keys.iter().map(|key| slot(key, self.table));
+        let keys = keys.collect::<Result<Vec<Slot>, _>>()?;
+        let on = self.aggregates.iter().map(|aggregate| {
+            let column = aggregate.column.as_deref();
+            column.map(|column| slot(column, self.table)).transpose()
+        });
+        let on = on.collect::<Result<Vec<Option<Slot>>, _>>()?;
+        let mut positions: HashMap<Vec<Option<Cow<'a, DataType>>>, usize> = HashMap::new();
         let mut totals: Vec<Vec<Total>> = Vec::new();
         let new_totals = || self.aggregates.iter().map(Total::new).collect();
         if self.keys.is_empty() {
@@ -1229,19 +1263,20 @@ impl Grouping {
         }
 
         for row in rows {
-            let values: Vec<_> = self.keys.iter().map(|key| row.data.get(key)).collect();
+            let values: Vec<_> = keys.iter().map(|key| row.at(*key)).collect();
             let position = *positions.entry(values).or_insert_with(|| {
                 totals.push(new_totals());
                 totals.len() - 1
             });
-            for (total, aggregate) in totals[position].iter_mut().zip(&self.aggregates) {
-                total.add(aggregate, row)?;
+            let aggregates = self.aggregates.iter().zip(&on);
+            for (total, (aggregate, on)) in totals[position].iter_mut().zip(aggregates) {
+                total.add(aggregate, *on, row)?;
             }
         }
 
         let mut groups: Vec<Group<'a>> = totals.iter().map(|_| Group::new()).collect();
         for (values, position) in positions {
-            groups[position].extend(values.into_iter().map(|value| value.map(Cow::Borrowed)));
+            groups[position].extend(values);
         }
         for (group, totals) in groups.iter_mut().zip(totals) {
             for (total, aggregate) in totals.into_iter().zip(&self.aggregates) {
@@ -1256,14 +1291,13 @@ impl Grouping {
 struct Total<'a> {
     value: TotalValue<'a>,
     /// The values already counted, when equal ones count only once.
-    seen: HashSet<&'a DataType>,
+    seen: HashSet<Cow<'a, DataType>>,
 }
 
 enum TotalValue<'a> {
     Count(i64),
-    /// Wide enough for the sum of any number of rows that fits in memory.
-    Sum(Option<i128>),
-    Extreme(Option<&'a DataType>),
+    Sum(Sum),
+    Extreme(Option<Cow<'a, DataType>>),
 }
 
 impl<'a> Total<'a> {
@@ -1271,39 +1305,45 @@ impl<'a> Total<'a> {
         Total {
             value: match aggregate.function {
                 AggregateFunction::Count => TotalValue::Count(0),
-                AggregateFunction::Sum => TotalValue::Sum(None),
+                AggregateFunction::Sum | AggregateFunction::Avg => TotalValue::Sum(Sum::default()),
                 AggregateFunction::Min | AggregateFunction::Max => TotalValue::Extreme(None),
             },
             seen: HashSet::new(),
         }
     }
 
-    fn add(&mut self, aggregate: &Aggregate, row: &'a Row) -> Result<(), FerrousDBError> {
-        let Some(column) = &aggregate.column else {
+    /// Adds a row. `on` is where it keeps the value that counts.
+    fn add(
+        &mut self,
+        aggregate: &Aggregate,
+        on: Option<Slot>,
+        row: &'a Row,
+    ) -> Result<(), FerrousDBError> {
+        let (Some(column), Some(slot)) = (&aggregate.column, on) else {
             if let TotalValue::Count(count) = &mut self.value {
                 *count += 1;
             }
             return Ok(());
         };
         // Aggregates of a column leave out the rows without a value for it.
-        let Some(value) = row.data.get(column) else {
+        let Some(value) = row.at(slot) else {
             return Ok(());
         };
-        if aggregate.distinct && !self.seen.insert(value) {
+        if aggregate.distinct && !self.seen.insert(value.clone()) {
             return Ok(());
         }
-        match (&mut self.value, value) {
+        match (&mut self.value, &*value) {
             (TotalValue::Count(count), _) => *count += 1,
-            (TotalValue::Sum(sum), DataType::Integer(number)) => {
-                *sum = Some(sum.unwrap_or(0) + i128::from(*number));
-            }
+            (TotalValue::Sum(sum), DataType::Integer(number)) => sum.add_whole(*number),
+            (TotalValue::Sum(sum), DataType::Real(number)) => sum.add_real(number.get()),
             (TotalValue::Sum(_), _) => return Err(FerrousDBError::TypeMismatch(column.clone())),
             (TotalValue::Extreme(extreme), _) => {
                 let better = match aggregate.function {
                     AggregateFunction::Min => Ordering::Less,
                     _ => Ordering::Greater,
                 };
-                if extreme.is_none_or(|extreme| value.cmp(extreme) == better) {
+                let is_better = |extreme: &Cow<DataType>| value.cmp(extreme) == better;
+                if extreme.as_ref().is_none_or(is_better) {
                     *extreme = Some(value);
                 }
             }
@@ -1314,23 +1354,72 @@ impl<'a> Total<'a> {
     fn finish(self, aggregate: &Aggregate) -> Result<Option<Cow<'a, DataType>>, FerrousDBError> {
         Ok(match self.value {
             TotalValue::Count(count) => Some(Cow::Owned(DataType::Integer(count))),
-            TotalValue::Sum(None) => None,
-            TotalValue::Sum(Some(sum)) => {
-                let sum = i64::try_from(sum).map_err(|_| {
-                    parse_error(format!("{} does not fit an INTEGER: {}", aggregate, sum))
-                })?;
-                Some(Cow::Owned(DataType::Integer(sum)))
-            }
-            TotalValue::Extreme(extreme) => extreme.map(Cow::Borrowed),
+            TotalValue::Sum(sum) if sum.count == 0 => None,
+            TotalValue::Sum(sum) => Some(Cow::Owned(match aggregate.function {
+                AggregateFunction::Avg => real(aggregate, sum.real() / sum.count as f64)?,
+                _ if sum.is_real => real(aggregate, sum.real())?,
+                _ => DataType::Integer(i64::try_from(sum.whole).map_err(|_| {
+                    let whole = sum.whole;
+                    parse_error(format!("{aggregate} does not fit an INTEGER: {whole}"))
+                })?),
+            })),
+            TotalValue::Extreme(extreme) => extreme,
         })
+    }
+}
+
+fn real(aggregate: &Aggregate, number: f64) -> Result<DataType, FerrousDBError> {
+    let number = Real::new(number).map(DataType::Real);
+    number.ok_or_else(|| parse_error(format!("{aggregate} does not fit a REAL")))
+}
+
+/// Numbers being added up.
+#[derive(Default)]
+struct Sum {
+    count: usize,
+    /// Wide enough for the sum of any number of rows that fits in memory.
+    whole: i128,
+    is_real: bool,
+    fractions: f64,
+    /// What `fractions` lost so far by being rounded. Without it the order of
+    /// the rows would show in the result, and many small numbers would be lost
+    /// beside a large one.
+    lost: f64,
+}
+
+impl Sum {
+    fn add_whole(&mut self, number: i64) {
+        self.count += 1;
+        self.whole += i128::from(number);
+    }
+
+    /// As Neumaier adds.
+    fn add_real(&mut self, number: f64) {
+        self.count += 1;
+        self.is_real = true;
+        let sum = self.fractions + number;
+        self.lost += match self.fractions.abs() >= number.abs() {
+            true => (self.fractions - sum) + number,
+            false => (number - sum) + self.fractions,
+        };
+        self.fractions = sum;
+    }
+
+    fn real(&self) -> f64 {
+        // What was lost on the way to infinity says nothing.
+        match self.fractions.is_finite() {
+            true => self.whole as f64 + (self.fractions + self.lost),
+            // Nor is it known how far from it the sum would have come back.
+            false => self.fractions,
+        }
     }
 }
 
 /// A `HAVING` clause, ready to be tested on groups.
 struct GroupFilter {
     condition: Condition,
-    /// The names the condition uses and where a group keeps their values.
-    slots: Vec<(String, usize)>,
+    /// Where a group keeps the values the condition is about.
+    slots: Vec<usize>,
 }
 
 impl GroupFilter {
@@ -1346,14 +1435,14 @@ impl GroupFilter {
         for term in &having.terms {
             let name = term.to_string();
             let term = match term {
-                Term::Column(column) if schema_column(column, table).is_err() => {
+                Term::Column(column) if table.slot(column).is_none() => {
                     output_named(column, outputs)?
                         .ok_or_else(|| FerrousDBError::ColumnNotFound(column.clone()))?
                 }
                 term => term,
             };
             let data_type = term_type(term, table)?.to_string();
-            slots.push((name.clone(), grouping.slot(term)?));
+            slots.push(grouping.slot(term)?);
             values.schema.push(ColumnSchema::new(name, data_type));
         }
         let condition = Condition::parse(&values, &having.condition)?;
@@ -1361,40 +1450,42 @@ impl GroupFilter {
     }
 
     fn matches(&self, group: &Group) -> bool {
-        let values = self.slots.iter().filter_map(|(name, slot)| {
-            let value = group[*slot].as_deref()?;
-            Some((name.clone(), value.clone()))
-        });
+        let values = self
+            .slots
+            .iter()
+            .map(|slot| group[*slot].as_deref().cloned());
         self.condition.matches(&Row {
-            data: values.collect(),
+            id: 0,
+            values: values.collect(),
         })
     }
 }
 
-/// Fails if `table` has no column called `name`.
-pub(crate) fn check_column(table: &Table, name: &str) -> Result<(), FerrousDBError> {
-    schema_column(name, table).map(|_| ())
+/// The position of the column called `name`, which `table` has to have.
+pub(crate) fn check_column(table: &Table, name: &str) -> Result<usize, FerrousDBError> {
+    table
+        .position(name)
+        .ok_or_else(|| FerrousDBError::ColumnNotFound(name.to_string()))
 }
 
 /// The first of the rows with each value of `column`, in order. Rows without
 /// a value are a group of their own.
 pub(crate) fn first_of_each_group<'a>(
     rows: impl Iterator<Item = &'a Row>,
-    column: &str,
+    column: usize,
 ) -> Vec<&'a Row> {
     let mut seen = HashSet::new();
-    rows.filter(|row| seen.insert(row.data.get(column)))
-        .collect()
+    rows.filter(|row| seen.insert(row.get(column))).collect()
 }
 
 /// Sorts `rows` by `column` as `ORDER BY` does.
-pub(crate) fn sort_rows(rows: &mut [&Row], column: &str, ascending: bool) {
+pub(crate) fn sort_rows(rows: &mut [&Row], column: usize, ascending: bool) {
     let key = SortKey {
         slot: 0,
         ascending,
         nulls_first: ascending,
     };
-    rows.sort_by(|a, b| key.compare(a.data.get(column), b.data.get(column)));
+    rows.sort_by(|a, b| key.compare(a.get(column), b.get(column)));
 }
 
 #[cfg(test)]
@@ -1422,17 +1513,15 @@ mod tests {
             .collect();
         let mut table = Table::new("items".to_string(), schema);
         for row in rows {
-            let mut data = HashMap::new();
-            for ((name, data_type), value) in columns.iter().zip(row) {
-                let value = match (*value, *data_type) {
-                    (None, _) => continue,
+            let values = columns.iter().zip(row).map(|((_, data_type), value)| {
+                Some(match (*value, *data_type) {
+                    (None, _) => return None,
                     (Some(text), "INTEGER") => DataType::Integer(text.parse().unwrap()),
                     (Some(text), "BOOLEAN") => DataType::Boolean(text.parse().unwrap()),
                     (Some(text), _) => DataType::Text(text.to_string()),
-                };
-                data.insert(name.to_string(), value);
-            }
-            table.rows.push(Row { data });
+                })
+            });
+            table.add_row(values.collect()).unwrap();
         }
         table
     }
@@ -1579,13 +1668,13 @@ mod tests {
         );
 
         let mut negative = items();
+        let at = negative.position("price").unwrap();
         for (row, price) in negative
             .rows
             .iter_mut()
             .zip([-9, 2, -10, i64::MIN, i64::MAX])
         {
-            row.data
-                .insert("price".to_string(), DataType::Integer(price));
+            row.values[at] = Some(DataType::Integer(price));
         }
         assert_eq!(
             rows_of(&negative, "SELECT price FROM items ORDER BY price"),
@@ -1724,6 +1813,8 @@ mod tests {
             "SELECT SUM(sold) FROM items WHERE price > 999",
             "SELECT name FROM items GROUP BY name ORDER BY SUM(name)",
             "SELECT name FROM items GROUP BY name HAVING SUM(name) = 1",
+            "SELECT AVG(name) FROM items",
+            "SELECT AVG(sold) FROM items WHERE price > 999",
         ] {
             assert!(
                 matches!(error(sql), FerrousDBError::TypeMismatch(_)),
@@ -1731,8 +1822,6 @@ mod tests {
                 sql
             );
         }
-        let average = error("SELECT AVG(price) FROM items").to_string();
-        assert!(average.contains("AVG"), "{}", average);
     }
 
     #[test]
@@ -1843,7 +1932,7 @@ mod tests {
             "SELECT city FROM items HAVING city = 'Porto'",
             "SELECT city FROM items GROUP BY city HAVING price = 1",
             "SELECT city FROM items GROUP BY city HAVING COUNT(*) BETWEEN 1 AND 2",
-            "SELECT city FROM items GROUP BY city HAVING AVG(price) > 1",
+            "SELECT city FROM items GROUP BY city HAVING MEDIAN(price) > 1",
             "SELECT city FROM items GROUP BY city HAVING COUNT(*) > 1 AND `COUNT(*)` = 'x'",
             "SELECT city FROM items WHERE COUNT(*) > 1",
         ] {
@@ -2161,16 +2250,12 @@ mod tests {
     #[test]
     fn a_limit_without_order_by_reads_no_more_rows_than_it_needs() {
         let table = items();
-        let columns: Vec<&str> = table.schema.iter().map(|col| col.name.as_str()).collect();
         let read = Cell::new(0);
         let many = || {
             read.set(0);
             table.rows.iter().cycle().take(1000).map(|row| {
                 read.set(read.get() + 1);
-                TableRow {
-                    columns: &columns,
-                    row,
-                }
+                TableRow { columns: 1, row }
             })
         };
         let mut plan = Plan {
@@ -2196,12 +2281,9 @@ mod tests {
     #[test]
     fn values_of_the_wrong_type_still_have_an_order() {
         let mut table = items();
-        table.rows[0]
-            .data
-            .insert("price".to_string(), DataType::Text("ten".to_string()));
-        table.rows[1]
-            .data
-            .insert("price".to_string(), DataType::Boolean(true));
+        let at = table.position("price").unwrap();
+        table.rows[0].values[at] = Some(DataType::Text("ten".to_string()));
+        table.rows[1].values[at] = Some(DataType::Boolean(true));
         assert_eq!(
             rows_of(&table, "SELECT price FROM items ORDER BY price"),
             ["-", "ten", "9", "100", "true"]

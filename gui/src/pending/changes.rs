@@ -4,18 +4,17 @@ use std::collections::{BTreeMap, HashMap};
 
 use ferrous_db::{DataType, EditedRow, RowEdits, RowUpdate};
 
-use super::{Pending, RowId, Value, ValueKind};
-use crate::grid::{Column, RowSource};
+use super::{bytes, real, Pending, RowId, StoredSource, Value, ValueKind};
+use crate::{format::count, grid::Column};
 
 /// How a table and its columns are written in SQL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableSql {
     pub table: String,
     pub columns: Vec<String>,
-    /// Columns that together tell one row from the others.
-    pub identity: Vec<usize>,
-    /// Whether no two rows can be the same in those columns.
-    pub has_key: bool,
+    /// The column that tells one row from the others. Without one, it is the
+    /// id of the row that does.
+    pub key: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,22 +38,24 @@ pub struct Change {
 impl Pending {
     /// The SQL the changes stand for. Rows are deleted first, so that their
     /// keys are free for the others.
-    pub fn changes(&self, names: &TableSql, stored: &dyn RowSource) -> Vec<Change> {
+    pub fn changes(&self, names: &TableSql, stored: &dyn StoredSource) -> Vec<Change> {
         let columns = stored.columns();
         let table = &names.table;
-        let which_row = |row: usize| {
-            let condition = |&c: &usize| match stored.cell(row, c) {
-                None => format!("{} IS NULL", names.columns[c]),
-                value => format!("{} = {}", names.columns[c], literal(&columns[c], &value)),
-            };
-            let conditions: Vec<String> = names.identity.iter().map(condition).collect();
-            let only = if names.has_key {
-                String::new()
-            } else {
+        let is = |row: i64, c: usize| match stored.value(row, c) {
+            None => format!("{} IS NULL", names.columns[c]),
+            value => format!("{} = {}", names.columns[c], literal(&columns[c], &value)),
+        };
+        // Then the name is that of the column, and no name tells the rows apart.
+        let has_rowid = columns.iter().any(|column| column.name == "rowid");
+        let which_row = |row: i64| match names.key {
+            Some(key) => format!("{};", is(row, key)),
+            _ if has_rowid => {
+                let all: Vec<String> = (0..columns.len()).map(|c| is(row, c)).collect();
                 // Others may have the same values and are left alone.
-                format!(" -- só a linha {}", row + 1)
-            };
-            format!("{};{only}", conditions.join(" AND "))
+                let number = stored.position(row).map_or(0, |at| at + 1);
+                format!("{}; -- só a linha {number}", all.join(" AND "))
+            }
+            _ => format!("rowid = {row};"),
         };
         let mut changes = Vec::new();
 
@@ -77,7 +78,10 @@ impl Pending {
                 .join(", ");
             let before = cells
                 .iter()
-                .map(|&(c, _)| stored.cell(row, c).unwrap_or_else(|| "NULL".to_string()))
+                .map(|&(c, _)| match stored.value(row, c) {
+                    Some(value) => brief(&columns[c], value),
+                    None => "NULL".to_string(),
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             changes.push(Change {
@@ -137,8 +141,8 @@ impl Pending {
     }
 
     /// Edited rows that are not deleted, with their new values.
-    fn updated_rows(&self) -> BTreeMap<usize, Vec<(usize, &Value)>> {
-        let mut rows: BTreeMap<usize, Vec<(usize, &Value)>> = BTreeMap::new();
+    fn updated_rows(&self) -> BTreeMap<i64, Vec<(usize, &Value)>> {
+        let mut rows: BTreeMap<i64, Vec<(usize, &Value)>> = BTreeMap::new();
         for (&(row, column), value) in &self.edits {
             if !self.deleted.contains(&row) {
                 rows.entry(row).or_default().push((column, value));
@@ -173,13 +177,44 @@ fn data(column: &Column, text: &str) -> DataType {
     match ValueKind::of(&column.data_type) {
         ValueKind::Text => DataType::Text(text.to_string()),
         ValueKind::Boolean => DataType::Boolean(text == "true"),
-        // Only numbers get in. Anything else would be refused by the engine.
+        // Only numbers and bytes get in. Anything else would be refused by the
+        // engine.
         ValueKind::Integer => match text.parse() {
             Ok(number) => DataType::Integer(number),
             Err(_) => DataType::Text(text.to_string()),
         },
+        ValueKind::Real => match real(text) {
+            Some(number) => DataType::Real(number),
+            None => DataType::Text(text.to_string()),
+        },
+        ValueKind::Blob => match bytes(text) {
+            Some(bytes) => DataType::Blob(bytes.into()),
+            None => DataType::Text(text.to_string()),
+        },
     }
 }
+
+/// A value to be read by a person, who has no use for all of a blob.
+fn brief(column: &Column, value: String) -> String {
+    match ValueKind::of(&column.data_type) {
+        ValueKind::Blob => glimpse(&value),
+        _ => value,
+    }
+}
+
+/// A blob written as SQL or, when it is large, how many bytes it has and the
+/// first of them.
+pub fn glimpse(blob: &str) -> String {
+    let bytes = blob.len().saturating_sub("x''".len()) / 2;
+    if bytes <= SEEN_BYTES {
+        return blob.to_string();
+    }
+    let start = blob.get(..2 + 2 * SEEN_BYTES).unwrap_or(blob);
+    format!("{}: {start}…", count(bytes, "byte", "bytes"))
+}
+
+/// Bytes of a blob that are seen at once.
+pub const SEEN_BYTES: usize = 24;
 
 /// `value` written as SQL.
 pub fn literal(column: &Column, value: &Value) -> String {

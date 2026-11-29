@@ -1,7 +1,7 @@
 //! The conditions of `WHERE` and `CHECK`: reading them from SQL and writing
 //! them back, checking them against a table and testing rows.
 
-use std::{cmp::Ordering, collections::HashMap};
+use std::{borrow::Cow, cmp::Ordering, collections::HashMap};
 
 use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
 use sqlparser::tokenizer::Token;
@@ -12,8 +12,8 @@ use super::{
         limits::{parse_within_limits, parser_error},
         sql_parser::literal,
     },
-    row::Row,
-    table::{canonical_type, Table},
+    row::{Real, Row, Slot},
+    table::Table,
 };
 use crate::DataType;
 
@@ -22,7 +22,7 @@ use crate::DataType;
 pub(crate) enum Condition {
     Compare(Operand, Comparison, Operand),
     /// A BOOLEAN column on its own, as in `WHERE active`.
-    Column(String),
+    Column(Column),
     /// `operand IS NULL`, or `operand IS NOT NULL` when `negated`. A row has
     /// no value for a column that was left out when the row was inserted.
     IsNull {
@@ -39,9 +39,24 @@ pub(crate) enum Condition {
 /// One side of a comparison.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Operand {
-    Column(String),
+    Column(Column),
     Value(DataType),
     Null,
+}
+
+/// A column that a condition names.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Column {
+    name: String,
+    /// Where its values are, in a condition that is for a table. Without one
+    /// the condition is never tested.
+    slot: Option<Slot>,
+}
+
+impl Column {
+    fn value<'a>(&self, row: &'a Row) -> Option<Cow<'a, DataType>> {
+        row.at(self.slot?)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,7 +116,7 @@ impl Condition {
                 text.push_str(comparison.symbol());
                 right.write(text, sql_name);
             }
-            Condition::Column(name) => text.push_str(&sql_name(name)),
+            Condition::Column(column) => text.push_str(&sql_name(&column.name)),
             Condition::IsNull { operand, negated } => {
                 operand.write(text, sql_name);
                 text.push_str(if *negated { " IS NOT NULL" } else { " IS NULL" });
@@ -145,7 +160,7 @@ impl Condition {
             Condition::Compare(left, _, right) => {
                 left.column().into_iter().chain(right.column()).collect()
             }
-            Condition::Column(name) => vec![name],
+            Condition::Column(column) => vec![&column.name],
             Condition::IsNull { operand, .. } => operand.column().into_iter().collect(),
             Condition::And(parts) | Condition::Or(parts) => {
                 parts.iter().flat_map(Condition::columns).collect()
@@ -156,31 +171,34 @@ impl Condition {
 
     /// Gives columns other names, all at the same time.
     fn rename(&mut self, names: &HashMap<String, String>) {
-        let rename = |name: &mut String| {
-            if let Some(new) = names.get(name) {
-                name.clone_from(new);
+        self.change_columns(&mut |column| {
+            if let Some(new) = names.get(&column.name) {
+                column.name.clone_from(new);
             }
-        };
+        });
+    }
+
+    fn change_columns(&mut self, change: &mut dyn FnMut(&mut Column)) {
         match self {
             Condition::Compare(left, _, right) => {
                 for operand in [left, right] {
-                    if let Operand::Column(name) = operand {
-                        rename(name);
+                    if let Operand::Column(column) = operand {
+                        change(column);
                     }
                 }
             }
             Condition::IsNull {
-                operand: Operand::Column(name),
+                operand: Operand::Column(column),
                 ..
             }
-            | Condition::Column(name) => rename(name),
+            | Condition::Column(column) => change(column),
             Condition::IsNull { .. } => {}
             Condition::And(parts) | Condition::Or(parts) => {
                 for part in parts {
-                    part.rename(names);
+                    part.change_columns(change);
                 }
             }
-            Condition::Not(inner) => inner.rename(names),
+            Condition::Not(inner) => inner.change_columns(change),
         }
     }
 
@@ -202,11 +220,12 @@ impl Condition {
     fn test(&self, row: &Row) -> Option<bool> {
         match self {
             Condition::Compare(left, comparison, right) => {
-                let ordering = compare(left.value(row)?, right.value(row)?)?;
+                let (left, right) = (left.value(row)?, right.value(row)?);
+                let ordering = compare(&left, &right)?;
                 Some(comparison.holds(ordering))
             }
-            Condition::Column(name) => match row.data.get(name)? {
-                DataType::Boolean(value) => Some(*value),
+            Condition::Column(column) => match *column.value(row)? {
+                DataType::Boolean(value) => Some(value),
                 _ => None,
             },
             Condition::IsNull { operand, negated } => {
@@ -248,24 +267,24 @@ impl Condition {
 }
 
 impl Operand {
-    fn value<'a>(&'a self, row: &'a Row) -> Option<&'a DataType> {
+    fn value<'a>(&'a self, row: &'a Row) -> Option<Cow<'a, DataType>> {
         match self {
-            Operand::Column(name) => row.data.get(name),
-            Operand::Value(value) => Some(value),
+            Operand::Column(column) => column.value(row),
+            Operand::Value(value) => Some(Cow::Borrowed(value)),
             Operand::Null => None,
         }
     }
 
     fn column(&self) -> Option<&str> {
         match self {
-            Operand::Column(name) => Some(name),
+            Operand::Column(column) => Some(&column.name),
             Operand::Value(_) | Operand::Null => None,
         }
     }
 
     fn write(&self, text: &mut String, sql_name: &dyn Fn(&str) -> String) {
         match self {
-            Operand::Column(name) => text.push_str(&sql_name(name)),
+            Operand::Column(column) => text.push_str(&sql_name(&column.name)),
             Operand::Value(DataType::Text(value)) => {
                 text.push('\'');
                 text.push_str(&value.replace('\'', "''"));
@@ -363,10 +382,16 @@ fn read(text: &str, table: Option<&Table>) -> Result<Condition, FerrousDBError> 
     })
 }
 
-/// Orders two values of the same type. Values of different types have no
-/// order, and no equality either.
+/// Orders two values of the same type, or two numbers. Other values of
+/// different types have no order, and no equality either.
 fn compare(left: &DataType, right: &DataType) -> Option<Ordering> {
     match (left, right) {
+        (DataType::Real(left), DataType::Integer(right)) => Some(left.cmp_integer(*right)),
+        (DataType::Integer(left), DataType::Real(right)) => {
+            Some(right.cmp_integer(*left).reverse())
+        }
+        (DataType::Real(left), DataType::Real(right)) => Some(left.cmp(right)),
+        (DataType::Blob(left), DataType::Blob(right)) => Some(left.cmp(right)),
         (DataType::Integer(left), DataType::Integer(right)) => Some(left.cmp(right)),
         (DataType::Text(left), DataType::Text(right)) => Some(left.cmp(right)),
         (DataType::Boolean(left), DataType::Boolean(right)) => Some(left.cmp(right)),
@@ -409,11 +434,12 @@ fn build(expr: &Expr, table: Option<&Table>) -> Result<Condition, FerrousDBError
             negated: matches!(expr, Expr::IsNotNull(_)),
         }),
         _ => {
-            let column = column_name(expr).ok_or_else(|| unsupported(expr))?;
-            if column_type(table, column)?.is_some_and(|declared| declared != "BOOLEAN") {
-                return Err(FerrousDBError::TypeMismatch(column.to_string()));
+            let name = column_name(expr).ok_or_else(|| unsupported(expr))?;
+            let column = column(name, table)?;
+            if column_type(table, &column).is_some_and(|declared| declared != "BOOLEAN") {
+                return Err(FerrousDBError::TypeMismatch(column.name));
             }
-            Ok(Condition::Column(column.to_string()))
+            Ok(Condition::Column(column))
         }
     }
 }
@@ -447,20 +473,21 @@ fn column_name(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// The column called `name`, which `table` has to have if there is one.
+fn column(name: &str, table: Option<&Table>) -> Result<Column, FerrousDBError> {
+    let slot = table.map(|table| {
+        let slot = table.slot(name);
+        slot.ok_or_else(|| FerrousDBError::ColumnNotFound(name.to_string()))
+    });
+    Ok(Column {
+        name: name.to_string(),
+        slot: slot.transpose()?,
+    })
+}
+
 /// The stored type of `column`, when there is a table to look it up in.
-fn column_type(
-    table: Option<&Table>,
-    column: &str,
-) -> Result<Option<&'static str>, FerrousDBError> {
-    let Some(table) = table else {
-        return Ok(None);
-    };
-    let schema = table
-        .schema
-        .iter()
-        .find(|col| col.name == column)
-        .ok_or_else(|| FerrousDBError::ColumnNotFound(column.to_string()))?;
-    Ok(canonical_type(&schema.data_type))
+fn column_type(table: Option<&Table>, column: &Column) -> Option<&'static str> {
+    table?.type_at(column.slot?)
 }
 
 fn operand(expr: &Expr, table: Option<&Table>) -> Result<Operand, FerrousDBError> {
@@ -468,10 +495,7 @@ fn operand(expr: &Expr, table: Option<&Table>) -> Result<Operand, FerrousDBError
         Expr::Nested(inner) => operand(inner, table),
         Expr::Value(Value::Null) => Ok(Operand::Null),
         _ => match column_name(expr) {
-            Some(column) => {
-                column_type(table, column)?;
-                Ok(Operand::Column(column.to_string()))
-            }
+            Some(name) => Ok(Operand::Column(column(name, table)?)),
             None => literal(expr).map(Operand::Value),
         },
     }
@@ -496,16 +520,16 @@ fn with_matching_types(
         // Values of different types are never equal nor ordered, so a CHECK
         // that compares them would accept every row.
         (Operand::Column(left), Operand::Column(right)) => {
-            let types = (column_type(table, &left)?, column_type(table, &right)?);
+            let types = (column_type(table, &left), column_type(table, &right));
             match types {
-                (Some(left_type), Some(right_type)) if left_type != right_type => {
-                    Err(FerrousDBError::TypeMismatch(left))
+                (Some(left_type), Some(right_type)) if !comparable(left_type, right_type) => {
+                    Err(FerrousDBError::TypeMismatch(left.name))
                 }
                 _ => Ok((Operand::Column(left), Operand::Column(right))),
             }
         }
         (Operand::Value(left), Operand::Value(right)) => {
-            if left.get_type() != right.get_type() {
+            if !comparable(left.get_type(), right.get_type()) {
                 return Err(FerrousDBError::ParseError(format!(
                     "Cannot compare {} with {}",
                     left, right
@@ -518,16 +542,27 @@ fn with_matching_types(
     }
 }
 
-/// Reads `value` as the type of `column`, failing if it cannot be.
+/// Whether values of these types can be compared: they are of the same one or
+/// numbers.
+fn comparable(left: &str, right: &str) -> bool {
+    let is_number = |one: &str| matches!(one, "INTEGER" | "REAL");
+    left == right || (is_number(left) && is_number(right))
+}
+
+/// Reads `value` as the type of `column`, failing if it cannot be. A number
+/// that is compared with numbers is left as it is.
 fn value_for_column(
-    column: &str,
+    column: &Column,
     value: DataType,
     table: Option<&Table>,
 ) -> Result<DataType, FerrousDBError> {
-    let Some(declared) = column_type(table, column)? else {
+    let Some(declared) = column_type(table, column) else {
         return Ok(value);
     };
-    converted(declared, value).ok_or_else(|| FerrousDBError::TypeMismatch(column.to_string()))
+    if comparable(declared, value.get_type()) {
+        return Ok(value);
+    }
+    converted(declared, value).ok_or_else(|| FerrousDBError::TypeMismatch(column.name.clone()))
 }
 
 /// A value as one of the stored type `declared`, if it can be read as one.
@@ -535,6 +570,10 @@ pub(crate) fn converted(declared: &str, value: DataType) -> Option<DataType> {
     match (declared, value) {
         ("INTEGER", DataType::Text(text)) => text.trim().parse().ok().map(DataType::Integer),
         ("BOOLEAN", DataType::Text(text)) => text.trim().parse().ok().map(DataType::Boolean),
+        ("INTEGER", DataType::Real(number)) => number.whole().map(DataType::Integer),
+        ("REAL", DataType::Integer(number)) => Real::exact(number).map(DataType::Real),
+        ("REAL", DataType::Text(text)) => Real::parse(text.trim()).map(DataType::Real),
+        ("TEXT", DataType::Real(number)) => Some(DataType::Text(number.to_string())),
         ("TEXT", DataType::Integer(number)) => Some(DataType::Text(number.to_string())),
         ("TEXT", DataType::Boolean(flag)) => Some(DataType::Text(flag.to_string())),
         (declared, value) if value.get_type() == declared => Some(value),
@@ -553,7 +592,6 @@ fn unsupported(expr: &Expr) -> FerrousDBError {
 mod tests {
     use super::*;
     use crate::ColumnSchema;
-    use std::collections::HashMap;
 
     /// Alice (30, active), Bob (25, inactive), Carol (41, active) and Dave
     /// (no age, inactive).
@@ -573,14 +611,14 @@ mod tests {
             ("Dave", None, false),
         ];
         for (name, age, active) in people {
-            let mut data = HashMap::from([
-                ("name".to_string(), DataType::Text(name.to_string())),
-                ("active".to_string(), DataType::Boolean(active)),
-            ]);
-            if let Some(age) = age {
-                data.insert("age".to_string(), DataType::Integer(age));
-            }
-            table.rows.push(Row { data });
+            let data = [
+                ("name", Some(DataType::Text(name.to_string()))),
+                ("active", Some(DataType::Boolean(active))),
+                ("age", age.map(DataType::Integer)),
+            ];
+            let data = data.map(|(name, value)| Some((name.to_string(), value?)));
+            let values = table.listed(data.into_iter().flatten()).unwrap();
+            table.add_row(values).unwrap();
         }
         table
     }
@@ -594,7 +632,7 @@ mod tests {
             .rows
             .iter()
             .filter(|row| parsed.matches(row))
-            .map(|row| row.data["name"].get_value())
+            .map(|row| table.value(row, "name").unwrap().get_value())
             .collect()
     }
 
@@ -660,14 +698,33 @@ mod tests {
         assert_eq!(select("'41' = age"), ["Carol"]);
         assert_eq!(select("active = 'true'"), ["Alice", "Carol"]);
         assert_eq!(select("name = 30"), Vec::<String>::new());
+        assert_eq!(select("name = 30.5"), Vec::<String>::new());
 
-        for condition in ["age = 'abc'", "age = true", "active = 1", "age"] {
+        for condition in [
+            "age = 'abc'",
+            "age = '30.0'",
+            "age = true",
+            "age = x'00'",
+            "name = x'00'",
+            "active = 1",
+            "active = 1.0",
+            "age",
+        ] {
             assert!(
                 matches!(error(condition), FerrousDBError::TypeMismatch(_)),
                 "{}",
                 condition
             );
         }
+    }
+
+    #[test]
+    fn numbers_are_compared_whatever_their_types() {
+        assert_eq!(select("age > 29.5 AND age < 30.5"), ["Alice"]);
+        assert_eq!(select("30.0 = age"), ["Alice"]);
+        assert_eq!(select("age = 30.5"), Vec::<String>::new());
+        assert_eq!(select("1 < 1.5 AND 2 = 2.0 AND age = 41"), ["Carol"]);
+        assert_eq!(select("rowid = 2 OR rowid > 3.5"), ["Bob", "Dave"]);
     }
 
     #[test]
@@ -716,7 +773,8 @@ mod tests {
             "age IN (25, 30)",
             "age BETWEEN 1 AND 50",
             "age + 1 = 31",
-            "age = 1.5",
+            "age = 1e999",
+            "age = x'0'",
             "lower(name) = 'alice'",
             "true",
         ] {
@@ -766,10 +824,17 @@ mod tests {
             }
         }
 
+        fn column(&mut self) -> Column {
+            Column {
+                name: self.name(),
+                slot: None,
+            }
+        }
+
         fn operand(&mut self) -> Operand {
             match self.below(8) {
                 0 => Operand::Null,
-                1..=4 => Operand::Column(self.name()),
+                1..=4 => Operand::Column(self.column()),
                 _ => Operand::Value(self.value()),
             }
         }
@@ -781,7 +846,7 @@ mod tests {
                     .collect()
             };
             match self.below(if depth == 0 { 4 } else { 9 }) {
-                0 => Condition::Column(self.name()),
+                0 => Condition::Column(self.column()),
                 1 => Condition::IsNull {
                     operand: self.operand(),
                     negated: self.below(2) == 0,
@@ -793,7 +858,7 @@ mod tests {
                         // Values of different types cannot be compared.
                         match (self.operand(), self.operand()) {
                             (Operand::Value(left), Operand::Value(right))
-                                if left.get_type() != right.get_type() => {}
+                                if !comparable(left.get_type(), right.get_type()) => {}
                             (left, right) => break Condition::Compare(left, comparison, right),
                         }
                     }
@@ -804,15 +869,21 @@ mod tests {
             }
         }
 
-        fn row(&mut self, condition: &Condition) -> Row {
-            let mut data = HashMap::new();
-            for name in condition.columns() {
-                if self.below(4) > 0 {
-                    data.insert(name.to_string(), self.value());
-                }
+        fn row(&mut self, columns: usize) -> Row {
+            let values = (0..columns).map(|_| (self.below(4) > 0).then(|| self.value()));
+            Row {
+                id: 1,
+                values: values.collect(),
             }
-            Row { data }
         }
+    }
+
+    /// Says where the columns are, each at the place of its name.
+    fn place(condition: &mut Condition, names: &[String]) {
+        condition.change_columns(&mut |column| {
+            let place = names.iter().position(|name| *name == column.name);
+            column.slot = place.map(Slot::Column);
+        });
     }
 
     #[test]
@@ -823,11 +894,16 @@ mod tests {
             let text = condition
                 .to_sql()
                 .unwrap_or_else(|err| panic!("{:?}: {}", condition, err));
-            let read = read(&text, None).unwrap();
+            let mut condition = condition;
+            let mut read = read(&text, None).unwrap();
             assert_eq!(read, condition, "{}", text);
 
+            let names: Vec<String> = condition.columns().into_iter().map(String::from).collect();
+            for condition in [&mut read, &mut condition] {
+                place(condition, &names);
+            }
             for _ in 0..5 {
-                let row = random.row(&condition);
+                let row = random.row(names.len());
                 assert_eq!(read.test(&row), condition.test(&row), "{}", text);
             }
         }

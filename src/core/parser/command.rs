@@ -32,6 +32,17 @@ pub enum SQLCommand {
         name: String,
         if_exists: bool,
     },
+    CreateView {
+        name: String,
+        /// The names of its columns, or none for those of the query.
+        columns: Vec<String>,
+        query: Select,
+        if_not_exists: bool,
+    },
+    DropView {
+        name: String,
+        if_exists: bool,
+    },
     InsertInto {
         table: String,
         /// The columns the values are for, or `None` for all the columns of

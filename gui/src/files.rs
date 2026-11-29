@@ -22,6 +22,10 @@ pub enum Pick {
     Export(Format),
     /// Where a copy of the database goes.
     Copy,
+    /// A file to be the value of a cell.
+    Load,
+    /// Where the value of a cell goes.
+    Save,
 }
 
 /// Asks the person for a file. `None` when they give up. Starts in a folder,
@@ -38,15 +42,16 @@ pub fn system_picker() -> Picker {
             }
             Pick::Import => dialog.add_filter("Dados", &DATA),
             Pick::Export(format) => dialog.add_filter(format.name(), &[format.extension()]),
+            Pick::Load | Pick::Save => dialog,
         };
         dialog = dialog.add_filter("Todos os arquivos", &["*"]);
         match pick {
-            Pick::Open | Pick::Import => {
+            Pick::Open | Pick::Import | Pick::Load => {
                 if let Some(folder) = start {
                     dialog = dialog.set_directory(folder);
                 }
             }
-            Pick::Create | Pick::Export(_) | Pick::Copy => {
+            Pick::Create | Pick::Export(_) | Pick::Copy | Pick::Save => {
                 if let Some(folder) = start.and_then(Path::parent) {
                     dialog = dialog.set_directory(folder);
                 }
@@ -61,6 +66,8 @@ pub fn system_picker() -> Picker {
             Pick::Import => dialog.set_title("Importar").pick_file(),
             Pick::Export(_) => dialog.set_title("Exportar").save_file(),
             Pick::Copy => dialog.set_title("Salvar cópia do banco").save_file(),
+            Pick::Load => dialog.set_title("Carregar na célula").pick_file(),
+            Pick::Save => dialog.set_title("Salvar os bytes da célula").save_file(),
         }
     })
 }

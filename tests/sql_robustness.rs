@@ -47,6 +47,9 @@ const TABLES: &[&str] = &[
     "\"select\"",
     "T",
     "main.t",
+    "r",
+    "v1",
+    "v2",
     "`t`",
     "missing",
     "tábua",
@@ -65,6 +68,9 @@ const COLUMNS: &[&str] = &[
     "b",
     "\"a b\"",
     "\"from\"",
+    "r",
+    "z",
+    "rowid",
     "`a`",
     "A",
     "t.a",
@@ -89,6 +95,8 @@ const TYPES: &[&str] = &[
     "CHAR",
     "BLOB",
     "FLOAT",
+    "REAL",
+    "DATE",
     "INT UNSIGNED",
     "DECIMAL(10, 2)",
     "ARRAY<INT>",
@@ -115,7 +123,14 @@ const LITERALS: &[&str] = &[
     "999999999999999999999999999999999999999999999999999999999999",
     "1.5",
     "1e999",
+    "-1e-999",
     "1e3",
+    "2.5",
+    "-0.0",
+    "9007199254740993.0",
+    "x''",
+    "x'00FF'",
+    "X'0'",
     "0x10",
     ".5",
     "5L",
@@ -355,7 +370,52 @@ fn sensible_statement(rng: &mut Rng) -> String {
     let column = rng.pick(&["a", "n", "b"]);
     let value = value_of(rng, column);
     if rng.one_in(6) {
-        return match rng.below(7) {
+        let view = format!("v{}", rng.below(4));
+        return match rng.below(16) {
+            7 => format!(
+                "INSERT INTO r (a, r, z) VALUES ({}, {}, {})",
+                rng.pick(&["1", "NULL", "-3"]),
+                rng.pick(&["2.5", "7", "NULL", "-1e-9", "1e300", "9007199254740993"]),
+                rng.pick(&["x''", "x'00'", "NULL", "'x'"]),
+            ),
+            8 => format!(
+                "UPDATE r SET r = {} WHERE a < r OR z > x'' OR rowid = {}",
+                rng.pick(&["r", "1", "0.5", "NULL"]),
+                rng.below(9)
+            ),
+            9 => format!(
+                "SELECT SUM(r), AVG(a), MIN(z), COUNT(DISTINCT r) FROM r WHERE r <> {}",
+                rng.pick(&["1", "2.5", "a", "-1e-9"])
+            ),
+            10 => format!(
+                "ALTER TABLE {} {}",
+                rng.pick(&["r", "t", "u"]),
+                rng.pick(&[
+                    "MODIFY r TEXT",
+                    "MODIFY r REAL",
+                    "MODIFY a REAL",
+                    "MODIFY a INT",
+                    "ADD COLUMN r REAL FIRST",
+                    "DROP COLUMN n",
+                    "RENAME COLUMN b TO bb",
+                    "RENAME TO v2",
+                ])
+            ),
+            11 => format!("DROP VIEW {}", view),
+            12 => format!(
+                "CREATE VIEW {} AS {}",
+                view,
+                rng.pick(&[
+                    "SELECT * FROM t",
+                    "SELECT a, rowid FROM v1 WHERE a > 0",
+                    "SELECT n, COUNT(*) AS c, AVG(a) AS m FROM t GROUP BY n HAVING COUNT(*) > 0",
+                    "SELECT DISTINCT r, z FROM r ORDER BY r DESC LIMIT 2",
+                    "SELECT * FROM v2",
+                ])
+            ),
+            13 => format!("CREATE VIEW {} (x, y) AS SELECT a, n FROM {}", view, table),
+            14 => format!("SELECT * FROM {}{}", view, where_clause(rng)),
+            15 => format!("SELECT COUNT(*), MAX(a) FROM {}", view),
             0 => format!("DROP TABLE {}", table),
             1 => format!("CREATE INDEX i{} ON {} ({})", rng.below(4), table, column),
             2 => format!("DROP INDEX i{}", rng.below(4)),
@@ -573,6 +633,11 @@ fn fill(db: &mut FerrousDB) {
             "INSERT INTO t (b) VALUES (false)",
             "INSERT INTO u (a) VALUES (42)",
             "INSERT INTO \"my t\" (\"a b\") VALUES (1)",
+            "CREATE TABLE r (a INT, r REAL, z BLOB)",
+            "CREATE INDEX by_r ON r (r)",
+            "INSERT INTO r VALUES (1, 2.5, x'00FF'), (2, 1, NULL), (NULL, NULL, x'')",
+            "CREATE VIEW v1 AS SELECT a, n, b FROM t",
+            "CREATE VIEW v2 (b, a) AS SELECT b, COUNT(*) FROM t GROUP BY b",
         ],
     );
 }
@@ -653,13 +718,14 @@ fn random_statements(seed: u64, count: usize) -> usize {
         assert_eq!(broken_promise(&db), None, "{}: {:?}", context, sql);
 
         if step % 50 == 49 {
-            let bytes = bincode::serialize(&db).unwrap();
-            let read: FerrousDB = bincode::deserialize(&bytes).unwrap();
+            let bytes = db.to_bytes().unwrap();
+            let read = FerrousDB::from_bytes(&bytes).unwrap();
             assert!(
-                read.tables == db.tables && read.indexes == db.indexes,
+                read.tables == db.tables && read.indexes == db.indexes && read.views == db.views,
                 "{}: the saved form differs",
                 context
             );
+            assert_eq!(read.to_bytes().unwrap(), bytes, "{}", context);
             let rows: usize = db.tables.values().map(|table| table.rows.len()).sum();
             if rows > 60 || db.tables.len() > 20 || !db.tables.contains_key("t") {
                 db = FerrousDB::in_memory();
@@ -676,11 +742,21 @@ fn broken_promise(db: &FerrousDB) -> Option<String> {
         if *name != table.name {
             return Some(format!("{} is kept as {}", table.name, name));
         }
+        let mut before = 0;
         for row in &table.rows {
-            for (column, value) in &row.data {
-                let declared = table.schema.iter().find(|it| it.name == *column);
-                if declared.is_none_or(|it| it.data_type != value.get_type()) {
-                    return Some(format!("{}.{} holds {:?}", name, column, value));
+            if row.id <= before || row.id >= table.next_id {
+                return Some(format!("{} has a row with the id {}", name, row.id));
+            }
+            before = row.id;
+            if row.values.len() != table.schema.len() {
+                return Some(format!("{} has a row with {:?}", name, row.values));
+            }
+            for (column, value) in table.schema.iter().zip(&row.values) {
+                if value
+                    .as_ref()
+                    .is_some_and(|it| it.get_type() != column.data_type)
+                {
+                    return Some(format!("{}.{} holds {:?}", name, column.name, value));
                 }
             }
         }
@@ -692,12 +768,20 @@ fn broken_promise(db: &FerrousDB) -> Option<String> {
             }
         }
     }
+    for (name, view) in &db.views {
+        if *name != view.name || db.tables.contains_key(name) {
+            return Some(format!("{} is the view {}", name, view.name));
+        }
+        if let Err(err) = db.view_table(name) {
+            return Some(format!("{} cannot be read: {}", view.to_sql(), err));
+        }
+    }
     for (name, index) in &db.indexes {
         let Some(table) = db.tables.get(index.table_name()) else {
             return Some(format!("index {} is on no table", name));
         };
         for (position, row) in table.rows.iter().enumerate() {
-            if let Some(value) = row.data.get(index.column_name()) {
+            if let Some(value) = table.value(row, index.column_name()) {
                 let found = index.find(value);
                 if !found.is_some_and(|positions| positions.contains(&position)) {
                     return Some(format!("index {} has no row {}", name, position));
@@ -705,7 +789,7 @@ fn broken_promise(db: &FerrousDB) -> Option<String> {
             }
         }
         let mut rebuilt = index.clone();
-        rebuilt.rebuild(&table.rows);
+        rebuilt.rebuild(table);
         if rebuilt != *index {
             return Some(format!("index {} is not that of its rows", name));
         }
@@ -714,7 +798,11 @@ fn broken_promise(db: &FerrousDB) -> Option<String> {
 }
 
 fn is_satisfied(db: &FerrousDB, table: &Table, column: &str, constraint: &Constraint) -> bool {
-    let values: Vec<_> = table.rows.iter().map(|row| row.data.get(column)).collect();
+    let values: Vec<_> = table
+        .rows
+        .iter()
+        .map(|row| table.value(row, column))
+        .collect();
     let present: Vec<_> = values.iter().flatten().collect();
     let all_present = present.len() == values.len();
     let all_distinct = present.iter().collect::<HashSet<_>>().len() == present.len();
@@ -728,7 +816,7 @@ fn is_satisfied(db: &FerrousDB, table: &Table, column: &str, constraint: &Constr
         } => db.tables.get(ref_table).is_some_and(|referenced| {
             present.iter().all(|value| {
                 let mut keys = referenced.rows.iter();
-                keys.any(|row| row.data.get(ref_column) == Some(value))
+                keys.any(|row| referenced.value(row, ref_column) == Some(value))
             })
         }),
         // Rows it is false for are those its opposite is true for.
@@ -1101,7 +1189,7 @@ fn a_condition_of_reasonable_size_works() {
         let found = db.tables["t"]
             .rows
             .iter()
-            .filter(|row| row.data.get("n") == Some(&text("found")))
+            .filter(|row| db.tables["t"].value(row, "n") == Some(&text("found")))
             .count();
         assert_eq!(found, expected, "{}", condition);
     }
@@ -1189,7 +1277,7 @@ fn texts_of(db: &FerrousDB) -> Vec<String> {
     db.tables["t"]
         .rows
         .iter()
-        .map(|row| row.data["n"].get_value())
+        .map(|row| db.tables["t"].value(row, "n").unwrap().get_value())
         .collect()
 }
 
@@ -1257,7 +1345,7 @@ fn a_text_in_an_api_condition_selects_the_rows_with_that_text() {
         match db.get_page_where("t", Some(&condition), 1, 10, None, None) {
             Ok(PageResult::Page(rows)) => {
                 assert_eq!(rows.len(), 1, "{:?}", condition);
-                assert_eq!(rows[0].data["n"], text(value));
+                assert_eq!(db.tables["t"].value(rows[0], "n"), Some(&text(value)));
             }
             Ok(_) => panic!("{:?}: no page", condition),
             Err(err) => panic!("{:?}: {}", condition, err),
@@ -1330,7 +1418,7 @@ fn unsupported_conditions_are_errors_in_every_statement() {
         "EXISTS (SELECT * FROM u)",
         "a = (SELECT 1)",
         "a = ANY (SELECT 1)",
-        "a = 1.5",
+        "a = 1e999",
         "a = 1 = 1",
         "a < 1 < 2",
         "a = ?",
@@ -1520,7 +1608,7 @@ fn a_select_with_an_unknown_clause_is_refused() {
         "SELECT 1 FROM t",
         "SELECT a + 1 FROM t",
         "SELECT lower(a) FROM t",
-        "SELECT AVG(a) FROM t",
+        "SELECT MEDIAN(a) FROM t",
         "SELECT COUNT(*) OVER () FROM t",
         "SELECT COUNT(*) FILTER (WHERE a = 1) FROM t",
         "SELECT a, COUNT(*) FROM t",

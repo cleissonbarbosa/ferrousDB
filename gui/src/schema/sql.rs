@@ -5,18 +5,9 @@ use std::collections::HashSet;
 use ferrous_db::{columns_in_condition, sql_name, Alteration, ColumnSchema, Constraint, Place};
 
 use super::{with_names, ColumnDraft, Definition, Diff, Draft, Reference};
-use crate::pending::ValueKind;
 
 /// Longest statement that is written on one line.
 const LINE: usize = 72;
-
-pub fn type_name(kind: ValueKind) -> &'static str {
-    match kind {
-        ValueKind::Integer => "INTEGER",
-        ValueKind::Text => "TEXT",
-        ValueKind::Boolean => "BOOLEAN",
-    }
-}
 
 /// The statements that make a table as it is stored.
 pub fn definition(definition: &Definition) -> Vec<String> {
@@ -129,7 +120,7 @@ fn schema_of(draft: &Draft, column: &ColumnDraft, table: &str) -> ColumnSchema {
     }
     ColumnSchema::with_constraints(
         column.name.clone(),
-        type_name(column.kind).to_string(),
+        column.kind.name().to_string(),
         constraints,
     )
 }
@@ -260,6 +251,7 @@ fn renames(base: &Definition, draft: &Draft) -> Vec<Alteration> {
 
 #[cfg(test)]
 mod tests {
+    use crate::pending::ValueKind;
     use ferrous_db::FerrousDB;
 
     use super::*;
@@ -476,7 +468,6 @@ mod tests {
     }
 
     const NAMES: [&str; 7] = ["a", "b", "c", "d e", "primary", "ç", "f"];
-    const KINDS: [ValueKind; 3] = [ValueKind::Integer, ValueKind::Text, ValueKind::Boolean];
 
     fn random_database(random: &mut Random) -> FerrousDB {
         let mut db = db(&["CREATE TABLE outra (id INT PRIMARY KEY, nome TEXT UNIQUE)"]);
@@ -484,7 +475,7 @@ mod tests {
         let columns: Vec<String> = (0..count)
             .map(|at| {
                 let name = sql_name(NAMES[at]);
-                let kind = type_name(KINDS[random.below(3)]);
+                let kind = ValueKind::ALL[random.below(5)].name();
                 let mut column = format!("{name} {kind}");
                 if at == 0 && random.one_in(2) {
                     column += " PRIMARY KEY";
@@ -528,12 +519,12 @@ mod tests {
                 let new = draft.add_column(Some(id));
                 let column = draft.column_mut(new).unwrap();
                 column.name = NAMES[random.below(7)].to_string();
-                column.kind = KINDS[random.below(3)];
+                column.kind = ValueKind::ALL[random.below(5)];
             }
             5 | 6 => {
                 draft.move_column(id, random.one_in(2));
             }
-            7 => draft.columns[at].kind = KINDS[random.below(3)],
+            7 => draft.columns[at].kind = ValueKind::ALL[random.below(5)],
             8 => draft.columns[at].not_null = !draft.columns[at].not_null,
             9 => draft.columns[at].unique = !draft.columns[at].unique,
             10 => draft.set_primary(id, random.one_in(2)),

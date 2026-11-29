@@ -273,6 +273,10 @@ impl<W: Write> Writer<W> {
             match value {
                 None => self.out.write_all(b"null")?,
                 Some(DataType::Text(text)) => serde_json::to_writer(&mut self.out, text)?,
+                // Its digits and quotes mean nothing in JSON.
+                Some(value @ DataType::Blob(_)) => {
+                    write!(self.out, "\"{}\"", value.get_value())?;
+                }
                 Some(value) => self.out.write_all(value.get_value().as_bytes())?,
             }
         }

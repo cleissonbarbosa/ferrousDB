@@ -9,7 +9,7 @@ use ferrous_db::{FerrousDB, Index, Table};
 use super::Draft;
 use crate::explain;
 
-/// A database with the tables of another one, without their rows.
+/// A database with the tables and views of another one, without rows.
 pub fn without_rows(db: &FerrousDB) -> FerrousDB {
     let mut empty = FerrousDB::in_memory();
     for (name, table) in &db.tables {
@@ -20,10 +20,12 @@ pub fn without_rows(db: &FerrousDB) -> FerrousDB {
         let index = Index::new(
             index.table_name().to_string(),
             index.column_name().to_string(),
-            index.index_type().clone(),
+            *index.index_type(),
         );
         empty.indexes.insert(name.clone(), index);
     }
+    // The views that use a table limit what can be done to it.
+    empty.views.clone_from(&db.views);
     empty
 }
 

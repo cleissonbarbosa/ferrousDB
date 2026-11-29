@@ -23,10 +23,12 @@ use crate::{
         complete::{Catalog, TableNames},
         statements, CursorPlace, EditorState,
     },
-    engine::{self, Answer, Failure, IndexInfo, ResultRows, Script, Statement, Step, TableInfo},
+    engine::{
+        self, Answer, Failure, IndexInfo, ResultRows, Script, Statement, Step, TableInfo, ViewInfo,
+    },
     format::{count, thousands},
-    grid::{CellPos, GridState, RowSource as _},
-    pending::RowId,
+    grid::{CellPos, Column, GridState, RowSource as _},
+    pending::{self, RowId, ValueKind},
     settings::SavedTab,
 };
 
@@ -38,6 +40,7 @@ pub struct Session {
     /// Away while a job that changes it is running.
     pub db: Option<Arc<FerrousDB>>,
     pub tables: Vec<TableInfo>,
+    pub views: Vec<ViewInfo>,
     pub indexes: Vec<IndexInfo>,
     pub catalog: Catalog,
     pub tabs: Vec<Tab>,
@@ -186,6 +189,7 @@ impl Session {
             path,
             db: None,
             tables: Vec::new(),
+            views: Vec::new(),
             indexes: Vec::new(),
             catalog: Catalog::default(),
             tabs: Vec::new(),
@@ -203,8 +207,9 @@ impl Session {
     /// Returns the tables whose tabs could not be kept.
     pub fn give_back(&mut self, db: FerrousDB, changed: bool) -> Vec<String> {
         self.tables = engine::tables(&db);
+        self.views = engine::views(&db);
         self.indexes = engine::indexes(&db);
-        self.catalog = catalog(&self.tables, &self.indexes);
+        self.catalog = catalog(&self.tables, &self.views, &self.indexes);
 
         let mut lost = Vec::new();
         let active = self.active_tab().map(|tab| tab.id);
@@ -222,13 +227,15 @@ impl Session {
                 lost.push(old.name.clone());
                 return false;
             };
-            if fresh.columns != old.columns {
+            if fresh.columns != old.columns || fresh.is_view() != old.is_view() {
                 // Another table with the same name. Nothing of the old one
                 // applies to it.
                 if !old.pending.is_empty() {
                     lost.push(old.name.clone());
                 }
                 **old = fresh;
+            } else if old.is_view() {
+                old.forget_rows();
             } else {
                 std::mem::swap(&mut old.sql, &mut fresh.sql);
                 if changed {
@@ -269,11 +276,23 @@ impl Session {
     /// The table that the active tab is about.
     pub fn current_table(&self) -> Option<&str> {
         match &self.active_tab()?.content {
-            Content::Table(table) => Some(&table.name),
+            Content::Table(table) => (!table.is_view()).then_some(table.name.as_str()),
             Content::Structure(structure) => structure.table(),
             Content::Diagram(diagram) => diagram.selected.as_deref(),
             Content::Query(_) => None,
         }
+    }
+
+    /// The view that the active tab shows.
+    pub fn current_view(&self) -> Option<&str> {
+        match &self.active_tab()?.content {
+            Content::Table(table) if table.is_view() => Some(&table.name),
+            _ => None,
+        }
+    }
+
+    pub fn is_view(&self, name: &str) -> bool {
+        self.views.iter().any(|view| view.name == name)
     }
 
     /// The database, when nothing else is reading it.
@@ -306,10 +325,14 @@ impl Session {
         Some((tab, &self.catalog, &mut self.places))
     }
 
+    /// The table of the active tab, and the database that has its rows.
     pub fn active_table(&mut self) -> Option<(&mut TableTab, Arc<FerrousDB>)> {
         let db = self.db.clone()?;
         match &mut self.tabs.get_mut(self.active)?.content {
-            Content::Table(table) => Some((table, db)),
+            Content::Table(table) => {
+                let db = table.rows_db(&db);
+                Some((table, db))
+            }
             _ => None,
         }
     }
@@ -382,22 +405,24 @@ impl Session {
             |column: &str, number: usize| format!("{column}, linha {}", thousands(number + 1));
         match &self.active_tab()?.content {
             Content::Table(table) => {
-                let db = self.db.as_ref()?;
-                let overlay = table.overlay(db);
+                let db = table.rows_db(self.db.as_ref()?);
+                let overlay = table.overlay(&db);
                 if row >= overlay.row_count() {
                     return None;
                 }
-                let id = overlay.row_id(row);
+                let editable = !table.is_view();
+                let id = editable.then(|| (overlay.row_id(row), column));
                 let value = overlay.cell(row, column);
                 let text = CellText {
                     title: title(&table.columns.get(column)?.name, overlay.row_number(row)),
                     is_null: value.is_none(),
                     original: value.clone().unwrap_or_default(),
-                    text: value.unwrap_or_default(),
+                    text: value.clone().unwrap_or_default(),
                     error: None,
-                    editable: true,
+                    editable,
+                    bytes: bytes_of(table.columns.get(column)?, value.as_deref()),
                 };
-                Some((Some((id, column)), text))
+                Some((id, text))
             }
             Content::Query(query) => {
                 let rows = query.rows()?;
@@ -409,9 +434,10 @@ impl Session {
                     title: title(&rows.columns().get(column)?.name, row),
                     is_null: value.is_none(),
                     original: String::new(),
-                    text: value.unwrap_or_default(),
+                    text: value.clone().unwrap_or_default(),
                     error: None,
                     editable: false,
+                    bytes: bytes_of(rows.columns().get(column)?, value.as_deref()),
                 };
                 Some((None, text))
             }
@@ -629,14 +655,25 @@ fn saved(tab: &Tab) -> Option<SavedTab> {
     })
 }
 
-fn catalog(tables: &[TableInfo], indexes: &[IndexInfo]) -> Catalog {
+/// The bytes of a cell, if its column is of bytes.
+fn bytes_of(column: &Column, value: Option<&str>) -> Option<Vec<u8>> {
+    let is_blob = ValueKind::of(&column.data_type) == ValueKind::Blob;
+    is_blob.then(|| value.and_then(pending::bytes).unwrap_or_default())
+}
+
+fn catalog(tables: &[TableInfo], views: &[ViewInfo], indexes: &[IndexInfo]) -> Catalog {
+    let tables = tables.iter().map(|table| TableNames {
+        name: table.name.clone(),
+        columns: table.columns.clone(),
+        is_view: false,
+    });
+    let views = views.iter().map(|view| TableNames {
+        name: view.name.clone(),
+        columns: view.columns.clone(),
+        is_view: true,
+    });
     Catalog {
-        tables: (tables.iter())
-            .map(|table| TableNames {
-                name: table.name.clone(),
-                columns: table.columns.clone(),
-            })
-            .collect(),
+        tables: tables.chain(views).collect(),
         indexes: indexes.iter().map(|index| index.name.clone()).collect(),
     }
 }

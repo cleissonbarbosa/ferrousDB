@@ -10,9 +10,11 @@ mod undo;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ferrous_db::{hex, DataType, Real};
+
 use crate::grid::{Column, RowSource};
 
-pub use changes::{change_of, literal, Change, ChangeKind, TableSql};
+pub use changes::{change_of, glimpse, literal, Change, ChangeKind, TableSql, SEEN_BYTES};
 pub use overlay::{Overlay, SortKey};
 use undo::{Op, Step};
 
@@ -23,39 +25,81 @@ pub type Value = Option<String>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueKind {
     Integer,
+    Real,
     Text,
     Boolean,
+    Blob,
 }
 
 impl ValueKind {
-    /// The kind of a declared type. Older files may still have it as it was
-    /// written, such as `varchar(50)`.
+    pub const ALL: [ValueKind; 5] = [
+        ValueKind::Integer,
+        ValueKind::Real,
+        ValueKind::Text,
+        ValueKind::Boolean,
+        ValueKind::Blob,
+    ];
+
+    /// The kind of a type, as the engine keeps it.
     pub fn of(declared: &str) -> Self {
-        let base = declared.split('(').next().unwrap_or(declared);
-        match base.trim().to_uppercase().as_str() {
-            "INTEGER" | "INT" | "BIGINT" | "SMALLINT" => ValueKind::Integer,
-            "BOOLEAN" | "BOOL" => ValueKind::Boolean,
+        match declared {
+            "INTEGER" => ValueKind::Integer,
+            "REAL" => ValueKind::Real,
+            "BOOLEAN" => ValueKind::Boolean,
+            "BLOB" => ValueKind::Blob,
             _ => ValueKind::Text,
         }
     }
+
+    /// The type, as it is written in SQL.
+    pub fn name(self) -> &'static str {
+        match self {
+            ValueKind::Integer => "INTEGER",
+            ValueKind::Real => "REAL",
+            ValueKind::Text => "TEXT",
+            ValueKind::Boolean => "BOOLEAN",
+            ValueKind::Blob => "BLOB",
+        }
+    }
+
+    pub fn is_number(self) -> bool {
+        matches!(self, ValueKind::Integer | ValueKind::Real)
+    }
 }
 
-/// A row, whatever the order the rows are shown in.
+/// A row, whatever the order the rows are shown in and whatever happens to the
+/// others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RowId {
-    /// Position of a stored row in its table.
-    Stored(usize),
+    /// The id the engine gave to a stored row.
+    Stored(i64),
     /// Position of a new row among the new ones.
     New(usize),
+}
+
+/// Rows that are stored, each with an id of its own. They are read by their
+/// positions.
+pub trait StoredSource: RowSource {
+    /// The id of the row at a position.
+    fn id(&self, position: usize) -> Option<i64>;
+
+    /// The position of the row with an id, while there is one.
+    fn position(&self, id: i64) -> Option<usize>;
+
+    /// The text of a cell of the row with an id.
+    fn value(&self, id: i64, column: usize) -> Value {
+        self.cell(self.position(id)?, column)
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Pending {
     /// Counts the steps, so what is derived from the changes can be kept.
     revision: u64,
-    /// New values of stored cells, by row and column.
-    edits: BTreeMap<(usize, usize), Value>,
-    deleted: BTreeSet<usize>,
+    /// New values of stored cells, by the id of the row and the column.
+    edits: BTreeMap<(i64, usize), Value>,
+    /// Ids of rows.
+    deleted: BTreeSet<i64>,
     /// New rows, shown after the stored ones.
     inserted: Vec<Vec<Value>>,
     /// The step being made, with what takes each part of it back.
@@ -100,7 +144,7 @@ impl Pending {
     /// the edit. The error says why the value does not fit the column.
     pub fn set(
         &mut self,
-        stored: &dyn RowSource,
+        stored: &dyn StoredSource,
         row: RowId,
         column: usize,
         value: Value,
@@ -111,7 +155,7 @@ impl Pending {
         self.step(|pending| {
             match row {
                 RowId::New(index) => pending.put_new_cell(index, column, value),
-                RowId::Stored(row) if stored.cell(row, column) == value => {
+                RowId::Stored(row) if stored.value(row, column) == value => {
                     pending.put_edit(row, column, None);
                 }
                 RowId::Stored(row) => pending.put_edit(row, column, Some(value)),
@@ -168,11 +212,11 @@ impl Pending {
     /// Gives up all changes, in a step that can be undone.
     pub fn discard(&mut self) {
         self.always(|pending| {
-            let edits: Vec<(usize, usize)> = pending.edits.keys().copied().collect();
+            let edits: Vec<(i64, usize)> = pending.edits.keys().copied().collect();
             for (row, column) in edits {
                 pending.put_edit(row, column, None);
             }
-            let deleted: Vec<usize> = pending.deleted.iter().copied().collect();
+            let deleted: Vec<i64> = pending.deleted.iter().copied().collect();
             for row in deleted {
                 pending.put_deleted(row, false);
             }
@@ -282,7 +326,7 @@ impl Pending {
         }
     }
 
-    fn put_edit(&mut self, row: usize, column: usize, value: Option<Value>) {
+    fn put_edit(&mut self, row: i64, column: usize, value: Option<Value>) {
         let before = match value.clone() {
             Some(value) => self.edits.insert((row, column), value),
             None => self.edits.remove(&(row, column)),
@@ -296,7 +340,7 @@ impl Pending {
         }
     }
 
-    fn put_deleted(&mut self, row: usize, deleted: bool) {
+    fn put_deleted(&mut self, row: i64, deleted: bool) {
         let changed = if deleted {
             self.deleted.insert(row)
         } else {
@@ -347,6 +391,20 @@ pub fn accepted(column: &Column, text: String) -> Result<String, String> {
                 short(&text)
             )),
         },
+        ValueKind::Real => match real(&text) {
+            Some(number) => Ok(number.to_string()),
+            None => Err(format!(
+                "A coluna {name} aceita só números, como 2.5, e não \"{}\".",
+                short(&text)
+            )),
+        },
+        ValueKind::Blob => match bytes(&text) {
+            Some(bytes) => Ok(DataType::Blob(bytes.into()).get_value()),
+            None => Err(format!(
+                "A coluna {name} aceita só bytes, como x'0AFF', e não \"{}\".",
+                short(&text)
+            )),
+        },
         ValueKind::Boolean => match text.trim().to_lowercase().as_str() {
             "true" => Ok("true".to_string()),
             "false" => Ok("false".to_string()),
@@ -355,6 +413,26 @@ pub fn accepted(column: &Column, text: String) -> Result<String, String> {
                 short(&text)
             )),
         },
+    }
+}
+
+/// The number a text is. It can have a comma for its point, as it is written
+/// in Portuguese.
+pub fn real(text: &str) -> Option<Real> {
+    // With both it has two points, and is no number.
+    Real::parse(&text.trim().replace(',', "."))
+}
+
+/// The bytes a text is, as `x'0AFF'` or only the digits.
+pub fn bytes(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    let quoted = |text: &str| {
+        let inside = text.strip_prefix(['x', 'X'])?.strip_prefix('\'')?;
+        Some(inside.strip_suffix('\'')?.to_string())
+    };
+    match quoted(text) {
+        Some(digits) => hex::decode(&digits),
+        None => hex::decode(text.strip_prefix("\\x").unwrap_or(text)),
     }
 }
 
@@ -382,8 +460,7 @@ mod tests {
         TableSql {
             table: "clientes".to_string(),
             columns: columns.map(str::to_string).to_vec(),
-            identity: vec![0],
-            has_key: true,
+            key: Some(0),
         }
     }
 
@@ -398,12 +475,17 @@ mod tests {
 
     fn set(pending: &mut Pending, row: usize, column: usize, value: Value) {
         pending
-            .set(&table(), RowId::Stored(row), column, value)
+            .set(&table(), RowId::Stored(id(row)), column, value)
             .unwrap();
     }
 
     fn toggle(pending: &mut Pending, row: usize) {
-        pending.toggle_delete(&[RowId::Stored(row)]);
+        pending.toggle_delete(&[RowId::Stored(id(row))]);
+    }
+
+    /// The id of the row at a position of the sample.
+    fn id(position: usize) -> i64 {
+        table().id(position).unwrap()
     }
 
     #[test]
@@ -423,7 +505,10 @@ mod tests {
         set(&mut pending, 2, 3, some("Caruaru"));
         let changes = pending.changes(&names(), &table());
         assert_eq!(changes[0].before, table().cell(2, 3));
-        assert_eq!((changes[0].row, changes[0].column), (RowId::Stored(2), 3));
+        assert_eq!(
+            (changes[0].row, changes[0].column),
+            (RowId::Stored(id(2)), 3)
+        );
     }
 
     #[test]
@@ -447,7 +532,7 @@ mod tests {
     #[test]
     fn a_value_of_the_wrong_type_is_refused_and_changes_nothing() {
         let mut pending = Pending::default();
-        let row = RowId::Stored(0);
+        let row = RowId::Stored(id(0));
         let error = pending.set(&table(), row, 4, some("trinta")).unwrap_err();
         assert!(
             error.contains("idade") && error.contains("trinta"),
@@ -458,6 +543,55 @@ mod tests {
         assert!(pending.set(&table(), row, 4, some("-3")).is_ok());
         let long = pending.set(&table(), row, 4, some(&"x".repeat(900)));
         assert!(long.unwrap_err().len() < 200);
+    }
+
+    #[test]
+    fn numbers_and_bytes_are_read_as_they_are_written_by_people() {
+        for (text, number) in [
+            ("2.5", Some("2.5")),
+            (" 2,5 ", Some("2.5")),
+            ("-,5", Some("-0.5")),
+            ("10", Some("10.0")),
+            ("1e3", Some("1000.0")),
+            ("-0", Some("0.0")),
+            ("1.234,5", None),
+            ("1,2,3", None),
+            ("1 000", None),
+            ("inf", None),
+            ("nan", None),
+            ("1e999", None),
+            ("", None),
+        ] {
+            let read = real(text).map(|number| number.to_string());
+            assert_eq!(read.as_deref(), number, "{text}");
+        }
+        for (text, read) in [
+            ("x'0aFF'", Some(vec![10, 255])),
+            (" X'00' ", Some(vec![0])),
+            ("0a", Some(vec![10])),
+            ("\\x0a", Some(vec![10])),
+            ("x''", Some(vec![])),
+            ("", Some(vec![])),
+            ("x'0'", None),
+            ("x'00", None),
+            ("0g", None),
+            ("texto", None),
+        ] {
+            assert_eq!(bytes(text), read, "{text}");
+        }
+        let column = |kind: ValueKind| Column::new("c", kind.name(), crate::grid::Align::Left);
+        let accept = |kind, text: &str| accepted(&column(kind), text.to_string());
+        assert_eq!(accept(ValueKind::Real, "7"), Ok("7.0".to_string()));
+        assert_eq!(accept(ValueKind::Blob, "ff"), Ok("x'FF'".to_string()));
+        assert!(accept(ValueKind::Real, "dois")
+            .unwrap_err()
+            .contains("dois"));
+        assert!(accept(ValueKind::Blob, "dois")
+            .unwrap_err()
+            .contains("dois"));
+        for kind in ValueKind::ALL {
+            assert_eq!(ValueKind::of(kind.name()), kind);
+        }
     }
 
     #[test]
@@ -534,7 +668,7 @@ mod tests {
         let new: Vec<RowId> = (0..3).map(|_| pending.insert(6)).collect();
         pending.set(&table(), new[1], 1, some("fica")).unwrap();
         toggle(&mut pending, 1);
-        pending.toggle_delete(&[RowId::Stored(1), RowId::Stored(2), new[0], new[2]]);
+        pending.toggle_delete(&[RowId::Stored(id(1)), RowId::Stored(id(2)), new[0], new[2]]);
         // One of them was already marked, so all are.
         assert_eq!(
             sql(&pending),
@@ -544,7 +678,7 @@ mod tests {
                 "INSERT INTO clientes (nome) VALUES ('fica');",
             ]
         );
-        pending.toggle_delete(&[RowId::Stored(1), RowId::Stored(2)]);
+        pending.toggle_delete(&[RowId::Stored(id(1)), RowId::Stored(id(2))]);
         assert_eq!(sql(&pending).len(), 1);
     }
 
@@ -562,7 +696,7 @@ mod tests {
         let row = pending.insert(6);
         pending.set(&table(), row, 1, some("Nilo")).unwrap();
         keep(&pending);
-        pending.revert(RowId::Stored(2));
+        pending.revert(RowId::Stored(id(2)));
         keep(&pending);
         pending.discard();
         keep(&pending);
@@ -596,8 +730,8 @@ mod tests {
         let result = pending.step(|pending| {
             let row = pending.insert(6);
             pending.set(&table(), row, 1, some("a"))?;
-            pending.set(&table(), RowId::Stored(1), 1, some("b"))?;
-            pending.toggle_delete(&[RowId::Stored(3)]);
+            pending.set(&table(), RowId::Stored(id(1)), 1, some("b"))?;
+            pending.toggle_delete(&[RowId::Stored(id(3))]);
             pending.set(&table(), row, 4, some("não é número"))
         });
         assert!(result.is_err());
@@ -610,8 +744,8 @@ mod tests {
     fn a_step_says_where_it_was() {
         let mut pending = Pending::default();
         set(&mut pending, 7, 2, some("x@y"));
-        assert_eq!(pending.undo(), Some((RowId::Stored(7), 2)));
-        assert_eq!(pending.redo(), Some((RowId::Stored(7), 2)));
+        assert_eq!(pending.undo(), Some((RowId::Stored(id(7)), 2)));
+        assert_eq!(pending.redo(), Some((RowId::Stored(id(7)), 2)));
         pending.insert(6);
         assert_eq!(pending.undo(), None, "the row is not there anymore");
         assert_eq!(pending.redo(), Some((RowId::New(0), 0)));
@@ -651,10 +785,11 @@ mod tests {
         assert_eq!(overlay.row_state(1), RowState::Deleted);
         assert_eq!(overlay.cell(2, 0).as_deref(), Some("10"));
         assert_eq!(overlay.row_state(3), RowState::Inserted);
-        assert_eq!(overlay.row_id(0), RowId::Stored(7));
+        assert_eq!(overlay.row_id(0), RowId::Stored(id(7)));
         assert_eq!(overlay.row_id(3), new);
-        assert_eq!(overlay.row_of(RowId::Stored(9)), Some(2));
-        assert_eq!(overlay.row_of(RowId::Stored(0)), None, "filtered out");
+        assert_eq!(overlay.row_of(RowId::Stored(id(9))), Some(2));
+        assert_eq!(overlay.row_of(RowId::Stored(id(0))), None, "filtered out");
+        assert_eq!(overlay.row_of(RowId::Stored(999)), None, "not there");
         assert_eq!(overlay.row_of(new), Some(3));
         assert_eq!(overlay.row_number(0), 7, "the number of the stored row");
     }

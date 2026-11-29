@@ -50,6 +50,7 @@ pub enum Command {
     NewQuery,
     SaveQuery,
     SaveQueryAs,
+    CreateView,
     RenameQuery,
     DeleteQuery,
     Run,
@@ -128,6 +129,7 @@ pub const MENUS: [Menu; 7] = [
         groups: &[
             &[C::NewQuery],
             &[C::SaveQuery, C::SaveQueryAs, C::RenameQuery, C::DeleteQuery],
+            &[C::CreateView],
             &[C::Run, C::RunAll, C::GoToError],
             &[C::Complete, C::ToggleComment],
             &[C::History],
@@ -154,6 +156,13 @@ pub const OUTSIDE_MENUS: [Command; 4] = [C::ContextMenu, C::NextRegion, C::Previ
 /// The menu of a table in the list of objects.
 pub const TABLE_MENU: &[&[Command]] = &[
     &[C::Structure, C::RenameTable, C::CopyDefinition],
+    &[C::Export],
+    &[C::DropTable],
+];
+
+/// The menu of a view in the list of objects.
+pub const VIEW_MENU: &[&[Command]] = &[
+    &[C::Structure, C::CopyDefinition],
     &[C::Export],
     &[C::DropTable],
 ];
@@ -222,6 +231,7 @@ impl Command {
             C::NewQuery => "Nova consulta",
             C::SaveQuery => "Salvar consulta",
             C::SaveQueryAs => "Salvar consulta como…",
+            C::CreateView => "Criar view da consulta…",
             C::RenameQuery => "Renomear consulta…",
             C::DeleteQuery => "Excluir consulta salva…",
             C::Run => "Executar",
@@ -309,6 +319,7 @@ impl Command {
             | C::SetNull
             | C::SelectAll
             | C::SaveQuery
+            | C::CreateView
             | C::RenameQuery
             | C::DeleteQuery
             | C::ClearSort
@@ -446,7 +457,7 @@ mod tests {
         for (i, command) in all.iter().enumerate() {
             assert!(!all[i + 1..].contains(command), "{command:?}");
         }
-        assert_eq!(all.len(), 66);
+        assert_eq!(all.len(), 67);
     }
 
     #[test]

@@ -12,6 +12,7 @@ use super::{
     index::Index,
     row::Row,
     table::{ColumnSchema, Table},
+    view::View,
 };
 
 /// What a statement can change. It must not change anything else.
@@ -29,6 +30,8 @@ pub(super) enum Scope<'a> {
         table: &'a str,
         renamed: Option<&'a str>,
     },
+    /// The views.
+    Views,
 }
 
 /// A statement being run. Unless it is kept, everything it did is undone when
@@ -43,8 +46,9 @@ pub(super) struct Attempt<'a> {
 enum Before {
     Rows {
         table: String,
-        /// How many rows the table had.
+        /// How many rows the table had, and the id of the next one.
         count: usize,
+        next_id: i64,
         /// The rows that were in place of those that can change.
         rows: Vec<(usize, Row)>,
     },
@@ -57,6 +61,7 @@ enum Before {
         /// The columns of the other tables, if they can change.
         columns: HashMap<String, Vec<ColumnSchema>>,
     },
+    Views(HashMap<String, View>),
 }
 
 impl<'a> Attempt<'a> {
@@ -73,6 +78,7 @@ impl<'a> Attempt<'a> {
                     .collect();
                 Before::table(db, table, renamed, columns)
             }
+            Scope::Views => Before::Views(db.views.clone()),
         };
         Attempt {
             db,
@@ -84,7 +90,10 @@ impl<'a> Attempt<'a> {
     pub(super) fn changed(&self) -> bool {
         match &self.before {
             None => false,
-            Some(Before::Rows { table, count, rows }) => {
+            Some(Before::Views(views)) => self.db.views != *views,
+            Some(Before::Rows {
+                table, count, rows, ..
+            }) => {
                 let now = rows_of(self.db, table);
                 now.len() != *count
                     || rows
@@ -122,8 +131,17 @@ impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         match self.before.take() {
             None => {}
-            Some(Before::Rows { table, count, rows }) => {
+            Some(Before::Views(views)) => self.db.views = views,
+            Some(Before::Rows {
+                table,
+                count,
+                next_id,
+                rows,
+            }) => {
                 restore_rows(self.db, &table, count, rows);
+                if let Some(table) = self.db.tables.get_mut(&table) {
+                    table.next_id = next_id;
+                }
             }
             Some(Before::Table {
                 name,
@@ -176,6 +194,7 @@ impl Before {
         Before::Rows {
             table: table.to_string(),
             count: now.len(),
+            next_id: db.tables.get(table).map_or(1, |table| table.next_id),
             rows: positions
                 .iter()
                 .filter_map(|&position| Some((position, now.get(position)?.clone())))
@@ -197,11 +216,13 @@ fn restore_rows(db: &mut FerrousDB, name: &str, count: usize, rows: Vec<(usize, 
 
     if table.rows.len() > count {
         for index in indexes {
-            let column = index.column_name().to_string();
+            let Some(column) = table.position(index.column_name()) else {
+                continue;
+            };
             // From the last row, so that the list of the rows of a value only
             // ever loses its end.
             for (position, row) in table.rows.iter().enumerate().skip(count).rev() {
-                if let Some(value) = row.data.get(&column) {
+                if let Some(value) = row.get(column) {
                     index.remove(value, position);
                 }
             }
@@ -224,7 +245,7 @@ fn restore_rows(db: &mut FerrousDB, name: &str, count: usize, rows: Vec<(usize, 
         }
     }
     for index in indexes {
-        index.rebuild(&table.rows);
+        index.rebuild(table);
     }
 }
 
@@ -278,9 +299,10 @@ mod tests {
         db
     }
 
-    fn row(n: i64) -> Row {
+    fn row(id: i64, n: i64) -> Row {
         Row {
-            data: HashMap::from([("n".to_string(), DataType::Integer(n))]),
+            id,
+            values: vec![Some(DataType::Integer(n)), None],
         }
     }
 
@@ -317,14 +339,14 @@ mod tests {
                 let index = db.indexes.get_mut("t_n").unwrap();
                 for n in [1, 7, 1] {
                     index.insert(DataType::Integer(n), rows.len());
-                    rows.push(row(n));
+                    rows.push(row(rows.len() as i64 + 1, n));
                 }
             },
         );
         // The rows alone, when they are refused before they are indexed.
         undone(
             || Scope::NewRows("t"),
-            |db| db.tables.get_mut("t").unwrap().rows.push(row(1)),
+            |db| db.tables.get_mut("t").unwrap().rows.push(row(11, 1)),
         );
     }
 
@@ -333,11 +355,11 @@ mod tests {
         undone(
             || Scope::Rows("t", &[0, 4, 9]),
             |db| {
-                let rows = &mut db.tables.get_mut("t").unwrap().rows;
-                rows[0] = row(2);
-                rows[4] = row(50);
-                rows[9].data.clear();
-                db.indexes.get_mut("t_n").unwrap().rebuild(rows);
+                let table = db.tables.get_mut("t").unwrap();
+                table.rows[0] = row(1, 2);
+                table.rows[4] = row(5, 50);
+                table.rows[9].values.fill(None);
+                db.indexes.get_mut("t_n").unwrap().rebuild(table);
             },
         );
     }
@@ -359,7 +381,7 @@ mod tests {
                         table.rows.remove(position);
                     }
                     let index = db.indexes.get_mut("t_n").unwrap();
-                    index.rebuild(&table.rows);
+                    index.rebuild(table);
                 },
             );
         }
@@ -388,7 +410,7 @@ mod tests {
             || Scope::Table("t"),
             |db| {
                 let mut index = Index::new("t".to_string(), "s".to_string(), IndexType::Hash);
-                index.rebuild(&db.tables["t"].rows);
+                index.rebuild(&db.tables["t"]);
                 db.indexes.insert("another".to_string(), index);
             },
         );
@@ -457,8 +479,8 @@ mod tests {
         fn rows(db: &mut FerrousDB) -> &mut Vec<Row> {
             &mut db.tables.get_mut("t").unwrap().rows
         }
-        assert!(changed(Scope::NewRows("t"), |db| rows(db).push(row(1))));
-        assert!(changed(Scope::Rows("t", &[9]), |db| rows(db)[9] = row(1)));
+        assert!(changed(Scope::NewRows("t"), |db| rows(db).push(row(11, 1))));
+        assert!(changed(Scope::Rows("t", &[9]), |db| rows(db)[9] = row(10, 1)));
         assert!(changed(Scope::Rows("t", &[0]), |db| {
             rows(db).remove(0);
         }));

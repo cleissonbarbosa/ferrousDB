@@ -48,6 +48,14 @@ pub fn show(
     if let Some(error) = &tab.filter_error {
         filter_error(ui, t, error);
     }
+    if let Some(why) = tab.view_error() {
+        message(ui, t, &format!("A view não pode ser lida. {why}"));
+        return view;
+    }
+    if tab.is_empty_view() {
+        message(ui, t, "Lendo a view.");
+        return view;
+    }
     if tab.is_stale() {
         message(ui, t, "Organizando as linhas.");
         return view;
@@ -83,16 +91,17 @@ pub fn show(
     }
 
     let matches = tab.find.matches(tab.moment()).cloned().unwrap_or_default();
+    let is_view = tab.is_view();
     let events = {
         let (name, state, overlay) = tab.parts(db, &matches, editable);
         let area = ui.available_rect_before_wrap();
         let events = grid::show(ui, name, state, &overlay);
         if overlay.row_count() == 0 {
             let filtered = overlay.view.is_some();
-            let text = if filtered {
-                "Nenhuma linha atende ao filtro."
-            } else {
-                "Esta tabela ainda não tem linhas."
+            let text = match filtered {
+                true => "Nenhuma linha atende ao filtro.",
+                false if is_view => "Esta view não tem linhas agora.",
+                false => "Esta tabela ainda não tem linhas.",
             };
             let body =
                 Rect::from_min_max(area.min + egui::vec2(0.0, theme::HEADER_HEIGHT), area.max);
@@ -156,15 +165,23 @@ fn tools(
 ) {
     let row = tab.grid.cursor().row;
     let rows = tab.overlay(db).row_count();
+    let is_view = tab.is_view();
     toolbar(ui, t, |ui| {
-        let insert = egui::Button::new(Command::InsertRow.name());
-        if ui.add_enabled(editable, insert).clicked() {
-            view.command = Some(Command::InsertRow);
-        }
-        let label = delete_label(tab.row_is_deleted(db, row));
-        let delete = egui::Button::new(label);
-        if ui.add_enabled(editable && rows > 0, delete).clicked() {
-            view.command = Some(Command::DeleteRow);
+        if is_view {
+            if ui.button(VIEW_SQL).clicked() {
+                view.command = Some(Command::Structure);
+            }
+            ui.label(RichText::new("Só leitura").color(t.muted));
+        } else {
+            let insert = egui::Button::new(Command::InsertRow.name());
+            if ui.add_enabled(editable, insert).clicked() {
+                view.command = Some(Command::InsertRow);
+            }
+            let label = delete_label(tab.row_is_deleted(db, row));
+            let delete = egui::Button::new(label);
+            if ui.add_enabled(editable && rows > 0, delete).clicked() {
+                view.command = Some(Command::DeleteRow);
+            }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if !tab.applied().filter.is_empty() && ui.button("Limpar").clicked() {
@@ -221,7 +238,7 @@ fn filter_hint(tab: &TableTab) -> String {
         .iter()
         .enumerate()
         .skip(1)
-        .find(|(_, column)| ValueKind::of(&column.data_type) == ValueKind::Integer)
+        .find(|(_, column)| ValueKind::of(&column.data_type).is_number())
         .map(|(at, _)| tab.sql.columns[at].as_str());
     match (number, of(ValueKind::Text), of(ValueKind::Integer)) {
         (Some(name), _, _) => format!("Filtrar, como em {name} > 30"),
@@ -327,6 +344,9 @@ fn replace_all(tab: &mut TableTab, db: &FerrousDB, matches: &[CellPos]) {
         ),
     });
 }
+
+/// What shows the definition of a view.
+pub const VIEW_SQL: &str = "SQL da view";
 
 pub fn delete_label(deleted: bool) -> &'static str {
     if deleted {

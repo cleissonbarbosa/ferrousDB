@@ -39,8 +39,11 @@ pub enum Fault {
     RepeatedColumn,
     SeveralPrimaryKeys,
     UnknownType(String),
-    /// Rows have a value in a column that the table does not have.
-    UnknownColumn,
+    /// Rows have more or fewer values than the table has columns.
+    WrongLength,
+    /// Rows have an id that is not greater than the one of the row before, or
+    /// that is still to be given to another.
+    WrongId,
     /// Rows have a value that is not of the type of the column.
     WrongType,
     /// Rows do not satisfy the constraint.
@@ -51,6 +54,8 @@ pub enum Fault {
     IndexOnNothing(String),
     /// The index of this name does not say what the rows say.
     IndexOutOfDate(String),
+    /// The view cannot be read, for a reason. It is told as a table.
+    UnreadableView(String),
 }
 
 /// What was looked at, and what was found.
@@ -59,17 +64,20 @@ pub struct Integrity {
     pub tables: usize,
     pub rows: usize,
     pub indexes: usize,
+    pub views: usize,
     pub problems: Vec<Problem>,
 }
 
 impl FerrousDB {
     /// Looks at the whole database for rows that break a constraint, values
-    /// of the wrong type, and definitions and indexes that make no sense.
+    /// of the wrong type, and definitions, indexes and views that make no
+    /// sense.
     pub fn check_integrity(&self) -> Integrity {
         let mut found = Integrity {
             tables: self.tables.len(),
             rows: self.tables.values().map(|table| table.rows.len()).sum(),
             indexes: self.indexes.len(),
+            views: self.views.len(),
             problems: Vec::new(),
         };
         let mut names: Vec<&String> = self.tables.keys().collect();
@@ -81,6 +89,19 @@ impl FerrousDB {
         names.sort();
         for name in names {
             found.problems.extend(self.check_index(name));
+        }
+        let mut names: Vec<&String> = self.views.keys().collect();
+        names.sort();
+        for name in names {
+            if let Some(fault) = self.fault_of_view(name) {
+                found.problems.push(Problem {
+                    table: Some(name.clone()),
+                    column: None,
+                    fault: Fault::UnreadableView(fault.to_string()),
+                    rows: Vec::new(),
+                    count: 0,
+                });
+            }
         }
         found
     }
@@ -100,12 +121,8 @@ impl FerrousDB {
         let Some(on) = on else {
             return Some(problem(Fault::IndexOnNothing(name.to_string())));
         };
-        let mut fresh = Index::new(
-            table.to_string(),
-            column.to_string(),
-            index.index_type().clone(),
-        );
-        fresh.rebuild(&on.rows);
+        let mut fresh = Index::new(table.to_string(), column.to_string(), *index.index_type());
+        fresh.rebuild(on);
         (fresh != *index).then(|| problem(Fault::IndexOutOfDate(name.to_string())))
     }
 }
@@ -132,8 +149,26 @@ fn check_table(tables: &HashMap<String, Table>, name: &str, problems: &mut Vec<P
         problems.push(of_table(Fault::SeveralPrimaryKeys));
     }
 
+    let is_wrong = |row: &Row| row.values.len() != table.schema.len();
+    problems.extend(in_rows(table, is_wrong).map(|(rows, count)| Problem {
+        rows,
+        count,
+        ..of_table(Fault::WrongLength)
+    }));
+    let mut before = 0;
+    let is_wrong = |row: &Row| {
+        let follows = before < row.id && row.id < table.next_id;
+        before = row.id;
+        !follows
+    };
+    problems.extend(in_rows(table, is_wrong).map(|(rows, count)| Problem {
+        rows,
+        count,
+        ..of_table(Fault::WrongId)
+    }));
+
     let mut seen = HashSet::new();
-    for column in &table.schema {
+    for (position, column) in table.schema.iter().enumerate() {
         let of_column = |fault| Problem {
             column: Some(column.name.clone()),
             ..of_table(fault)
@@ -146,7 +181,7 @@ fn check_table(tables: &HashMap<String, Table>, name: &str, problems: &mut Vec<P
             None => problems.push(of_column(Fault::UnknownType(column.data_type.clone()))),
             Some(declared) => {
                 let is_wrong = |row: &Row| {
-                    let value = row.data.get(&column.name);
+                    let value = row.get(position);
                     value.is_some_and(|value| value.get_type() != declared)
                 };
                 problems.extend(in_rows(table, is_wrong).map(|(rows, count)| Problem {
@@ -157,7 +192,7 @@ fn check_table(tables: &HashMap<String, Table>, name: &str, problems: &mut Vec<P
             }
         }
         for constraint in &column.constraints {
-            match broken_rows(tables, table, column, constraint) {
+            match broken_rows(tables, table, position, constraint) {
                 Err(reason) => {
                     let fault = Fault::Unusable(constraint.clone(), reason);
                     problems.push(of_column(fault));
@@ -171,25 +206,6 @@ fn check_table(tables: &HashMap<String, Table>, name: &str, problems: &mut Vec<P
             }
         }
     }
-
-    let mut unknown: HashMap<&str, (Vec<usize>, usize)> = HashMap::new();
-    for (position, row) in table.rows.iter().enumerate() {
-        for column in row.data.keys().filter(|key| !seen.contains(key.as_str())) {
-            let (rows, count) = unknown.entry(column).or_default();
-            *count += 1;
-            if rows.len() < MOST_ROWS {
-                rows.push(position);
-            }
-        }
-    }
-    let mut unknown: Vec<_> = unknown.into_iter().collect();
-    unknown.sort();
-    problems.extend(unknown.into_iter().map(|(column, (rows, count))| Problem {
-        column: Some(column.to_string()),
-        rows,
-        count,
-        ..of_table(Fault::UnknownColumn)
-    }));
 }
 
 /// The first rows and how many.
@@ -210,30 +226,30 @@ fn in_rows(table: &Table, mut is_wrong: impl FnMut(&Row) -> bool) -> Option<Rows
     (count > 0).then_some((rows, count))
 }
 
-/// The rows that do not satisfy a constraint of `column`, or why that cannot
-/// be told.
+/// The rows that do not satisfy a constraint of the column at `position`, or
+/// why that cannot be told.
 fn broken_rows(
     tables: &HashMap<String, Table>,
     table: &Table,
-    column: &ColumnSchema,
+    position: usize,
     constraint: &Constraint,
 ) -> Result<Option<Rows>, String> {
-    let name = column.name.as_str();
-    let value = |row: &'_ Row| row.data.contains_key(name);
+    let column = &table.schema[position];
+    let value = |row: &'_ Row| row.get(position).is_some();
     let mut seen: HashSet<&DataType> = HashSet::new();
     // A value is wrong in all the rows but the first that has it.
-    let mut repeated = |position: usize| {
-        let value = table.rows[position].data.get(name);
+    let mut repeated = |at: usize| {
+        let value = table.rows[at].get(position);
         value.is_some_and(|value| !seen.insert(value))
     };
     Ok(match constraint {
         Constraint::NotNull => in_rows(table, |row| !value(row)),
         Constraint::Unique | Constraint::PrimaryKey => {
             let is_key = *constraint == Constraint::PrimaryKey;
-            let mut position = 0;
+            let mut at = 0;
             in_rows(table, |row| {
-                let wrong = repeated(position) || is_key && !value(row);
-                position += 1;
+                let wrong = repeated(at) || is_key && !value(row);
+                at += 1;
                 wrong
             })
         }
@@ -244,11 +260,12 @@ fn broken_rows(
             check_foreign_key(tables, table, column, ref_table, ref_column)
                 .map_err(|err| err.to_string())?;
             let parent = tables.get(ref_table).unwrap_or(table);
+            let key = parent.position(ref_column);
             let keys: HashSet<&DataType> = (parent.rows.iter())
-                .filter_map(|row| row.data.get(ref_column))
+                .filter_map(|row| row.get(key?))
                 .collect();
             in_rows(table, |row| {
-                let value = row.data.get(name);
+                let value = row.get(position);
                 value.is_some_and(|value| !keys.contains(value))
             })
         }

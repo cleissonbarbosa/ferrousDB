@@ -3,7 +3,10 @@
 use egui::{vec2, EventFilter, Frame, Id, Key, Margin, Modifiers, Response, RichText, Ui};
 
 use super::{command::Command, widgets::primary};
-use crate::theme::{self, Tokens};
+use crate::{
+    format::{count, thousands},
+    theme::{self, Tokens},
+};
 
 const WIDTH: f32 = 420.0;
 /// Width of the keys in the list of shortcuts, and of what they do.
@@ -94,6 +97,8 @@ pub struct CellText {
     pub editable: bool,
     /// Whether the cell has no value, which an empty text does not show.
     pub is_null: bool,
+    /// The value, when the column is of bytes. They are not changed as text.
+    pub bytes: Option<Vec<u8>>,
 }
 
 impl CellText {
@@ -107,10 +112,16 @@ pub enum TextChoice {
     Apply,
     SetNull,
     Cancel,
+    /// The bytes come from a file, or go to one.
+    Load,
+    Save,
 }
 
 /// Shows the text of a cell, with room for many lines.
 pub fn cell_text(ui: &Ui, cell: &mut CellText, fresh: bool) -> Option<TextChoice> {
+    if cell.bytes.is_some() {
+        return cell_bytes(ui, cell, fresh);
+    }
     let t = Tokens::of(ui);
     let mut choice = None;
     let window = ui.ctx().content_rect().size();
@@ -185,11 +196,104 @@ pub fn cell_text(ui: &Ui, cell: &mut CellText, fresh: bool) -> Option<TextChoice
     choice
 }
 
+/// Bytes of a cell that are shown, and how many in each line.
+const SHOWN: usize = 4096;
+const IN_LINE: usize = 16;
+
+/// Shows the bytes of a cell, which come from a file and go to one.
+fn cell_bytes(ui: &Ui, cell: &mut CellText, fresh: bool) -> Option<TextChoice> {
+    let t = Tokens::of(ui);
+    let mut choice = None;
+    // Put back in the end: they can be many to be copied in every frame.
+    let bytes = cell.bytes.take().unwrap_or_default();
+    let window = ui.ctx().content_rect().size();
+    let width = (window.x - 120.0).clamp(300.0, 760.0);
+    let height = (window.y - 300.0).clamp(80.0, 340.0);
+    let modal = modal(ui, "cell_bytes").show(ui.ctx(), |ui| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 10.0;
+        let size = match cell.is_null {
+            true => "sem valor (NULL)".to_string(),
+            false => count(bytes.len(), "byte", "bytes"),
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&cell.title).font(theme::strong()));
+            ui.label(RichText::new(size).color(t.muted));
+        });
+        if !bytes.is_empty() {
+            let dump = dump(&bytes[..bytes.len().min(SHOWN)]);
+            egui::ScrollArea::both()
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let text = RichText::new(dump).font(theme::mono());
+                    ui.add(egui::Label::new(text).selectable(true).extend());
+                });
+            if bytes.len() > SHOWN {
+                let told = format!("Só os primeiros {} bytes aparecem aqui.", thousands(SHOWN));
+                ui.label(RichText::new(told).color(t.muted));
+            }
+        }
+        if let Some(error) = &cell.error {
+            ui.label(RichText::new(error).color(t.danger));
+        }
+        ui.horizontal(|ui| {
+            let mut buttons = Vec::new();
+            if cell.editable {
+                buttons.push((ui.button("Carregar arquivo…"), TextChoice::Load));
+            }
+            if !cell.is_null {
+                buttons.push((ui.button("Salvar em arquivo…"), TextChoice::Save));
+            }
+            if cell.editable && !cell.is_null {
+                buttons.push((ui.button("Deixar sem valor"), TextChoice::SetNull));
+            }
+            buttons.push((ui.button("Fechar"), TextChoice::Cancel));
+            if fresh {
+                buttons[buttons.len() - 1].0.request_focus();
+            }
+            let responses: Vec<&Response> = buttons.iter().map(|(button, _)| button).collect();
+            arrows(ui, &responses);
+            for (button, meaning) in &buttons {
+                if button.clicked() {
+                    choice = Some(*meaning);
+                }
+            }
+        });
+    });
+    if choice.is_none() && modal.should_close() {
+        choice = Some(TextChoice::Cancel);
+    }
+    cell.bytes = Some(bytes);
+    choice
+}
+
+/// Bytes as lines of where they are, their digits and the letters they may be.
+fn dump(bytes: &[u8]) -> String {
+    let lines = bytes.chunks(IN_LINE).enumerate().map(|(line, chunk)| {
+        let mut digits = String::new();
+        for (at, byte) in chunk.iter().enumerate() {
+            // A wider gap in the middle.
+            digits += if at == IN_LINE / 2 { "  " } else { " " };
+            digits += &format!("{byte:02X}");
+        }
+        let letters = chunk.iter().map(|byte| match byte {
+            0x20..0x7f => char::from(*byte),
+            _ => '.',
+        });
+        let width = 3 * IN_LINE + 1;
+        let letters: String = letters.collect();
+        format!("{:08X} {digits:<width$}  {letters}", line * IN_LINE)
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// Asks for a name. `None` while it is being written; the answer is the name,
 /// or nothing when it was given up.
 pub fn name(
     ui: &Ui,
     title: &str,
+    yes: &str,
     name: &mut String,
     error: Option<&str>,
     fresh: bool,
@@ -226,7 +330,7 @@ pub fn name(
         }
         ui.horizontal(|ui| {
             let some = !name.trim().is_empty();
-            let save = primary(ui, t, "Salvar", some);
+            let save = primary(ui, t, yes, some);
             let cancel = ui.button("Cancelar");
             arrows(ui, &[&save, &cancel]);
             if (save.clicked() || entered) && some {
@@ -277,9 +381,10 @@ pub fn confirm(ui: &Ui, title: &str, what: &str, yes: &str, fresh: bool) -> Opti
     answer
 }
 
-/// What a table that is to be dropped takes with it.
+/// What a table or view that is to be dropped takes with it.
 pub struct Drop {
     pub name: String,
+    pub is_view: bool,
     pub what: String,
     /// Why it cannot be dropped.
     pub blocked: Option<String>,
@@ -293,7 +398,8 @@ pub fn drop_table(ui: &Ui, table: &Drop, fresh: bool) -> Option<bool> {
     let modal = modal(ui, "drop_table").show(ui.ctx(), |ui| {
         ui.set_width(WIDTH);
         ui.spacing_mut().item_spacing.y = 8.0;
-        let title = format!("Excluir a tabela {}?", table.name);
+        let kind = if table.is_view { "view" } else { "tabela" };
+        let title = format!("Excluir a {kind} {}?", table.name);
         ui.label(RichText::new(title).font(theme::strong()));
         ui.label(&table.what);
         match &table.blocked {
@@ -311,7 +417,7 @@ pub fn drop_table(ui: &Ui, table: &Drop, fresh: bool) -> Option<bool> {
         ui.horizontal(|ui| {
             let mut buttons = Vec::new();
             if table.blocked.is_none() {
-                buttons.push((ui.button("Excluir tabela"), true));
+                buttons.push((ui.button(format!("Excluir {kind}")), true));
                 buttons.push((ui.button("Cancelar"), false));
             } else {
                 buttons.push((ui.button("Fechar"), false));

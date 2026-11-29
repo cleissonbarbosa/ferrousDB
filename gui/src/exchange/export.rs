@@ -7,7 +7,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ferrous_db::{sql_name, Alteration, ColumnSchema, Constraint, DataType, FerrousDB, Table};
+use ferrous_db::{
+    command::SQLCommand, sql_name, sql_parser::parse_sql, Alteration, ColumnSchema, Constraint,
+    DataType, FerrousDB, Table, View,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{csv, json};
@@ -107,8 +110,8 @@ pub fn table(
                 writer.row(table.schema.iter().map(|column| Some(column.name.as_str())))?;
             }
             for row in rows {
-                let cells: Vec<Option<String>> = (table.schema.iter())
-                    .map(|column| value_of(row, column).map(DataType::get_value))
+                let cells: Vec<Option<String>> = (0..table.schema.len())
+                    .map(|column| row.get(column).map(DataType::get_value))
                     .collect();
                 writer.row(cells.iter().map(Option::as_deref))?;
             }
@@ -120,7 +123,7 @@ pub fn table(
                 .collect();
             let mut writer = json::Writer::new(out, &names)?;
             for row in rows {
-                writer.row(table.schema.iter().map(|column| value_of(row, column)))?;
+                writer.row((0..table.schema.len()).map(|column| row.get(column)))?;
             }
             writer.finish()?;
         }
@@ -138,10 +141,6 @@ pub fn table(
         }
     }
     Ok(count)
-}
-
-fn value_of<'a>(row: &'a ferrous_db::Row, column: &ColumnSchema) -> Option<&'a DataType> {
-    row.data.get(&column.name)
 }
 
 /// Writes the rows a query returned.
@@ -188,8 +187,8 @@ fn insert<'a>(
     );
     let (mut count, mut bytes) = (0, 0);
     for row in rows {
-        let values: Vec<String> = (table.schema.iter())
-            .map(|column| literal(value_of(row, column)))
+        let values: Vec<String> = (0..table.schema.len())
+            .map(|column| literal(row.get(column)))
             .collect();
         let line = format!("({})", values.join(", "));
         if count > 0 && (count >= MOST_ROWS || bytes + line.len() > MOST_BYTES) {
@@ -276,10 +275,42 @@ pub fn database(out: impl Write, db: &FerrousDB, options: Options) -> io::Result
                 writeln!(out, "{index}\n")?;
             }
         }
+        for view in views_in_order(db) {
+            writeln!(out, "{};\n", view.to_sql())?;
+        }
     }
     writeln!(out, "COMMIT;")?;
     out.flush()?;
     Ok(count)
+}
+
+/// The views, each after the one it is made of, if it is made of one. Those
+/// that cannot be read are left out, as they could not be created.
+pub fn views_in_order(db: &FerrousDB) -> Vec<&View> {
+    let source = |view: &View| match parse_sql(&view.query) {
+        Ok(SQLCommand::SelectFrom(select)) => Some(select.table),
+        _ => None,
+    };
+    let mut left: Vec<(&View, String)> = (db.views.values())
+        .filter(|view| db.view_columns(&view.name).is_ok())
+        .filter_map(|view| Some((view, source(view)?)))
+        .collect();
+    left.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    let mut order: Vec<&View> = Vec::new();
+    loop {
+        let before = left.len();
+        left.retain(|(view, source)| {
+            let is_there =
+                db.tables.contains_key(source) || order.iter().any(|other| other.name == *source);
+            if is_there {
+                order.push(view);
+            }
+            !is_there
+        });
+        if left.len() == before {
+            return order;
+        }
+    }
 }
 
 /// The tables that a column points to.
@@ -499,13 +530,12 @@ mod tests {
             db(&["CREATE TABLE t (id INT PRIMARY KEY, acima INT REFERENCES t (id), nome TEXT)"]);
         let table = db.tables.get_mut("t").unwrap();
         for n in 0..12_000_i64 {
-            let values = [
-                ("id", DataType::Integer(n)),
-                ("acima", DataType::Integer(11_999 - n)),
-                ("nome", DataType::Text("x".repeat((n % 300) as usize))),
+            let values = vec![
+                Some(DataType::Integer(n)),
+                Some(DataType::Integer(11_999 - n)),
+                Some(DataType::Text("x".repeat((n % 300) as usize))),
             ];
-            let data = values.map(|(name, value)| (name.to_string(), value));
-            table.rows.push(ferrous_db::Row { data: data.into() });
+            table.add_row(values).unwrap();
         }
         let written = dump(&db, Options::default());
         assert!(written.matches("INSERT INTO").count() >= 3);

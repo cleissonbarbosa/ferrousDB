@@ -19,16 +19,22 @@ pub fn message(err: &FerrousDBError) -> String {
         FerrousDBError::CorruptDatabase { reason, .. } => {
             format!("Este arquivo não é um banco do FerrousDB, ou está danificado ({reason}).")
         }
+        FerrousDBError::NewerDatabase { .. } => {
+            "Este banco foi feito por uma versão mais nova do FerrousDB. Atualize o programa para abri-lo.".to_string()
+        }
         FerrousDBError::IoError(err) => io_message(err),
         FerrousDBError::TableNotFound(name) => format!("A tabela {name} não existe."),
         FerrousDBError::TableExists(name) => format!("Já existe uma tabela chamada {name}."),
         FerrousDBError::ColumnNotFound(name) => format!("A coluna {name} não existe."),
         FerrousDBError::IndexNotFound(name) => format!("O índice {name} não existe."),
+        FerrousDBError::ViewNotFound(name) => format!("A view {name} não existe."),
         FerrousDBError::TypeMismatch(name) => {
             format!("O valor não é do tipo da coluna {name}.")
         }
         FerrousDBError::UnsupportedType(name) => {
-            format!("O tipo {name} não existe no FerrousDB. Use INTEGER, TEXT ou BOOLEAN.")
+            format!(
+                "O tipo {name} não existe no FerrousDB. Use INTEGER, REAL, TEXT, BOOLEAN ou BLOB."
+            )
         }
         FerrousDBError::ConstraintViolation(detail) => constraint(detail),
         FerrousDBError::ParseError(detail) => parse(detail),
@@ -83,10 +89,8 @@ pub fn problem(problem: &Problem) -> String {
         Fault::RepeatedColumn => "Há mais de uma coluna com este nome".to_string(),
         Fault::SeveralPrimaryKeys => "A tabela tem mais de uma chave primária".to_string(),
         Fault::UnknownType(name) => format!("O tipo {name} não existe no FerrousDB"),
-        Fault::UnknownColumn => format!(
-            "{rows} {} valor em uma coluna que a tabela não tem",
-            is("tem", "têm")
-        ),
+        Fault::WrongLength => format!("{rows} com valores a mais ou a menos que as colunas"),
+        Fault::WrongId => format!("{rows} com o número de identidade de outra"),
         Fault::WrongType => format!("{rows} com valor de outro tipo"),
         Fault::Broken(Constraint::NotNull) => {
             format!("{rows} sem valor em uma coluna obrigatória")
@@ -115,6 +119,7 @@ pub fn problem(problem: &Problem) -> String {
             format!("O índice {name} é de uma coluna que não existe")
         }
         Fault::IndexOutOfDate(name) => format!("O índice {name} não confere com as linhas"),
+        Fault::UnreadableView(_) => "Esta view não pode ser lida".to_string(),
     };
     match problem.rows.first() {
         Some(row) => format!("{text}, a partir da linha {}.", thousands(row + 1)),
@@ -159,8 +164,8 @@ fn parse(detail: &str) -> String {
     if plain.contains("Only single SQL statements") {
         return "Execute um comando por vez: aqui há mais de um, ou nenhum.".to_string();
     }
-    if plain == "Views are not implemented yet" {
-        return "O motor ainda não tem views.".to_string();
+    if let Some(message) = view(&plain) {
+        return message;
     }
     if let Some((table, rest)) = between(&plain, "Table '", "' already has a column '") {
         let column = rest.trim_end_matches('\'');
@@ -203,13 +208,22 @@ fn parse(detail: &str) -> String {
     if let Some(words) = after("Unsupported SQL command: ") {
         return format!("O motor não tem o comando {words}.");
     }
-    if after("SELECT does not support AVG").is_some() {
-        return "O motor não tem AVG, porque não guarda decimais. Use SUM e COUNT.".to_string();
+    if let Some(aggregate) = plain.strip_suffix(" does not fit a REAL") {
+        return format!("O resultado de {aggregate} é grande demais para um REAL.");
+    }
+    if let Some((aggregate, _)) = between(&plain, "", " does not fit an INTEGER: ") {
+        return format!("O resultado de {aggregate} é grande demais para um INTEGER.");
+    }
+    if let Some((table, _)) = between(&plain, "Table '", "' has no more ids") {
+        return format!("A tabela {table} não tem mais números de identidade para linhas novas.");
+    }
+    if let Some(name) = after("SELECT does not support the function ") {
+        return format!("O motor não tem a função {name}.");
     }
     if let Some(expression) = after("SELECT does not support the expression ") {
         let expression = expression.split(": use").next().unwrap_or(expression);
         return format!(
-            "O SELECT não aceita a expressão {expression}. Use colunas e COUNT, SUM, MIN ou MAX."
+            "O SELECT não aceita a expressão {expression}. Use colunas e COUNT, SUM, AVG, MIN ou MAX."
         );
     }
     if let Some(what) = after("SELECT does not support ") {
@@ -222,12 +236,12 @@ fn parse(detail: &str) -> String {
     }
     if let Some((value, _)) = between(&plain, "Unsupported value ", ": use") {
         return format!(
-            "O valor {value} não é aceito. Use um número inteiro, 'texto' entre aspas simples, true ou false."
+            "O valor {value} não é aceito. Use um número, 'texto' entre aspas simples, x'0AFF' para bytes, true ou false."
         );
     }
     if let Some((column, _)) = between(&plain, "Column '", "' has to be in GROUP BY") {
         return format!(
-            "A coluna {column} precisa estar no GROUP BY, ou dentro de COUNT, SUM, MIN ou MAX."
+            "A coluna {column} precisa estar no GROUP BY, ou dentro de COUNT, SUM, AVG, MIN ou MAX."
         );
     }
     if let Some((table, rest)) = between(&plain, "Table '", "' has ") {
@@ -253,6 +267,43 @@ fn parse(detail: &str) -> String {
         };
     }
     format!("O motor não aceitou o comando: {plain}")
+}
+
+/// What the engine says about views.
+fn view(plain: &str) -> Option<String> {
+    if let Some((name, _)) = between(plain, "View '", "' already exists") {
+        return Some(format!("Já existe uma view chamada {name}."));
+    }
+    if let Some((name, _)) = between(plain, "'", "' is a view, not a table") {
+        return Some(format!(
+            "{name} é uma view: as linhas dela vêm de outra tabela e não mudam por aqui."
+        ));
+    }
+    if let Some((name, _)) = between(plain, "'", "' is a table, not a view") {
+        return Some(format!("{name} é uma tabela, e não uma view."));
+    }
+    if let Some((column, rest)) = between(plain, "Column ", " is listed more than once in view '") {
+        let name = rest.trim_end_matches('\'');
+        return Some(format!(
+            "A coluna {column} aparece mais de uma vez na view {name}. Dê outro nome a ela com AS."
+        ));
+    }
+    if let Some((name, rest)) = between(plain, "View '", "' names ") {
+        let (named, rest) = between(rest, "", " columns and its SELECT gives ")?;
+        return Some(format!(
+            "A view {name} dá nome a {named} colunas, mas o SELECT dela tem {rest}."
+        ));
+    }
+    if let Some((name, _)) = between(plain, "View '", "' is read through more than") {
+        return Some(format!("A view {name} passa por outras views demais."));
+    }
+    match plain {
+        "A view is made of a SELECT" => Some("Uma view é feita de um SELECT.".to_string()),
+        "A view and its columns need a name" => {
+            Some("A view e as colunas precisam de um nome.".to_string())
+        }
+        _ => None,
+    }
 }
 
 /// What the parser expected and what it found, of an error that says so.
@@ -304,6 +355,9 @@ fn constraint(detail: &str) -> String {
     } else if let Some((what, rest)) = between(detail, "", " cannot be dropped: ") {
         let (kind, name) = named(what);
         format!("{kind} {name} não pode ser excluída: {}", reason(rest))
+    } else if let Some((what, rest)) = between(detail, "", " cannot be changed like this: ") {
+        let (kind, name) = named(what);
+        format!("{kind} {name} não pode mudar assim: {}", reason(rest))
     } else if let Some((what, rest)) = between(detail, "", " cannot be changed: ") {
         let (kind, name) = named(what);
         format!("{kind} {name} não pode mudar assim: {}", reason(rest))
@@ -315,10 +369,10 @@ fn constraint(detail: &str) -> String {
 /// The kind and the name of `Table 'x'` or `Column 'x.y'`.
 fn named(what: &str) -> (&'static str, &str) {
     let name = between(what, "'", "'").map_or(what, |(name, _)| name);
-    let kind = if what.starts_with("Table") {
-        "A tabela"
-    } else {
-        "A coluna"
+    let kind = match what.split(' ').next() {
+        Some("Table") => "A tabela",
+        Some("View") => "A view",
+        _ => "A coluna",
     };
     (kind, name)
 }
@@ -327,6 +381,10 @@ fn named(what: &str) -> (&'static str, &str) {
 fn reason(detail: &str) -> String {
     if let Some(column) = detail.strip_suffix(" references it") {
         format!("{column} aponta para ela.")
+    } else if let Some((view, _)) = between(detail, "view '", "' uses it") {
+        format!("a view {view} é feita dela.")
+    } else if let Some((view, _)) = between(detail, "view '", "' uses what it has") {
+        format!("a view {view} precisa do que ela tem.")
     } else if let Some((condition, _)) = between(detail, "CHECK (", ") names it") {
         format!("a condição {condition} a cita.")
     } else if let Some(condition) = detail.strip_prefix("it keeps CHECK (") {
@@ -361,6 +419,7 @@ pub fn place(sql: &str, err: &FerrousDBError) -> Option<Range<usize>> {
         | FerrousDBError::ColumnNotFound(name)
         | FerrousDBError::TypeMismatch(name)
         | FerrousDBError::IndexNotFound(name)
+        | FerrousDBError::ViewNotFound(name)
         | FerrousDBError::UnsupportedType(name) => name_place(sql, name),
         _ => None,
     }
@@ -387,8 +446,9 @@ fn parse_place(sql: &str, detail: &str) -> Option<Range<usize>> {
     if let Some((text, _)) = named {
         return closest(sql, text, 0);
     }
-    let word = plain
-        .strip_prefix("SELECT does not support ")
+    let refused = plain.strip_prefix("SELECT does not support ");
+    let word = refused
+        .map(|rest| rest.strip_prefix("the function ").unwrap_or(rest))
         .and_then(|rest| rest.split([' ', ',']).next());
     word.and_then(|word| closest(sql, word, 0))
 }
@@ -492,6 +552,7 @@ mod tests {
         for statement in [
             "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)",
             "INSERT INTO t VALUES (1, 'x')",
+            "CREATE VIEW vista AS SELECT b FROM t",
         ] {
             db.execute(statement).unwrap();
         }
@@ -543,7 +604,11 @@ mod tests {
                 "Falta fechar um parêntese no fim",
                 "'",
             ),
-            ("SELECT AVG(a) FROM t", "não tem AVG", "AVG"),
+            (
+                "SELECT MEDIAN(a) FROM t",
+                "não tem a função MEDIAN",
+                "MEDIAN",
+            ),
             ("SELECT * FROM t JOIN u", "não aceita JOIN", "JOIN"),
             (
                 "SELECT b FROM t UNION SELECT b FROM t",
@@ -569,11 +634,7 @@ mod tests {
                 "não é do tipo da coluna a",
                 "a",
             ),
-            (
-                "CREATE TABLE u (a FLOAT)",
-                "O tipo FLOAT não existe",
-                "FLOAT",
-            ),
+            ("CREATE TABLE u (a DATE)", "O tipo DATE não existe", "DATE"),
             (
                 "CREATE TABLE t (a INTEGER)",
                 "Já existe uma tabela chamada t",
@@ -595,7 +656,39 @@ mod tests {
                 "INSERT INTO t (a) VALUES (1, 2)",
                 "O INSERT cita 1 colunas, mas traz 2 valores",
             ),
-            ("CREATE VIEW v AS SELECT 1", "ainda não tem views"),
+            ("CREATE VIEW v AS SELECT 1", "Falta o FROM"),
+            (
+                "CREATE VIEW v AS SELECT b, b FROM t",
+                "A coluna b aparece mais de uma vez na view v",
+            ),
+            (
+                "CREATE VIEW v (x, y) AS SELECT b FROM t",
+                "A view v dá nome a 2 colunas, mas o SELECT dela tem 1",
+            ),
+            (
+                "CREATE VIEW t AS SELECT b FROM t",
+                "Já existe uma tabela chamada t",
+            ),
+            (
+                "CREATE VIEW vista AS SELECT b FROM t",
+                "Já existe uma view chamada vista",
+            ),
+            ("INSERT INTO vista VALUES (1)", "vista é uma view"),
+            ("DROP VIEW t", "t é uma tabela"),
+            ("DROP VIEW nada", "A view nada não existe"),
+            (
+                "DROP TABLE t",
+                "A tabela t não pode ser excluída: a view vista é feita dela",
+            ),
+            (
+                "ALTER TABLE t DROP COLUMN b",
+                "A tabela t não pode mudar assim: a view vista precisa do que ela tem",
+            ),
+            (
+                "INSERT INTO t VALUES (1e999, 'a')",
+                "O valor 1e999 não é aceito",
+            ),
+            ("SELECT SUM(b) FROM t", "não é do tipo da coluna b"),
             ("EXPLAIN SELECT * FROM t", "não tem o comando EXPLAIN"),
             ("SELECT *", "Falta o FROM"),
             ("COMMIT", "Não há transação aberta para o COMMIT"),

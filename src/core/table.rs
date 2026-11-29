@@ -1,7 +1,10 @@
-use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use super::{
-    constraints::column_from_text, error_handling::FerrousDBError, names::sql_name, row::Row,
+    constraints::column_from_text,
+    error_handling::FerrousDBError,
+    names::sql_name,
+    row::{DataType, Row, Slot, ROW_ID},
 };
 
 /// The name stored for a column type, accepting the usual SQL spellings
@@ -13,11 +16,13 @@ pub(crate) fn canonical_type(declared: &str) -> Option<&'static str> {
         "INTEGER" | "INT" | "BIGINT" | "SMALLINT" => Some("INTEGER"),
         "TEXT" | "VARCHAR" | "CHAR" | "STRING" => Some("TEXT"),
         "BOOLEAN" | "BOOL" => Some("BOOLEAN"),
+        "REAL" | "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" => Some("REAL"),
+        "BLOB" => Some("BLOB"),
         _ => None,
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Constraint {
     NotNull,
     Unique,
@@ -29,7 +34,7 @@ pub enum Constraint {
     Check(String), // Expression to check
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnSchema {
     pub name: String,
     pub data_type: String,
@@ -119,15 +124,20 @@ impl std::str::FromStr for ColumnSchema {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-/// Represents a table in the database.
+/// A table of the database.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Table {
     /// The name of the table.
     pub name: String,
     /// The columns of the table.
     pub schema: Vec<ColumnSchema>,
-    /// The rows of the table.
+    /// The rows of the table, in the order of their ids.
     pub rows: Vec<Row>,
+    /// The id of the next row that is added. Ids are not used again, unless
+    /// what used them is rolled back.
+    pub next_id: i64,
+    /// Whether it is what a view shows, whose rows have no ids of their own.
+    pub(crate) is_view: bool,
 }
 
 impl Table {
@@ -136,7 +146,81 @@ impl Table {
             name,
             schema,
             rows: Vec::new(),
+            next_id: 1,
+            is_view: false,
         }
+    }
+
+    /// Where the column is in the schema, and its values in the rows.
+    pub fn position(&self, column: &str) -> Option<usize> {
+        self.schema.iter().position(|one| one.name == column)
+    }
+
+    /// The value that a row of this table has in a column. There is none if it
+    /// is NULL, nor if the table has no such column.
+    pub fn value<'a>(&self, row: &'a Row, column: &str) -> Option<&'a DataType> {
+        row.get(self.position(column)?)
+    }
+
+    /// The values of a row by the name of their column, but for NULL.
+    pub fn named(&self, row: &Row) -> HashMap<String, DataType> {
+        let values = self.schema.iter().zip(&row.values);
+        let values = values.map(|(column, value)| Some((column.name.clone(), value.clone()?)));
+        values.flatten().collect()
+    }
+
+    /// What a name stands for in the rows: a column or, if there is none, the
+    /// id of the row.
+    pub(crate) fn slot(&self, name: &str) -> Option<Slot> {
+        match self.position(name) {
+            Some(position) => Some(Slot::Column(position)),
+            None => (name == ROW_ID && !self.is_view).then_some(Slot::RowId),
+        }
+    }
+
+    /// The stored type of the values at `slot`.
+    pub(crate) fn type_at(&self, slot: Slot) -> Option<&'static str> {
+        match slot {
+            Slot::Column(position) => canonical_type(&self.schema.get(position)?.data_type),
+            Slot::RowId => Some("INTEGER"),
+        }
+    }
+
+    /// The position of the row with this id.
+    pub fn row_with_id(&self, id: i64) -> Option<usize> {
+        self.rows.binary_search_by_key(&id, |row| row.id).ok()
+    }
+
+    /// Adds a row, of values in the order of the schema, without checking
+    /// anything. Returns its id.
+    ///
+    /// The rows that statements add are checked, and
+    /// [`FerrousDB::insert_many`](crate::FerrousDB::insert_many) checks them
+    /// too.
+    pub fn add_row(&mut self, mut values: Vec<Option<DataType>>) -> Result<i64, FerrousDBError> {
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).ok_or_else(|| {
+            let name = &self.name;
+            FerrousDBError::ParseError(format!("Table '{name}' has no more ids for its rows"))
+        })?;
+        values.resize(self.schema.len(), None);
+        self.rows.push(Row { id, values });
+        Ok(id)
+    }
+
+    /// Values by the name of their column, in the order of the schema.
+    pub fn listed(
+        &self,
+        values: impl IntoIterator<Item = (String, DataType)>,
+    ) -> Result<Vec<Option<DataType>>, FerrousDBError> {
+        let mut listed = vec![None; self.schema.len()];
+        for (column, value) in values {
+            match self.position(&column) {
+                Some(position) => listed[position] = Some(value),
+                None => return Err(FerrousDBError::ColumnNotFound(column)),
+            }
+        }
+        Ok(listed)
     }
 
     pub fn get_page(&self, mut page_number: usize, page_size: usize) -> Option<Vec<&Row>> {

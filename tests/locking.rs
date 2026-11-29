@@ -141,7 +141,8 @@ fn insert(db: &mut FerrousDB, n: i64) -> Result<String, FerrousDBError> {
 /// The numbers in table `t`, in row order.
 fn numbers(db: &FerrousDB) -> Vec<String> {
     let rows = &db.tables["t"].rows;
-    rows.iter().map(|row| row.data["n"].get_value()).collect()
+    let text = |row: &ferrous_db::Row| row.get(0).unwrap().get_value();
+    rows.iter().map(text).collect()
 }
 
 #[test]

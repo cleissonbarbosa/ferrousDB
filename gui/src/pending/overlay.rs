@@ -1,6 +1,6 @@
 //! The stored rows with the pending changes over them.
 
-use super::{Pending, RowId};
+use super::{glimpse, Pending, RowId, StoredSource, Value, ValueKind};
 use crate::grid::{CellPos, Column, RowSource, RowState, Sorted};
 
 /// A column the rows are sorted by.
@@ -22,7 +22,15 @@ pub struct Overlay<'a, S> {
     pub editable: bool,
 }
 
-impl<'a, S: RowSource> Overlay<'a, S> {
+/// Where a row that is shown comes from.
+enum Place {
+    /// A position among the stored rows.
+    Stored(usize),
+    /// A position among the new ones.
+    New(usize),
+}
+
+impl<'a, S: StoredSource> Overlay<'a, S> {
     pub fn new(stored: S, pending: &'a Pending) -> Self {
         Overlay {
             stored,
@@ -39,11 +47,27 @@ impl<'a, S: RowSource> Overlay<'a, S> {
         self.view.map_or(self.stored.row_count(), <[usize]>::len)
     }
 
-    pub fn row_id(&self, row: usize) -> RowId {
+    fn place(&self, row: usize) -> Place {
         match (row.checked_sub(self.shown()), self.view) {
-            (Some(index), _) => RowId::New(index),
-            (None, Some(view)) => RowId::Stored(view[row]),
-            (None, None) => RowId::Stored(row),
+            (Some(index), _) => Place::New(index),
+            (None, Some(view)) => Place::Stored(view[row]),
+            (None, None) => Place::Stored(row),
+        }
+    }
+
+    pub fn row_id(&self, row: usize) -> RowId {
+        match self.place(row) {
+            Place::New(index) => RowId::New(index),
+            // No row has that id.
+            Place::Stored(at) => RowId::Stored(self.stored.id(at).unwrap_or(-1)),
+        }
+    }
+
+    fn edit(&self, at: usize, column: usize) -> Option<&Value> {
+        // Most rows have no edits, and then there is no need for their ids.
+        match self.pending.edits.is_empty() {
+            true => None,
+            false => self.pending.edits.get(&(self.stored.id(at)?, column)),
         }
     }
 
@@ -53,13 +77,16 @@ impl<'a, S: RowSource> Overlay<'a, S> {
             (RowId::New(index), _) => {
                 (index < self.pending.inserted.len()).then(|| self.shown() + index)
             }
-            (RowId::Stored(row), None) => (row < self.stored.row_count()).then_some(row),
-            (RowId::Stored(row), Some(view)) => view.iter().position(|&shown| shown == row),
+            (RowId::Stored(id), None) => self.stored.position(id),
+            (RowId::Stored(id), Some(view)) => {
+                let at = self.stored.position(id)?;
+                view.iter().position(|&shown| shown == at)
+            }
         }
     }
 }
 
-impl<S: RowSource> RowSource for Overlay<'_, S> {
+impl<S: StoredSource> RowSource for Overlay<'_, S> {
     fn columns(&self) -> &[Column] {
         self.stored.columns()
     }
@@ -69,19 +96,37 @@ impl<S: RowSource> RowSource for Overlay<'_, S> {
     }
 
     fn cell(&self, row: usize, column: usize) -> Option<String> {
-        match self.row_id(row) {
-            RowId::New(index) => self.pending.inserted.get(index)?.get(column)?.clone(),
-            RowId::Stored(row) => match self.pending.edits.get(&(row, column)) {
+        match self.place(row) {
+            Place::New(index) => self.pending.inserted.get(index)?.get(column)?.clone(),
+            Place::Stored(at) => match self.edit(at, column) {
                 Some(value) => value.clone(),
-                None => self.stored.cell(row, column),
+                None => self.stored.cell(at, column),
             },
         }
     }
 
+    fn glimpse(&self, row: usize, column: usize) -> Option<String> {
+        let changed = match self.place(row) {
+            Place::New(index) => self.pending.inserted.get(index)?.get(column)?,
+            Place::Stored(at) => match self.edit(at, column) {
+                Some(value) => value,
+                None => return self.stored.glimpse(at, column),
+            },
+        };
+        let kind = self
+            .columns()
+            .get(column)
+            .map(|one| ValueKind::of(&one.data_type));
+        match kind {
+            Some(ValueKind::Blob) => changed.as_deref().map(glimpse),
+            _ => changed.clone(),
+        }
+    }
+
     fn row_number(&self, row: usize) -> usize {
-        match self.row_id(row) {
-            RowId::Stored(row) => row,
-            RowId::New(index) => self.stored.row_count() + index,
+        match self.place(row) {
+            Place::Stored(at) => at,
+            Place::New(index) => self.stored.row_count() + index,
         }
     }
 

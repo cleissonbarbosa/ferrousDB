@@ -12,8 +12,8 @@ use std::{
 };
 
 use ferrous_db::{
-    sql_name, ColumnSchema, Constraint, DataType, EditError, FerrousDB, FerrousDBError, Output,
-    PageResult, ResultSet, Row, RowEdits, Table,
+    hex, sql_name, ColumnSchema, Constraint, DataType, EditError, FerrousDB, FerrousDBError,
+    Output, PageResult, ResultSet, Row, RowEdits, Table,
 };
 
 use crate::{
@@ -22,7 +22,7 @@ use crate::{
     explain::{self, filter_message, io_message, message, rows_message},
     format::count,
     grid::{Align, Column, RowSource},
-    pending::{change_of, SortKey, TableSql, ValueKind},
+    pending::{change_of, SortKey, StoredSource, TableSql, ValueKind, SEEN_BYTES},
 };
 
 /// What the list of objects shows about a table.
@@ -67,13 +67,76 @@ pub fn indexes(db: &FerrousDB) -> Vec<IndexInfo> {
     indexes
 }
 
+/// What the list of objects shows about a view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewInfo {
+    pub name: String,
+    /// The table or view it is made of.
+    pub of: String,
+    /// Name and type of each column, or none if it cannot be read.
+    pub columns: Vec<(String, String)>,
+}
+
+pub fn views(db: &FerrousDB) -> Vec<ViewInfo> {
+    let mut views: Vec<ViewInfo> = (db.views.keys())
+        .map(|name| ViewInfo {
+            name: name.clone(),
+            of: db.source_of_view(name).unwrap_or_default(),
+            columns: (db.view_columns(name).unwrap_or_default().into_iter())
+                .map(|column| (column.name, column.data_type))
+                .collect(),
+        })
+        .collect();
+    views.sort_by_key(|view| (view.name.to_lowercase(), view.name.clone()));
+    views
+}
+
+/// The positions of rows as they are arranged, where `None` is all of them in
+/// their own order; or why they could not be.
+pub type Arranged = Result<Option<Vec<usize>>, String>;
+
+/// What a view shows: a database that has it as a table, and the rows of it as
+/// they are arranged.
+pub fn read_view(
+    db: &FerrousDB,
+    name: &str,
+    arrangement: &Arrangement,
+) -> Result<(FerrousDB, Arranged), String> {
+    guard(|| {
+        let table = db.view_table(name).map_err(|err| message(&err))?;
+        let mut own = FerrousDB::in_memory();
+        own.tables.insert(name.to_string(), table);
+        let rows = match arrangement.is_natural() {
+            true => Ok(None),
+            false => arranged(&own, name, arrangement).map(Some),
+        };
+        Ok((own, rows))
+    })?
+}
+
+/// A view as a table that has no rows yet.
+pub fn unread_view(db: &FerrousDB, name: &str) -> Option<FerrousDB> {
+    let schema = db.view_columns(name).ok()?;
+    let mut own = FerrousDB::in_memory();
+    let table = Table::new(name.to_string(), schema);
+    own.tables.insert(name.to_string(), table);
+    Some(own)
+}
+
+/// The statements that make a view another, for the person to change.
+pub fn view_to_change(db: &FerrousDB, name: &str) -> Option<String> {
+    let view = db.views.get(name)?;
+    let drop = format!("DROP VIEW {};", sql_name(name));
+    Some(format!("{drop}\n\n{};\n", view.to_sql()))
+}
+
 /// The columns of a table, as the grid shows them.
 pub fn columns(schema: &[ColumnSchema]) -> Vec<Column> {
     (schema.iter())
         .map(|column| {
-            let align = match ValueKind::of(&column.data_type) {
-                ValueKind::Integer => Align::Right,
-                ValueKind::Text | ValueKind::Boolean => Align::Left,
+            let align = match ValueKind::of(&column.data_type).is_number() {
+                true => Align::Right,
+                false => Align::Left,
             };
             Column::new(&column.name, &column.data_type, align)
         })
@@ -81,8 +144,7 @@ pub fn columns(schema: &[ColumnSchema]) -> Vec<Column> {
 }
 
 /// How the table is written in SQL, and what tells one of its rows from the
-/// others: a column that is never NULL and never repeats, or else all columns
-/// together.
+/// others: a column that is never NULL and never repeats, if there is one.
 pub fn table_sql(table: &Table) -> TableSql {
     let is_key = |column: &ColumnSchema| {
         let has = |wanted: &Constraint| column.constraints.contains(wanted);
@@ -96,11 +158,7 @@ pub fn table_sql(table: &Table) -> TableSql {
         columns: (table.schema.iter())
             .map(|column| sql_name(&column.name))
             .collect(),
-        identity: match key {
-            Some(key) => vec![key],
-            None => (0..table.schema.len()).collect(),
-        },
-        has_key: key.is_some(),
+        key,
     }
 }
 
@@ -120,9 +178,33 @@ impl RowSource for StoredRows<'_> {
     }
 
     fn cell(&self, row: usize, column: usize) -> Option<String> {
-        let column = self.columns.get(column)?;
-        let value = self.rows.get(row)?.data.get(&column.name)?;
-        Some(value.get_value())
+        self.rows.get(row)?.get(column).map(DataType::get_value)
+    }
+
+    fn glimpse(&self, row: usize, column: usize) -> Option<String> {
+        self.rows.get(row)?.get(column).map(glimpse)
+    }
+}
+
+impl StoredSource for StoredRows<'_> {
+    fn id(&self, position: usize) -> Option<i64> {
+        Some(self.rows.get(position)?.id)
+    }
+
+    fn position(&self, id: i64) -> Option<usize> {
+        self.rows.binary_search_by_key(&id, |row| row.id).ok()
+    }
+}
+
+/// What is shown of a value in the grid.
+fn glimpse(value: &DataType) -> String {
+    match value {
+        // All of it can be very large, and its digits say little.
+        DataType::Blob(bytes) if bytes.len() > SEEN_BYTES => {
+            let start = hex::encode(&bytes[..SEEN_BYTES]);
+            format!("{}: x'{start}…", count(bytes.len(), "byte", "bytes"))
+        }
+        value => value.get_value(),
     }
 }
 
@@ -144,7 +226,7 @@ impl ResultRows {
                 let value = result.rows.iter().find_map(|row| row[c].as_ref());
                 let data_type = value.map_or("", DataType::get_type);
                 let align = match value {
-                    Some(DataType::Integer(_)) => Align::Right,
+                    Some(DataType::Integer(_) | DataType::Real(_)) => Align::Right,
                     _ => Align::Left,
                 };
                 Column::new(name, data_type, align)
@@ -174,6 +256,10 @@ impl RowSource for ResultRows {
 
     fn cell(&self, row: usize, column: usize) -> Option<String> {
         self.rows[row][column].as_ref().map(DataType::get_value)
+    }
+
+    fn glimpse(&self, row: usize, column: usize) -> Option<String> {
+        self.rows[row][column].as_ref().map(glimpse)
     }
 }
 
@@ -279,12 +365,12 @@ fn arranged(db: &FerrousDB, name: &str, arrangement: &Arrangement) -> Result<Vec
     // As the engine sorts: NULL before any value, or after in descending
     // order, and equal rows in the order they were in.
     for key in arrangement.sort.iter().rev() {
-        let Some(column) = table.schema.get(key.column) else {
+        if key.column >= table.schema.len() {
             return Err("A coluna da ordenação não existe mais.".to_string());
-        };
+        }
         // Each value is looked up once, and not in every comparison.
         let mut keyed: Vec<(Option<&DataType>, usize)> = (positions.into_iter())
-            .map(|at| (table.rows[at].data.get(&column.name), at))
+            .map(|at| (table.rows[at].get(key.column), at))
             .collect();
         if key.descending {
             keyed.sort_by(|a, b| b.0.cmp(&a.0));
@@ -700,8 +786,17 @@ mod tests {
         assert_eq!(rows.cell(0, 1), some("Ana"));
         assert_eq!(rows.cell(1, 2), None);
         assert_eq!(rows.cell(2, 2), some("false"));
+        let aligns = |types: &[&str]| -> Vec<Align> {
+            let of = |data_type: &&str| ColumnSchema::new("c".to_string(), data_type.to_string());
+            let schema: Vec<ColumnSchema> = types.iter().map(of).collect();
+            super::columns(&schema)
+                .iter()
+                .map(|one| one.align)
+                .collect()
+        };
+        assert_eq!(aligns(&["INTEGER", "REAL"]), [Align::Right; 2]);
+        assert_eq!(aligns(&["TEXT", "BOOLEAN", "BLOB"]), [Align::Left; 3]);
         assert_eq!(columns[0].align, Align::Right);
-        assert_eq!(columns[1].align, Align::Left);
     }
 
     #[test]
@@ -709,10 +804,10 @@ mod tests {
         let mut db = people();
         let changes = changes(&db, "pessoas", |pending, stored| {
             pending
-                .set(stored, RowId::Stored(0), 1, some("Ana 'A' \\ -- ; \n fim"))
+                .set(stored, RowId::Stored(1), 1, some("Ana 'A' \\ -- ; \n fim"))
                 .unwrap();
-            pending.set(stored, RowId::Stored(1), 1, None).unwrap();
-            pending.toggle_delete(&[RowId::Stored(2)]);
+            pending.set(stored, RowId::Stored(2), 1, None).unwrap();
+            pending.toggle_delete(&[RowId::Stored(3)]);
             let row = pending.insert(stored.columns().len());
             pending.set(stored, row, 0, some("3")).unwrap();
         });
@@ -733,7 +828,7 @@ mod tests {
         let before = all(&db, "pessoas");
         let changes = changes(&db, "pessoas", |pending, stored| {
             pending
-                .set(stored, RowId::Stored(0), 1, some("Outra"))
+                .set(stored, RowId::Stored(1), 1, some("Outra"))
                 .unwrap();
             let row = pending.insert(stored.columns().len());
             pending.set(stored, row, 0, some("2")).unwrap();
@@ -750,29 +845,127 @@ mod tests {
     }
 
     #[test]
-    fn rows_without_a_key_are_found_by_all_their_values() {
+    fn rows_without_a_key_are_found_by_their_ids() {
         let mut db = db(&[
             "CREATE TABLE notas (aluno TEXT, nota INTEGER)",
             "INSERT INTO notas VALUES ('Ana', 7), ('Ana', NULL), ('Ivo', 7), ('Ivo', 7)",
         ]);
         let unique = changes(&db, "notas", |pending, stored| {
-            pending.set(stored, RowId::Stored(1), 1, some("9")).unwrap();
+            pending.set(stored, RowId::Stored(2), 1, some("9")).unwrap();
         });
-        assert_eq!(
-            unique.sql[0],
-            "UPDATE notas SET nota = 9 WHERE aluno = 'Ana' AND nota IS NULL; -- só a linha 2"
-        );
+        assert_eq!(unique.sql[0], "UPDATE notas SET nota = 9 WHERE rowid = 2;");
         assert_eq!(save(&mut db, &unique.edits), Ok(()));
         assert_eq!(all(&db, "notas")[1], [some("Ana"), some("9")]);
 
         let repeated = changes(&db, "notas", |pending, _| {
-            pending.toggle_delete(&[RowId::Stored(3)]);
+            pending.toggle_delete(&[RowId::Stored(4)]);
         });
         // Only the row that was marked goes, and the SQL says so.
-        assert!(repeated.sql[0].ends_with("; -- só a linha 4"));
+        assert_eq!(repeated.sql[0], "DELETE FROM notas WHERE rowid = 4;");
         assert_eq!(save(&mut db, &repeated.edits), Ok(()));
         assert_eq!(all(&db, "notas").len(), 3);
         assert_eq!(all(&db, "notas")[2], [some("Ivo"), some("7")]);
+
+        db.execute("DELETE FROM notas WHERE aluno = 'Ivo'").unwrap();
+        db.execute("INSERT INTO notas VALUES ('Eva', 8)").unwrap();
+        let table = &db.tables["notas"];
+        let columns = columns(&table.schema);
+        let rows = StoredRows {
+            columns: &columns,
+            rows: &table.rows,
+        };
+        let positions: Vec<_> = (1..=6).map(|id| rows.position(id)).collect();
+        assert_eq!(positions, [Some(0), Some(1), None, None, Some(2), None]);
+        assert_eq!(rows.value(5, 0), some("Eva"));
+    }
+
+    /// Also in a table where rows can be the same.
+    #[test]
+    fn the_reviewed_sql_of_a_table_without_a_key_does_the_same_too() {
+        let table = || {
+            db(&[
+                "CREATE TABLE m (a TEXT, r REAL, z BLOB)",
+                "INSERT INTO m VALUES ('x', 1, x'00'), ('x', 1, x'00'), ('y', NULL, NULL), ('x', 1, x'00')",
+                "DELETE FROM m WHERE a = 'y'",
+            ])
+        };
+        let mut db = table();
+        let changes = changes(&db, "m", |pending, stored| {
+            let mut set = |row, column, value| {
+                pending.set(stored, row, column, value).unwrap();
+            };
+            set(RowId::Stored(4), 1, some("2,5"));
+            set(RowId::Stored(4), 2, some("ff00"));
+            set(RowId::Stored(1), 2, None);
+            pending.toggle_delete(&[RowId::Stored(2)]);
+            let new = pending.insert(3);
+            pending.set(stored, new, 1, some("7")).unwrap();
+            pending.set(stored, new, 2, some("x'0a'")).unwrap();
+        });
+        assert_eq!(
+            changes.sql,
+            [
+                "DELETE FROM m WHERE rowid = 2;",
+                "UPDATE m SET z = NULL WHERE rowid = 1;",
+                "UPDATE m SET r = 2.5, z = x'FF00' WHERE rowid = 4;",
+                "INSERT INTO m (r, z) VALUES (7.0, x'0A');",
+            ]
+        );
+        let mut by_sql = table();
+        for sql in &changes.sql {
+            by_sql.execute(sql).unwrap();
+        }
+        assert_eq!(save(&mut db, &changes.edits), Ok(()));
+        assert!(db == by_sql);
+    }
+
+    /// Where `rowid` is a column like any other.
+    #[test]
+    fn a_column_called_rowid_is_not_taken_for_the_id() {
+        let mut db = db(&[
+            "CREATE TABLE t (rowid INTEGER, v TEXT)",
+            "INSERT INTO t VALUES (10, 'a'), (10, NULL), (3, 'c')",
+        ]);
+        let changes = changes(&db, "t", |pending, stored| {
+            pending.set(stored, RowId::Stored(2), 1, some("x")).unwrap();
+            pending.toggle_delete(&[RowId::Stored(3)]);
+        });
+        assert_eq!(
+            changes.sql,
+            [
+                "DELETE FROM t WHERE rowid = 3 AND v = 'c'; -- só a linha 3",
+                "UPDATE t SET v = 'x' WHERE rowid = 10 AND v IS NULL; -- só a linha 2",
+            ]
+        );
+        assert_eq!(save(&mut db, &changes.edits), Ok(()));
+        assert_eq!(
+            all(&db, "t"),
+            [[some("10"), some("a")], [some("10"), some("x")]]
+        );
+    }
+
+    #[test]
+    fn large_blobs_are_only_seen_in_part() {
+        let mut db = db(&["CREATE TABLE m (z BLOB)"]);
+        for bytes in [24, 25, 1_234_567] {
+            let blob = DataType::Blob(vec![0xab; bytes].into());
+            db.insert_into("m", [("z".to_string(), blob)].into())
+                .unwrap();
+        }
+        let table = &db.tables["m"];
+        let columns = columns(&table.schema);
+        let rows = StoredRows {
+            columns: &columns,
+            rows: &table.rows,
+        };
+        let start = "AB".repeat(24);
+        assert_eq!(rows.glimpse(0, 0), rows.cell(0, 0));
+        assert_eq!(rows.glimpse(1, 0), Some(format!("25 bytes: x'{start}…")));
+        let large = format!("1.234.567 bytes: x'{start}…");
+        assert_eq!(rows.glimpse(2, 0).as_ref(), Some(&large));
+        // The same when it waits to be written.
+        let all = rows.cell(2, 0).unwrap();
+        assert_eq!(crate::pending::glimpse(&all), large);
     }
 
     /// What is written is what the SQL that was reviewed does.
@@ -783,10 +976,10 @@ mod tests {
             let set = |pending: &mut Pending, row, column, value| {
                 pending.set(stored, row, column, value).unwrap();
             };
-            set(pending, RowId::Stored(0), 1, some("D'Ávila -- ;"));
-            set(pending, RowId::Stored(1), 2, some("true"));
-            set(pending, RowId::Stored(1), 1, None);
-            pending.toggle_delete(&[RowId::Stored(2)]);
+            set(pending, RowId::Stored(1), 1, some("D'Ávila -- ;"));
+            set(pending, RowId::Stored(2), 2, some("true"));
+            set(pending, RowId::Stored(2), 1, None);
+            pending.toggle_delete(&[RowId::Stored(3)]);
             let new = pending.insert(3);
             set(pending, new, 0, some("3"));
             set(pending, new, 1, some(""));
@@ -806,7 +999,7 @@ mod tests {
             "INSERT INTO \"minha tabela\" VALUES (1, 'x')",
         ]);
         let changes = changes(&db, "minha tabela", |pending, stored| {
-            pending.set(stored, RowId::Stored(0), 1, some("y")).unwrap();
+            pending.set(stored, RowId::Stored(1), 1, some("y")).unwrap();
         });
         assert_eq!(save(&mut db, &changes.edits), Ok(()));
         assert_eq!(all(&db, "\"minha tabela\"")[0][1], some("y"));
@@ -821,7 +1014,7 @@ mod tests {
             pending.set(stored, row, 0, some("1")).unwrap();
         });
         let bad = changes(&db, "pessoas", |pending, stored| {
-            pending.set(stored, RowId::Stored(1), 0, some("1")).unwrap();
+            pending.set(stored, RowId::Stored(2), 0, some("1")).unwrap();
         });
         let both: Vec<TableEdits> = good.edits.into_iter().chain(bad.edits).collect();
         let error = save(&mut db, &both).unwrap_err();
@@ -852,7 +1045,7 @@ mod tests {
             let table = &db.tables["t"].rows;
             let shown: Vec<Vec<Option<DataType>>> = positions
                 .iter()
-                .map(|&at| ["a", "b"].map(|c| table[at].data.get(c).cloned()).to_vec())
+                .map(|&at| table[at].values.clone())
                 .collect();
             assert_eq!(shown, rows(sql), "{sql}");
         };
@@ -914,11 +1107,11 @@ mod tests {
     #[test]
     fn a_unique_column_that_is_never_null_identifies_the_row() {
         let db = db(&["CREATE TABLE t (a TEXT UNIQUE, b TEXT UNIQUE NOT NULL, c TEXT)"]);
-        assert_eq!(table_sql(&db.tables["t"]).identity, [1]);
+        assert_eq!(table_sql(&db.tables["t"]).key, Some(1));
         let db = self::db(&["CREATE TABLE t (a TEXT UNIQUE NOT NULL, b INTEGER PRIMARY KEY)"]);
-        assert_eq!(table_sql(&db.tables["t"]).identity, [1]);
+        assert_eq!(table_sql(&db.tables["t"]).key, Some(1));
         let db = self::db(&["CREATE TABLE t (a TEXT UNIQUE, b TEXT NOT NULL)"]);
-        assert_eq!(table_sql(&db.tables["t"]).identity, [0, 1]);
+        assert_eq!(table_sql(&db.tables["t"]).key, None);
     }
 
     fn script(sql: &str) -> Vec<Statement> {
@@ -1103,6 +1296,13 @@ mod tests {
         assert_eq!(rows.columns()[1].align, Align::Right);
         assert_eq!(rows.cell(2, 0), None);
         assert_eq!(told(&script)[1], "1 linhas");
+        // Whole or not, numbers are on the right.
+        let script = query_script(&db, self::script("SELECT AVG(id), MAX(nome) FROM pessoas"));
+        let Ok(Answer::Rows(rows)) = &script.steps[0].result else {
+            panic!("rows were expected");
+        };
+        assert_eq!(rows.columns()[0].align, Align::Right);
+        assert_eq!(rows.columns()[1].align, Align::Left);
         let script = query_script(&db, self::script("INSERT INTO pessoas (id) VALUES (9)"));
         assert!(script.failed());
         assert_eq!(all(&db, "pessoas").len(), 3);

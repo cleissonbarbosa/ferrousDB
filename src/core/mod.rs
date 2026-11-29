@@ -7,6 +7,7 @@ pub mod db;
 mod definitions;
 pub mod edits;
 pub mod error_handling;
+mod file;
 pub mod index;
 pub mod integrity;
 mod lock;

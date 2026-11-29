@@ -56,6 +56,18 @@ pub struct TableTab {
     /// the screen must not become another cell's.
     arrived: Option<(Arrangement, Arranged)>,
     changes: Option<(u64, Vec<Change>)>,
+    /// What it shows, when it is a view.
+    own: Option<OwnRows>,
+}
+
+/// The rows of a view, in a database of their own that has it as a table.
+struct OwnRows {
+    db: Arc<FerrousDB>,
+    /// Whether they are those of now, and whether any were read yet.
+    fresh: bool,
+    read: bool,
+    /// Why they could not be read.
+    failed: Option<String>,
 }
 
 /// The positions of the rows in an arrangement, where `None` is all of them in
@@ -76,6 +88,17 @@ pub struct Copied {
 
 impl TableTab {
     pub fn new(db: &FerrousDB, name: &str) -> Option<Self> {
+        if !db.tables.contains_key(name) {
+            let own = Arc::new(engine::unread_view(db, name)?);
+            let mut tab = TableTab::new(&own, name)?;
+            tab.own = Some(OwnRows {
+                db: own,
+                fresh: false,
+                read: false,
+                failed: None,
+            });
+            return Some(tab);
+        }
         let table = db.tables.get(name)?;
         Some(TableTab {
             name: name.to_string(),
@@ -100,7 +123,73 @@ impl TableTab {
             generation: 0,
             arrived: None,
             changes: None,
+            own: None,
         })
+    }
+
+    /// Whether it is a view, whose rows are not changed here.
+    pub fn is_view(&self) -> bool {
+        self.own.is_some()
+    }
+
+    /// The database that has its rows, which is `db` unless it is a view.
+    pub fn rows_db(&self, db: &Arc<FerrousDB>) -> Arc<FerrousDB> {
+        match &self.own {
+            Some(own) => Arc::clone(&own.db),
+            None => Arc::clone(db),
+        }
+    }
+
+    /// Whether the rows of the view have to be read, and whether there is
+    /// nothing to show until they are.
+    pub fn is_unread(&self) -> bool {
+        self.own.as_ref().is_some_and(|own| !own.fresh)
+    }
+
+    pub fn is_empty_view(&self) -> bool {
+        self.own.as_ref().is_some_and(|own| !own.read)
+    }
+
+    /// Takes the rows of the view.
+    pub fn read(&mut self, db: FerrousDB) {
+        self.own = Some(OwnRows {
+            db: Arc::new(db),
+            fresh: true,
+            read: true,
+            failed: None,
+        });
+        self.generation += 1;
+        self.view = None;
+        self.stale = !self.applied.is_natural();
+    }
+
+    /// Takes why the rows of the view could not be read. Reading them again
+    /// would end the same, until something is written.
+    pub fn not_read(&mut self, why: String) {
+        if let Some(own) = &mut self.own {
+            // Those of before are not to be seen, copied or found.
+            own.db = Arc::new(crate::schema::trial::without_rows(&own.db));
+            own.fresh = true;
+            own.failed = Some(why);
+        }
+        self.generation += 1;
+        self.view = None;
+        self.wanted = self.applied.clone();
+        self.filter = self.applied.filter.clone();
+        self.stale = false;
+    }
+
+    /// Why there are no rows of the view to show.
+    pub fn view_error(&self) -> Option<&str> {
+        self.own.as_ref()?.failed.as_deref()
+    }
+
+    /// The rows of the view may be others now.
+    pub fn forget_rows(&mut self) {
+        if let Some(own) = &mut self.own {
+            own.fresh = false;
+        }
+        self.arrived = None;
     }
 
     pub fn stored<'a>(&'a self, db: &'a FerrousDB) -> StoredRows<'a> {
@@ -463,6 +552,9 @@ impl TableTab {
         }
         if let Some((arrangement, rows)) = self.arrived.take() {
             self.arranged(db, arrangement, rows);
+        }
+        if self.is_unread() {
+            return Some(self.wanted.clone());
         }
         if self.wanted == self.applied && !self.stale {
             return None;

@@ -3,7 +3,10 @@
 //! Nothing is stored: a cell is computed from its position, so a table of any
 //! size costs no memory.
 
-use crate::grid::{Align, Column, RowSource};
+use crate::{
+    grid::{Align, Column, RowSource},
+    pending::StoredSource,
+};
 
 const FIRST: [&str; 24] = [
     "Marina",
@@ -189,6 +192,17 @@ impl RowSource for SampleTable {
             (Kind::Readings, 3) => Some((98_000 + mix(row, 11) % 7_400).to_string()),
             (Kind::Readings, _) => Some((mix(row, 12).is_multiple_of(40)).to_string()),
         }
+    }
+}
+
+impl StoredSource for SampleTable {
+    fn id(&self, position: usize) -> Option<i64> {
+        (position < self.rows).then_some(position as i64 + 1)
+    }
+
+    fn position(&self, id: i64) -> Option<usize> {
+        let position = usize::try_from(id).ok()?.checked_sub(1)?;
+        (position < self.rows).then_some(position)
     }
 }
 

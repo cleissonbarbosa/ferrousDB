@@ -180,13 +180,13 @@ mod tests {
 
     #[test]
     fn the_lock_is_not_part_of_the_saved_data() {
-        // Two empty maps and `is_loaded`: the same bytes as before locks.
-        let mut expected = [0u8; 17];
-        expected[16] = 1;
-        assert_eq!(
-            bincode::serialize(&FerrousDB::in_memory()).unwrap(),
-            expected
-        );
+        let dir = std::env::temp_dir().join(format!("ferrous_db-saved-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let locked = FerrousDB::open(dir.join("data.ferrous")).unwrap();
+        let free = FerrousDB::in_memory();
+        assert_eq!(locked.to_bytes().unwrap(), free.to_bytes().unwrap());
+        drop(locked);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub struct Piece {
 }
 
 /// Words drawn as keywords and offered as completions.
-pub const KEYWORDS: [&str; 52] = [
+pub const KEYWORDS: [&str; 54] = [
     "ADD",
     "ALTER",
     "AND",
@@ -31,6 +31,7 @@ pub const KEYWORDS: [&str; 52] = [
     "AVG",
     "BEGIN",
     "BETWEEN",
+    "BLOB",
     "BOOLEAN",
     "BY",
     "CHECK",
@@ -67,6 +68,7 @@ pub const KEYWORDS: [&str; 52] = [
     "OR",
     "ORDER",
     "PRIMARY",
+    "REAL",
     "REFERENCES",
     "ROLLBACK",
     "SELECT",
@@ -129,10 +131,7 @@ fn first_piece(rest: &str) -> (usize, Kind) {
         return (quoted(rest, first), Kind::Plain);
     }
     if first.is_ascii_digit() {
-        let end = rest
-            .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .unwrap_or(rest.len());
-        return (end, Kind::Number);
+        return (number(rest), Kind::Number);
     }
     if is_name(first) {
         let end = rest.find(|c| !is_name(c)).unwrap_or(rest.len());
@@ -146,8 +145,26 @@ fn first_piece(rest: &str) -> (usize, Kind) {
     (first.len_utf8(), Kind::Plain)
 }
 
+/// Length of the number `rest` starts with, such as `10`, `2.5` or `1e-9`.
+fn number(rest: &str) -> usize {
+    let digits = |text: &str| {
+        text.find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(text.len())
+    };
+    let end = digits(rest);
+    let Some(exponent) = rest[end..].strip_prefix(['e', 'E']) else {
+        return end;
+    };
+    let sign = usize::from(exponent.starts_with(['+', '-']));
+    match digits(&exponent[sign..]) {
+        0 => end,
+        length => end + 1 + sign + length,
+    }
+}
+
 /// Length of the text `rest` starts with, when it is not in single quotes
-/// alone. The engine reads these and has no use for them.
+/// alone. But for the bytes in `x''`, the engine reads these and has no use
+/// for them.
 fn other_text(rest: &str) -> Option<usize> {
     if let Some(after) = rest.strip_prefix('$') {
         let tag = after.find(|c| !is_name(c))? + 2;
@@ -156,6 +173,9 @@ fn other_text(rest: &str) -> Option<usize> {
         return Some(end.map_or(rest.len(), |end| end + 2 * tag.len()));
     }
     let after = rest.get(1..)?;
+    if rest.starts_with(['x', 'X']) && after.starts_with('\'') {
+        return Some(1 + quoted(after, '\''));
+    }
     if rest.starts_with(['e', 'E']) && after.starts_with('\'') {
         return Some(1 + escaped(after));
     }
@@ -250,6 +270,19 @@ mod tests {
                 ("-- fim", Comment),
             ]
         );
+    }
+
+    #[test]
+    fn numbers_and_bytes_are_one_piece() {
+        use Kind::*;
+        for number in ["2.5", "10", "1e3", "1E-9", "2.5e+10", "1."] {
+            assert_eq!(split(number), [(number, Number)]);
+        }
+        assert_eq!(split("1ex"), [("1", Number), ("ex", Plain)]);
+        assert_eq!(split("x'0AFF'"), [("x'0AFF'", Text)]);
+        assert_eq!(split("X''"), [("X''", Text)]);
+        assert_eq!(split("ax'0A'"), [("ax", Plain), ("'0A'", Text)]);
+        assert_eq!(split("x = 1"), [("x = ", Plain), ("1", Number)]);
     }
 
     #[test]

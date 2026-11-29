@@ -50,7 +50,7 @@ impl FerrousDB {
             true => Some(DatabaseLock::acquire(&path)?),
             false => None,
         };
-        let encoded = self.encode()?;
+        let encoded = self.to_bytes()?;
         replace_file(&path, &encoded, self.path().unwrap_or(&path))?;
         if fs::read(&path)? != encoded {
             return Err(io::Error::other("what was written is not what is in the file").into());

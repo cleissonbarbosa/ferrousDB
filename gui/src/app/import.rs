@@ -24,7 +24,6 @@ use crate::{
     format::{count, thousands},
     job::{Job, Poll},
     pending::ValueKind,
-    schema::sql::type_name,
     theme::{self, Tokens, HEADER_HEIGHT},
 };
 
@@ -38,8 +37,6 @@ const NAME: f32 = 190.0;
 const TAKE: f32 = 44.0;
 const TO: f32 = 190.0;
 const KIND: f32 = 116.0;
-
-const KINDS: [ValueKind; 3] = [ValueKind::Integer, ValueKind::Text, ValueKind::Boolean];
 
 /// What was read from a file.
 pub struct Loaded {
@@ -589,8 +586,8 @@ impl Line<'_> {
                     padding: PADDING,
                 }
                 .show(ui, t, to_name);
-                let chosen = KINDS.iter().position(|one| *one == mapping.kind);
-                let options = KINDS.map(|one| Choice::plain(type_name(one)));
+                let chosen = ValueKind::ALL.iter().position(|one| *one == mapping.kind);
+                let options = ValueKind::ALL.map(|one| Choice::plain(one.name()));
                 let label = format!("Tipo de {}", self.name);
                 let (_, picked) = choice(
                     ui,
@@ -598,13 +595,13 @@ impl Line<'_> {
                     self.id.with("kind"),
                     kind,
                     &label,
-                    type_name(mapping.kind),
+                    ValueKind::name(mapping.kind),
                     &options,
                     chosen,
                     true,
                 );
                 if let Some(at) = picked {
-                    mapping.kind = KINDS[at];
+                    mapping.kind = ValueKind::ALL[at];
                 }
             }
         } else {
@@ -637,7 +634,7 @@ impl Line<'_> {
                 None => {}
             }
             if used {
-                write(ui, kind, type_name(mapping.kind), t.muted);
+                write(ui, kind, ValueKind::name(mapping.kind), t.muted);
             }
         }
         match self.misfit {

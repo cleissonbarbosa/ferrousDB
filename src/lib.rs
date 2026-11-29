@@ -12,3 +12,4 @@ pub use core::parser::*;
 pub use core::query::{self, Output, ResultSet};
 pub use core::row::*;
 pub use core::table::*;
+pub use core::view::View;

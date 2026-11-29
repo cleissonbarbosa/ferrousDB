@@ -27,13 +27,14 @@ mod work;
 
 use std::{
     collections::VecDeque,
+    io::Write as _,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use egui::{Context, Frame, Id, Margin, Panel, Ui};
-use ferrous_db::FerrousDB;
+use ferrous_db::{sql_name, FerrousDB};
 
 use self::{
     check::CheckState,
@@ -49,7 +50,7 @@ use self::{
     table_tab::Copied,
     tabs::TabsState,
     transfer::Transfer,
-    work::{Queued, Work},
+    work::{Change, Queued, Work},
 };
 pub use self::{
     command::Command,
@@ -109,6 +110,13 @@ enum Dialog {
     DeleteQuery {
         name: String,
     },
+    /// A name for a view of a `SELECT`.
+    CreateView {
+        sql: String,
+        name: String,
+        error: Option<String>,
+    },
+    /// A table or a view.
     DropTable {
         name: String,
     },
@@ -129,6 +137,15 @@ enum Dialog {
         generation: u64,
         text: CellText,
     },
+}
+
+/// A cell of a tab, and the rows it was seen among.
+#[derive(Clone, Copy)]
+struct CellPlace {
+    tab: u64,
+    row: RowId,
+    column: usize,
+    generation: u64,
 }
 
 struct Notice {
@@ -154,6 +171,9 @@ pub struct App {
     picking: Option<(Pick, Job<Option<PathBuf>>)>,
     /// What waits for a file to be chosen.
     exporting: Option<Box<Request>>,
+    /// The cell whose bytes come from the file, or the bytes that go to it.
+    loading: Option<CellPlace>,
+    saving: Option<Vec<u8>>,
     work: Option<Work>,
     /// What waits for the work to end.
     queued: VecDeque<Queued>,
@@ -211,6 +231,8 @@ impl App {
             picker: files::system_picker(),
             picking: None,
             exporting: None,
+            loading: None,
+            saving: None,
             work: None,
             queued: VecDeque::new(),
             copied: None,
@@ -414,14 +436,17 @@ impl App {
             _ => None,
         };
         let current = session.and_then(Session::current_table);
+        let current_view = session.and_then(Session::current_view);
         // Whether there is something in the query.
         let written = query.is_some_and(|query| !query.editor.text.trim().is_empty());
         let db = session.and_then(|session| session.db.as_ref());
         let editable = has_db && !self.is_opening();
         let some_row = match (table, db) {
-            (Some(table), Some(db)) => table.overlay(db).row_count() > 0,
+            (Some(table), Some(db)) => table.overlay(&table.rows_db(db)).row_count() > 0,
             _ => false,
         };
+        // Rows that can be changed.
+        let own = table.filter(|table| !table.is_view());
         match command {
             Command::NewDatabase | Command::OpenDatabase => !busy,
             Command::CloseDatabase => session.is_some() && !busy,
@@ -447,10 +472,11 @@ impl App {
                 let structure = structure.is_some_and(|structure| structure.is_changed());
                 !busy && (structure || table.is_some_and(|table| !table.pending.is_empty()))
             }
-            Command::InsertRow => editable && (table.is_some() || structure.is_some()),
+            Command::CreateView => !busy && has_db && written,
+            Command::InsertRow => editable && (own.is_some() || structure.is_some()),
             Command::DeleteRow => {
                 let column = structure.is_some_and(|structure| structure.selected.is_some());
-                editable && (some_row || column)
+                editable && (some_row && own.is_some() || column)
             }
             Command::Undo => {
                 let structure = structure.is_some_and(|structure| structure.can_undo());
@@ -462,9 +488,11 @@ impl App {
             }
             Command::NewTable => editable,
             Command::Diagram => has_db,
-            Command::Structure | Command::CopyDefinition => has_db && current.is_some(),
+            Command::Structure | Command::CopyDefinition => {
+                has_db && (current.is_some() || current_view.is_some())
+            }
             Command::RenameTable => editable && current.is_some(),
-            Command::DropTable => !busy && has_db && current.is_some(),
+            Command::DropTable => !busy && has_db && (current.is_some() || current_view.is_some()),
             Command::NewIndex => {
                 let free = |structure: &StructureTab| structure.draft.unindexed().next().is_some();
                 editable && structure.map_or(current.is_some(), |structure| free(structure))
@@ -477,13 +505,12 @@ impl App {
             Command::Copy | Command::OpenText | Command::SelectAll | Command::FilterByValue => {
                 some_row
             }
-            Command::Paste => editable && table.is_some(),
-            Command::SetNull => editable && some_row,
-            Command::Find
-            | Command::Replace
-            | Command::SortAscending
-            | Command::SortDescending
-            | Command::Filter => has_db && table.is_some(),
+            Command::Paste => editable && own.is_some(),
+            Command::SetNull => editable && some_row && own.is_some(),
+            Command::Replace => has_db && own.is_some(),
+            Command::Find | Command::SortAscending | Command::SortDescending | Command::Filter => {
+                has_db && table.is_some()
+            }
             Command::FindNext | Command::FindPrevious => {
                 has_db && table.is_some_and(|table| table.find.open)
             }
@@ -528,6 +555,7 @@ impl App {
             Command::Save if self.active_is_query() => self.save_query(ctx),
             Command::SaveQuery => self.save_query(ctx),
             Command::SaveQueryAs => self.ask_name(ctx, None),
+            Command::CreateView => self.ask_view(ctx),
             Command::RenameQuery => {
                 let query = self.session.as_mut().and_then(Session::active_query);
                 let renaming = query.and_then(|query| query.saved.clone());
@@ -588,7 +616,10 @@ impl App {
             | Command::CopyDefinition
             | Command::NewIndex
             | Command::DropTable => {
-                let table = self.session.as_ref().and_then(Session::current_table);
+                let session = self.session.as_ref();
+                let table = session.and_then(|session| {
+                    (session.current_table()).or_else(|| session.current_view())
+                });
                 match table.map(String::from) {
                     Some(table) => self.run_on_table(ctx, command, &table),
                     // A table that is not there yet.
@@ -721,11 +752,33 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// Does something with a table, whichever tab is active.
+    /// Does something with a table or a view, whichever tab is active.
     fn run_on_table(&mut self, ctx: &Context, command: Command, table: &str) {
         let Some(session) = &mut self.session else {
             return;
         };
+        let view = match session.is_view(table) {
+            true => session.db.clone(),
+            false => None,
+        };
+        if let Some(db) = view {
+            match command {
+                Command::Structure => {
+                    if let Some(sql) = engine::view_to_change(&db, table) {
+                        session.open_query(&sql);
+                    }
+                    return;
+                }
+                Command::CopyDefinition => {
+                    if let Some(view) = db.views.get(table) {
+                        ctx.copy_text(format!("{};", view.to_sql()));
+                        self.tell(&format!("A definição de {table} foi copiada."), false);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         let in_structure =
             (session.active_structure()).is_some_and(|structure| structure.table() == Some(table));
         match command {
@@ -820,6 +873,49 @@ impl App {
                 },
             );
         }
+    }
+
+    /// Asks for a name for a view of the query of the active tab.
+    fn ask_view(&mut self, ctx: &Context) {
+        let Some(query) = self.session.as_mut().and_then(Session::active_query) else {
+            return;
+        };
+        let (_, statements) = query.to_run(false);
+        let sql = match statements.as_slice() {
+            [one] if one.sql.trim_start().to_uppercase().starts_with("SELECT") => one.sql.clone(),
+            _ => {
+                let told =
+                    "Uma view é feita de um SELECT. Ponha o cursor nele, ou selecione só ele.";
+                return self.tell(told, true);
+            }
+        };
+        let name = String::new();
+        let error = None;
+        self.ask(ctx, Dialog::CreateView { sql, name, error });
+    }
+
+    /// Makes a view, or says why it cannot be.
+    fn create_view(&mut self, ctx: &Context, sql: &str, name: &str) -> Result<(), String> {
+        let db = self.session.as_ref().and_then(|session| session.db.clone());
+        let Some(db) = db else {
+            return Err("O banco está ocupado. Tente de novo em instantes.".to_string());
+        };
+        let statement = format!("CREATE VIEW {} AS {}", sql_name(name), sql.trim());
+        crate::schema::trial::check(
+            crate::schema::trial::without_rows(&db),
+            std::slice::from_ref(&statement),
+        )?;
+        drop(db);
+        let change = Change {
+            tab: None,
+            statements: vec![statement],
+            told: format!("View {name} criada."),
+            before: None,
+            after: Some(name.to_string()),
+            then: None,
+        };
+        self.define(ctx, change);
+        Ok(())
     }
 
     /// Takes the name given to a query, or says why it cannot have it.
@@ -953,7 +1049,8 @@ impl App {
             return;
         };
         let generation = session.generation(tab);
-        let long = text.text.chars().nth(table_tab::LONGEST_TEXT).is_some();
+        let is_text = text.bytes.is_none();
+        let long = is_text && text.text.chars().nth(table_tab::LONGEST_TEXT).is_some();
         let text = CellText {
             editable: text.editable && editable && !long,
             error: long.then(|| {
@@ -979,6 +1076,7 @@ impl App {
     /// can close.
     fn text_chosen(
         &mut self,
+        ctx: &Context,
         tab: u64,
         cell: Option<(RowId, usize)>,
         generation: u64,
@@ -986,6 +1084,21 @@ impl App {
         choice: TextChoice,
     ) -> bool {
         let value = match choice {
+            TextChoice::Load => {
+                self.loading = cell.map(|(row, column)| CellPlace {
+                    tab,
+                    row,
+                    column,
+                    generation,
+                });
+                self.pick(ctx, Pick::Load, None);
+                return true;
+            }
+            TextChoice::Save => {
+                self.saving = text.bytes.take();
+                self.pick(ctx, Pick::Save, Some("celula.bin"));
+                return true;
+            }
             TextChoice::Cancel => return true,
             TextChoice::Apply => Some(text.text.clone()),
             TextChoice::SetNull => None,
@@ -1015,6 +1128,53 @@ impl App {
             Err(error) => {
                 text.error = Some(error);
                 false
+            }
+        }
+    }
+
+    /// Puts what is in a file in the cell that waits for it.
+    fn load_bytes(&mut self, path: &Path) {
+        /// What waits to be written is kept as text, twice as long.
+        const MOST: u64 = 16 << 20;
+        let (Some(place), Some(session)) = (self.loading.take(), &mut self.session) else {
+            return;
+        };
+        let name = files::name(path);
+        let bytes = match files::read(path, MOST) {
+            Ok(bytes) => bytes,
+            Err(error) => return self.tell(&format!("{name} não foi carregado. {error}"), true),
+        };
+        let same = session.generation(place.tab) == place.generation;
+        let db = session.db.clone().filter(|_| same);
+        let tab = session.tab_mut(place.tab).map(|tab| &mut tab.content);
+        let (Some(db), Some(Content::Table(table))) = (db, tab) else {
+            let told = "As linhas mudaram enquanto o arquivo era escolhido. Abra a célula de novo.";
+            return self.tell(told, true);
+        };
+        let value = ferrous_db::DataType::Blob(bytes.into()).get_value();
+        if let Err(error) = table.set(&db, place.row, place.column, Some(value)) {
+            self.tell(&error, true);
+        }
+    }
+
+    /// Writes to a file the bytes that wait for it.
+    fn save_bytes(&mut self, path: &Path) {
+        let (Some(bytes), Some(session)) = (self.saving.take(), &self.session) else {
+            return;
+        };
+        if transfer::is_of_database(path, &session.path) {
+            let told = "Este é um arquivo do banco que está aberto. Escolha outro nome.";
+            return self.tell(told, true);
+        }
+        let name = files::name(path);
+        match crate::exchange::export::write_file(path, |out| out.write_all(&bytes)) {
+            Ok(()) => {
+                let size = crate::format::count(bytes.len(), "byte", "bytes");
+                self.tell(&format!("{size} para {name}."), false);
+            }
+            Err(err) => {
+                let error = crate::explain::io_message(&err);
+                self.tell(&format!("{name} não foi escrito. {error}"), true);
             }
         }
     }
@@ -1503,7 +1663,11 @@ mod tests {
         let (table, _) = app.active_table().unwrap();
         table.set_filter("id > 1");
         let arrangement = table.wanted.clone();
-        let (finish, job) = blocked(&ctx, Ok(vec![1]));
+        let rows = work::Arranged {
+            own: None,
+            rows: Ok(Some(vec![1])),
+        };
+        let (finish, job) = blocked(&ctx, rows);
         app.work = Some(Work::Arrange {
             tab,
             arrangement,
@@ -1921,11 +2085,11 @@ mod tests {
         text.text = "5".to_string();
         let apply = TextChoice::Apply;
         app.active_table().unwrap().0.rows_changed();
-        assert!(!app.text_chosen(tab, cell, generation, &mut text, apply));
+        assert!(!app.text_chosen(&ctx, tab, cell, generation, &mut text, apply));
         assert!(text.error.as_ref().unwrap().contains("mudaram"));
         assert!(app.active_table().unwrap().0.pending.is_empty());
         let now = app.session.as_ref().unwrap().generation(tab);
-        assert!(app.text_chosen(tab, cell, now, &mut text, apply));
+        assert!(app.text_chosen(&ctx, tab, cell, now, &mut text, apply));
         assert!(!app.active_table().unwrap().0.pending.is_empty());
     }
 

@@ -1,14 +1,14 @@
 //! The commands that start with a dot, and what they print.
 
-use ferrous_db::{sql_name, Constraint, FerrousDB, FerrousDBError, Table};
+use ferrous_db::{sql_name, FerrousDB, FerrousDBError, Table};
 
 pub const HELP: &str = "\
 .exit             Leave (also .quit, exit, quit, or the end of the input)
 .help             Show this help
 .indexes [TABLE]  List the indexes, or those of one table
 .read FILE        Run the statements in a file
-.schema [TABLE]   Show how the tables, or one of them, were created
-.tables           List the tables
+.schema [TABLE]   Show how the tables and views, or one of them, were created
+.tables           List the tables and the views
 
 A statement ends with ';'. One that is whole on a single line also runs without
 it. An UPDATE or DELETE, or a statement that goes on for more lines, waits for a
@@ -86,21 +86,31 @@ fn unquote(argument: &str) -> &str {
     argument
 }
 
-/// The names of the tables, one per line.
+/// The names of the tables and of the views, one per line.
 pub fn tables(db: &FerrousDB) -> String {
-    let mut names: Vec<&str> = db.tables.keys().map(String::as_str).collect();
+    let names = db.tables.keys().chain(db.views.keys());
+    let mut names: Vec<&str> = names.map(String::as_str).collect();
     names.sort_unstable();
     lines(names.into_iter().map(str::to_string))
 }
 
-/// The `CREATE TABLE` statement of every table, or of the one named.
+/// The statements that create the tables and then the views, or the one named.
 pub fn schema(db: &FerrousDB, only: Option<&str>) -> Result<String, FerrousDBError> {
+    if let Some(view) = only.and_then(|name| db.views.get(name)) {
+        return Ok(view.to_sql() + ";\n");
+    }
     let mut tables: Vec<&Table> = match only {
         Some(name) => vec![find_table(db, name)?],
         None => db.tables.values().collect(),
     };
     tables.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    Ok(lines(tables.into_iter().map(create_table)))
+    let mut views: Vec<_> = match only {
+        Some(_) => Vec::new(),
+        None => db.views.values().collect(),
+    };
+    views.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    let views = views.into_iter().map(|view| view.to_sql() + ";");
+    Ok(lines(tables.into_iter().map(create_table).chain(views)))
 }
 
 /// The indexes, one per line, or those of the table named.
@@ -132,47 +142,10 @@ fn lines(items: impl Iterator<Item = String>) -> String {
 }
 
 fn create_table(table: &Table) -> String {
-    let columns: Vec<String> = table
-        .schema
-        .iter()
-        .map(|column| {
-            let mut sql = format!("{} {}", sql_name(&column.name), column.data_type);
-            for constraint in &column.constraints {
-                sql.push(' ');
-                sql.push_str(&constraint_sql(constraint));
-            }
-            sql
-        })
-        .collect();
+    let columns: Vec<String> = table.schema.iter().map(|column| column.to_sql()).collect();
     format!(
         "CREATE TABLE {} ({});",
-        table_name(&table.name),
+        sql_name(&table.name),
         columns.join(", ")
     )
-}
-
-/// The name of a table as it has to be written in SQL. Earlier versions kept
-/// the quotes as part of it.
-fn table_name(name: &str) -> String {
-    match name.starts_with(['"', '`']) {
-        true => name.to_string(),
-        false => sql_name(name),
-    }
-}
-
-fn constraint_sql(constraint: &Constraint) -> String {
-    match constraint {
-        Constraint::NotNull => "NOT NULL".to_string(),
-        Constraint::Unique => "UNIQUE".to_string(),
-        Constraint::PrimaryKey => "PRIMARY KEY".to_string(),
-        Constraint::ForeignKey {
-            ref_table,
-            ref_column,
-        } => format!(
-            "REFERENCES {} ({})",
-            table_name(ref_table),
-            sql_name(ref_column)
-        ),
-        Constraint::Check(expression) => format!("CHECK ({})", expression),
-    }
 }

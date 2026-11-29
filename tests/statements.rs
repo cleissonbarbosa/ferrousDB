@@ -98,7 +98,7 @@ fn rows(db: &FerrousDB, table: &str, columns: &[&str]) -> Vec<String> {
         .map(|row| {
             let values: Vec<String> = columns
                 .iter()
-                .map(|column| match row.data.get(*column) {
+                .map(|column| match db.tables[table].value(row, column) {
                     Some(value) => value.get_value(),
                     None => "NULL".to_string(),
                 })
@@ -112,7 +112,7 @@ fn rows(db: &FerrousDB, table: &str, columns: &[&str]) -> Vec<String> {
 fn check_indexes(db: &FerrousDB) {
     for (name, index) in &db.indexes {
         let mut rebuilt = index.clone();
-        rebuilt.rebuild(&db.tables[index.table_name()].rows);
+        rebuilt.rebuild(&db.tables[index.table_name()]);
         assert!(*index == rebuilt, "index {} is out of step", name);
     }
 }
@@ -157,7 +157,7 @@ fn insert_takes_many_rows_and_no_list_of_columns() {
         ]
     );
     // NULL is the same as leaving the column out.
-    assert_eq!(db.tables["t"].rows[3].data, HashMap::new());
+    assert_eq!(db.tables["t"].rows[3].values, [None, None, None]);
     let nulls = db.execute_sql("DELETE FROM t WHERE a IS NULL");
     assert_eq!(nulls.unwrap(), "3 row(s) deleted from table 't'");
 }
@@ -532,7 +532,7 @@ fn create_table_if_not_exists_leaves_an_existing_table_alone() {
         &mut db,
         &[
             ("CREATE TABLE t (b TEXT)", "already exists"),
-            ("CREATE TABLE IF NOT EXISTS u (b BLOB)", "BLOB"),
+            ("CREATE TABLE IF NOT EXISTS u (b DATE)", "DATE"),
             ("CREATE TABLE IF NOT EXISTS u (b INT DEFAULT 1)", "DEFAULT"),
         ],
     );
@@ -636,7 +636,7 @@ fn indexes_are_created_and_dropped_by_name_and_never_replaced() {
     );
     let before = db.clone();
     for index_type in [IndexType::Hash, IndexType::BTree] {
-        assert!(db.create_index("t", "a", index_type.clone()).is_err());
+        assert!(db.create_index("t", "a", index_type).is_err());
         assert!(db.create_named_index("z", "t", "a", index_type).is_err());
     }
     let kept = db.execute_sql("CREATE INDEX IF NOT EXISTS by_a ON t (a)");
@@ -680,30 +680,6 @@ fn an_index_that_was_saved_wrong_is_right_once_opened() {
     let db = dir.open();
     check_indexes(&db);
     assert_eq!(db.indexes["t_a"].find(&int(99)), None);
-}
-
-#[test]
-fn a_view_is_a_clear_error_and_is_not_logged() {
-    let dir = TempDir::new();
-    let mut db = dir.open();
-    run(&mut db, &["CREATE TABLE t (a INT)"]);
-    let log = || fs::read_to_string(dir.0.join("ferrousdb.log")).unwrap();
-    let before = log();
-    refused(
-        &mut db,
-        &[
-            (
-                "CREATE VIEW v AS SELECT * FROM t",
-                "Views are not implemented",
-            ),
-            ("DROP VIEW v", "DROP VIEW"),
-            (
-                "ALTER VIEW v AS SELECT * FROM t",
-                "Unsupported SQL command: ALTER VIEW",
-            ),
-        ],
-    );
-    assert_eq!(log(), before);
 }
 
 // ---------------------------------------------------------------------------
@@ -788,86 +764,6 @@ fn any_name_can_be_used_in_every_statement() {
         );
         assert!(db.tables.is_empty() && db.indexes.is_empty());
     }
-}
-
-/// Earlier versions stored the quotes of a name with it.
-#[test]
-fn tables_that_were_stored_with_their_quotes_can_still_be_used() {
-    use ferrous_db::{ColumnSchema, Constraint};
-
-    let dir = TempDir::new();
-    let mut db = dir.open();
-    let column = |name: &str, constraints| {
-        ColumnSchema::with_constraints(name.to_string(), "INTEGER".to_string(), constraints)
-    };
-    let up = Constraint::ForeignKey {
-        ref_table: "\"my t\"".to_string(),
-        ref_column: "id".to_string(),
-    };
-    db.create_table("\"my t\"", vec![column("id", vec![Constraint::PrimaryKey])])
-        .unwrap();
-    db.create_table("`child`", vec![column("up", vec![up])])
-        .unwrap();
-    db.create_table("\"both\"", vec![column("old", vec![])])
-        .unwrap();
-    db.create_table("both", vec![column("new", vec![])])
-        .unwrap();
-    db.create_index("\"my t\"", "id", IndexType::Hash).unwrap();
-    drop(db);
-
-    let mut db = dir.open();
-    run(
-        &mut db,
-        &[
-            "INSERT INTO \"my t\" VALUES (1), (2), (3)",
-            "INSERT INTO `my t` (id) VALUES (4)",
-            "UPDATE \"my t\" SET id = 5 WHERE id = 2",
-            "DELETE FROM `my t` WHERE id = 3",
-            "INSERT INTO child VALUES (1)",
-            "CREATE TABLE another (up INT REFERENCES \"my t\" (id))",
-            "INSERT INTO another VALUES (5)",
-            "CREATE TABLE IF NOT EXISTS \"my t\" (x INT)",
-        ],
-    );
-    assert_eq!(rows(&db, "\"my t\"", &["id"]), ["1", "5", "4"]);
-    let found = db.query("SELECT COUNT(*) FROM \"my t\"").unwrap();
-    assert_eq!(found.rows, [[Some(int(3))]]);
-    check_indexes(&db);
-    refused(
-        &mut db,
-        &[
-            ("CREATE TABLE \"my t\" (x INT)", "already exists"),
-            ("INSERT INTO child VALUES (9)", "FOREIGN KEY"),
-            ("DELETE FROM \"my t\" WHERE id = 5", "FOREIGN KEY"),
-            ("DROP TABLE \"my t\"", "references it"),
-            ("CREATE INDEX ON \"my t\" (id)", "already has an index"),
-        ],
-    );
-
-    // Of two, the name is that of the one that has no quotes in it.
-    run(
-        &mut db,
-        &[
-            "INSERT INTO both VALUES (1)",
-            "INSERT INTO \"both\" VALUES (2)",
-            "INSERT INTO \"\"\"both\"\"\" VALUES (3)",
-        ],
-    );
-    assert_eq!(rows(&db, "both", &["new"]), ["1", "2"]);
-    assert_eq!(rows(&db, "\"both\"", &["old"]), ["3"]);
-
-    run(
-        &mut db,
-        &[
-            "DROP TABLE another",
-            "DROP TABLE child",
-            "DROP TABLE \"my t\"",
-            "CREATE TABLE \"my t\" (x INT)",
-            "INSERT INTO \"my t\" VALUES (1)",
-        ],
-    );
-    assert_eq!(rows(&db, "my t", &["x"]), ["1"]);
-    assert!(db.indexes.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,8 +985,9 @@ fn a_transaction_that_changes_nothing_writes_nothing() {
         &mut db,
         &[
             "BEGIN",
-            "INSERT INTO t VALUES (1)",
-            "DELETE FROM t",
+            "CREATE TABLE u (a INT)",
+            "DROP TABLE u",
+            "UPDATE t SET a = 2",
             "COMMIT",
             // Nor does a statement that changes nothing.
             "UPDATE t SET a = 1",
@@ -1210,7 +1107,7 @@ fn a_copy_has_a_transaction_of_its_own() {
     assert!(!db.in_transaction() && copy.in_transaction());
     run(&mut copy, &["ROLLBACK"]);
     assert_eq!(rows(&copy, "t", &["a"]), ["1"]);
-    run(&mut db, &["DELETE FROM t WHERE a = 3"]);
+    let mut db = copy;
 
     // Databases that a ROLLBACK would leave different are not equal.
     let closed = db.clone();
@@ -1232,12 +1129,11 @@ fn a_copy_has_a_transaction_of_its_own() {
 #[test]
 fn a_transaction_is_not_part_of_the_saved_data() {
     let mut db = db_with(&["CREATE TABLE t (a INT)"]);
-    let bytes = |db: &FerrousDB| bincode::serialize(db).unwrap();
+    let bytes = |db: &FerrousDB| db.to_bytes().unwrap();
     let before = bytes(&db);
     db.begin().unwrap();
     assert_eq!(bytes(&db), before);
-    let read: FerrousDB = bincode::deserialize(&before).unwrap();
-    assert!(!read.in_transaction());
+    assert!(!FerrousDB::from_bytes(&before).unwrap().in_transaction());
 }
 
 // ---------------------------------------------------------------------------

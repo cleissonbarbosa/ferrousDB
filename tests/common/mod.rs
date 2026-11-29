@@ -164,9 +164,9 @@ pub fn integers(db: &FerrousDB, table: &str, column: &str) -> Vec<i64> {
     db.tables[table]
         .rows
         .iter()
-        .map(|row| match row.data[column] {
-            DataType::Integer(value) => value,
-            ref other => panic!("{:?} is not an integer", other),
+        .map(|row| match db.tables[table].value(row, column) {
+            Some(DataType::Integer(value)) => *value,
+            other => panic!("{:?} is not an integer", other),
         })
         .collect()
 }

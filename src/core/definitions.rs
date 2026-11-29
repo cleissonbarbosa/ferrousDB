@@ -14,12 +14,11 @@ use super::{
 
 impl FerrousDB {
     /// Removes a table and its indexes. Fails if another table has a foreign
-    /// key to it, whatever the rows of that table.
+    /// key to it, whatever the rows of that table, or if a view uses it.
     pub fn drop_table(&mut self, name: &str) -> Result<(), FerrousDBError> {
         self.apply(Scope::Table(name), |db| {
-            if !db.tables.contains_key(name) {
-                return Err(FerrousDBError::TableNotFound(name.to_string()));
-            }
+            db.table(name)?;
+            let views = db.readable_views();
             if let Some((child, column)) = db.reference_to(name) {
                 return Err(FerrousDBError::ConstraintViolation(format!(
                     "Table '{}' cannot be dropped: {}.{} references it",
@@ -28,7 +27,9 @@ impl FerrousDB {
             }
             db.tables.remove(name);
             db.indexes.retain(|_, index| index.table_name() != name);
-            Ok(())
+            db.check_views(&views, |view| {
+                format!("Table '{name}' cannot be dropped: view '{view}' uses it")
+            })
         })
     }
 
@@ -97,10 +98,7 @@ impl FerrousDB {
         column_name: &str,
         index_type: IndexType,
     ) -> Result<(), FerrousDBError> {
-        let table = self
-            .tables
-            .get(table_name)
-            .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
+        let table = self.table(table_name)?;
         if !table.schema.iter().any(|col| col.name == column_name) {
             return Err(FerrousDBError::ColumnNotFound(column_name.to_string()));
         }
@@ -115,7 +113,7 @@ impl FerrousDB {
         }
 
         let mut index = Index::new(table_name.to_string(), column_name.to_string(), index_type);
-        index.rebuild(&table.rows);
+        index.rebuild(table);
         self.indexes.insert(index_name, index);
         Ok(())
     }

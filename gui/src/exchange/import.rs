@@ -7,7 +7,10 @@ use ferrous_db::{
 };
 
 use super::Sheet;
-use crate::{explain, pending::ValueKind, schema::sql::type_name};
+use crate::{
+    explain,
+    pending::{bytes, real, ValueKind},
+};
 
 /// Rows looked at to tell the types, and to tell what does not fit while the
 /// person is choosing. All of them are looked at in the end.
@@ -73,6 +76,14 @@ pub fn value(text: &str, kind: ValueKind) -> Result<Option<DataType>, Misfit> {
             Ok(number) => Ok(Some(DataType::Integer(number))),
             Err(_) => Err(Misfit),
         },
+        ValueKind::Real => match real(trimmed) {
+            Some(number) => Ok(Some(DataType::Real(number))),
+            None => Err(Misfit),
+        },
+        ValueKind::Blob => match bytes(trimmed) {
+            Some(bytes) => Ok(Some(DataType::Blob(bytes.into()))),
+            None => Err(Misfit),
+        },
         ValueKind::Boolean => match trimmed.to_lowercase().as_str() {
             "true" | "t" | "1" | "sim" | "s" | "verdadeiro" | "yes" | "y" => {
                 Ok(Some(DataType::Boolean(true)))
@@ -88,8 +99,10 @@ pub fn value(text: &str, kind: ValueKind) -> Result<Option<DataType>, Misfit> {
 /// The kind that all the values of a column of the file are of. A number with
 /// zeros before it, such as a postal code, is text.
 fn kind_of(sheet: &Sheet, column: usize) -> ValueKind {
-    let mut kinds = [true, true];
+    let mut kinds = [true; 4];
     let mut any = false;
+    // The sign between the whole part and the rest.
+    let mut point = None;
     for row in sheet.rows.iter().take(SEEN) {
         let Some(text) = &row.cells[column] else {
             continue;
@@ -98,15 +111,43 @@ fn kind_of(sheet: &Sheet, column: usize) -> ValueKind {
         let written = |number: i64| number.to_string() == *text;
         kinds[0] &= text.parse().is_ok_and(written);
         kinds[1] &= matches!(text.to_lowercase().as_str(), "true" | "false");
-        if kinds == [false, false] {
+        kinds[2] = kinds[2] && is_real(text, &mut point);
+        // As bytes are exported, and as nothing else is written.
+        kinds[3] &= text.starts_with("x'") && bytes(text).is_some();
+        if kinds == [false; 4] {
             break;
         }
     }
     match kinds {
-        [true, _] if any => ValueKind::Integer,
-        [_, true] if any => ValueKind::Boolean,
+        [true, ..] if any => ValueKind::Integer,
+        [_, true, ..] if any => ValueKind::Boolean,
+        [_, _, true, _] if any => ValueKind::Real,
+        [.., true] if any => ValueKind::Blob,
         _ => ValueKind::Text,
     }
+}
+
+/// Whether a text is nothing but a number with a fraction, or a whole one
+/// among others that have it, which a `REAL` keeps as it is. `point` is what
+/// the numbers before had for a point.
+fn is_real(text: &str, point: &mut Option<char>) -> bool {
+    /// Digits that a double always keeps.
+    const KEPT: usize = 15;
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let (whole, rest) = match digits.find(['.', ',']) {
+        Some(at) => (&digits[..at], Some(&digits[at..])),
+        None => (digits, None),
+    };
+    let is_digits = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+    let is_whole = is_digits(whole) && (whole == "0" || !whole.starts_with('0'));
+    let Some(rest) = rest else {
+        return is_whole && whole.len() <= KEPT;
+    };
+    let sign = rest.chars().next();
+    let is_same = point.is_none() || *point == sign;
+    *point = sign;
+    let rest = &rest[1..];
+    is_whole && is_digits(rest) && is_same && whole.len() + rest.len() <= KEPT
 }
 
 impl Plan {
@@ -199,6 +240,9 @@ impl Plan {
             Target::New(name) if db.tables.contains_key(name.trim()) => {
                 Some(format!("Já existe uma tabela chamada {}.", name.trim()))
             }
+            Target::New(name) if db.views.contains_key(name.trim()) => {
+                Some(format!("Já existe uma view chamada {}.", name.trim()))
+            }
             Target::New(_) => None,
             Target::Table(name) => {
                 let Some(table) = db.tables.get(name) else {
@@ -245,7 +289,7 @@ impl Plan {
                             message: format!(
                                 "{} não é um valor do tipo {}, o de {to}.",
                                 short(text),
-                                type_name(mapping.kind)
+                                mapping.kind.name()
                             ),
                         })
                     }
@@ -301,7 +345,7 @@ pub fn run(db: &mut FerrousDB, sheet: &Sheet, plan: &Plan) -> Result<usize, Impo
             let columns: Vec<ColumnSchema> = (plan.columns.iter())
                 .filter_map(|mapping| {
                     let to = mapping.to.as_ref()?.trim().to_string();
-                    Some(ColumnSchema::new(to, type_name(mapping.kind).to_string()))
+                    Some(ColumnSchema::new(to, mapping.kind.name().to_string()))
                 })
                 .collect();
             let mut failed = None;
@@ -335,10 +379,8 @@ fn repeated(
     };
     let mut first: Option<(usize, String)> = None;
     for column in table.schema.iter().filter(is_once) {
-        let stored = table
-            .rows
-            .iter()
-            .filter_map(|row| row.data.get(&column.name));
+        let at = table.position(&column.name);
+        let stored = table.rows.iter().filter_map(|row| row.get(at?));
         let mut seen: HashMap<&DataType, Option<usize>> = stored.map(|one| (one, None)).collect();
         for (at, row) in rows.iter().enumerate() {
             let Some(value) = row.get(&column.name) else {
@@ -388,7 +430,7 @@ mod tests {
         let plan = Plan::new_table(&people(), "pessoas");
         let kinds: Vec<ValueKind> = plan.columns.iter().map(|one| one.kind).collect();
         assert_eq!(kinds, [Integer, Text, Boolean, Text, Text]);
-        let odd = sheet("a,b,c,d\n+1,1.5,9223372036854775808,1\n2,2,3, 2\n");
+        let odd = sheet("a,b,c,d\n+1,1.50.0,9223372036854775808,1\n2,2,3, 2\n");
         let plan = Plan::new_table(&odd, "x");
         assert!(
             plan.columns.iter().all(|one| one.kind == Text),
@@ -396,9 +438,72 @@ mod tests {
         );
     }
 
+    /// What is exported is taken for what it was, whatever it looks like.
+    #[test]
+    fn every_type_goes_to_a_file_and_comes_back() {
+        use crate::exchange::export::{self, Format, Options};
+        let mut db = FerrousDB::in_memory();
+        for sql in [
+            "CREATE TABLE t (b BLOB, r REAL, i INTEGER, f BOOLEAN, s TEXT)",
+            "INSERT INTO t VALUES (x'12', 2.5, 7, true, 'x''12'), (x'3456', 10, -1, false, '1.50x')",
+            "INSERT INTO t VALUES (x'', -0.25, NULL, NULL, 'x'), (NULL, NULL, 3, true, NULL)",
+        ] {
+            db.execute(sql).unwrap();
+        }
+        for format in [Format::Csv, Format::Json] {
+            let options = Options {
+                format,
+                ..Options::default()
+            };
+            let mut file = Vec::new();
+            export::table(&mut file, &db, "t", None, options).unwrap();
+            let text = String::from_utf8(file).unwrap();
+            let sheet = match format {
+                Format::Json => crate::exchange::json::read(&text).unwrap(),
+                _ => sheet(&text),
+            };
+            let mut other = FerrousDB::in_memory();
+            let plan = Plan::new_table(&sheet, "t");
+            assert_eq!(run(&mut other, &sheet, &plan), Ok(4), "{text}");
+            assert!(other.tables["t"] == db.tables["t"], "{text}");
+        }
+    }
+
+    #[test]
+    fn numbers_with_a_fraction_are_told_from_what_looks_like_them() {
+        let kind = |cells: &str| {
+            let rows: Vec<String> = cells.split(' ').map(|one| format!("\"{one}\"")).collect();
+            let sheet = sheet(&format!("a\n{}\n", rows.join("\n")));
+            Plan::new_table(&sheet, "x").columns[0].kind
+        };
+        for (cells, expected) in [
+            ("1.5 2.25 -3", ValueKind::Real),
+            ("10,50 -0,5 7", ValueKind::Real),
+            ("1.5 2,5", ValueKind::Text),
+            ("1.2.3 1.5", ValueKind::Text),
+            ("01.5 1.5", ValueKind::Text),
+            ("1. 1.5", ValueKind::Text),
+            (".5 1.5", ValueKind::Text),
+            ("1e5 1.5", ValueKind::Text),
+            ("1.5 x", ValueKind::Text),
+            ("1234567890.123456", ValueKind::Text),
+            ("1234567890.12345", ValueKind::Real),
+            ("1 2 3", ValueKind::Integer),
+            ("1.234,5 1", ValueKind::Text),
+            ("x'0A' x''", ValueKind::Blob),
+            ("x'0A' x'0", ValueKind::Text),
+            ("x'0A' texto", ValueKind::Text),
+            ("0A FF", ValueKind::Text),
+        ] {
+            assert_eq!(kind(cells), expected, "{cells}");
+        }
+    }
+
     #[test]
     fn values_are_read_as_the_type_of_the_column() {
-        use ValueKind::{Boolean, Integer, Text};
+        use ValueKind::{Blob, Boolean, Integer, Real, Text};
+        let real = |n: f64| Ok(Some(DataType::Real(ferrous_db::Real::new(n).unwrap())));
+        let blob = |bytes: &[u8]| Ok(Some(DataType::Blob(bytes.into())));
         let int = |n| Ok(Some(DataType::Integer(n)));
         let flag = |b| Ok(Some(DataType::Boolean(b)));
         for (text, kind, expected) in [
@@ -411,6 +516,16 @@ mod tests {
             ("NÃO", Boolean, flag(false)),
             ("0", Boolean, flag(false)),
             ("talvez", Boolean, Err(Misfit)),
+            (" 1,5 ", Real, real(1.5)),
+            ("7", Real, real(7.0)),
+            ("1.5e3", Real, real(1500.0)),
+            ("1e999", Real, Err(Misfit)),
+            ("x", Real, Err(Misfit)),
+            ("", Real, Ok(None)),
+            ("00ff", Blob, blob(&[0, 255])),
+            ("x'0A'", Blob, blob(&[10])),
+            ("0", Blob, Err(Misfit)),
+            ("", Blob, Ok(None)),
             (" x ", Text, Ok(Some(DataType::Text(" x ".into())))),
             ("", Text, Ok(Some(DataType::Text(String::new())))),
         ] {
@@ -443,6 +558,14 @@ mod tests {
             ]
         );
         assert!(plan.problem(&db).unwrap().contains("Já existe"));
+        db.execute("CREATE VIEW nomes AS SELECT nome FROM pessoas")
+            .unwrap();
+        assert_eq!(
+            Plan::new_table(&people(), " nomes ")
+                .problem(&db)
+                .as_deref(),
+            Some("Já existe uma view chamada nomes.")
+        );
     }
 
     #[test]
@@ -490,7 +613,8 @@ mod tests {
         let file = sheet("A,b\n7,x\n");
         let plan = Plan::into_table(&file, "p", &schema);
         assert_eq!(run(&mut db, &file, &plan), Ok(1));
-        let row = &db.tables["p"].rows[0].data;
+        let table = &db.tables["p"];
+        let row = table.named(&table.rows[0]);
         assert_eq!(row["A"], DataType::Integer(7));
         assert_eq!(row[" b "], DataType::Text("x".into()));
         // Two names that are one once they are written.

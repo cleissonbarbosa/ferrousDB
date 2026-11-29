@@ -70,7 +70,7 @@ pub(super) enum Work {
     Arrange {
         tab: u64,
         arrangement: Arrangement,
-        job: Job<Result<Vec<usize>, String>>,
+        job: Job<Arranged>,
     },
     /// Looking for a text in the rows of a tab.
     Find {
@@ -79,6 +79,14 @@ pub(super) enum Work {
         moment: Moment,
         job: Job<Vec<CellPos>>,
     },
+}
+
+/// Rows that were arranged.
+pub(super) struct Arranged {
+    /// Those of a view, when they had to be read.
+    pub own: Option<FerrousDB>,
+    /// Their positions, or why they could not be arranged.
+    pub rows: Result<Option<Vec<usize>>, String>,
 }
 
 impl Work {
@@ -152,7 +160,9 @@ impl App {
                         self.leave(ctx, Then::Open(path, pick));
                     }
                     Pick::Open => self.leave(ctx, Then::Open(path, pick)),
-                    Pick::Import | Pick::Export(_) | Pick::Copy => self.picked(ctx, pick, path),
+                    Pick::Import | Pick::Export(_) | Pick::Copy | Pick::Load | Pick::Save => {
+                        self.picked(ctx, pick, path)
+                    }
                 },
                 Poll::Done(None) => {}
                 Poll::Died => {
@@ -233,7 +243,11 @@ impl App {
                 Poll::Done(rows) => self.arranged(tab, arrangement, rows),
                 Poll::Died => {
                     let error = "As linhas não puderam ser organizadas.".to_string();
-                    self.arranged(tab, arrangement, Err(error));
+                    let rows = Arranged {
+                        own: None,
+                        rows: Err(error),
+                    };
+                    self.arranged(tab, arrangement, rows);
                 }
             },
             Some(Work::Find {
@@ -296,12 +310,29 @@ impl App {
         let Some(id) = session.active_tab().map(|tab| tab.id) else {
             return;
         };
+        let all = session.db.clone();
         let Some((table, db)) = session.active_table() else {
             return;
         };
         if let Some(arrangement) = table.to_arrange(&db) {
             let (name, wanted) = (table.name.clone(), arrangement.clone());
-            let job = Job::start(ctx, move || engine::arrange(&db, &name, &wanted));
+            let view = all.filter(|_| table.is_unread());
+            let job = Job::start(ctx, move || match view {
+                None => Arranged {
+                    own: None,
+                    rows: engine::arrange(&db, &name, &wanted).map(Some),
+                },
+                Some(all) => match engine::read_view(&all, &name, &wanted) {
+                    Ok((own, rows)) => Arranged {
+                        own: Some(own),
+                        rows,
+                    },
+                    Err(error) => Arranged {
+                        own: None,
+                        rows: Err(error),
+                    },
+                },
+            });
             self.work = Some(Work::Arrange {
                 tab: id,
                 arrangement,
@@ -335,7 +366,7 @@ impl App {
         }
     }
 
-    fn arranged(&mut self, tab: u64, arrangement: Arrangement, rows: Result<Vec<usize>, String>) {
+    fn arranged(&mut self, tab: u64, arrangement: Arrangement, arranged: Arranged) {
         let Some(session) = &mut self.session else {
             return;
         };
@@ -343,7 +374,13 @@ impl App {
             return;
         };
         if let Some(Content::Table(table)) = session.tab_mut(tab).map(|tab| &mut tab.content) {
-            table.arranged(&db, arrangement, rows.map(Some));
+            match (arranged.own, &arranged.rows) {
+                (Some(own), _) => table.read(own),
+                (None, Err(why)) if table.is_unread() => return table.not_read(why.clone()),
+                _ => {}
+            }
+            let db = table.rows_db(&db);
+            table.arranged(&db, arrangement, arranged.rows);
         }
     }
 
@@ -653,7 +690,11 @@ impl App {
             Some(then) => self.proceed(ctx, then),
             None => {
                 if let Some(session) = &mut self.session {
-                    session.focus_content();
+                    match change.after.filter(|name| session.is_view(name)) {
+                        // A view that was made is what one wants to see.
+                        Some(view) => session.open_table(&view),
+                        None => session.focus_content(),
+                    }
                 }
             }
         }

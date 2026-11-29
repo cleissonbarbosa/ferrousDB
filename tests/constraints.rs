@@ -1,13 +1,12 @@
 //! End-to-end checks of column and table constraints, through `execute_sql`.
 
 use std::{
-    collections::HashMap,
     fs,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use ferrous_db::{ColumnSchema, Constraint, DataType, FerrousDB, FerrousDBError, Row, Table};
+use ferrous_db::{ColumnSchema, Constraint, DataType, FerrousDB, FerrousDBError, Table};
 
 /// A directory of its own for one test, removed when dropped.
 struct TempDir(PathBuf);
@@ -82,7 +81,7 @@ fn column(db: &FerrousDB, table: &str, column: &str) -> Vec<String> {
     db.tables[table]
         .rows
         .iter()
-        .map(|row| match row.data.get(column) {
+        .map(|row| match db.tables[table].value(row, column) {
             Some(value) => value.get_value(),
             None => "NULL".to_string(),
         })
@@ -643,15 +642,9 @@ fn constraints_are_still_enforced_after_reopening() {
 }
 
 #[test]
-fn a_database_whose_constraints_were_never_enforced_still_opens() {
+fn a_database_whose_rows_break_constraints_opens() {
     let dir = TempDir::new();
     let text = |value: &str| DataType::Text(value.to_string());
-    let row = |values: &[(&str, DataType)]| Row {
-        data: values
-            .iter()
-            .map(|(name, value)| (name.to_string(), value.clone()))
-            .collect::<HashMap<_, _>>(),
-    };
     let column_of = |name: &str, data_type: &str, constraints| {
         ColumnSchema::with_constraints(name.to_string(), data_type.to_string(), constraints)
     };
@@ -664,12 +657,15 @@ fn a_database_whose_constraints_were_never_enforced_still_opens() {
             column_of("team", "INT", vec![foreign_key("teams", "id")]),
         ],
     );
-    users.rows = vec![
-        row(&[("id", DataType::Integer(1)), ("name", text("a"))]),
-        row(&[("id", DataType::Integer(1)), ("name", text("b"))]),
-        row(&[("age", DataType::Integer(-5)), ("name", text("c"))]),
-        row(&[("id", DataType::Integer(2)), ("team", DataType::Integer(7))]),
-    ];
+    let int = DataType::Integer;
+    for values in [
+        vec![Some(int(1)), Some(text("a"))],
+        vec![Some(int(1)), Some(text("b"))],
+        vec![None, Some(text("c")), Some(int(-5))],
+        vec![Some(int(2)), None, None, Some(int(7))],
+    ] {
+        users.add_row(values).unwrap();
+    }
     let odd = Table::new(
         "odd".to_string(),
         vec![column_of("a", "INT", vec![check("lower(a) = 'x'")])],
@@ -679,7 +675,7 @@ fn a_database_whose_constraints_were_never_enforced_still_opens() {
         for table in [users, odd] {
             db.tables.insert(table.name.clone(), table);
         }
-        // Saves the tables above, the way an older version would have.
+        // Saves the tables above.
         run(&mut db, &["CREATE TABLE teams (id INT PRIMARY KEY)"]);
     }
 
@@ -713,7 +709,8 @@ fn a_database_whose_constraints_were_never_enforced_still_opens() {
     assert!(err.contains("lower(a) = 'x'"), "{err}");
     run(&mut db, &["DELETE FROM odd", "SELECT * FROM odd"]);
 
-    // A column of a new table may point to one with an older spelling of its type.
+    // The types have the one spelling they are kept in.
+    assert_eq!(db.tables["users"].schema[1].data_type, "TEXT");
     run(
         &mut db,
         &["CREATE TABLE notes (user INT REFERENCES users (id))"],

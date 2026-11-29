@@ -15,6 +15,7 @@ use super::{
     import::ImportState,
     script::ScriptState,
     session,
+    table_tab::TableTab,
     work::{Queued, Work},
     App, Command, Content, Dialog, Session, NOTICE,
 };
@@ -239,16 +240,35 @@ impl App {
 
     fn table_source(&self, name: &str) -> Option<Source> {
         let session = self.session.as_ref()?;
-        let info = session.tables.iter().find(|table| table.name == name)?;
+        let is_view = session.is_view(name);
         // How it is arranged, if it is being looked at.
         let tab = session.active_tab().and_then(|tab| match &tab.content {
             Content::Table(table) if table.name == name => Some(table),
             _ => None,
         });
+        // What is shown of a view, unless it has to be read again.
+        let is_read = |table: &TableTab| !table.is_unread() && table.view_error().is_none();
+        let shown = tab.filter(|table| is_view && is_read(table));
+        let own = shown.zip(session.db.as_ref());
+        let own = own.map(|(table, db)| table.rows_db(db));
+        let rows = match &own {
+            Some(own) => own.tables.get(name).map(|table| table.rows.len()),
+            None => {
+                let info = session.tables.iter().find(|table| table.name == name);
+                info.map(|info| info.rows)
+            }
+        };
+        if rows.is_none() && !is_view {
+            return None;
+        }
         Some(Source::Table {
             name: name.to_string(),
-            rows: info.rows,
-            view: tab.and_then(|table| table.view()),
+            rows,
+            is_view,
+            own,
+            view: tab
+                .filter(|table| !is_view || is_read(table))
+                .and_then(|table| table.view()),
             of: session.db.as_ref().map_or_else(Weak::new, Arc::downgrade),
             pending: (session.tabs.iter())
                 .map(|tab| match &tab.content {
@@ -265,7 +285,8 @@ impl App {
             let (columns, rows) = query.rows()?.share();
             return Some(Source::Result { columns, rows });
         }
-        self.table_source(session.current_table()?)
+        let name = session.current_table().or_else(|| session.current_view());
+        self.table_source(name?)
     }
 
     /// Whether there is something to export.
@@ -275,7 +296,7 @@ impl App {
         };
         match session.active_tab().map(|tab| &tab.content) {
             Some(Content::Query(query)) => query.rows().is_some(),
-            _ => session.current_table().is_some(),
+            _ => session.current_table().is_some() || session.current_view().is_some(),
         }
     }
 
@@ -322,6 +343,8 @@ impl App {
                     self.unless_there(ctx, &path, Transfer::Export(request, whole));
                 }
             }
+            Pick::Load => self.load_bytes(&path),
+            Pick::Save => self.save_bytes(&path),
             Pick::Open | Pick::Create => {}
         }
     }
@@ -360,7 +383,10 @@ impl App {
         if let Transfer::Export(request, path) = &transfer {
             // The rows that were shown are known by their places.
             if let Source::Table {
-                view: Some(_), of, ..
+                view: Some(_),
+                of,
+                own: None,
+                ..
             } = &request.source
             {
                 let now = Arc::downgrade(&db);
@@ -381,7 +407,11 @@ impl App {
         };
         let job = Job::start(ctx, move || match transfer {
             Transfer::Export(request, path) => {
-                let rows = write(&db, &request, &path).map_err(|err| io_message(&err));
+                let rows = write(&db, &request, &path).map_err(|err| match err.kind() {
+                    // Said here, and not by the system.
+                    std::io::ErrorKind::Other => err.to_string(),
+                    _ => io_message(&err),
+                });
                 Done::Exported { path, rows }
             }
             Transfer::Copy(path) => {
@@ -446,8 +476,11 @@ impl App {
             let is_it =
                 |column: &crate::grid::Column| Some(&column.name) == problem.column.as_ref();
             let column = tab.columns.iter().position(is_it);
-            let id = crate::pending::RowId::Stored(row);
-            tab.go_to(&db, id, column.unwrap_or(0));
+            let table = db.tables.get(&tab.name);
+            if let Some(row) = table.and_then(|table| table.rows.get(row)) {
+                let id = crate::pending::RowId::Stored(row.id);
+                tab.go_to(&db, id, column.unwrap_or(0));
+            }
         }
     }
 
@@ -497,7 +530,7 @@ impl App {
 
 /// Whether a file is the one of the open database, or one of those beside it
 /// that it needs.
-fn is_of_database(path: &Path, database: &Path) -> bool {
+pub(super) fn is_of_database(path: &Path, database: &Path) -> bool {
     if session::same_file(path, database) {
         return true;
     }
@@ -518,9 +551,25 @@ fn is_of_database(path: &Path, database: &Path) -> bool {
 fn write(db: &FerrousDB, request: &Request, path: &Path) -> std::io::Result<usize> {
     let options = request.options;
     export::write_file(path, |out| match &request.source {
-        Source::Table { name, view, .. } => {
+        Source::Table {
+            name,
+            view,
+            own,
+            is_view,
+            ..
+        } => {
             let view = view.as_ref().filter(|_| request.only_view);
-            export::table(out, db, name, view.map(|view| view.as_slice()), options)
+            let view = view.map(|view| view.as_slice());
+            match own {
+                Some(own) => export::table(out, own, name, view, options),
+                None if *is_view => {
+                    let natural = engine::Arrangement::default();
+                    let (own, _) =
+                        engine::read_view(db, name, &natural).map_err(std::io::Error::other)?;
+                    export::table(out, &own, name, None, options)
+                }
+                None => export::table(out, db, name, view, options),
+            }
         }
         Source::Result { columns, rows } => export::result(out, columns, rows, options),
         Source::Database { .. } => {

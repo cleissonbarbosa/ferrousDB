@@ -335,7 +335,7 @@ fn open_damaged_files() {
 /// either, whatever it says.
 fn use_every_table(bytes: &[u8]) {
     // Read this way it has no file, so nothing below is saved.
-    let Ok(mut db) = bincode::deserialize::<FerrousDB>(bytes) else {
+    let Ok(mut db) = FerrousDB::from_bytes(bytes) else {
         return;
     };
     let names: Vec<String> = db.tables.keys().cloned().collect();
@@ -351,7 +351,8 @@ fn use_every_table(bytes: &[u8]) {
                 .map(|column| (column.name.clone(), true)),
         );
         let _ = db.total_pages(&name, 10);
-        let row = db.tables[&name].rows.first().map(|row| row.data.clone());
+        let table = &db.tables[&name];
+        let row = table.rows.first().map(|row| table.named(row));
         if let Some(row) = row {
             let _ = db.insert_into(&name, row.clone());
             let _ = db.update(&name, row, None);

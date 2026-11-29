@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ferrous_db::{ColumnSchema, Constraint, DataType, FerrousDB, PageResult, Row};
+use ferrous_db::{ColumnSchema, Constraint, DataType, FerrousDB, PageResult};
 
 const SIZES: [usize; 3] = [100, 1_000, 10_000];
 
@@ -108,7 +108,10 @@ fn constrained_database(path: Option<&Path>, rows: usize, constraints: &[Constra
     db.create_table("t", columns).unwrap();
     // Inserting them one by one is what is being measured, and slow.
     let table = db.tables.get_mut("t").unwrap();
-    table.rows.extend((0..rows).map(|id| Row { data: row(id) }));
+    for id in 0..rows {
+        let values = table.listed(row(id)).unwrap();
+        table.add_row(values).unwrap();
+    }
     // Any change saves everything.
     let saved = ColumnSchema::new("a".to_string(), "INTEGER".to_string());
     db.create_table("saved", vec![saved]).unwrap();
@@ -323,8 +326,8 @@ fn parts(dir: &Path) {
         let mut db = database(Some(&path), size);
         let mut memory = database(None, size);
         let change = median(|repeat| memory.insert_into("t", row(size + repeat)).unwrap());
-        let encode = median(|_| drop(black_box(bincode::serialize(&db).unwrap())));
-        let bytes = bincode::serialize(&db).unwrap();
+        let encode = median(|_| drop(black_box(db.to_bytes().unwrap())));
+        let bytes = db.to_bytes().unwrap();
 
         let (mut write, mut sync, mut rename) = (Vec::new(), Vec::new(), Vec::new());
         for _ in 0..REPEATS {

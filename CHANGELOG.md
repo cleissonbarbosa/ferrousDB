@@ -46,6 +46,18 @@ commit `d1c4d81`.
     `DropIndex`, `Begin`, `Commit`, `Rollback`.
   - The `to_string` method and the `FromStr` and `FromIterator<String>` impls
     are gone.
+- The database file has another format, with a version, checksums and a third of the
+  size. Files of earlier versions are not read: they are refused and left alone. The
+  layout is described in `src/core/file.rs`.
+- Library: a `Row` is an `id` and a list of `values` in the order of the schema, instead
+  of a map. `Table::value`, `Table::named` and `Row::get` read it; `Table::listed` and
+  `Table::add_row` add one. `Index::rebuild` takes the table. `RowEdits` and `RowUpdate`
+  name rows by their ids. The database, its tables and its indexes are no longer
+  `Serialize`: `FerrousDB::to_bytes` and `from_bytes` take their place, and `bincode`
+  is not a dependency anymore.
+- `1.5` is read as a `REAL` by `DataType::from_str`. `DataType` has two more variants,
+  `Real` and `Blob`.
+- The names of tables that earlier versions stored with their quotes are not looked for.
 - The shell is called `ferrousdb`, not `repl`.
 - The GUI of earlier versions, the binary `gui`, is gone, and with it the `druid`
   dependency: neither the library nor the shell links GTK. The desktop program is
@@ -72,7 +84,13 @@ commit `d1c4d81`.
   `IS NULL`, `IS NOT NULL` and parentheses, in `SELECT`, `UPDATE`, `DELETE` and
   `CHECK`. Literals are converted to the type of the column they are compared
   with.
-- `SELECT`: `DISTINCT`, `GROUP BY`, `HAVING`, the aggregates `COUNT`, `SUM`,
+- Types `REAL` (`FLOAT`, `DOUBLE`, `DOUBLE PRECISION`) and `BLOB`, with the literals
+  `2.5`, `1e3` and `x'0AFF'`. `INTEGER` and `REAL` are compared without rounding.
+- Every row has an id, which `rowid` reads. It never changes and is not used again.
+- Views: `CREATE VIEW [IF NOT EXISTS] name [(columns)] AS SELECT` and `DROP VIEW
+  [IF EXISTS]`. What a view needs cannot be taken from it. In the library,
+  `FerrousDB::create_view`, `drop_view`, `view_table`, `view_columns` and `View`.
+- `SELECT`: `DISTINCT`, `GROUP BY`, `HAVING`, the aggregates `COUNT`, `SUM`, `AVG`,
   `MIN` and `MAX` (with `DISTINCT` inside them), `ORDER BY` with `NULLS FIRST` and
   `NULLS LAST`, positions and aliases, qualified column names and table aliases.
 - Library: `FerrousDB::execute` returns an `Output` (`Rows(ResultSet)`,
@@ -81,7 +99,7 @@ commit `d1c4d81`.
   and `create_named_index`. The crate root exports `Output`, `ResultSet`,
   `Index`, `IndexType` and `sql_name`.
 - Library: `FerrousDB::edit_rows` updates, deletes and adds many rows at once, in
-  one or several tables, all or nothing. The rows are known by position and the
+  one or several tables, all or nothing. The rows are known by their ids and the
   constraints are checked once, when all the changes are made. The error,
   `EditError`, names the first row that breaks one.
 - `ALTER TABLE`: `RENAME TO`, `RENAME COLUMN`, `ADD COLUMN` and `MODIFY COLUMN` (with
@@ -90,8 +108,8 @@ commit `d1c4d81`.
   `FerrousDB::alter_table`, `Alteration`, `Place`, `ColumnSchema::to_sql` and
   `rename_in_condition`.
 - Library: `FerrousDB::check_integrity` looks at the whole database for rows that
-  break a constraint, values of the wrong type, and definitions and indexes that
-  make no sense. `FerrousDB::save_copy` writes the database to another file.
+  break a constraint, values of the wrong type, and definitions, indexes and views
+  that make no sense. `FerrousDB::save_copy` writes the database to another file.
 - REPL: `-c`/`--command` (repeatable, stops at the first error, exit status 1),
   a database path argument, `-h` and `-V`, statements over several lines, quoted
   text over several lines, and the dot commands `.help`, `.tables`, `.schema`,
@@ -104,8 +122,8 @@ commit `d1c4d81`.
   The log is no more readable by others than the database is.
 - GUI: `ferrousdb-gui`, a new desktop program. Rows are sorted, filtered and edited
   in a grid, and changes are reviewed as SQL before they are written; there are an
-  SQL editor, an editor and a diagram of the schema, import and export of CSV, JSON
-  and SQL, a copy of the database and a check of its integrity.
+  SQL editor, an editor and a diagram of the schema, views, import and export of CSV,
+  JSON and SQL, a copy of the database and a check of its integrity.
 - CI: the library and the REPL are built and tested on Linux, macOS and Windows,
   and so is the GUI; the minimum Rust version is tested; a security audit runs.
   Formatting and clippy run without failing the job, as they do not pass yet.

@@ -17,7 +17,7 @@ fn row(values: &[(&str, DataType)]) -> HashMap<String, DataType> {
         .collect()
 }
 
-fn update(row: usize, values: &[(&str, Option<DataType>)]) -> RowUpdate {
+fn update(row: i64, values: &[(&str, Option<DataType>)]) -> RowUpdate {
     RowUpdate {
         row,
         values: (values.iter())
@@ -49,7 +49,7 @@ fn check_index(db: &FerrousDB) {
     let rows = &db.tables["people"].rows;
     let index = &db.indexes["by_name"];
     for (position, row) in rows.iter().enumerate() {
-        let name = &row.data["name"];
+        let name = row.get(1).unwrap();
         assert!(index.find(name).unwrap().contains(&position));
     }
     let listed: usize = (index.iter_ordered().unwrap())
@@ -63,10 +63,10 @@ fn updates_deletes_and_inserts_are_made_together() {
     let mut db = people();
     let edits = RowEdits {
         updates: vec![
-            update(0, &[("name", Some(text("Anabela"))), ("age", None)]),
-            update(3, &[("age", Some(int(10)))]),
+            update(1, &[("name", Some(text("Anabela"))), ("age", None)]),
+            update(4, &[("age", Some(int(10)))]),
         ],
-        deletes: vec![2],
+        deletes: vec![3],
         inserts: vec![row(&[("id", int(3)), ("name", text("Zé"))])],
     };
     db.edit_rows(&[("people", &edits)]).unwrap();
@@ -83,12 +83,37 @@ fn updates_deletes_and_inserts_are_made_together() {
 }
 
 #[test]
+fn rows_are_deleted_in_whatever_order_they_are_listed() {
+    let mut db = people();
+    let edits = RowEdits {
+        updates: vec![update(2, &[("age", Some(int(7)))])],
+        deletes: vec![4, 1, 3],
+        ..Default::default()
+    };
+    db.edit_rows(&[("people", &edits)]).unwrap();
+    assert_eq!(
+        all(&db, "people"),
+        [vec![Some(int(2)), Some(text("Ivo")), Some(int(7))]]
+    );
+    check_index(&db);
+    let gone = RowEdits {
+        updates: vec![update(1, &[("age", None)])],
+        ..Default::default()
+    };
+    let error = db.edit_rows(&[("people", &gone)]).unwrap_err();
+    assert!(
+        error.to_string().contains("no row with the id 1"),
+        "{error}"
+    );
+}
+
+#[test]
 fn rows_can_swap_their_keys() {
     let mut db = people();
     let edits = RowEdits {
         updates: vec![
-            update(0, &[("id", Some(int(2)))]),
-            update(1, &[("id", Some(int(1)))]),
+            update(1, &[("id", Some(int(2)))]),
+            update(2, &[("id", Some(int(1)))]),
         ],
         ..Default::default()
     };
@@ -103,11 +128,11 @@ fn rows_can_swap_their_keys() {
 #[test]
 fn the_row_that_breaks_a_constraint_is_named_and_nothing_is_changed() {
     let before = people();
-    let good = || update(0, &[("name", Some(text("Outra")))]);
+    let good = || update(1, &[("name", Some(text("Outra")))]);
     let cases: Vec<(RowEdits, EditedRow, &str)> = vec![
         (
             RowEdits {
-                updates: vec![good(), update(2, &[("id", Some(int(4)))])],
+                updates: vec![good(), update(3, &[("id", Some(int(4)))])],
                 ..Default::default()
             },
             EditedRow::Update(1),
@@ -115,8 +140,8 @@ fn the_row_that_breaks_a_constraint_is_named_and_nothing_is_changed() {
         ),
         (
             RowEdits {
-                updates: vec![good(), update(2, &[("name", None)])],
-                deletes: vec![1],
+                updates: vec![good(), update(3, &[("name", None)])],
+                deletes: vec![2],
                 ..Default::default()
             },
             EditedRow::Update(1),
@@ -124,8 +149,8 @@ fn the_row_that_breaks_a_constraint_is_named_and_nothing_is_changed() {
         ),
         (
             RowEdits {
-                updates: (0..4)
-                    .map(|row| update(row, &[("age", Some(int(row as i64 - 1)))]))
+                updates: (1..=4)
+                    .map(|row| update(row, &[("age", Some(int(row - 2)))]))
                     .rev()
                     .collect(),
                 ..Default::default()
@@ -177,12 +202,12 @@ fn tables_are_changed_together_whatever_their_order() {
         ])
     };
     let orders = RowEdits {
-        updates: vec![update(0, &[("client", Some(int(3)))])],
+        updates: vec![update(1, &[("client", Some(int(3)))])],
         inserts: vec![row(&[("id", int(11)), ("client", int(3))])],
         ..Default::default()
     };
     let clients = RowEdits {
-        deletes: vec![0],
+        deletes: vec![1],
         inserts: vec![row(&[("id", int(3))])],
         ..Default::default()
     };
@@ -218,24 +243,24 @@ fn tables_are_changed_together_whatever_their_order() {
 #[test]
 fn mistakes_of_the_caller_are_errors() {
     let twice = RowEdits {
-        updates: vec![update(0, &[]), update(0, &[])],
+        updates: vec![update(1, &[]), update(1, &[])],
         ..Default::default()
     };
     let both = RowEdits {
-        updates: vec![update(1, &[])],
-        deletes: vec![1],
+        updates: vec![update(2, &[])],
+        deletes: vec![2],
         ..Default::default()
     };
     let deleted_twice = RowEdits {
-        deletes: vec![1, 1],
+        deletes: vec![2, 2],
         ..Default::default()
     };
     let beyond = RowEdits {
-        deletes: vec![4],
+        deletes: vec![5],
         ..Default::default()
     };
     let unknown = RowEdits {
-        updates: vec![update(0, &[("nope", None)])],
+        updates: vec![update(1, &[("nope", None)])],
         ..Default::default()
     };
     let before = people();
@@ -261,17 +286,18 @@ fn changes_are_in_the_file_and_a_failure_leaves_it_as_it_was() {
     db.execute("CREATE TABLE t (a INTEGER UNIQUE)").unwrap();
     db.execute("INSERT INTO t VALUES (1), (2), (3)").unwrap();
     let edits = RowEdits {
-        updates: vec![update(1, &[("a", Some(int(20)))])],
-        deletes: vec![0],
+        updates: vec![update(2, &[("a", Some(int(20)))])],
+        deletes: vec![1],
         ..Default::default()
     };
     db.edit_rows(&[("t", &edits)]).unwrap();
     let saved = std::fs::read(&path).unwrap();
     let broken = RowEdits {
-        updates: vec![update(0, &[("a", Some(int(3)))])],
+        updates: vec![update(2, &[("a", Some(int(3)))])],
         ..Default::default()
     };
-    assert!(db.edit_rows(&[("t", &broken)]).is_err());
+    let error = db.edit_rows(&[("t", &broken)]).unwrap_err();
+    assert_eq!(error.row, Some(EditedRow::Update(0)), "{error}");
     assert_eq!(std::fs::read(&path).unwrap(), saved);
     drop(db);
     let db = FerrousDB::open(&path).unwrap();
@@ -283,7 +309,7 @@ fn inside_a_transaction_one_table_can_be_changed_and_rolled_back() {
     let mut db = people();
     let before = people();
     let edits = RowEdits {
-        deletes: vec![0, 1],
+        deletes: vec![1, 2],
         ..Default::default()
     };
     db.begin().unwrap();
@@ -314,18 +340,18 @@ fn it_does_what_one_statement_for_each_row_does() {
         let mut one_by_one = db.clone();
         let mut edits = RowEdits::default();
         let mut statements = Vec::new();
-        for (position, row) in db.tables["people"].rows.iter().enumerate() {
-            let id = row.data["id"].get_value();
+        for row in &db.tables["people"].rows {
+            let id = row.get(0).unwrap().get_value();
             match rng.below(4) {
                 0 => {
-                    edits.deletes.push(position);
+                    edits.deletes.push(row.id);
                     statements.insert(0, format!("DELETE FROM people WHERE id = {id}"));
                 }
                 1 => {
                     let name = rng.pick(&["x", "it's", "é"]);
                     let age = rng.below(60) as i64 - 4;
                     edits.updates.push(update(
-                        position,
+                        row.id,
                         &[("name", Some(text(name))), ("age", Some(int(age)))],
                     ));
                     statements.push(format!(
@@ -334,7 +360,7 @@ fn it_does_what_one_statement_for_each_row_does() {
                     ));
                 }
                 2 => {
-                    edits.updates.push(update(position, &[("age", None)]));
+                    edits.updates.push(update(row.id, &[("age", None)]));
                     statements.push(format!("UPDATE people SET age = NULL WHERE id = {id}"));
                 }
                 _ => {}

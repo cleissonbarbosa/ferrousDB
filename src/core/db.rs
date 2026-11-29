@@ -1,25 +1,25 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
 };
 
-use serde::{Deserialize, Serialize};
-
 use super::{
     condition::Condition,
     constraints::{self, ReferencedKeys},
     error_handling::FerrousDBError,
+    file::{self, Unreadable},
     index::{Index, IndexType},
     lock::{self, DatabaseLock},
     permissions::keep_permissions,
     query::{self, Output, ResultSet},
-    row::Row,
+    row::{Real, Row},
     table::{canonical_type, ColumnSchema, Table},
     transaction::Transaction,
     undo::{Attempt, Scope},
+    view::View,
     write_ahead_log::WriteAheadLog,
 };
 use crate::{core::parser::command::SQLCommand, core::parser::sql_parser::parse_sql, DataType};
@@ -42,23 +42,20 @@ pub enum PageResult<'a> {
     Page(Vec<&'a Row>),
 }
 
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
-/// Represents the FerrousDB database.
+/// A database.
+#[derive(Clone, PartialEq, Debug)]
 pub struct FerrousDB {
     pub tables: HashMap<String, Table>,
     pub indexes: HashMap<String, Index>,
-    is_loaded: bool,
+    pub views: HashMap<String, View>,
     /// File the database is saved to, or `None` for a database that lives
     /// only in memory. It is not part of the saved data.
-    #[serde(skip)]
     path: Option<PathBuf>,
     /// Keeps other sessions from opening the file. Shared by the copies of
     /// the database, and not part of the saved data.
-    #[serde(skip)]
     lock: DatabaseLock,
     /// The transaction that is open, if there is one. It is not part of the
     /// saved data.
-    #[serde(skip)]
     pub(super) transaction: Option<Transaction>,
 }
 
@@ -100,21 +97,10 @@ impl FerrousDB {
         // Locked before it is read, or another session could still change it.
         let lock = DatabaseLock::acquire(&path)?;
         let mut db = match fs::read(&path) {
-            Ok(bytes) => decode(&bytes).map_err(|err| FerrousDBError::CorruptDatabase {
-                path: path.display().to_string(),
-                reason: describe_decode_error(&err),
-            })?,
+            Ok(bytes) => Self::decode(&bytes, path.display())?,
             Err(err) if err.kind() == io::ErrorKind::NotFound => Self::in_memory(),
             Err(err) => return Err(err.into()),
         };
-        // Earlier versions let a table feed the index of another, when both
-        // had an index of the same name.
-        for index in db.indexes.values_mut() {
-            if let Some(table) = db.tables.get(index.table_name()) {
-                index.rebuild(&table.rows);
-            }
-        }
-        db.is_loaded = true;
         db.path = Some(path);
         db.lock = lock;
         Ok(db)
@@ -126,7 +112,7 @@ impl FerrousDB {
         FerrousDB {
             tables: HashMap::new(),
             indexes: HashMap::new(),
-            is_loaded: true,
+            views: HashMap::new(),
             path: None,
             lock: DatabaseLock::default(),
             transaction: None,
@@ -168,9 +154,7 @@ impl FerrousDB {
         name: &str,
         mut columns: Vec<ColumnSchema>,
     ) -> Result<(), FerrousDBError> {
-        if self.tables.contains_key(name) {
-            return Err(FerrousDBError::TableExists(name.to_string()));
-        }
+        self.check_free(name)?;
         if name.is_empty() || columns.iter().any(|column| column.name.is_empty()) {
             return Err(FerrousDBError::ParseError(
                 "A table and its columns need a name".to_string(),
@@ -184,11 +168,7 @@ impl FerrousDB {
                 .to_string();
         }
 
-        let table = Table {
-            name: name.to_string(),
-            schema: columns,
-            rows: Vec::new(),
-        };
+        let table = Table::new(name.to_string(), columns);
         constraints::check_schema(&self.tables, &table)?;
         self.tables.insert(name.to_string(), table);
         Ok(())
@@ -224,6 +204,21 @@ impl FerrousDB {
         table_name: &str,
         rows: Vec<HashMap<String, DataType>>,
     ) -> Result<usize, FerrousDBError> {
+        let table = self.table(table_name)?;
+        let rows = rows
+            .into_iter()
+            .map(|row| fitted_row(table, row))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.insert_listed(table_name, rows)
+    }
+
+    /// Inserts rows of values in the order of the schema, which are of its
+    /// types.
+    fn insert_listed(
+        &mut self,
+        table_name: &str,
+        rows: Vec<Vec<Option<DataType>>>,
+    ) -> Result<usize, FerrousDBError> {
         self.apply(Scope::NewRows(table_name), |db| {
             db.insert_in_place(table_name, rows)
         })
@@ -232,37 +227,38 @@ impl FerrousDB {
     fn insert_in_place(
         &mut self,
         table_name: &str,
-        rows: Vec<HashMap<String, DataType>>,
+        rows: Vec<Vec<Option<DataType>>>,
     ) -> Result<usize, FerrousDBError> {
         let table = self
             .tables
             .get_mut(table_name)
             .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
-        // One value of each column that any of the rows has.
-        let mut written: HashMap<String, DataType> = HashMap::new();
-        for row in &rows {
-            check_types(table, row)?;
-            for (column, value) in row {
-                if !written.contains_key(column) {
-                    written.insert(column.clone(), value.clone());
-                }
-            }
+        let first = table.rows.len();
+        for row in rows {
+            table.add_row(row)?;
         }
 
-        let first = table.rows.len();
-        table.rows.extend(rows.into_iter().map(|data| Row { data }));
+        let Some(table) = self.tables.get(table_name) else {
+            return Ok(0);
+        };
         let positions: Vec<usize> = (first..table.rows.len()).collect();
+        // The columns that any of the rows has a value in.
+        let added = &table.rows[first..];
+        let written = table.schema.iter().enumerate();
+        let written = written.filter(|(at, _)| added.iter().any(|row| row.get(*at).is_some()));
+        let written: HashSet<&str> = written.map(|(_, column)| column.name.as_str()).collect();
         constraints::check_rows(&self.tables, table_name, &positions, &written)?;
 
-        if let Some(table) = self.tables.get(table_name) {
-            for index in self.indexes.values_mut() {
-                if index.table_name() != table_name {
-                    continue;
-                }
-                for (position, row) in table.rows.iter().enumerate().skip(first) {
-                    if let Some(value) = row.data.get(index.column_name()) {
-                        index.insert(value.clone(), position);
-                    }
+        for index in self.indexes.values_mut() {
+            if index.table_name() != table_name {
+                continue;
+            }
+            let Some(column) = table.position(index.column_name()) else {
+                continue;
+            };
+            for (position, row) in table.rows.iter().enumerate().skip(first) {
+                if let Some(value) = row.get(column) {
+                    index.insert(value.clone(), position);
                 }
             }
         }
@@ -277,20 +273,15 @@ impl FerrousDB {
         columns: Option<Vec<String>>,
         rows: Vec<Vec<Option<DataType>>>,
     ) -> Result<usize, FerrousDBError> {
-        let table = self
-            .tables
-            .get(table_name)
-            .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
-        let columns: Vec<String> = match columns {
+        let table = self.table(table_name)?;
+        let columns: Vec<usize> = match columns {
             Some(columns) => {
-                // A row keeps nothing of a NULL, so nobody would notice one
-                // for a column that does not exist.
-                for column in &columns {
-                    check_column(table, column)?;
-                }
-                columns
+                let columns = columns
+                    .iter()
+                    .map(|column| query::check_column(table, column));
+                columns.collect::<Result<_, _>>()?
             }
-            None => table.schema.iter().map(|col| col.name.clone()).collect(),
+            None => (0..table.schema.len()).collect(),
         };
         let mut data = Vec::with_capacity(rows.len());
         for row in rows {
@@ -302,14 +293,25 @@ impl FerrousDB {
                     row.len()
                 )));
             }
-            let values = columns.iter().cloned().zip(row);
-            data.push(
-                values
-                    .filter_map(|(column, value)| Some((column, value?)))
-                    .collect(),
-            );
+            let mut values = vec![None; table.schema.len()];
+            for (&column, value) in columns.iter().zip(row) {
+                values[column] = value
+                    .map(|value| fitted_at(table, column, value))
+                    .transpose()?;
+            }
+            data.push(values);
         }
-        self.insert_many(table_name, data)
+        self.insert_listed(table_name, data)
+    }
+
+    /// The table called `name`.
+    pub(super) fn table(&self, name: &str) -> Result<&Table, FerrousDBError> {
+        self.tables
+            .get(name)
+            .ok_or_else(|| match self.views.contains_key(name) {
+                true => FerrousDBError::ParseError(format!("'{name}' is a view, not a table")),
+                false => FerrousDBError::TableNotFound(name.to_string()),
+            })
     }
 
     pub fn update(
@@ -333,56 +335,50 @@ impl FerrousDB {
         assignments: HashMap<String, Option<DataType>>,
         condition: Option<String>,
     ) -> Result<usize, FerrousDBError> {
-        let table = self
-            .tables
-            .get(table_name)
-            .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
-        let mut written = HashMap::new();
-        for (column, value) in &assignments {
-            check_column(table, column)?;
-            if let Some(value) = value {
-                written.insert(column.clone(), value.clone());
-            }
-        }
-        check_types(table, &written)?;
+        let table = self.table(table_name)?;
+        let assignments = assignments
+            .into_iter()
+            .map(|(column, value)| fitted(table, &column, value))
+            .collect::<Result<Vec<_>, _>>()?;
         let updated = matching_rows(table, condition.as_deref())?;
         if updated.is_empty() {
             return Ok(0);
         }
         self.apply(Scope::Rows(table_name, &updated), |db| {
-            db.update_in_place(table_name, &updated, &assignments, &written)
+            db.update_in_place(table_name, &updated, &assignments)
         })?;
         Ok(updated.len())
     }
 
-    /// Writes `assignments` to the rows at the positions in `updated`.
-    /// `written` is the part of them that is not NULL.
+    /// Writes `assignments`, the new value of each column, to the rows at the
+    /// positions in `updated`.
     fn update_in_place(
         &mut self,
         table_name: &str,
         updated: &[usize],
-        assignments: &HashMap<String, Option<DataType>>,
-        written: &HashMap<String, DataType>,
+        assignments: &[(usize, Option<DataType>)],
     ) -> Result<(), FerrousDBError> {
         let keys = ReferencedKeys::before(&self.tables, table_name);
         let table = self
             .tables
             .get_mut(table_name)
             .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
-        let mut indexes: Vec<&mut Index> = self
+        let mut indexes: Vec<(&mut Index, usize, &Option<DataType>)> = self
             .indexes
             .values_mut()
-            .filter(|index| {
-                index.table_name() == table_name && assignments.contains_key(index.column_name())
+            .filter(|index| index.table_name() == table_name)
+            .filter_map(|index| {
+                let column = table.position(index.column_name())?;
+                let (_, new) = assignments.iter().find(|(at, _)| *at == column)?;
+                Some((index, column, new))
             })
             .collect();
+        let columns = table.schema.len();
         for &position in updated {
             let row = &mut table.rows[position];
             if updated.len() <= MAX_INDEX_MOVES {
-                for index in &mut indexes {
-                    let old = row.data.get(index.column_name());
-                    let new = assignments.get(index.column_name()).cloned().flatten();
-                    match (old, new) {
+                for (index, column, new) in &mut indexes {
+                    match (row.get(*column), (*new).clone()) {
                         (Some(old), Some(new)) => index.update(old, new, position),
                         (Some(old), None) => index.remove(old, position),
                         (None, Some(new)) => index.insert(new, position),
@@ -390,19 +386,20 @@ impl FerrousDB {
                     }
                 }
             }
+            row.values.resize(columns, None);
             for (column, value) in assignments {
-                match value {
-                    Some(value) => row.data.insert(column.clone(), value.clone()),
-                    None => row.data.remove(column),
-                };
+                row.values[*column].clone_from(value);
             }
         }
         if updated.len() > MAX_INDEX_MOVES {
-            for index in indexes {
-                index.rebuild(&table.rows);
+            for (index, ..) in indexes {
+                index.rebuild(table);
             }
         }
-        constraints::check_rows(&self.tables, table_name, updated, written)?;
+        let table = self.table(table_name)?;
+        let written = assignments.iter().filter(|(_, value)| value.is_some());
+        let written = written.map(|(column, _)| table.schema[*column].name.as_str());
+        constraints::check_rows(&self.tables, table_name, updated, &written.collect())?;
         keys.check_after(&self.tables, table_name)
     }
 
@@ -411,10 +408,7 @@ impl FerrousDB {
         table_name: &str,
         condition: Option<String>,
     ) -> Result<usize, FerrousDBError> {
-        let table = self
-            .tables
-            .get(table_name)
-            .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
+        let table = self.table(table_name)?;
         let deleted = matching_rows(table, condition.as_deref())?;
         if deleted.is_empty() {
             return Ok(0);
@@ -450,7 +444,7 @@ impl FerrousDB {
         // table's indexes are built again.
         for index in self.indexes.values_mut() {
             if index.table_name() == table_name {
-                index.rebuild(&table.rows);
+                index.rebuild(table);
             }
         }
         keys.check_after(&self.tables, table_name)
@@ -473,8 +467,9 @@ impl FerrousDB {
         let Some(table) = self.tables.get(table_name) else {
             return PageResult::TableNotFound;
         };
-        let group_by = group_by.filter(|column| query::check_column(table, column).is_ok());
-        let order_by = order_by.filter(|(column, _)| query::check_column(table, column).is_ok());
+        let group_by = group_by.and_then(|column| table.position(&column));
+        let order_by =
+            order_by.and_then(|(column, ascending)| Some((table.position(&column)?, ascending)));
         page_of(table, None, page_number, page_size, group_by, order_by)
     }
 
@@ -497,12 +492,13 @@ impl FerrousDB {
         let filter = condition
             .map(|condition| Condition::parse(table, condition))
             .transpose()?;
-        if let Some(column) = &group_by {
-            query::check_column(table, column)?;
-        }
-        if let Some((column, _)) = &order_by {
-            query::check_column(table, column)?;
-        }
+        let group_by = group_by
+            .map(|column| query::check_column(table, &column))
+            .transpose()?;
+        let order_by = order_by
+            .map(|(column, ascending)| Ok((query::check_column(table, &column)?, ascending)))
+            .transpose()
+            .map_err(|err: FerrousDBError| err)?;
         Ok(page_of(
             table,
             filter.as_ref(),
@@ -523,20 +519,12 @@ impl FerrousDB {
     /// Runs a `SELECT` without changing anything, not even the statement log.
     /// Any other statement is an error.
     pub fn query(&self, sql: &str) -> Result<ResultSet, FerrousDBError> {
-        match self.with_stored_names(parse_sql(sql)?) {
+        match parse_sql(sql)? {
             SQLCommand::SelectFrom(select) => self.select(&select),
             _ => Err(FerrousDBError::ParseError(
                 "Only SELECT can be run as a query".to_string(),
             )),
         }
-    }
-
-    fn select(&self, select: &query::Select) -> Result<ResultSet, FerrousDBError> {
-        let table = self
-            .tables
-            .get(&select.table)
-            .ok_or_else(|| FerrousDBError::TableNotFound(select.table.clone()))?;
-        query::run(select, table)
     }
 
     /// Runs one statement and returns its outcome as text: the rows of a
@@ -549,7 +537,7 @@ impl FerrousDB {
 
     /// Runs one statement.
     pub fn execute(&mut self, sql: &str) -> Result<Output, FerrousDBError> {
-        let command = self.with_stored_names(parse_sql(sql)?);
+        let command = parse_sql(sql)?;
         self.log_command(&command)?;
         match command {
             SQLCommand::CreateTable {
@@ -602,7 +590,8 @@ impl FerrousDB {
                 Err(e) => Err(e),
             },
             SQLCommand::DropTable { name, if_exists } => {
-                if if_exists && !self.tables.contains_key(&name) {
+                let is_there = self.tables.contains_key(&name) || self.views.contains_key(&name);
+                if if_exists && !is_there {
                     return Ok(Output::Done(format!("Table '{}' does not exist", name)));
                 }
                 self.drop_table(&name)?;
@@ -640,6 +629,26 @@ impl FerrousDB {
                 }
                 self.drop_index(&name)?;
                 Ok(Output::Done(format!("Index '{}' dropped", name)))
+            }
+            SQLCommand::CreateView {
+                name,
+                columns,
+                query,
+                if_not_exists,
+            } => {
+                if if_not_exists && self.views.contains_key(&name) {
+                    return Ok(Output::Done(format!("View '{}' already exists", name)));
+                }
+                self.add_view(&name, columns, &query)?;
+                Ok(Output::Done(format!("View '{}' created", name)))
+            }
+            SQLCommand::DropView { name, if_exists } => {
+                let is_there = self.views.contains_key(&name) || self.tables.contains_key(&name);
+                if if_exists && !is_there {
+                    return Ok(Output::Done(format!("View '{}' does not exist", name)));
+                }
+                self.drop_view(&name)?;
+                Ok(Output::Done(format!("View '{}' dropped", name)))
             }
             SQLCommand::Begin => {
                 self.begin()?;
@@ -687,14 +696,33 @@ impl FerrousDB {
             return Ok(());
         };
         self.lock.check()?;
-        Ok(replace_file(path, &self.encode()?, path)?)
+        Ok(replace_file(path, &self.to_bytes()?, path)?)
     }
 
-    /// The contents of the file of the database.
-    pub(super) fn encode(&self) -> Result<Vec<u8>, FerrousDBError> {
-        let encoded = bincode::serialize(self)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        Ok(encoded)
+    /// The contents of a file with the database. Equal databases give equal
+    /// bytes.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, FerrousDBError> {
+        file::encode(self)
+    }
+
+    /// Reads what [`FerrousDB::to_bytes`] gives, or the contents of a database
+    /// file, as a database that lives only in memory.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, FerrousDBError> {
+        Self::decode(bytes, "the database")
+    }
+
+    /// Reads the contents of the file at `path`.
+    fn decode(bytes: &[u8], path: impl ToString) -> Result<Self, FerrousDBError> {
+        file::decode(bytes).map_err(|err| match err {
+            Unreadable::Newer(version) => FerrousDBError::NewerDatabase {
+                path: path.to_string(),
+                version,
+            },
+            err => FerrousDBError::CorruptDatabase {
+                path: path.to_string(),
+                reason: err.to_string(),
+            },
+        })
     }
 
     /// The file of the database, if it has one.
@@ -801,31 +829,6 @@ impl ParentDir {
     }
 }
 
-/// Reads the contents of a database file, in the format `bincode::serialize`
-/// writes.
-///
-/// Bytes left over are an error, unlike in `bincode::deserialize`: a file of
-/// zeros would otherwise read as an empty database, and the next change would
-/// overwrite it. The limit keeps a damaged length from asking for more memory
-/// than the file could fill.
-fn decode(bytes: &[u8]) -> Result<FerrousDB, bincode::Error> {
-    use bincode::Options;
-
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(bytes.len() as u64)
-        .deserialize(bytes)
-}
-
-fn describe_decode_error(err: &bincode::Error) -> String {
-    match **err {
-        bincode::ErrorKind::Io(ref source) if source.kind() == io::ErrorKind::UnexpectedEof => {
-            "the file is truncated".to_string()
-        }
-        _ => err.to_string(),
-    }
-}
-
 /// One page of the rows of `table` that `filter` accepts, grouped and ordered
 /// as asked.
 fn page_of<'a>(
@@ -833,8 +836,8 @@ fn page_of<'a>(
     filter: Option<&Condition>,
     page_number: usize,
     page_size: usize,
-    group_by: Option<String>,
-    order_by: Option<(String, bool)>,
+    group_by: Option<usize>,
+    order_by: Option<(usize, bool)>,
 ) -> PageResult<'a> {
     let rows = table
         .rows
@@ -846,12 +849,12 @@ fn page_of<'a>(
     let page: Vec<&Row> = if group_by.is_none() && order_by.is_none() {
         rows.skip(start).take(page_size).collect()
     } else {
-        let mut rows = match &group_by {
+        let mut rows = match group_by {
             Some(column) => query::first_of_each_group(rows, column),
             None => rows.collect(),
         };
-        if let Some((column, ascending)) = &order_by {
-            query::sort_rows(&mut rows, column, *ascending);
+        if let Some((column, ascending)) = order_by {
+            query::sort_rows(&mut rows, column, ascending);
         }
         rows.into_iter().skip(start).take(page_size).collect()
     };
@@ -880,31 +883,40 @@ fn matching_rows(table: &Table, condition: Option<&str>) -> Result<Vec<usize>, F
         .collect())
 }
 
-/// Checks that `table` has the column, and returns it.
-fn check_column<'a>(
-    table: &'a Table,
-    column_name: &str,
-) -> Result<&'a ColumnSchema, FerrousDBError> {
-    table
-        .schema
-        .iter()
-        .find(|col| col.name == column_name)
-        .ok_or_else(|| FerrousDBError::ColumnNotFound(column_name.to_string()))
+/// A value as the column of `table` at a position keeps it, if it is one that
+/// the column can keep.
+fn fitted_at(table: &Table, column: usize, value: DataType) -> Result<DataType, FerrousDBError> {
+    let schema = &table.schema[column];
+    match (canonical_type(&schema.data_type), value) {
+        // A whole number is written without a point more often than with one.
+        (Some("REAL"), DataType::Integer(number)) => Real::exact(number).map(DataType::Real),
+        (declared, value) => (declared == Some(value.get_type())).then_some(value),
+    }
+    .ok_or_else(|| FerrousDBError::TypeMismatch(schema.name.clone()))
 }
 
-/// Checks that every column in `values` exists in `table` and is given a
-/// value of the column's type.
-pub(super) fn check_types(
+/// A value for a column of `table` and the position of the column.
+pub(super) fn fitted(
     table: &Table,
-    values: &HashMap<String, DataType>,
-) -> Result<(), FerrousDBError> {
-    for (column_name, value) in values {
-        let column = check_column(table, column_name)?;
-        if canonical_type(&column.data_type) != Some(value.get_type()) {
-            return Err(FerrousDBError::TypeMismatch(column_name.clone()));
-        }
+    column: &str,
+    value: Option<DataType>,
+) -> Result<(usize, Option<DataType>), FerrousDBError> {
+    let column = query::check_column(table, column)?;
+    let value = value.map(|value| fitted_at(table, column, value));
+    Ok((column, value.transpose()?))
+}
+
+/// The values of a row by the name of their column, in the order of the schema.
+pub(super) fn fitted_row(
+    table: &Table,
+    values: HashMap<String, DataType>,
+) -> Result<Vec<Option<DataType>>, FerrousDBError> {
+    let mut row = vec![None; table.schema.len()];
+    for (column, value) in values {
+        let (column, value) = fitted(table, &column, Some(value))?;
+        row[column] = value;
     }
-    Ok(())
+    Ok(row)
 }
 
 #[cfg(test)]
@@ -973,7 +985,10 @@ mod tests {
         db.tables["users"]
             .rows
             .iter()
-            .map(|row| (row.data["name"].get_value(), row.data["age"].get_value()))
+            .map(|row| {
+                let text = |column| row.get(column).unwrap().get_value();
+                (text(0), text(1))
+            })
             .collect()
     }
 
@@ -1003,8 +1018,8 @@ mod tests {
 
         assert_eq!(db.tables.get("users").unwrap().rows.len(), 1);
         let row = &db.tables.get("users").unwrap().rows[0];
-        assert_eq!(row.data.get("name").unwrap().get_value(), "Alice");
-        assert_eq!(row.data.get("age").unwrap().get_value(), "30");
+        assert_eq!(row.get(0).unwrap().get_value(), "Alice");
+        assert_eq!(row.get(1).unwrap().get_value(), "30");
     }
 
     #[test]
@@ -1023,8 +1038,8 @@ mod tests {
         match table {
             PageResult::Page(rows) => {
                 assert_eq!(rows.len(), 2);
-                assert_eq!(rows[0].data.get("name").unwrap().get_value(), "User3");
-                assert_eq!(rows[1].data.get("name").unwrap().get_value(), "User4");
+                assert_eq!(rows[0].get(0).unwrap().get_value(), "User3");
+                assert_eq!(rows[1].get(0).unwrap().get_value(), "User4");
             }
             _ => panic!("Expected PageResult::Page"),
         };
@@ -1034,7 +1049,7 @@ mod tests {
         match table {
             PageResult::Page(rows) => {
                 assert_eq!(rows.len(), 1); // Only 1 row left
-                assert_eq!(rows[0].data.get("name").unwrap().get_value(), "User5");
+                assert_eq!(rows[0].get(0).unwrap().get_value(), "User5");
             }
             _ => panic!("Expected PageResult::Page"),
         };
@@ -1092,6 +1107,9 @@ mod tests {
                 ColumnSchema::new("a".to_string(), "int".to_string()),
                 ColumnSchema::new("b".to_string(), "VARCHAR(50)".to_string()),
                 ColumnSchema::new("c".to_string(), "Bool".to_string()),
+                ColumnSchema::new("d".to_string(), "Double Precision".to_string()),
+                ColumnSchema::new("e".to_string(), "float(24)".to_string()),
+                ColumnSchema::new("f".to_string(), "blob".to_string()),
             ],
         )
         .unwrap();
@@ -1100,7 +1118,10 @@ mod tests {
             .iter()
             .map(|column| column.data_type.as_str())
             .collect();
-        assert_eq!(types, ["INTEGER", "TEXT", "BOOLEAN"]);
+        assert_eq!(
+            types,
+            ["INTEGER", "TEXT", "BOOLEAN", "REAL", "REAL", "BLOB"]
+        );
 
         let row = HashMap::from([
             ("a".to_string(), DataType::Integer(1)),
@@ -1109,10 +1130,10 @@ mod tests {
         ]);
         db.insert_into("t", row).unwrap();
 
-        let unsupported = vec![ColumnSchema::new("a".to_string(), "BLOB".to_string())];
+        let unsupported = vec![ColumnSchema::new("a".to_string(), "DATE".to_string())];
         assert!(matches!(
             db.create_table("u", unsupported),
-            Err(FerrousDBError::UnsupportedType(name)) if name == "BLOB"
+            Err(FerrousDBError::UnsupportedType(name)) if name == "DATE"
         ));
         assert!(!db.tables.contains_key("u"));
     }
@@ -1224,7 +1245,7 @@ mod tests {
             match db.get_page_where("users", Some(condition), 1, 10, None, order) {
                 Ok(PageResult::Page(rows)) => rows
                     .iter()
-                    .map(|row| row.data["name"].get_value())
+                    .map(|row| row.get(0).unwrap().get_value())
                     .collect(),
                 _ => panic!("expected a page for {}", condition),
             }
@@ -1265,7 +1286,7 @@ mod tests {
             "",
             "SELEC * FROM users",
             "CREATE TABLE users (name TEXT)",
-            "CREATE TABLE other (a BLOB)",
+            "CREATE TABLE other (a DATE)",
             "INSERT INTO users (name, age) VALUES (30, 'Alice')",
             "INSERT INTO users (name, height) VALUES ('Carol', 170)",
             "INSERT INTO missing (a) VALUES (1)",

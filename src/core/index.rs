@@ -1,24 +1,20 @@
 use std::collections::BTreeMap;
 use std::ops::{Bound, RangeBounds};
 
-use serde::{Deserialize, Deserializer, Serialize};
-
-use crate::{DataType, Row};
+use crate::{DataType, Table};
 
 /// Finds the rows of a table by the value of one column.
 ///
 /// Rows are known by their position in the table. A row with no value in the
 /// column is not in the index, so what the index lists can be fewer rows than
 /// the table has.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Index {
     table_name: String,
     column_name: String,
     index_type: IndexType,
     /// The rows holding each value: never an empty list, always in ascending
-    /// order and without repeats. In the database file this reads the same as
-    /// the `HashMap` it once was.
-    #[serde(deserialize_with = "sorted_entries")]
+    /// order and without repeats.
     entries: BTreeMap<DataType, Vec<usize>>,
 }
 
@@ -27,7 +23,7 @@ pub struct Index {
 /// Both kinds are kept as an ordered map. A hash index still refuses the
 /// questions about order, so that nothing comes to depend on an order it does
 /// not promise.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexType {
     /// Equality, ranges and ordered iteration.
     BTree,
@@ -101,11 +97,15 @@ impl Index {
         self.column_name = column_name.to_string();
     }
 
-    /// Builds the entries again from `rows`, for when rows changed position.
-    pub fn rebuild(&mut self, rows: &[Row]) {
+    /// Builds the entries again from the rows of `table`, for when rows
+    /// changed position.
+    pub fn rebuild(&mut self, table: &Table) {
         self.entries.clear();
-        for (row_index, row) in rows.iter().enumerate() {
-            let Some(value) = row.data.get(&self.column_name) else {
+        let Some(column) = table.position(&self.column_name) else {
+            return;
+        };
+        for (row_index, row) in table.rows.iter().enumerate() {
+            let Some(value) = row.get(column) else {
                 continue;
             };
             // Only the first row with a value needs a copy of it.
@@ -183,54 +183,10 @@ fn add_row(rows: &mut Vec<usize>, row_index: usize) {
     }
 }
 
-/// Reads the entries from a database file. Files from before the rows were
-/// kept in order can list them in any order, and looking up a row would then
-/// miss it.
-fn sorted_entries<'de, D>(deserializer: D) -> Result<BTreeMap<DataType, Vec<usize>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let mut entries = BTreeMap::<DataType, Vec<usize>>::deserialize(deserializer)?;
-    entries.retain(|_, rows| {
-        rows.sort_unstable();
-        rows.dedup();
-        !rows.is_empty()
-    });
-    Ok(entries)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-
-    /// The index as it was before its entries were ordered, for reading and
-    /// writing the files of that time.
-    #[derive(Debug, Serialize, Deserialize, PartialEq)]
-    struct UnorderedIndex {
-        table_name: String,
-        column_name: String,
-        index_type: IndexType,
-        entries: HashMap<DataType, Vec<usize>>,
-    }
-
-    /// Written by the code of that time. The index is on column `c` of table
-    /// `t` and its entries are, in this order, `true: [2]`, `-7: [0]`,
-    /// `'\u{e7}': [5]` and `300: [3, 4, 1]`, that last list out of order
-    /// because of an update.
-    #[rustfmt::skip]
-    const UNORDERED_BYTES: [u8; 153] = [
-        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x74, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x63, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
-        0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xf9, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc3, 0xa7, 0x01, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
-        0x00, 0x2c, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
+    use crate::ColumnSchema;
 
     fn int(value: i64) -> DataType {
         DataType::Integer(value)
@@ -389,20 +345,15 @@ mod tests {
 
     #[test]
     fn rebuilding_lists_every_row_that_has_a_value() {
-        let row = |value: Option<DataType>| Row {
-            data: value
-                .map(|value| ("c".to_string(), value))
-                .into_iter()
-                .collect(),
-        };
+        let columns = ["x", "c"].map(|name| ColumnSchema::new(name.into(), "TEXT".into()));
+        let mut table = Table::new("t".to_string(), columns.to_vec());
+        for value in [Some("b"), None, Some("a"), Some("b")] {
+            let values = vec![Some(text("x")), value.map(text)];
+            table.add_row(values).unwrap();
+        }
         let mut index = btree(&[(8, 0), (9, 50)]);
 
-        index.rebuild(&[
-            row(Some(text("b"))),
-            row(None),
-            row(Some(text("a"))),
-            row(Some(text("b"))),
-        ]);
+        index.rebuild(&table);
 
         assert_eq!(index.column_name(), "c");
         assert_eq!(index.table_name(), "t");
@@ -410,8 +361,9 @@ mod tests {
             rows(index.iter_ordered()),
             [(text("a"), vec![2]), (text("b"), vec![0, 3])]
         );
-        index.rebuild(&[]);
-        assert_eq!(rows(index.iter_ordered()), []);
+        table.schema[1].name = "d".to_string();
+        index.rebuild(&table);
+        assert_eq!(rows(index.iter_ordered()), [], "it has no such column");
     }
 
     /// Runs the same random changes on an index and on the plainest model of
@@ -462,100 +414,6 @@ mod tests {
                 .map(|(value, row)| (int(value), row))
                 .collect();
             assert_eq!(listed, expected, "after step {}", step);
-        }
-    }
-
-    #[test]
-    fn bytes_of_the_unordered_format_open_as_an_ordered_index() {
-        let index: Index = bincode::deserialize(&UNORDERED_BYTES).unwrap();
-
-        assert_eq!(index.table_name(), "t");
-        assert_eq!(index.column_name(), "c");
-        assert_eq!(
-            rows(index.iter_ordered()),
-            [
-                (text("\u{e7}"), vec![5]),
-                (int(-7), vec![0]),
-                (int(300), vec![1, 3, 4]),
-                (DataType::Boolean(true), vec![2]),
-            ]
-        );
-
-        // Every row can still be taken out, even those listed out of order.
-        let mut index = index;
-        for row in [3, 4, 1] {
-            index.remove(&int(300), row);
-        }
-        assert!(!index.contains(&int(300)));
-    }
-
-    #[test]
-    fn bytes_of_the_ordered_format_open_in_the_unordered_one() {
-        let index: Index = bincode::deserialize(&UNORDERED_BYTES).unwrap();
-        let bytes = bincode::serialize(&index).unwrap();
-        assert_eq!(bytes.len(), UNORDERED_BYTES.len());
-
-        // The struct below stands for the old code only if it reads what the
-        // old code wrote.
-        let mut written_then: UnorderedIndex = bincode::deserialize(&UNORDERED_BYTES).unwrap();
-        for rows in written_then.entries.values_mut() {
-            rows.sort();
-        }
-        let read_back: UnorderedIndex = bincode::deserialize(&bytes).unwrap();
-        assert_eq!(read_back, written_then);
-    }
-
-    #[test]
-    fn both_formats_hold_the_same_entries_for_many_values() {
-        for index_type in [IndexType::BTree, IndexType::Hash] {
-            let mut old = UnorderedIndex {
-                table_name: "t".to_string(),
-                column_name: "c".to_string(),
-                index_type: index_type.clone(),
-                entries: HashMap::new(),
-            };
-            let mut new = Index::new("t".to_string(), "c".to_string(), index_type);
-            for row in 0..1_000 {
-                let value = match row % 3 {
-                    0 => int(row as i64 % 40 - 20),
-                    1 => text(&format!("value {}", row % 70)),
-                    _ => DataType::Boolean(row % 2 == 0),
-                };
-                old.entries.entry(value.clone()).or_default().push(row);
-                new.insert(value, row);
-            }
-
-            let old_bytes = bincode::serialize(&old).unwrap();
-            let new_bytes = bincode::serialize(&new).unwrap();
-            assert_eq!(old_bytes.len(), new_bytes.len());
-            assert_eq!(bincode::deserialize::<Index>(&old_bytes).unwrap(), new);
-            assert_eq!(
-                bincode::deserialize::<UnorderedIndex>(&new_bytes).unwrap(),
-                old
-            );
-        }
-    }
-
-    #[test]
-    fn opening_drops_repeated_rows_and_values_without_rows() {
-        let old = UnorderedIndex {
-            table_name: "t".to_string(),
-            column_name: "c".to_string(),
-            index_type: IndexType::BTree,
-            entries: HashMap::from([(int(1), vec![4, 2, 4]), (int(2), vec![])]),
-        };
-        let bytes = bincode::serialize(&old).unwrap();
-
-        let index: Index = bincode::deserialize(&bytes).unwrap();
-        assert_well_formed(&index);
-        assert_eq!(index.find(&int(1)), Some(&vec![2, 4]));
-        assert!(!index.contains(&int(2)));
-    }
-
-    #[test]
-    fn a_damaged_index_is_an_error_and_not_a_panic() {
-        for length in 0..UNORDERED_BYTES.len() {
-            assert!(bincode::deserialize::<Index>(&UNORDERED_BYTES[..length]).is_err());
         }
     }
 }

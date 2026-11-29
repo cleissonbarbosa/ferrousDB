@@ -1,25 +1,11 @@
-//! The names of tables, as written in SQL and as stored.
+//! The names of tables and columns, as written in SQL.
 //!
 //! The quotes around a name are not part of it: `t`, `"t"` and `` `t` `` are
-//! one table. Earlier versions stored the quotes too, so a table can be under
-//! a name such as `"my table"`. Those tables are found without the quotes as
-//! well, unless another one has that very name. With the quotes quoted, as in
-//! `"""my table"""`, they are found always.
+//! one table.
 
-use std::collections::HashMap;
+use sqlparser::{ast::ObjectName, keywords::ALL_KEYWORDS};
 
-use sqlparser::{ast::ObjectName, keywords::ALL_KEYWORDS, tokenizer::Token};
-
-use super::{
-    alter::Alteration,
-    db::FerrousDB,
-    error_handling::FerrousDBError,
-    parser::{
-        command::SQLCommand,
-        limits::{parse_within_limits, parser_error},
-    },
-    table::{Constraint, Table},
-};
+use super::db::FerrousDB;
 
 /// A name in SQL, without the quotes it may be written with.
 pub(crate) fn plain(name: &ObjectName) -> String {
@@ -41,8 +27,8 @@ pub fn sql_name(name: &str) -> String {
     }
 }
 
-/// Whether every statement takes `word` as the name of a table and of a
-/// column. Few keywords cannot be a name, so being one says little. Any other
+/// Whether every statement takes `word` as the name of a table, of a view and
+/// of a column. Few keywords cannot be a name, so being one says little. Any other
 /// word is nothing but a name.
 fn is_read_as_a_name(word: &str) -> bool {
     let keyword = word.to_uppercase();
@@ -68,6 +54,16 @@ fn is_read_as_a_name(word: &str) -> bool {
     ]
     .iter()
     .all(|statement| db.execute(statement).is_ok());
+    let mut other = FerrousDB::in_memory();
+    let all_run = all_run
+        && [
+            format!("CREATE TABLE {word}_1 (a INT)"),
+            format!("CREATE VIEW {word} ({word}) AS SELECT a FROM {word}_1"),
+            format!("SELECT {word} FROM {word} WHERE {word} = 3"),
+            format!("DROP VIEW {word}"),
+        ]
+        .iter()
+        .all(|statement| other.execute(statement).is_ok());
     all_run
         && db
             .tables
@@ -75,115 +71,16 @@ fn is_read_as_a_name(word: &str) -> bool {
             .is_some_and(|table| table.schema[0].name == word && table.rows.len() == 2)
 }
 
-impl FerrousDB {
-    /// `command` with its tables under the names they are stored by.
-    pub(super) fn with_stored_names(&self, mut command: SQLCommand) -> SQLCommand {
-        match &mut command {
-            SQLCommand::CreateTable { name, columns, .. } => {
-                for column in columns {
-                    for constraint in &mut column.constraints {
-                        match constraint {
-                            // A table that references itself has no other name
-                            // than the one it is being given.
-                            Constraint::ForeignKey { ref_table, .. } if ref_table != name => {
-                                *ref_table = stored(&self.tables, ref_table);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                *name = stored(&self.tables, name);
-            }
-            SQLCommand::AlterTable { table, changes } => {
-                *table = stored(&self.tables, table);
-                for change in changes {
-                    match change {
-                        Alteration::RenameTable(to) => {
-                            let other = stored(&self.tables, to);
-                            // It can lose the quotes that are part of its name.
-                            if other != *table {
-                                *to = other;
-                            }
-                        }
-                        Alteration::AddColumn { column, .. }
-                        | Alteration::ModifyColumn { column, .. } => {
-                            for constraint in &mut column.constraints {
-                                if let Constraint::ForeignKey { ref_table, .. } = constraint {
-                                    *ref_table = stored(&self.tables, ref_table);
-                                }
-                            }
-                        }
-                        Alteration::RenameColumn { .. } | Alteration::DropColumn(_) => {}
-                    }
-                }
-            }
-            SQLCommand::DropTable { name: table, .. }
-            | SQLCommand::CreateIndex { table, .. }
-            | SQLCommand::InsertInto { table, .. }
-            | SQLCommand::DeleteFrom { table, .. }
-            | SQLCommand::Update { table, .. } => *table = stored(&self.tables, table),
-            SQLCommand::SelectFrom(select) => {
-                select.table = stored(&self.tables, &select.table);
-            }
-            SQLCommand::DropIndex { .. }
-            | SQLCommand::Begin
-            | SQLCommand::Commit
-            | SQLCommand::Rollback => {}
-        }
-        command
-    }
-}
-
-/// The name that the table called `name` in SQL is stored under, or `name`
-/// itself if there is none.
-fn stored(tables: &HashMap<String, Table>, name: &str) -> String {
-    if tables.contains_key(name) {
-        return name.to_string();
-    }
-    tables
-        .keys()
-        .filter(|stored| without_quotes(stored).is_some_and(|plain| plain == name))
-        .min()
-        .map_or(name, |stored| stored.as_str())
-        .to_string()
-}
-
-/// A stored name without the quotes that are part of it, if it has any.
-fn without_quotes(stored: &str) -> Option<String> {
-    if !stored.contains(['"', '`']) {
-        return None;
-    }
-    let name = read_name(stored).ok()?;
-    name.as_ref().map(plain)
-}
-
-/// The name that `sql` is, or `None` if there is more than a name in it.
-fn read_name(sql: &str) -> Result<Option<ObjectName>, FerrousDBError> {
-    parse_within_limits(sql, |parser| {
-        let name = parser.parse_object_name(false).map_err(parser_error)?;
-        Ok((parser.peek_token() == Token::EOF).then_some(name))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::parser::limits::{parse_within_limits, parser_error};
 
-    #[test]
-    fn stored_quotes_are_seen_through() {
-        for (stored, name) in [
-            ("\"my t\"", Some("my t")),
-            ("`my t`", Some("my t")),
-            ("\"a\"\"b\"", Some("a\"b")),
-            ("main.\"my t\"", Some("main.my t")),
-            ("t", None),
-            ("my t", None),
-            ("\"open", None),
-            ("\"a\" \"b\"", None),
-            ("\"", None),
-        ] {
-            assert_eq!(without_quotes(stored).as_deref(), name, "{}", stored);
-        }
+    fn read_name(sql: &str) -> String {
+        let name = parse_within_limits(sql, |parser| {
+            parser.parse_object_name(false).map_err(parser_error)
+        });
+        plain(&name.unwrap())
     }
 
     #[test]
@@ -205,7 +102,7 @@ mod tests {
             ("a.b", "\"a.b\""),
         ] {
             assert_eq!(sql_name(name), written);
-            assert_eq!(plain(&read_name(written).unwrap().unwrap()), name);
+            assert_eq!(read_name(written), name);
         }
     }
 

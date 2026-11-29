@@ -45,6 +45,7 @@ impl SidebarState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Object {
     Table(String),
+    View(String),
     Index {
         table: String,
         column: String,
@@ -60,9 +61,9 @@ pub enum Action {
     Open(Object),
     /// The saved query is not wanted anymore.
     Remove(String),
-    /// Nor is the table.
+    /// Nor is the table, or the view.
     RemoveTable(String),
-    /// The menu of a table, at a place of the screen.
+    /// The menu of a table or view, at a place of the screen.
     Menu(String, Pos2),
     NewTable,
     NewQuery,
@@ -92,7 +93,7 @@ pub fn show(
     let t = Tokens::of(ui);
     ui.spacing_mut().item_spacing.y = 0.0;
     ui.add_space(8.0);
-    let many = session.tables.len() > MANY;
+    let many = session.tables.len() + session.views.len() > MANY;
     if many {
         find(ui, t, state);
     } else {
@@ -118,7 +119,9 @@ pub fn show(
         Some(ListKey::Remove) => {
             chosen = match lines.get(state.at).map(|line| &line.object) {
                 Some(Object::Saved(name)) => Some(Action::Remove(name.clone())),
-                Some(Object::Table(name)) => Some(Action::RemoveTable(name.clone())),
+                Some(Object::Table(name) | Object::View(name)) => {
+                    Some(Action::RemoveTable(name.clone()))
+                }
                 _ => None,
             };
         }
@@ -167,7 +170,7 @@ pub fn show(
                         state.at = position;
                         chosen = Some(Action::Open(line.object.clone()));
                     }
-                    if let Object::Table(name) = &line.object {
+                    if let Object::Table(name) | Object::View(name) = &line.object {
                         if marked {
                             let below = pos2(rect.left() + 22.0, rect.bottom());
                             state.marked = Some((name.clone(), below));
@@ -223,6 +226,26 @@ fn sections(session: &Session, saved: &[SavedQuery], filter: &str) -> Vec<Sectio
             })
             .collect(),
     }];
+    let views: Vec<Line> = (session.views.iter())
+        .filter(|view| view.name.to_lowercase().contains(&wanted))
+        .map(|view| Line {
+            object: Object::View(view.name.clone()),
+            name: view.name.clone(),
+            note: match view.of.as_str() {
+                "" => String::new(),
+                of => format!("de {of}"),
+            },
+            on: session.current_view() == Some(view.name.as_str()),
+        })
+        .collect();
+    if !views.is_empty() {
+        sections.push(Section {
+            name: "Views",
+            total: session.views.len(),
+            add: None,
+            lines: views,
+        });
+    }
     if !session.indexes.is_empty() && wanted.is_empty() {
         sections.push(Section {
             name: "Índices",

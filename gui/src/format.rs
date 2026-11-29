@@ -21,6 +21,29 @@ pub fn signed(n: i128) -> String {
     out
 }
 
+/// A number with a fraction, with the thousands separated and a comma, as in
+/// `1.012,75`. The last digits of a sum are noise, so they are not shown.
+pub fn fraction(n: f64) -> String {
+    const DIGITS: usize = 12;
+    if n != 0.0 && !(1e-4..1e15).contains(&n.abs()) {
+        return format!("{n:.3e}").replace('.', ",");
+    }
+    let whole = format!("{:.0}", n.abs().trunc()).len();
+    let text = format!("{:.*}", DIGITS.saturating_sub(whole), n.abs());
+    let (whole, rest) = text.split_once('.').unwrap_or((&text, ""));
+    let whole = signed(whole.parse().unwrap_or(0));
+    let rest = rest.trim_end_matches('0');
+    let sign = if n < 0.0 && (whole != "0" || !rest.is_empty()) {
+        "-"
+    } else {
+        ""
+    };
+    match rest {
+        "" => format!("{sign}{whole}"),
+        rest => format!("{sign}{whole},{rest}"),
+    }
+}
+
 /// `n` followed by the noun in the right number, as in `1 linha`.
 pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", thousands(n), if n == 1 { one } else { many })
@@ -78,6 +101,25 @@ mod tests {
         assert_eq!(signed(-1_234_567), "-1.234.567");
         assert_eq!(signed(-12), "-12");
         assert_eq!(signed(0), "0");
+    }
+
+    #[test]
+    fn fractions_are_written_as_in_portuguese_and_without_noise() {
+        for (n, text) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (2.5, "2,5"),
+            (-1012.75, "-1.012,75"),
+            (0.1 + 0.2, "0,3"),
+            (1.0 / 3.0, "0,33333333333"),
+            (1_000_000.0, "1.000.000"),
+            (123_456_789_012_345.6, "123.456.789.012.346"),
+            (-0.5, "-0,5"),
+            (1e300, "1,000e300"),
+            (-2.5e-9, "-2,500e-9"),
+        ] {
+            assert_eq!(fraction(n), text, "{n}");
+        }
     }
 
     #[test]

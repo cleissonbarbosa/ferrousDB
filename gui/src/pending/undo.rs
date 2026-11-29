@@ -8,12 +8,12 @@ const MOST_STEPS: usize = 200;
 #[derive(Debug)]
 pub(super) enum Op {
     Edit {
-        row: usize,
+        row: i64,
         column: usize,
         before: Option<Value>,
     },
     Deleted {
-        row: usize,
+        row: i64,
         before: bool,
     },
     NewCell {

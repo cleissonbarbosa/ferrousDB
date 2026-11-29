@@ -157,17 +157,23 @@ fn no_time(window: &mut Window) {
     window.run_ok();
 }
 
-/// A database that earlier versions let rows into.
+/// A database with rows that no statement would let in.
 fn damaged() -> FerrousDB {
     let mut db = shop();
-    let clientes = db.tables.get_mut("clientes").unwrap();
-    clientes.rows[4].data.remove("nome");
-    clientes.rows[9].data.remove("nome");
-    let age = DataType::Integer(-5);
-    clientes.rows[20].data.insert("idade".to_string(), age);
-    let text = DataType::Text("alta".to_string());
-    let leituras = db.tables.get_mut("leituras").unwrap();
-    leituras.rows[2].data.insert("pressao".to_string(), text);
+    let mut put = |table: &str, row: usize, column: &str, value: Option<DataType>| {
+        let table = db.tables.get_mut(table).unwrap();
+        let column = table.position(column).unwrap();
+        table.rows[row].values[column] = value;
+    };
+    put("clientes", 4, "nome", None);
+    put("clientes", 9, "nome", None);
+    put("clientes", 20, "idade", Some(DataType::Integer(-5)));
+    put(
+        "leituras",
+        2,
+        "pressao",
+        Some(DataType::Text("alta".into())),
+    );
     db
 }
 

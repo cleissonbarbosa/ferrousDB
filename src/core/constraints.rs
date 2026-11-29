@@ -178,7 +178,13 @@ pub(crate) fn check_schema(
                     ref_column,
                 } => check_foreign_key(tables, table, column, ref_table, ref_column)?,
                 Constraint::Check(text) => {
-                    first_column(&Condition::parse(table, text)?)?;
+                    let condition = Condition::parse(table, text)?;
+                    first_column(&condition)?;
+                    // The id of a row is not one of its values.
+                    let columns = condition.columns();
+                    if let Some(name) = columns.iter().find(|name| table.position(name).is_none()) {
+                        return Err(FerrousDBError::ColumnNotFound(name.to_string()));
+                    }
                 }
             }
         }
@@ -193,17 +199,16 @@ pub(crate) fn check_schema(
 }
 
 /// Checks the rows of a table that a statement added or changed, at
-/// `positions`, after it wrote `values` to each of them.
+/// `positions`, after it wrote values to the columns `written` of them.
 ///
 /// NOT NULL and CHECK look at the whole rows. UNIQUE and FOREIGN KEY look
-/// only at the columns in `values`, since the statement cannot have broken
-/// them elsewhere: rows saved before constraints were enforced must not stop
-/// statements that leave them alone.
+/// only at the columns written, since the statement cannot have broken them
+/// elsewhere.
 pub(crate) fn check_rows(
     tables: &HashMap<String, Table>,
     table_name: &str,
     positions: &[usize],
-    values: &HashMap<String, DataType>,
+    written: &HashSet<&str>,
 ) -> Result<(), FerrousDBError> {
     let table = tables
         .get(table_name)
@@ -217,7 +222,7 @@ pub(crate) fn check_rows(
     }
 
     for column in &table.schema {
-        let written = values.contains_key(&column.name);
+        let written = written.contains(column.name.as_str());
         for constraint in &column.constraints {
             check_constraint(tables, table, &rows, &column.name, constraint, written)?;
         }
@@ -236,19 +241,22 @@ pub(crate) fn check_constraint(
     constraint: &Constraint,
     written: bool,
 ) -> Result<(), FerrousDBError> {
+    let column = table
+        .position(name)
+        .ok_or_else(|| FerrousDBError::ColumnNotFound(name.to_string()))?;
     match constraint {
         Constraint::NotNull => {
-            if !all_present(rows, name) {
+            if !all_present(rows, column) {
                 return Err(violation("NOT NULL", name));
             }
         }
         Constraint::PrimaryKey => {
-            if !all_present(rows, name) || (written && !all_unique(table, rows, name)) {
+            if !all_present(rows, column) || (written && !all_unique(table, rows, column)) {
                 return Err(violation("PRIMARY KEY", name));
             }
         }
         Constraint::Unique => {
-            if written && !all_unique(table, rows, name) {
+            if written && !all_unique(table, rows, column) {
                 return Err(violation("UNIQUE", name));
             }
         }
@@ -260,7 +268,10 @@ pub(crate) fn check_constraint(
                 let parent = tables
                     .get(ref_table)
                     .ok_or_else(|| FerrousDBError::TableNotFound(ref_table.clone()))?;
-                if !all_found(parent, ref_column, rows, name) {
+                let ref_position = parent.position(ref_column).ok_or_else(|| {
+                    FerrousDBError::ColumnNotFound(format!("{}.{}", ref_table, ref_column))
+                })?;
+                if !all_found(parent, ref_position, rows, column) {
                     return Err(violation(
                         "FOREIGN KEY",
                         format!("{} references {}.{}", name, ref_table, ref_column),
@@ -287,8 +298,10 @@ impl ReferencedKeys {
         let mut keys = HashMap::new();
         if let Some(table) = tables.get(table_name) {
             for (_, _, ref_column) in references_to(tables, table_name) {
-                keys.entry(ref_column.to_string())
-                    .or_insert_with(|| values_of(&table.rows, ref_column).cloned().collect());
+                if let Some(position) = table.position(ref_column) {
+                    keys.entry(ref_column.to_string())
+                        .or_insert_with(|| values_of(&table.rows, position).cloned().collect());
+                }
             }
         }
         ReferencedKeys(keys)
@@ -303,7 +316,10 @@ impl ReferencedKeys {
     ) -> Result<(), FerrousDBError> {
         if let Some(table) = tables.get(table_name) {
             for (column, keys) in &mut self.0 {
-                for value in values_of(&table.rows, column) {
+                let Some(position) = table.position(column) else {
+                    continue;
+                };
+                for value in values_of(&table.rows, position) {
                     keys.remove(value);
                 }
             }
@@ -312,7 +328,10 @@ impl ReferencedKeys {
             let Some(removed) = self.0.get(ref_column).filter(|keys| !keys.is_empty()) else {
                 continue;
             };
-            if values_of(&child.rows, &column.name).any(|value| removed.contains(value)) {
+            let Some(position) = child.position(&column.name) else {
+                continue;
+            };
+            if values_of(&child.rows, position).any(|value| removed.contains(value)) {
                 return Err(violation(
                     "FOREIGN KEY",
                     format!(
@@ -351,28 +370,27 @@ pub(crate) fn references_to<'a>(
 /// Whether the condition of a CHECK is true or unknown for every row in
 /// `rows`.
 fn check_holds(table: &Table, text: &str, rows: &[&Row]) -> Result<bool, FerrousDBError> {
-    // Tables saved by older versions may have a CHECK nobody ever looked at.
     let condition = Condition::parse(table, text).map_err(|err| {
         FerrousDBError::ConstraintViolation(format!("CHECK {} cannot be evaluated: {}", text, err))
     })?;
     Ok(!rows.iter().any(|row| condition.is_false(row)))
 }
 
-/// The values the rows have in `column`. A row without one has NULL there.
+/// The values the rows have in the column at a position, but for NULL.
 fn values_of<'a>(
     rows: impl IntoIterator<Item = &'a Row>,
-    column: &'a str,
+    column: usize,
 ) -> impl Iterator<Item = &'a DataType> {
-    rows.into_iter().filter_map(move |row| row.data.get(column))
+    rows.into_iter().filter_map(move |row| row.get(column))
 }
 
-fn all_present(rows: &[&Row], column: &str) -> bool {
-    rows.iter().all(|row| row.data.contains_key(column))
+fn all_present(rows: &[&Row], column: usize) -> bool {
+    rows.iter().all(|row| row.get(column).is_some())
 }
 
 /// Whether no value that `rows` have in `column` appears twice in `table`.
 /// The rows are part of the table.
-fn all_unique(table: &Table, rows: &[&Row], column: &str) -> bool {
+fn all_unique(table: &Table, rows: &[&Row], column: usize) -> bool {
     let mut times_seen: HashMap<&DataType, usize> = values_of(rows.iter().copied(), column)
         .map(|value| (value, 0))
         .collect();
@@ -387,7 +405,7 @@ fn all_unique(table: &Table, rows: &[&Row], column: &str) -> bool {
 
 /// Whether every value that `rows` have in `column` is in `ref_column` of
 /// `parent`.
-fn all_found(parent: &Table, ref_column: &str, rows: &[&Row], column: &str) -> bool {
+fn all_found(parent: &Table, ref_column: usize, rows: &[&Row], column: usize) -> bool {
     let mut missing: HashSet<&DataType> = values_of(rows.iter().copied(), column).collect();
     for value in values_of(&parent.rows, ref_column) {
         if missing.is_empty() {
@@ -644,7 +662,10 @@ mod tests {
 
     fn table(name: &str, schema: Vec<ColumnSchema>, rows: &[&[(&str, i64)]]) -> Table {
         let mut table = Table::new(name.to_string(), schema);
-        table.rows = rows.iter().map(|row| Row { data: values(row) }).collect();
+        for row in rows {
+            let values = table.listed(values(row)).unwrap();
+            table.add_row(values).unwrap();
+        }
         table
     }
 
@@ -680,7 +701,7 @@ mod tests {
                 &tables,
                 "t",
                 positions,
-                &values(&[(written, 0)]),
+                &HashSet::from([written]),
             ))
         };
         let failed = "Constraint violation: UNIQUE constraint failed: a";
@@ -708,7 +729,7 @@ mod tests {
             &[("a", 1), ("b", 9)],
         ];
         let tables = tables(vec![table("t", schema, rows)]);
-        let check = |position| message(check_rows(&tables, "t", &[position], &values(&[])));
+        let check = |position| message(check_rows(&tables, "t", &[position], &HashSet::new()));
 
         assert_eq!(check(0), "ok");
         assert_eq!(check(1), "ok");
@@ -735,8 +756,14 @@ mod tests {
             &[&[("p", 1)], &[]],
         );
         let tables = tables(vec![parent, child, orphan]);
-        let check =
-            |name, position| message(check_rows(&tables, name, &[position], &values(&[("p", 0)])));
+        let check = |name, position| {
+            message(check_rows(
+                &tables,
+                name,
+                &[position],
+                &HashSet::from(["p"]),
+            ))
+        };
 
         assert_eq!(check("c", 0), "ok");
         assert_eq!(check("c", 1), "ok");
@@ -761,12 +788,11 @@ mod tests {
         ]);
         let after = |ids: &[i64]| {
             let mut after = before.clone();
-            after.get_mut("p").unwrap().rows = ids
-                .iter()
-                .map(|id| Row {
-                    data: values(&[("id", *id)]),
-                })
-                .collect();
+            let table = after.get_mut("p").unwrap();
+            table.rows.clear();
+            for id in ids {
+                table.add_row(vec![Some(DataType::Integer(*id))]).unwrap();
+            }
             message(ReferencedKeys::before(&before, "p").check_after(&after, "p"))
         };
         let failed = "Constraint violation: FOREIGN KEY constraint failed: c.p references p.id";
@@ -792,17 +818,16 @@ mod tests {
             &[],
         );
         for id in 0..ROWS {
-            let data = values(&[("id", id)]);
-            parent.rows.push(Row { data });
-            let data = values(&[("a", ROWS - id - 1)]);
-            child.rows.push(Row { data });
+            let value = |n| vec![Some(DataType::Integer(n))];
+            parent.add_row(value(id)).unwrap();
+            child.add_row(value(ROWS - id - 1)).unwrap();
         }
         let tables = tables(vec![parent, child]);
         let positions: Vec<usize> = (0..ROWS as usize).collect();
 
         let started = std::time::Instant::now();
-        check_rows(&tables, "c", &positions, &values(&[("a", 0)])).unwrap();
-        check_rows(&tables, "p", &positions, &values(&[("id", 0)])).unwrap();
+        check_rows(&tables, "c", &positions, &HashSet::from(["a"])).unwrap();
+        check_rows(&tables, "p", &positions, &HashSet::from(["id"])).unwrap();
         ReferencedKeys::before(&tables, "p")
             .check_after(&tables, "p")
             .unwrap();

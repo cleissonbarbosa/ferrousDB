@@ -52,7 +52,7 @@ fn check_indexes(db: &FerrousDB) {
     for (name, index) in &db.indexes {
         let table = &db.tables[index.table_name()];
         let mut fresh = index.clone();
-        fresh.rebuild(&table.rows);
+        fresh.rebuild(table);
         assert!(*index == fresh, "{name}");
         let column = index.column_name();
         assert!(table.schema.iter().any(|one| one.name == column), "{name}");
@@ -129,7 +129,7 @@ fn a_new_column_that_needs_a_value_is_refused_when_there_are_rows() {
                 "ALTER TABLE people ADD COLUMN name INT",
                 "already has a column 'name'",
             ),
-            ("ALTER TABLE people ADD COLUMN x FLOAT", "FLOAT"),
+            ("ALTER TABLE people ADD COLUMN x DATE", "DATE"),
             (
                 "ALTER TABLE people ADD COLUMN x INT AFTER y",
                 "'y' not found",
@@ -154,8 +154,20 @@ fn a_column_is_dropped_with_its_values_and_its_index() {
     assert_eq!(db.tables["people"].schema.len(), 4);
     assert!(!db.indexes.contains_key("by_city"));
     assert!(db.indexes.contains_key("by_name"));
-    let has_city = |row: &Row| row.data.contains_key("city");
-    assert!(!db.tables["people"].rows.iter().any(has_city));
+    let is_short = |row: &Row| row.values.len() == 4;
+    assert!(db.tables["people"].rows.iter().all(is_short));
+    // The last one too.
+    let mut other = db_with(&[
+        "CREATE TABLE t (a INT, b INT)",
+        "INSERT INTO t VALUES (1, 2)",
+        "ALTER TABLE t DROP COLUMN b",
+    ]);
+    assert_eq!(
+        other.tables["t"].rows[0].values,
+        [Some(DataType::Integer(1))]
+    );
+    run(&mut other, &["ALTER TABLE t ADD COLUMN c INT"]);
+    assert_eq!(rows(&other, "SELECT c FROM t"), [["NULL"]]);
     // Nothing is left of it for a new one to show.
     run(&mut db, &["ALTER TABLE people ADD COLUMN city INT"]);
     assert_eq!(
@@ -682,14 +694,14 @@ fn it_is_there_when_the_file_is_opened_again() {
     check_indexes(&db);
 }
 
-/// What an earlier version let in does not stop changes that leave it alone.
+/// Rows that break a constraint do not stop changes that leave it alone.
 #[test]
 fn old_rows_are_tested_only_where_something_changes() {
     let mut db = db_with(&["CREATE TABLE t (a INT NOT NULL, b INT UNIQUE, c INT CHECK (c > 0))"]);
     let table = db.tables.get_mut("t").unwrap();
     for _ in 0..2 {
-        let data = [("b", 1), ("c", -1)].map(|(name, n)| (name.to_string(), DataType::Integer(n)));
-        table.rows.push(Row { data: data.into() });
+        let values = [None, Some(1), Some(-1)].map(|n| n.map(DataType::Integer));
+        table.add_row(values.to_vec()).unwrap();
     }
     run(
         &mut db,
@@ -714,49 +726,16 @@ fn old_rows_are_tested_only_where_something_changes() {
     );
 }
 
-/// What a damaged file has under names that nothing has does not come back
-/// when something is given them.
+/// An index that is on nothing is not found on what is given its name.
 #[test]
-fn leftovers_of_a_damaged_file_do_not_come_back() {
-    let damaged = || {
-        let mut db = db_with(&[
-            "CREATE TABLE t (id INT, a INT)",
-            "INSERT INTO t VALUES (1, 10), (2, NULL)",
-        ]);
-        let rows = &mut db.tables.get_mut("t").unwrap().rows;
-        for (row, column) in [(0, "z"), (1, "b")] {
-            let value = DataType::Integer(77);
-            rows[row].data.insert(column.to_string(), value);
-        }
-        let orphan = ferrous_db::Index::new("gone".into(), "x".into(), IndexType::BTree);
-        db.indexes.insert("gone_x".to_string(), orphan);
-        db
-    };
-    for (change, query, expected) in [
-        ("ADD COLUMN z INT", "SELECT z FROM t", ["NULL", "NULL"]),
-        ("RENAME COLUMN a TO b", "SELECT b FROM t", ["10", "NULL"]),
-        (
-            "DROP COLUMN a, ADD COLUMN b INT",
-            "SELECT b FROM t",
-            ["NULL", "NULL"],
-        ),
-        ("RENAME TO gone", "SELECT a FROM gone", ["10", "NULL"]),
-    ] {
-        let mut db = damaged();
-        run(&mut db, &[&format!("ALTER TABLE t {change}")]);
-        assert_eq!(rows(&db, query), expected.map(|value| [value]), "{change}");
-        assert!(!db.indexes.values().any(|index| {
-            let table = db.tables.get(index.table_name());
-            table.is_some_and(|table| {
-                !table
-                    .schema
-                    .iter()
-                    .any(|one| one.name == index.column_name())
-            })
-        }));
-    }
-    // A refused one leaves even those as they were.
-    let mut db = damaged();
+fn an_index_on_nothing_does_not_come_back() {
+    let mut db = db_with(&[
+        "CREATE TABLE t (id INT, a INT)",
+        "INSERT INTO t VALUES (1, 10), (2, NULL)",
+    ]);
+    let orphan = ferrous_db::Index::new("gone".into(), "x".into(), IndexType::BTree);
+    db.indexes.insert("gone_x".to_string(), orphan);
+    let before = db.clone();
     refused(
         &mut db,
         &[(
@@ -764,6 +743,10 @@ fn leftovers_of_a_damaged_file_do_not_come_back() {
             "NOT NULL",
         )],
     );
+    assert!(db == before);
+    run(&mut db, &["ALTER TABLE t RENAME TO gone"]);
+    assert!(db.indexes.is_empty());
+    assert_eq!(rows(&db, "SELECT a FROM gone"), [["10"], ["NULL"]]);
 }
 
 #[test]
@@ -810,25 +793,6 @@ fn what_cannot_be_done_is_refused() {
             ("ALTER INDEX by_city RENAME TO x", "ALTER INDEX"),
             ("ALTER VIEW v AS SELECT 1", "ALTER VIEW"),
         ],
-    );
-}
-
-#[test]
-fn quoted_names_stored_by_earlier_versions_are_found() {
-    let mut db = db_with(&["CREATE TABLE plain (id INT PRIMARY KEY)"]);
-    let mut table = db.tables.remove("plain").unwrap();
-    table.name = "\"my t\"".to_string();
-    db.tables.insert(table.name.clone(), table);
-    run(
-        &mut db,
-        &["ALTER TABLE \"my t\" ADD COLUMN up INT REFERENCES \"my t\" (id)"],
-    );
-    assert_eq!(db.tables["\"my t\""].schema.len(), 2);
-    // Its name can lose the quotes that are part of it.
-    run(&mut db, &["ALTER TABLE \"my t\" RENAME TO \"my t\""]);
-    assert_eq!(
-        columns(&db, "my t")[1],
-        "up INTEGER REFERENCES \"my t\" (id)"
     );
 }
 

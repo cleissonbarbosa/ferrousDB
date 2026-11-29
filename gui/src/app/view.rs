@@ -8,7 +8,7 @@ use ferrous_db::{sql_name, FerrousDB};
 
 use super::{
     check,
-    command::{CELL_MENU, TABLE_MENU},
+    command::{CELL_MENU, TABLE_MENU, VIEW_MENU},
     diagram,
     dialogs::{self, Choice},
     export, history, import,
@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     files,
-    format::{count, signed, thousands},
+    format::{count, fraction, signed, thousands},
     grid::{CellPos, RowSource as _},
     library,
     pending::ValueKind,
@@ -37,6 +37,8 @@ const SLOW: Duration = Duration::from_millis(700);
 
 /// Cells summed at most, to be told in the status.
 const SUMMED: usize = 20_000;
+
+const DROP_VIEW: &str = "Excluir view…";
 
 /// The cell the cursor is on, or what is selected.
 fn where_it_is(table: &TableTab, db: &FerrousDB) -> String {
@@ -53,18 +55,28 @@ fn where_it_is(table: &TableTab, db: &FerrousDB) -> String {
     if area.cells() > SUMMED {
         return cells;
     }
-    let is_number =
-        |c: &usize| ValueKind::of(&overlay.columns()[*c].data_type) == ValueKind::Integer;
-    let numbers: Vec<i128> = (area.left..=area.right)
-        .filter(is_number)
-        .flat_map(|c| (area.top..=area.bottom).map(move |row| (row, c)))
-        .filter_map(|(row, c)| overlay.cell(row, c)?.parse().ok())
-        .collect();
-    if numbers.is_empty() {
+    let (mut whole, mut reals) = (Vec::new(), Vec::new());
+    for c in area.left..=area.right {
+        let kind = ValueKind::of(&overlay.columns()[c].data_type);
+        if !kind.is_number() {
+            continue;
+        }
+        for text in (area.top..=area.bottom).filter_map(|row| overlay.cell(row, c)) {
+            match kind {
+                ValueKind::Integer => whole.extend(text.parse::<i128>()),
+                _ => reals.extend(text.parse::<f64>()),
+            }
+        }
+    }
+    if whole.is_empty() && reals.is_empty() {
         return cells;
     }
-    let sum: i128 = numbers.iter().sum();
-    format!("{cells}, soma {}", signed(sum))
+    let sum: i128 = whole.iter().sum();
+    let sum = match reals.is_empty() {
+        true => signed(sum),
+        false => fraction(sum as f64 + reals.iter().sum::<f64>()),
+    };
+    format!("{cells}, soma {sum}")
 }
 
 impl App {
@@ -129,6 +141,11 @@ impl App {
             _ => None,
         };
         let is_query = table.is_none() && self.active_is_query();
+        let is_view = table.is_some_and(|table| table.is_view());
+        let is_blob = table.is_some_and(|table| {
+            let column = table.columns.get(table.grid.cursor().column);
+            column.is_some_and(|column| ValueKind::of(&column.data_type) == ValueKind::Blob)
+        });
         if let Some(structure) = structure {
             let is_new = structure.base.is_none();
             match command {
@@ -151,11 +168,16 @@ impl App {
                     .as_ref()
                     .and_then(|session| session.db.as_ref());
                 let deleted = match (table, db) {
-                    (Some(table), Some(db)) => table.row_is_deleted(db, table.grid.cursor().row),
+                    (Some(table), Some(db)) => {
+                        table.row_is_deleted(&table.rows_db(db), table.grid.cursor().row)
+                    }
                     _ => false,
                 };
                 table::delete_label(deleted).to_string()
             }
+            Command::OpenText if is_blob => "Abrir os bytes da célula…".to_string(),
+            Command::Structure if is_view => table::VIEW_SQL.to_string(),
+            Command::DropTable if is_view => DROP_VIEW.to_string(),
             Command::Save if is_query => Command::SaveQuery.name().to_string(),
             command => command.name().to_string(),
         }
@@ -258,15 +280,17 @@ impl App {
                             let color = if note.error { t.danger } else { t.ink };
                             ui.label(RichText::new(&note.text).color(color));
                         } else {
-                            let stored = session.tables.iter().find(|info| info.name == table.name);
-                            let rows = stored.map_or(0, |info| info.rows);
+                            let rows = session.db.as_ref().map_or(0, |db| {
+                                let db = table.rows_db(db);
+                                db.tables.get(&table.name).map_or(0, |one| one.rows.len())
+                            });
                             let rows = count(rows, "linha", "linhas");
                             ui.weak(match table.filtered() {
                                 Some(shown) => format!("{} de {rows}", thousands(shown)),
                                 None => rows,
                             });
                             if let Some(db) = &session.db {
-                                ui.weak(where_it_is(table, db));
+                                ui.weak(where_it_is(table, &table.rows_db(db)));
                             }
                         }
                     }
@@ -336,6 +360,16 @@ impl App {
         };
         match object {
             Object::Table(name) => session.open_table(&name),
+            Object::View(name) => {
+                session.open_table(&name);
+                let reason = session.db.as_ref().and_then(|db| {
+                    let error = db.view_columns(&name).err()?;
+                    Some(crate::explain::message(&error))
+                });
+                if let Some(reason) = reason {
+                    self.tell(&format!("A view {name} não pode ser lida. {reason}"), true);
+                }
+            }
             Object::Saved(name) => {
                 if let Some(query) = self.library.find(&session.path, &name) {
                     session.open_saved_query(&query.name, &query.sql);
@@ -449,9 +483,11 @@ impl App {
                         None
                     }
                     (Content::Table(table), Some(db)) => {
+                        let db = table.rows_db(db);
+                        let editable = editable && !table.is_view();
                         let view = ui
                             .push_id(("tab", id), |ui| {
-                                table::show(ui, table, db, copied, busy, editable)
+                                table::show(ui, table, &db, copied, busy, editable)
                             })
                             .inner;
                         self.below = view.regions;
@@ -517,6 +553,8 @@ impl App {
         let mut state = std::mem::take(&mut self.table_menu);
         let has_db = (self.session.as_ref()).is_some_and(|session| session.db.is_some());
         let free = has_db && !self.busy();
+        let of = &self.table_menu_of;
+        let is_view = (self.session.as_ref()).is_some_and(|session| session.is_view(of));
         let mut groups = vec![vec![Entry {
             action: menu::Action::Rows,
             label: "Abrir linhas".to_string(),
@@ -524,17 +562,28 @@ impl App {
             enabled: has_db,
             on: false,
         }]];
-        groups.extend(TABLE_MENU.iter().map(|group| {
+        let commands = if is_view { VIEW_MENU } else { TABLE_MENU };
+        let name = |command: Command| match command {
+            Command::Structure if is_view => table::VIEW_SQL,
+            Command::DropTable if is_view => DROP_VIEW,
+            command => command.name(),
+        };
+        groups.extend(commands.iter().map(|group| {
             let entries = group.iter().map(|&command| Entry {
                 action: menu::Action::OnTable(command),
-                label: command.name().to_string(),
+                label: name(command).to_string(),
                 shortcut: String::new(),
                 enabled: has_db && (free || command != Command::DropTable),
                 on: false,
             });
             entries.collect()
         }));
-        let action = menu::context(ui, &mut state, "Menu da tabela", &groups);
+        let label = if is_view {
+            "Menu da view"
+        } else {
+            "Menu da tabela"
+        };
+        let action = menu::context(ui, &mut state, label, &groups);
         self.table_menu = state;
         let table = self.table_menu_of.clone();
         match action {
@@ -589,7 +638,7 @@ impl App {
             } => {
                 let choice = dialogs::cell_text(ui, &mut text, fresh);
                 let done = choice.is_some_and(|choice| {
-                    self.text_chosen(tab, cell, generation, &mut text, choice)
+                    self.text_chosen(&ctx, tab, cell, generation, &mut text, choice)
                 });
                 if done {
                     self.close_dialog(&ctx);
@@ -628,7 +677,7 @@ impl App {
                     None => "Nome da consulta",
                 };
                 let before = name.clone();
-                let answer = dialogs::name(ui, title, &mut name, error.as_deref(), fresh);
+                let answer = dialogs::name(ui, title, "Salvar", &mut name, error.as_deref(), fresh);
                 if name != before {
                     error = None;
                 }
@@ -669,6 +718,30 @@ impl App {
                     }
                 }
             }
+            Dialog::CreateView {
+                sql,
+                mut name,
+                mut error,
+            } => {
+                let before = name.clone();
+                let title = "Nome da view";
+                let answer =
+                    dialogs::name(ui, title, "Criar view", &mut name, error.as_deref(), fresh);
+                if name != before {
+                    error = None;
+                }
+                match answer {
+                    Some(None) => self.close_dialog(&ctx),
+                    Some(Some(chosen)) => match self.create_view(&ctx, &sql, &chosen) {
+                        Ok(()) => self.close_dialog(&ctx),
+                        Err(text) => {
+                            let error = Some(text);
+                            self.dialog = Some(Dialog::CreateView { sql, name, error });
+                        }
+                    },
+                    None => self.dialog = Some(Dialog::CreateView { sql, name, error }),
+                }
+            }
             Dialog::DropTable { name } => {
                 let Some(table) = self.to_drop(&name) else {
                     return self.close_dialog(&ctx);
@@ -681,7 +754,10 @@ impl App {
                             let change = Change {
                                 tab: None,
                                 statements: vec![table.sql],
-                                told: format!("Tabela {name} excluída."),
+                                told: match table.is_view {
+                                    true => format!("View {name} excluída."),
+                                    false => format!("Tabela {name} excluída."),
+                                },
                                 before: Some(name),
                                 after: None,
                                 then: None,
@@ -862,6 +938,29 @@ impl App {
     /// What a table takes with it when it is dropped.
     fn to_drop(&self, name: &str) -> Option<dialogs::Drop> {
         let session = self.session.as_ref()?;
+        let made_of_it: Vec<&str> = (session.views.iter())
+            .filter(|view| view.of == name)
+            .map(|view| view.name.as_str())
+            .collect();
+        let views = match made_of_it.as_slice() {
+            [] => None,
+            [one] => Some(format!(
+                "Não dá para excluir: a view {one} é feita dela. Exclua antes essa view."
+            )),
+            many => Some(format!(
+                "Não dá para excluir: as views {} são feitas dela. Exclua antes essas views.",
+                many.join(", ")
+            )),
+        };
+        if session.is_view(name) {
+            return Some(dialogs::Drop {
+                name: name.to_string(),
+                is_view: true,
+                what: "As linhas que ela mostra são de outra tabela e continuam lá.".to_string(),
+                blocked: views,
+                sql: format!("DROP VIEW {};", sql_name(name)),
+            });
+        }
         let info = session.tables.iter().find(|table| table.name == name)?;
         let indexes = session.indexes.iter().filter(|index| index.table == name);
         let rows = match info.rows {
@@ -874,7 +973,7 @@ impl App {
         };
         let uses = (session.db.as_ref()).map_or_else(Vec::new, |db| uses_of(db, name));
         let blocked = match uses.as_slice() {
-            [] => None,
+            [] => views,
             [one] => Some(format!(
                 "Não dá para excluir: {}.{} aponta para ela. Tire antes essa referência.",
                 one.table, one.column
@@ -891,6 +990,7 @@ impl App {
         };
         Some(dialogs::Drop {
             name: name.to_string(),
+            is_view: false,
             what: format!("Ela {rows}{indexes}. Depois de excluída, não dá para desfazer."),
             blocked,
             sql: format!("DROP TABLE {};", sql_name(name)),

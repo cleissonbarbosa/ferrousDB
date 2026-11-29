@@ -53,9 +53,8 @@ impl TempDir {
             .rows
             .iter()
             .map(|row| {
-                row.data
-                    .get(column)
-                    .map_or_else(String::new, |v| v.get_value())
+                let value = table.value(row, column);
+                value.map_or_else(String::new, |v| v.get_value())
             })
             .collect()
     }
@@ -551,7 +550,7 @@ fn a_statement_that_contains_another_is_not_taken_apart() {
         &dir,
         "EXPLAIN\n\
          DELETE FROM t WHERE a > 0;\n\
-         CREATE VIEW v AS\n\
+         CREATE MATERIALIZED VIEW v AS\n\
          SELECT * FROM t;\n\
          INSERT INTO t (a)\n\
          SELECT a FROM t;\n\

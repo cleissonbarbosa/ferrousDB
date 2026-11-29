@@ -7,6 +7,7 @@ use crate::core::constraints::columns_from_sql;
 use crate::core::names;
 use crate::core::parser::limits::{parse_within_limits, parser_error};
 use crate::core::query::Select;
+use crate::core::row::{hex, Real};
 use sqlparser::{parser::Parser, tokenizer::Token};
 
 pub fn parse_sql(sql: &str) -> Result<SQLCommand, FerrousDBError> {
@@ -71,16 +72,12 @@ fn read_command(parser: &mut Parser, sql: &str) -> Result<SQLCommand, FerrousDBE
         statement @ (Statement::StartTransaction { .. }
         | Statement::Commit { .. }
         | Statement::Rollback { .. }) => statements::transaction(statement),
-        Statement::CreateView { .. } => Err(parse_error("Views are not implemented yet")),
+        statement @ Statement::CreateView { .. } => statements::create_view(statement, sql),
         _ => Err(FerrousDBError::ParseError(format!(
             "Unsupported SQL command: {}",
             words
         ))),
     }
-}
-
-fn parse_error(message: &str) -> FerrousDBError {
-    FerrousDBError::ParseError(message.to_string())
 }
 
 /// Converts a literal written in the SQL text to the value it stands for.
@@ -91,25 +88,25 @@ fn parse_error(message: &str) -> FerrousDBError {
 pub(crate) fn literal(expr: &Expr) -> Result<DataType, FerrousDBError> {
     let unsupported = || {
         FerrousDBError::ParseError(format!(
-            "Unsupported value {}: use a whole number, 'text' in quotes, true or false",
+            "Unsupported value {}: use a number, 'text' in quotes, x'..' for bytes, true or false",
             expr
         ))
     };
     match expr {
-        Expr::Value(Value::Number(digits, _)) => digits
-            .parse()
-            .map(DataType::Integer)
-            .map_err(|_| unsupported()),
+        Expr::Value(Value::Number(digits, _)) => number(digits).ok_or_else(unsupported),
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr: negated,
         } => match negated.as_ref() {
-            Expr::Value(Value::Number(digits, _)) => format!("-{}", digits)
-                .parse()
-                .map(DataType::Integer)
-                .map_err(|_| unsupported()),
+            Expr::Value(Value::Number(digits, _)) => {
+                number(&format!("-{}", digits)).ok_or_else(unsupported)
+            }
             _ => Err(unsupported()),
         },
+        Expr::Value(Value::HexStringLiteral(digits)) => {
+            let bytes = hex::decode(digits).ok_or_else(unsupported)?;
+            Ok(DataType::Blob(bytes.into()))
+        }
         Expr::Value(Value::SingleQuotedString(text)) => Ok(DataType::Text(text.clone())),
         // The parser reads "text" in double quotes as a quoted name.
         Expr::Identifier(name) if name.quote_style == Some('"') => {
@@ -117,6 +114,15 @@ pub(crate) fn literal(expr: &Expr) -> Result<DataType, FerrousDBError> {
         }
         Expr::Value(Value::Boolean(value)) => Ok(DataType::Boolean(*value)),
         _ => Err(unsupported()),
+    }
+}
+
+/// A number, which is whole unless it has a point or an exponent. One that is
+/// too large for what it is has no value.
+fn number(digits: &str) -> Option<DataType> {
+    match digits.contains(['.', 'e', 'E']) {
+        true => Real::parse(digits).map(DataType::Real),
+        false => digits.parse().ok().map(DataType::Integer),
     }
 }
 
@@ -191,7 +197,10 @@ mod tests {
                 "1 columns but 2 values",
             ),
             ("INSERT INTO t (a, a) VALUES (1, 2)", "more than once"),
-            ("INSERT INTO t (a) VALUES (1.5)", "1.5"),
+            ("INSERT INTO t (a) VALUES (1e999)", "1e999"),
+            ("INSERT INTO t (a) VALUES (99999999999999999999)", "9999"),
+            ("INSERT INTO t (a) VALUES (x'0')", "X'0'"),
+            ("INSERT INTO t (a) VALUES (x'zz')", "X'zz'"),
             ("INSERT INTO t (a) VALUES (bare)", "bare"),
             ("INSERT INTO t (a) VALUES (1 + 1)", "1 + 1"),
             ("INSERT INTO t (a) VALUES (-(1))", "-(1)"),
@@ -478,10 +487,26 @@ mod tests {
             ("DROP TABLE a PURGE", "PURGE"),
             ("DROP TEMPORARY TABLE a", "TEMPORARY"),
             ("DROP INDEX a, b", "several names"),
-            ("DROP VIEW a", "DROP VIEW"),
+            ("DROP VIEW a, b", "several names"),
+            ("DROP VIEW a CASCADE", "CASCADE"),
+            ("DROP MATERIALIZED VIEW a", "MATERIALIZED"),
             ("DROP SCHEMA a", "DROP SCHEMA"),
-            ("CREATE VIEW v AS SELECT * FROM t", "Views"),
-            ("CREATE OR REPLACE VIEW v (a) AS SELECT 1", "Views"),
+            (
+                "CREATE OR REPLACE VIEW v (a) AS SELECT b FROM t",
+                "OR REPLACE",
+            ),
+            ("CREATE OR ALTER VIEW v AS SELECT b FROM t", "OR where"),
+            (
+                "CREATE MATERIALIZED VIEW v AS SELECT b FROM t",
+                "MATERIALIZED",
+            ),
+            ("CREATE TEMPORARY VIEW v AS SELECT b FROM t", "TEMPORARY"),
+            ("CREATE VIEW v (a INT) AS SELECT b FROM t", "INT"),
+            ("CREATE VIEW v WITH (x = 1) AS SELECT b FROM t", "WITH"),
+            ("CREATE VIEW v AS SELECT b FROM t WITH CHECK OPTION", "WITH"),
+            ("CREATE VIEW v AS SELECT 1", "FROM"),
+            ("CREATE VIEW v AS SELECT b FROM t JOIN u", "JOIN"),
+            ("CREATE VIEW v AS VALUES (1)", "query"),
             ("ALTER INDEX i RENAME TO j", "ALTER INDEX"),
             ("TRUNCATE TABLE t", "TRUNCATE TABLE"),
             ("SAVEPOINT s", "SAVEPOINT s"),
@@ -531,7 +556,7 @@ mod tests {
             "UPDATE t SET a = 1 WHERE b + 1 = 2",
             "DELETE FROM t WHERE b IN (1, 2)",
             "DELETE FROM t WHERE b BETWEEN 1 AND 2",
-            "DELETE FROM t WHERE b = 2 OR c = 1.5",
+            "DELETE FROM t WHERE b = 2 OR c = 1e400",
             "SELECT * FROM t WHERE lower(b) = 'x'",
             "SELECT * FROM t WHERE b = (SELECT 1)",
         ] {

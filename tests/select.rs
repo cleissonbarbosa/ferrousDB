@@ -1,6 +1,6 @@
 //! End-to-end checks of `SELECT`, from the SQL text to the rows returned.
 
-use std::{cmp::Ordering, collections::HashMap, process::Command};
+use std::{cmp::Ordering, process::Command};
 
 use ferrous_db::{DataType, FerrousDB, FerrousDBError, Output, PageResult, ResultSet, Row};
 
@@ -140,7 +140,7 @@ fn a_select_that_fails_changes_nothing() {
         "SELECT nome FROM users",
         "SELECT name FROM users ORDER BY nome",
         "SELECT name FROM users GROUP BY city",
-        "SELECT AVG(age) FROM users",
+        "SELECT AVG(name) FROM users",
         "SELECT name FROM users LIMIT 'x'",
         "SELECT name FROM users JOIN users ON true",
         "SELECT name FROM users FETCH FIRST 1 ROWS ONLY",
@@ -155,11 +155,9 @@ fn a_select_that_fails_changes_nothing() {
 fn without_a_limit_every_row_is_returned() {
     let mut db = database(&["CREATE TABLE numbers (n INT)"]);
     let table = db.tables.get_mut("numbers").unwrap();
-    table.rows = (0..2500)
-        .map(|n| Row {
-            data: HashMap::from([("n".to_string(), DataType::Integer(n))]),
-        })
-        .collect();
+    for n in 0..2500 {
+        table.add_row(vec![Some(DataType::Integer(n))]).unwrap();
+    }
 
     assert_eq!(query(&db, "SELECT * FROM numbers").rows.len(), 2500);
     assert_eq!(
@@ -224,7 +222,7 @@ fn pages_are_sorted_by_type_and_grouped_in_insertion_order() {
     let db = users();
     let ages = |rows: Vec<&Row>| -> Vec<String> {
         rows.iter()
-            .map(|row| match row.data.get("age") {
+            .map(|row| match db.tables["users"].value(row, "age") {
                 Some(age) => age.get_value(),
                 None => "-".to_string(),
             })
@@ -319,16 +317,10 @@ fn random_table(random: &mut Random, count: u64, extremes: &[i64]) -> (FerrousDB
         };
         records.push(vec![integer(id as i64), n, word, flag]);
     }
-    db.tables.get_mut("t").unwrap().rows = records
-        .iter()
-        .map(|record| Row {
-            data: COLUMNS
-                .iter()
-                .zip(record)
-                .filter_map(|(name, value)| Some((name.to_string(), value.clone()?)))
-                .collect(),
-        })
-        .collect();
+    let table = db.tables.get_mut("t").unwrap();
+    for record in &records {
+        table.add_row(record.clone()).unwrap();
+    }
     (db, records)
 }
 

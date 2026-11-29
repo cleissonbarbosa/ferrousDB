@@ -91,6 +91,12 @@ pub trait RowSource {
     /// The text of a cell, or `None` for NULL.
     fn cell(&self, row: usize, column: usize) -> Option<String>;
 
+    /// What is shown of a cell in the grid, where there is no use for all of a
+    /// value that is very large.
+    fn glimpse(&self, row: usize, column: usize) -> Option<String> {
+        self.cell(row, column)
+    }
+
     fn row_state(&self, _row: usize) -> RowState {
         RowState::Stored
     }
@@ -419,7 +425,7 @@ fn describe(label: &str, state: &GridState, source: &dyn RowSource) -> String {
         return format!("{label}, sem linhas");
     }
     let CellPos { row, column } = state.cursor;
-    let value = source.cell(row, column);
+    let value = source.glimpse(row, column);
     let value = value.as_deref().unwrap_or("NULL");
     let selected = match state.selection().cells() {
         1 => String::new(),
@@ -538,7 +544,7 @@ fn paint_rows(
                 let stroke = Stroke::new(1.0, t.accent);
                 painter.rect_stroke(inside, 2.0, stroke, StrokeKind::Inside);
             }
-            let value = source.cell(row, c);
+            let value = source.glimpse(row, c);
             let color = if value.is_some() { t.ink } else { t.muted };
             let text = value.as_deref().unwrap_or("NULL");
             let strike = row_state == RowState::Deleted;
@@ -988,7 +994,7 @@ fn measure_column(ui: &Ui, source: &dyn RowSource, c: usize, limit: f32) -> f32 
         + 7.0
         + width(column.data_type.clone(), theme::small());
     for row in 0..source.row_count().min(MEASURED_ROWS) {
-        if let Some(text) = source.cell(row, c) {
+        if let Some(text) = source.glimpse(row, c) {
             let text = one_line(&text, limit);
             widest = widest.max(width(text, theme::body()));
         }

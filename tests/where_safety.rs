@@ -124,7 +124,9 @@ fn select(db: &FerrousDB, condition: &str) -> Vec<String> {
     let text = select.condition.expect("the condition was lost");
     match db.get_page_where("t", Some(&text), 1, 100_000, None, None) {
         Ok(PageResult::Page(rows)) => {
-            let in_page: Vec<String> = rows.iter().map(|row| row.data["id"].get_value()).collect();
+            let in_page: Vec<String> = (rows.iter())
+                .map(|row| db.tables["t"].value(row, "id").unwrap().get_value())
+                .collect();
             assert_eq!(in_page, ids, "{} was kept as {}", statement, text);
         }
         _ => panic!("{} was kept as {}", statement, text),
@@ -192,8 +194,10 @@ fn a_condition_compares_with_exactly_the_text_written() {
 
         let update = format!("UPDATE t SET hits = {} WHERE n = {}", id, quoted(text));
         assert_eq!(run(&mut db, &update), "1 row(s) updated in table 't'");
-        let row = &db.tables["t"].rows[id.parse::<usize>().unwrap()];
-        assert_eq!(row.data["hits"].get_value(), id, "{text:?}");
+        let table = &db.tables["t"];
+        let row = &table.rows[id.parse::<usize>().unwrap()];
+        let hits = table.value(row, "hits").unwrap().get_value();
+        assert_eq!(hits, id, "{text:?}");
     }
 
     let mut left: HashSet<&String> = texts.iter().collect();
@@ -201,11 +205,11 @@ fn a_condition_compares_with_exactly_the_text_written() {
         let delete = format!("DELETE FROM t WHERE n = {}", quoted(text));
         assert_eq!(run(&mut db, &delete), "1 row(s) deleted from table 't'");
         left.remove(text);
-        let rows = &db.tables["t"].rows;
-        assert_eq!(rows.len(), left.len());
+        let table = &db.tables["t"];
+        assert_eq!(table.rows.len(), left.len());
+        let n = |row| table.value(row, "n").unwrap().get_value();
         assert!(
-            rows.iter()
-                .all(|row| left.contains(&row.data["n"].get_value())),
+            table.rows.iter().all(|row| left.contains(&n(row))),
             "{text:?}"
         );
     }

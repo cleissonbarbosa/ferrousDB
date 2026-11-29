@@ -23,6 +23,9 @@ pub enum FerrousDBError {
     #[error("Index on '{0}' not found")]
     IndexNotFound(String),
 
+    #[error("View '{0}' not found")]
+    ViewNotFound(String),
+
     #[error("Recover Error: '{0}'")]
     RecoveryError(String),
 
@@ -31,6 +34,10 @@ pub enum FerrousDBError {
 
     #[error("'{path}' is not a valid FerrousDB file: {reason}")]
     CorruptDatabase { path: String, reason: String },
+
+    /// The file has what this version does not know.
+    #[error("'{path}' was made by a newer version of FerrousDB (file format {version})")]
+    NewerDatabase { path: String, version: u32 },
 
     #[error("Unsupported column type '{0}'")]
     UnsupportedType(String),

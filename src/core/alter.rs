@@ -12,7 +12,7 @@ use super::{
     db::FerrousDB,
     error_handling::FerrousDBError,
     names::sql_name,
-    row::{DataType, Row},
+    row::{Row, ROW_ID},
     table::{canonical_type, ColumnSchema, Constraint, Table},
     undo::Scope,
 };
@@ -87,7 +87,8 @@ impl FerrousDB {
     /// later one. The foreign keys and the conditions follow the names.
     ///
     /// A column that a foreign key points to cannot be dropped, nor can one
-    /// that is in a condition about other columns too.
+    /// that is in a condition about other columns too. No change is made that
+    /// would leave a view that cannot be read.
     pub fn alter_table(
         &mut self,
         name: &str,
@@ -106,10 +107,15 @@ impl FerrousDB {
 
     fn alter_in_place(&mut self, name: &str, changes: &[Alteration]) -> Result<(), FerrousDBError> {
         let not_found = || FerrousDBError::TableNotFound(name.to_string());
-        let mut plan = Plan::of(self.tables.get(name).ok_or_else(not_found)?);
+        let mut plan = Plan::of(self.table(name)?);
+        let views = self.readable_views();
         for change in changes {
             plan.make(change, &self.tables)?;
         }
+        let why = |view: &str| {
+            format!("Table '{name}' cannot be changed like this: view '{view}' uses what it has")
+        };
+        self.check_row_id(name, &plan, &views, why)?;
         if let Some(reason) = plan.columns.iter().find_map(|column| column.broken.first()) {
             return Err(FerrousDBError::ConstraintViolation(reason.clone()));
         }
@@ -122,14 +128,48 @@ impl FerrousDB {
             .iter()
             .map(|column| column.schema.clone())
             .collect();
-        self.follow(&plan, &table.rows);
+        self.follow(&plan, &table);
+        if plan.name != name {
+            self.check_free(&plan.name)?;
+        }
         self.tables.insert(plan.name.clone(), table);
-        plan.check(&self.tables)
+        plan.check(&self.tables)?;
+        self.check_views(&views, why)
+    }
+
+    /// Fails if a view would read something else by the name of the row id,
+    /// which is that of a column in a table that has one called like this.
+    fn check_row_id(
+        &mut self,
+        name: &str,
+        plan: &Plan,
+        views: &[String],
+        why: impl Fn(&str) -> String,
+    ) -> Result<(), FerrousDBError> {
+        let table = self.table(name)?;
+        let had = table.position(ROW_ID).is_some();
+        let has = (plan.columns.iter()).any(|column| column.schema.name == ROW_ID);
+        if had == has {
+            return Ok(());
+        }
+        // As if the name were of nothing.
+        let mut without = Table::new(name.to_string(), table.schema.clone());
+        without.is_view = true;
+        for column in &mut without.schema {
+            if column.name == ROW_ID {
+                column.name.clear();
+            }
+        }
+        let table = self.tables.insert(name.to_string(), without);
+        let checked = self.check_views(views, why);
+        self.tables
+            .extend(table.map(|table| (name.to_string(), table)));
+        checked
     }
 
     /// Makes the indexes of the table and the foreign keys of the others go
-    /// where the plan takes it. `rows` are those of the table by now.
-    fn follow(&mut self, plan: &Plan, rows: &[Row]) {
+    /// where the plan takes it. `table` is already there.
+    fn follow(&mut self, plan: &Plan, table: &Table) {
         let names = plan.new_names();
         for other in self.tables.values_mut() {
             for constraint in all_constraints(&mut other.schema) {
@@ -157,7 +197,7 @@ impl FerrousDB {
             };
             index.rename(&plan.name, &column.schema.name);
             if column.is_converted() {
-                index.rebuild(rows);
+                index.rebuild(table);
             }
             true
         });
@@ -434,58 +474,46 @@ impl Plan {
     /// Gives the rows the columns of the plan. `table` has those it had.
     fn change_rows(&self, table: &mut Table) -> Result<(), FerrousDBError> {
         struct Move<'a> {
-            from: &'a str,
+            /// Where the value was, if the column is not new.
+            from: Option<usize>,
             to: &'a str,
             /// The type to convert the value to, if it has another.
             convert: Option<&'a str>,
         }
         let moves: Vec<Move> = (self.columns.iter())
-            .filter_map(|column| {
-                let from = column.source.as_ref()?.name.as_str();
-                let to = column.schema.name.as_str();
+            .map(|column| {
+                let source = column.source.as_ref();
                 let data_type = column.schema.data_type.as_str();
-                let convert = column.is_converted().then_some(data_type);
-                (from != to || convert.is_some()).then_some(Move { from, to, convert })
+                Move {
+                    from: source.and_then(|source| table.position(&source.name)),
+                    to: &column.schema.name,
+                    convert: column.is_converted().then_some(data_type),
+                }
             })
             .collect();
-        let dropped = (table.schema.iter())
-            .map(|column| column.name.as_str())
-            .filter(|name| self.column_from(name).is_none());
-        // What a damaged file has under a name that no column had must not be
-        // taken for the value of the one that is given it.
-        let added = (self.columns.iter())
-            .filter(|column| column.source.is_none())
-            .map(|column| column.schema.name.as_str());
-        let targets = moves.iter().map(|one| one.to);
-        let cleared: Vec<&str> = dropped.chain(added).chain(targets).collect();
-        if cleared.is_empty() {
+        let stays = |(at, one): (usize, &Move)| one.from == Some(at) && one.convert.is_none();
+        if moves.len() == table.schema.len() && moves.iter().enumerate().all(stays) {
             return Ok(());
         }
-        // All the values are out before any goes in, as names can be
-        // exchanged.
-        let mut taken: Vec<Option<DataType>> = Vec::with_capacity(moves.len());
         for row in &mut table.rows {
-            taken.extend(moves.iter().map(|one| row.data.remove(one.from)));
-            for name in &cleared {
-                row.data.remove(*name);
+            let mut values = Vec::with_capacity(moves.len());
+            for one in &moves {
+                let place = one.from.and_then(|from| row.values.get_mut(from));
+                values.push(match (place.and_then(Option::take), one.convert) {
+                    (Some(value), Some(data_type)) => {
+                        let value = condition::converted(data_type, value);
+                        let mismatch = || FerrousDBError::TypeMismatch(one.to.to_string());
+                        Some(value.ok_or_else(mismatch)?)
+                    }
+                    (value, _) => value,
+                });
             }
-            for (one, value) in moves.iter().zip(taken.drain(..)) {
-                let Some(mut value) = value else {
-                    continue;
-                };
-                if let Some(data_type) = one.convert {
-                    value = condition::converted(data_type, value)
-                        .ok_or_else(|| FerrousDBError::TypeMismatch(one.to.to_string()))?;
-                }
-                row.data.insert(one.to.to_string(), value);
-            }
+            row.values = values;
         }
         Ok(())
     }
 
-    /// Checks what the changes left. Rows that were there before constraints
-    /// were enforced must not stop changes that leave them alone, so only what
-    /// is new is tested.
+    /// Checks what the changes left. Only what is new is tested.
     fn check(&self, tables: &HashMap<String, Table>) -> Result<(), FerrousDBError> {
         let table = tables
             .get(&self.name)

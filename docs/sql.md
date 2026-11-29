@@ -19,6 +19,7 @@ nothing.
 - [Constraints](#constraints)
 - [Changing a table](#changing-a-table)
 - [Indexes](#indexes)
+- [Views](#views)
 - [Transactions](#transactions)
 - [Parser limits](#parser-limits)
 - [Error messages](#error-messages)
@@ -33,8 +34,10 @@ nothing.
 | Change a table | `ALTER TABLE name change, ...` (see [Changing a table](#changing-a-table)) |
 | Create an index | `CREATE INDEX [IF NOT EXISTS] [name] ON table [USING BTREE \| HASH] (column)` |
 | Drop an index | `DROP INDEX [IF EXISTS] name` |
+| Create a view | `CREATE VIEW [IF NOT EXISTS] name [(column, ...)] AS SELECT ...` (see [Views](#views)) |
+| Drop a view | `DROP VIEW [IF EXISTS] name` |
 | Insert | `INSERT INTO table [(column, ...)] VALUES (value, ...), (value, ...), ...` |
-| Select | `SELECT [DISTINCT] item, ... FROM table [[AS] alias] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` |
+| Select | `SELECT [DISTINCT] item, ... FROM table-or-view [[AS] alias] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` |
 | Update | `UPDATE table SET column = value, ... [WHERE ...]` |
 | Delete | `DELETE FROM table [WHERE ...]` (`DELETE table WHERE ...` is also read) |
 | Transaction | `BEGIN`, `BEGIN WORK`, `BEGIN TRANSACTION`, `START TRANSACTION`, `COMMIT`, `COMMIT WORK`, `END` (same as `COMMIT`), `ROLLBACK`, `ROLLBACK WORK`, `ROLLBACK TRANSACTION` |
@@ -46,7 +49,7 @@ Keywords are not case sensitive. Names are (see below). A statement may end with
 Refused, with the message in brackets:
 
 - `ALTER INDEX`, `ALTER VIEW`, `TRUNCATE`, `EXPLAIN`, `SET`, `PRAGMA` (`Unsupported SQL command`).
-- `CREATE VIEW` (`Views are not implemented yet`).
+- `CREATE VIEW` with `OR REPLACE`, `MATERIALIZED`, `TEMPORARY` or `WITH CHECK OPTION`.
 - `INSERT ... SELECT` (`INSERT without VALUES, as in INSERT ... SELECT, is not supported`),
   `INSERT ... DEFAULT VALUES`, `INSERT OR IGNORE`, `INSERT OR REPLACE`.
 - `CREATE TABLE ... AS SELECT`, `CREATE TABLE ... LIKE`, `OR REPLACE`, `TEMPORARY`.
@@ -111,19 +114,26 @@ id
 | `INTEGER`, `INT`, `BIGINT`, `SMALLINT` | `INTEGER` | 64-bit signed integer, from -9223372036854775808 to 9223372036854775807 |
 | `TEXT`, `VARCHAR`, `CHAR`, `STRING` | `TEXT` | Any length. `VARCHAR(2)` accepts a 21-character text |
 | `BOOLEAN`, `BOOL` | `BOOLEAN` | `true` or `false` |
+| `REAL`, `FLOAT`, `DOUBLE`, `DOUBLE PRECISION` | `REAL` | 64-bit floating point. Never infinite, never "not a number", and with a single zero |
+| `BLOB` | `BLOB` | Any bytes, any length |
 
 - The declared type name is case insensitive. A length in brackets is read and
   dropped: `.schema` shows `TEXT` for `VARCHAR(10)`.
-- Any other type is refused: `CREATE TABLE f (a FLOAT)` fails with
-  `Unsupported column type 'FLOAT'`. `NUMBER` and `DECIMAL(10,2)` are refused the same way.
+- Any other type is refused: `CREATE TABLE f (a DATE)` fails with
+  `Unsupported column type 'DATE'`. `NUMBER` and `DECIMAL(10,2)` are refused the same way:
+  they promise digits that a floating point number does not keep.
 - `NULL` is allowed in any column that has no `NOT NULL` and no `PRIMARY KEY`.
-- Literals are whole numbers (with an optional minus sign), `'text'`, `"text"`
-  where a value is expected, `true` and `false`. Other literals and expressions
-  are refused: `1 + 1`, `'a' || 'b'`, a decimal such as `2.5`, and a number that
-  does not fit 64 bits. The message is `Unsupported value ...`.
+- Literals are whole numbers (`10`), numbers with a point or an exponent (`2.5`,
+  `.5`, `1e3`), both with an optional minus sign, `'text'`, `"text"` where a value is
+  expected, bytes (`x'0AFF'`, two digits each), `true` and `false`. Other literals and
+  expressions are refused: `1 + 1`, `'a' || 'b'`, `x'0'`, a whole number that does not
+  fit 64 bits and a number such as `1e999`. The message is `Unsupported value ...`.
 - A value is checked against its column when it is written. Inserts and updates do
   not convert: a text `'5'` is not stored in an `INTEGER` column, and `'true'` is
-  not stored in a `BOOLEAN` column.
+  not stored in a `BOOLEAN` column. The exception is a whole number in a `REAL`
+  column, which is stored if the column can hold exactly that number.
+- A `REAL` is shown with the fewest digits that are read back as the same number, and
+  always with a point or an exponent: `10` is shown as `10.0`.
 
 ```sql
 CREATE TABLE v (a VARCHAR(2), n INT, b BOOLEAN NOT NULL);
@@ -147,6 +157,37 @@ dq                   | 1 | false
 (2 rows)
 ```
 
+```sql
+CREATE TABLE p (name TEXT, price REAL, photo BLOB);
+INSERT INTO p VALUES ('pen', 2.5, x'0aFF'), ('book', 10, NULL);
+INSERT INTO p VALUES ('cup', '1', NULL);
+SELECT rowid, name, price, photo FROM p WHERE price > 2;
+SELECT SUM(price), AVG(price), AVG(rowid) FROM p;
+UPDATE p SET price = 9.75 WHERE rowid = 2;
+```
+
+```text
+Table 'p' created successfully
+2 row(s) inserted into table 'p'
+Error: Type mismatch for column 'price'
+rowid | name | price | photo
+------+------+-------+--------
+    1 | pen  |   2.5 | x'0AFF'
+    2 | book |  10.0 | NULL
+(2 rows)
+SUM(price) | AVG(price) | AVG(rowid)
+-----------+------------+-----------
+      12.5 |       6.25 |        1.5
+(1 row)
+1 row(s) updated in table 'p'
+```
+
+- Each row of a table has an id, which `rowid` stands for where a column can be read:
+  in the select list, in `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and aggregates. It
+  is given when the row is inserted, never changes and is never given to another row
+  of the table, unless a rollback takes the first one back. It is not in `*`, cannot be
+  written and cannot be in a `CHECK`. In a table with a column called `rowid`, the name
+  is that of the column.
 - `INSERT` may leave columns out of its column list; they get `NULL`.
   `INSERT INTO people (id, name) VALUES (3, 'Cy')` stores `NULL` in `age` and `active`
   (see the first example in [README](../README.md#run-the-repl)).
@@ -158,8 +199,8 @@ dq                   | 1 | false
 - `AND`, `OR` and `NOT` use SQL's three-valued logic. A `WHERE` keeps only the rows where the condition is true.
 - A `CHECK` passes when its condition is true *or unknown*, so `CHECK (x > 1)` accepts `NULL`.
 - A `UNIQUE` column accepts several `NULL`s. A `PRIMARY KEY` column accepts none.
-- `COUNT(*)` counts all rows; `COUNT(column)` counts the non-`NULL` values. `SUM`, `MIN` and `MAX` ignore `NULL`s.
-  `SUM` over no non-`NULL` values is `NULL`; `COUNT(*)` over no rows is `0`.
+- `COUNT(*)` counts all rows; `COUNT(column)` counts the non-`NULL` values. `SUM`, `AVG`, `MIN` and `MAX` ignore `NULL`s.
+  `SUM` and `AVG` over no non-`NULL` values are `NULL`; `COUNT(*)` over no rows is `0`.
 - `DISTINCT` and `GROUP BY` treat all `NULL`s as one value, and a `NULL` group is a group of its own.
 - `ORDER BY` puts `NULL` first in `ASC` and last in `DESC`. `NULLS FIRST` and `NULLS LAST` override that.
 
@@ -180,8 +221,11 @@ Types:
   possible. `n = '1'` on an `INTEGER` column finds the integer 1; `a = 1` on a `TEXT` column looks for `'1'`; `b = 'true'` on a `BOOLEAN` column finds `true`.
 - When the literal cannot be converted, the statement fails: `Type mismatch for column 'n'`
   (for example `n = 'abc'`, or `b = 1`).
-- Two columns of different types cannot be compared (`n = a` fails with `Type mismatch for column 'n'`).
-- Two literals of different types cannot be compared (`1 = 'a'` fails with `Cannot compare 1 with "a"`).
+- `INTEGER` and `REAL` are compared with one another, columns and literals, as the
+  numbers they are and without rounding: `n > 2.5`, `n = price`.
+- Otherwise two columns of different types cannot be compared (`n = a` fails with `Type mismatch for column 'n'`),
+  nor can two literals (`1 = 'a'` fails with `Cannot compare 1 with "a"`).
+- Blobs are compared byte by byte, and with nothing but blobs.
 
 ```sql
 SELECT a FROM v WHERE n = '1';
@@ -219,13 +263,12 @@ FROM table [[AS] alias]
 ```
 
 - Items are `*`, columns (optionally qualified), or aggregates: `COUNT(*)`,
-  `COUNT(col)`, `SUM(col)`, `MIN(col)`, `MAX(col)`, each optionally with `DISTINCT` inside the brackets.
+  `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`, each optionally with `DISTINCT` inside the brackets.
 - Items that are not columns or aggregates are refused, as are literals:
-  `SELECT 1.5 FROM z` fails with `SELECT does not support the expression 1.5: use columns and COUNT, SUM, MIN or MAX of a column`.
+  `SELECT 1.5 FROM z` fails with `SELECT does not support the expression 1.5: use columns and COUNT, SUM, AVG, MIN or MAX of a column`.
 - `SELECT 1 FROM z` is refused the same way. `SELECT` without a `FROM` fails with `No FROM clause in SELECT statement`.
-- `AVG` is refused: `SELECT does not support AVG, as there is no decimal type to hold it: use SUM and COUNT`.
-- `SUM` adds integers and fails with `SUM(a) does not fit an INTEGER: ...` only when the total does not fit 64 bits.
-- `SUM` over a `TEXT` column fails: `SELECT SUM(note) FROM sales` gives `Type mismatch for column 'note'`. `MIN` and `MAX` work on text, compared by code point.
+- `SUM` has the type of its column. Over integers it fails with `SUM(a) does not fit an INTEGER: ...` only when the total does not fit 64 bits; over reals, with `SUM(a) does not fit a REAL`, also when only the total of the rows so far does not. `AVG` is a `REAL`, and fails with its total.
+- `SUM` and `AVG` are of numbers: `SELECT SUM(note) FROM sales` gives `Type mismatch for column 'note'`. `MIN` and `MAX` work on every type; text is compared by code point.
 - Without `ORDER BY`, rows come in insertion order, and groups in the order of their first row.
 - `ORDER BY` accepts a column, an alias from the select list, a position (`ORDER BY 1`), or a qualified column (`ORDER BY big.t`).
 - `GROUP BY` accepts a column or a position. A column in the select list that is neither grouped nor inside an aggregate fails with
@@ -263,7 +306,10 @@ COUNT(DISTINCT price) | SUM(DISTINCT price)
 ----------------------+--------------------
                     3 |                  20
 (1 row)
-Error: Parse error: SELECT does not support AVG, as there is no decimal type to hold it: use SUM and COUNT
+AVG(price)
+----------
+      6.75
+(1 row)
 Error: Parse error: SELECT does not support UNION
 Error: Parse error: Column 'id' has to be in GROUP BY or in an aggregate such as MIN(id)
 ```
@@ -395,14 +441,16 @@ ALTER TABLE name change, ...
 - `MODIFY` takes the whole definition. A constraint that is not written is gone,
   which is how one is removed: `MODIFY COLUMN age INT` leaves `age` with no constraint.
 - Foreign keys, conditions and indexes follow the new name of a table or a column.
-- `MODIFY` to another type converts the values: any value to `TEXT`, a text that is a
-  whole number to `INTEGER`, and `true` or `false` to `BOOLEAN`. If one value cannot be
-  converted, nothing changes (`Type mismatch for column 'n'`).
+- `MODIFY` to another type converts the values: any value but a blob to `TEXT`, a text or
+  a `REAL` that is a whole number to `INTEGER`, a text that is a number or a whole number
+  to `REAL`, and `true` or `false` to `BOOLEAN`. If one value cannot be converted without
+  losing something, nothing changes (`Type mismatch for column 'n'`).
 - What is new is tested on the rows there are. So `ADD COLUMN x INT NOT NULL` fails
   if the table has rows: add it without `NOT NULL`, fill it, then use `MODIFY`.
 - A column cannot be dropped while a foreign key points to it, or while a condition
   names it together with another column. Nor can it lose its `UNIQUE` or
   `PRIMARY KEY`, or change type, while the foreign key of another table points to it.
+- No change is made that would leave a view that cannot be read (see [Views](#views)).
 - Refused: any other change, such as `ADD CONSTRAINT`, `DROP CONSTRAINT`,
   `ALTER COLUMN` and `CHANGE COLUMN`, and `IF EXISTS`, `IF NOT EXISTS`, `ONLY` and
   `CASCADE`. `MODIFY COLUMN` adds and removes constraints.
@@ -464,6 +512,42 @@ CREATE TABLE t (a INTEGER, b TEXT);
   the select code never reads an index, so creating one changes nothing about how a
   query runs. An index is not a constraint either.
 - `DROP INDEX nope` fails with `Index on 'nope' not found`. The wording says "on" although the name given is the index's name.
+
+## Views
+
+A view is a `SELECT` with a name, which can be read wherever a table can.
+
+```sql
+CREATE VIEW cheap (what, cost) AS SELECT name, price FROM p WHERE price < 9.8;
+SELECT * FROM cheap ORDER BY cost DESC;
+DELETE FROM cheap;
+ALTER TABLE p RENAME COLUMN price TO cost;
+.schema
+```
+
+```text
+View 'cheap' created
+what | cost
+-----+-----
+book | 9.75
+pen  |  2.5
+(2 rows)
+Error: Parse error: 'cheap' is a view, not a table
+Error: Constraint violation: Table 'p' cannot be changed like this: view 'cheap' uses what it has
+CREATE TABLE p (name TEXT, price REAL, photo BLOB);
+CREATE TABLE v (a TEXT, n INTEGER, b BOOLEAN NOT NULL);
+CREATE VIEW cheap (what, cost) AS SELECT "name", price FROM p WHERE price < 9.8;
+```
+
+- What it shows is worked out each time it is read, from the rows there are.
+- The names of its columns are those of the `SELECT`, or the ones listed after its name.
+  No two can be the same. Their types are those of what is selected.
+- Views and tables share their names. A view can be made of another view, up to 32 deep.
+- Its rows are not changed through it, it has no indexes and no `rowid`, and no foreign key can point to it.
+- A table, a column or a view that a view needs cannot be dropped, renamed or changed
+  to a type it cannot work with. Drop the view first, or make it again afterwards.
+  Nor can a column called `rowid` come to a table, or go, when a view of it has that name.
+- The `SELECT` is kept as the database writes it, without comments.
 
 ## Transactions
 
@@ -539,11 +623,15 @@ Warning: the transaction was not committed, so it was rolled back
 | `Constraint violation: PRIMARY KEY / UNIQUE / CHECK / NOT NULL / FOREIGN KEY constraint failed: ...` | A constraint rejected the statement. |
 | `Constraint violation: Column 't.c' cannot be dropped: ...` / `... cannot be changed: ...` | Something else of the database needs the column as it is. |
 | `Constraint violation: Table 'x' cannot be dropped: t.c references it` | A foreign key of another table still points at the table. |
-| `Unsupported column type 'T'` | The type is not INTEGER, TEXT or BOOLEAN (or a synonym). |
+| `Constraint violation: ... view 'v' uses it` / `... uses what it has` | A view needs what the statement would take away. |
+| `View 'x' not found` / `View 'x' already exists` | Unknown or duplicate view. |
+| `'x' is a view, not a table` / `'x' is a table, not a view` | The statement is for the other one. |
+| `Unsupported column type 'T'` | The type is not INTEGER, REAL, TEXT, BOOLEAN or BLOB (or a synonym). |
 | `Parse error: ...` | The SQL is not accepted. The rest of the message says why, or quotes the SQL parser. |
 | `IO error: ...` | The file could not be read or written. |
 | `Database '...' is already open in another session` | Another process has the file open. |
-| `'...' is not a valid FerrousDB file: ...` | The file is damaged, truncated, or has bytes after the data. |
+| `'...' is not a valid FerrousDB file: ...` | The file is not a database, or it is damaged: every byte of it is covered by a checksum. |
+| `'...' was made by a newer version of FerrousDB (file format n)` | The file has what this version does not know. It is left alone. |
 
 ## REPL commands and where a statement ends
 
@@ -552,8 +640,8 @@ Dot commands (also `exit` and `quit` without the dot):
 | Command | Does |
 |---------|------|
 | `.help` | Prints the list of commands and the rule below. |
-| `.tables` | Lists the tables, one per line. |
-| `.schema [TABLE]` | Prints `CREATE TABLE` for every table, or for one. |
+| `.tables` | Lists the tables and the views, one per line. |
+| `.schema [TABLE]` | Prints the statement that creates every table and view, or one of them. |
 | `.indexes [TABLE]` | Lists the indexes as `name on table (column)`. |
 | `.read FILE` | Runs the statements in the file. Errors name the file and the lines. |
 | `.exit`, `.quit`, `exit`, `quit` | Leaves the REPL. |

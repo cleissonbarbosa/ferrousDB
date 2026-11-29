@@ -16,7 +16,7 @@ use crate::{
         widgets::{choice, focus_ring, Choice},
     },
     pending::ValueKind,
-    schema::{sql, Changed, ColumnDraft, Draft, Reference},
+    schema::{Changed, ColumnDraft, Draft, Reference},
     theme::{self, Tokens},
 };
 
@@ -28,8 +28,6 @@ const NOT_NULL: f32 = 104.0;
 const UNIQUE: f32 = 72.0;
 const REFERENCE: f32 = 190.0;
 const CONDITION: f32 = 210.0;
-
-const KINDS: [ValueKind; 3] = [ValueKind::Integer, ValueKind::Text, ValueKind::Boolean];
 
 /// A column that can be pointed to: where it is, what it is called and its
 /// type.
@@ -258,8 +256,8 @@ impl Row<'_> {
         self.field(&response, column.id);
 
         let id = column.id;
-        let chosen = KINDS.iter().position(|one| *one == column.kind);
-        let names = KINDS.map(sql::type_name);
+        let chosen = ValueKind::ALL.iter().position(|one| *one == column.kind);
+        let names = ValueKind::ALL.map(ValueKind::name);
         let options: Vec<Choice> = names.iter().map(|name| Choice::plain(name)).collect();
         let (response, picked) = choice(
             ui,
@@ -273,7 +271,7 @@ impl Row<'_> {
             self.editable,
         );
         self.focused(&response, id);
-        if let Some(kind) = picked.map(|at| KINDS[at]) {
+        if let Some(kind) = picked.map(|at| ValueKind::ALL[at]) {
             self.step(move |draft| {
                 if let Some(column) = draft.column_mut(id) {
                     column.kind = kind;
@@ -332,7 +330,7 @@ impl Row<'_> {
     fn show_dropped(&self, ui: &Ui, column: &ColumnDraft, cells: [Rect; 4]) {
         let texts: [(&str, FontId); 4] = [
             (&column.name, theme::body()),
-            (sql::type_name(column.kind), theme::body()),
+            (column.kind.name(), theme::body()),
             (self.references, theme::body()),
             (&column.check, theme::mono()),
         ];
@@ -438,7 +436,7 @@ impl Row<'_> {
             .collect();
         let none = format!(
             "Nenhuma coluna chave ou única do tipo {}",
-            sql::type_name(column.kind)
+            column.kind.name()
         );
         let empty = [Choice {
             label: none,

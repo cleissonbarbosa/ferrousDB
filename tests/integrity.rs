@@ -2,11 +2,11 @@
 
 mod common;
 
-use std::{collections::HashMap, fs};
+use std::fs;
 
 use common::TempDir;
 use ferrous_db::{
-    ColumnSchema, Constraint, DataType, Fault, FerrousDB, FerrousDBError, Index, IndexType, Row,
+    ColumnSchema, Constraint, DataType, Fault, FerrousDB, FerrousDBError, Index, IndexType,
 };
 
 fn db_with(statements: &[&str]) -> FerrousDB {
@@ -44,11 +44,9 @@ fn found(db: &FerrousDB) -> Vec<(String, String, Vec<usize>, Fault)> {
 }
 
 fn set(db: &mut FerrousDB, table: &str, row: usize, column: &str, value: Option<DataType>) {
-    let data = &mut db.tables.get_mut(table).unwrap().rows[row].data;
-    match value {
-        Some(value) => data.insert(column.to_string(), value),
-        None => data.remove(column),
-    };
+    let table = db.tables.get_mut(table).unwrap();
+    let column = table.position(column).unwrap();
+    table.rows[row].values[column] = value;
 }
 
 #[test]
@@ -102,7 +100,6 @@ fn rows_that_break_a_constraint_are_told() {
 fn values_and_definitions_that_make_no_sense_are_told() {
     let mut db = shop();
     set(&mut db, "people", 1, "age", Some(DataType::Boolean(true)));
-    set(&mut db, "people", 0, "gone", Some(DataType::Integer(1)));
     let people = db.tables.get_mut("people").unwrap();
     people.schema[1].constraints = vec![Constraint::Check("age >".to_string())];
     people.schema[2].constraints = vec![Constraint::ForeignKey {
@@ -131,13 +128,13 @@ fn values_and_definitions_that_make_no_sense_are_told() {
         faults,
         [
             told("people.", "SeveralPrimaryKeys"),
+            told("people.", "WrongLength"),
             told("people.age", "WrongType"),
             told("people.age", "Unusable"),
             told("people.city", "Unusable"),
             told("people.boss", "Broken"),
             told("people.id", "RepeatedColumn"),
             told("people.x", "UnknownType"),
-            told("people.gone", "UnknownColumn"),
             told("towns.", "OtherName"),
         ]
     );
@@ -148,13 +145,11 @@ fn values_and_definitions_that_make_no_sense_are_told() {
 #[test]
 fn indexes_that_make_no_sense_are_told() {
     let mut db = shop();
-    let rows = &mut db.tables.get_mut("people").unwrap().rows;
-    rows.push(Row {
-        data: HashMap::from([
-            ("id".to_string(), DataType::Integer(9)),
-            ("city".to_string(), DataType::Integer(1)),
-        ]),
-    });
+    let people = db.tables.get_mut("people").unwrap();
+    let values = [("id", 9), ("city", 1)];
+    let values = values.map(|(name, value)| (name.to_string(), DataType::Integer(value)));
+    let values = people.listed(values).unwrap();
+    people.add_row(values).unwrap();
     let lost = Index::new("people".into(), "gone".into(), IndexType::Hash);
     db.indexes.insert("lost".to_string(), lost);
     let faults: Vec<Fault> = found(&db).into_iter().map(|one| one.3).collect();
@@ -168,13 +163,26 @@ fn indexes_that_make_no_sense_are_told() {
 }
 
 #[test]
+fn ids_that_are_not_in_order_are_told() {
+    let mut db = shop();
+    let people = db.tables.get_mut("people").unwrap();
+    let count = people.rows.len();
+    people.rows[1].id = people.rows[0].id;
+    people.rows[count - 1].id = people.next_id;
+    let told = found(&db);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].2, [1, count - 1]);
+    assert_eq!(told[0].3, Fault::WrongId);
+    // Nor could they be saved.
+    assert!(db.to_bytes().is_err());
+}
+
+#[test]
 fn only_some_of_many_rows_are_told() {
     let mut db = db_with(&["CREATE TABLE t (a INT)"]);
     let table = db.tables.get_mut("t").unwrap();
     for _ in 0..250 {
-        table.rows.push(Row {
-            data: HashMap::new(),
-        });
+        table.add_row(vec![None]).unwrap();
     }
     table.schema[0].constraints.push(Constraint::NotNull);
     let problems = db.check_integrity().problems;

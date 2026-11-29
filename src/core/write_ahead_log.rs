@@ -11,6 +11,7 @@ use super::{
     alter::Alteration,
     log_rotation::{rotate_if_full, MAX_LOG_BYTES},
     permissions::keep_as_private,
+    view::View,
 };
 use crate::{core::parser::command::SQLCommand, core::query::Select, DataType};
 
@@ -76,6 +77,20 @@ impl WriteAheadLog {
                 LogEntry::Command(format!("ALTER TABLE {} {}", table, changes.join(", ")))
             }
             SQLCommand::DropIndex { name, .. } => LogEntry::Command(format!("DROP INDEX {}", name)),
+            SQLCommand::CreateView {
+                name,
+                columns,
+                query,
+                ..
+            } => {
+                let view = View {
+                    name: name.clone(),
+                    columns: columns.clone(),
+                    query: query.to_string(),
+                };
+                LogEntry::Command(view.to_sql())
+            }
+            SQLCommand::DropView { name, .. } => LogEntry::Command(format!("DROP VIEW {}", name)),
             SQLCommand::InsertInto {
                 table,
                 columns,

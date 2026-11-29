@@ -756,7 +756,8 @@ fn same(db: &FerrousDB, model: &Model) -> Result<(), String> {
                 name, columns, expected_columns
             ));
         }
-        if !table.rows.iter().map(|row| &row.data).eq(&expected.rows) {
+        let rows: Vec<Values> = table.rows.iter().map(|row| table.named(row)).collect();
+        if rows != expected.rows {
             return Err(format!(
                 "{} has the rows {:#?}, expected {:#?}",
                 name, table.rows, expected.rows
@@ -781,7 +782,8 @@ fn pages(
                 if rows.len() > size {
                     return Err(format!("a page of {} has {} rows", size, rows.len()));
                 }
-                found.extend(rows.into_iter().map(|row: &Row| row.data.clone()));
+                let table = &db.tables[table];
+                found.extend(rows.into_iter().map(|row: &Row| table.named(row)));
             }
             Ok(PageResult::PageOutOfRange) => break,
             Ok(PageResult::TableNotFound) => return Err(format!("{} not found", table)),
@@ -979,7 +981,7 @@ fn integers(result: PageResult) -> Vec<i64> {
     match result {
         PageResult::Page(rows) => rows
             .iter()
-            .map(|row| row.data["a"].get_value().parse().unwrap())
+            .map(|row| row.get(0).unwrap().get_value().parse().unwrap())
             .collect(),
         PageResult::PageOutOfRange => Vec::new(),
         PageResult::TableNotFound => panic!("no table"),
@@ -1155,8 +1157,9 @@ fn constraints_hold_after_every_accepted_change() {
             if accepted {
                 rows = next;
             }
-            let stored: Vec<&Values> = db.tables["t"].rows.iter().map(|row| &row.data).collect();
-            assert!(stored.into_iter().eq(&rows), "{}", history.join("\n"));
+            let table = &db.tables["t"];
+            let stored: Vec<Values> = table.rows.iter().map(|row| table.named(row)).collect();
+            assert!(stored == rows, "{}", history.join("\n"));
         }
     }
 }
