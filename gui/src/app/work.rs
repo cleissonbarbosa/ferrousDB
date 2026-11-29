@@ -10,10 +10,15 @@ use ferrous_db::FerrousDB;
 
 use super::{
     find::{self, Moment, Wanted},
-    session, App, Content, Then,
+    import::ImportState,
+    script::ScriptState,
+    session,
+    transfer::{Done, Transfer},
+    App, Content, Then,
 };
 use crate::{
     engine::{self, Answer, Arrangement, SaveError, Script, Statement, TableEdits},
+    exchange::import::ImportError,
     files::{self, Pick},
     format::{count, count as plural},
     grid::{CellPos, RowSource as _},
@@ -45,6 +50,22 @@ pub(super) enum Work {
         change: Change,
         job: Job<(FerrousDB, Result<(), String>)>,
     },
+    /// Writing to other files, or looking at everything.
+    Transfer {
+        /// As it is told in the status.
+        what: String,
+        job: Job<Done>,
+    },
+    /// Taking the rows of a file.
+    Import {
+        state: Box<ImportState>,
+        job: Job<(FerrousDB, Result<usize, ImportError>)>,
+    },
+    /// Running a file of SQL.
+    RunFile {
+        state: Box<ScriptState>,
+        job: Job<(FerrousDB, Script, Duration)>,
+    },
     /// Sorting and filtering the rows of a tab.
     Arrange {
         tab: u64,
@@ -63,7 +84,10 @@ pub(super) enum Work {
 impl Work {
     /// Whether it only reads, so the window goes on as usual meanwhile.
     pub fn only_reads(&self) -> bool {
-        matches!(self, Work::Arrange { .. } | Work::Find { .. })
+        matches!(
+            self,
+            Work::Arrange { .. } | Work::Find { .. } | Work::Transfer { .. }
+        )
     }
 }
 
@@ -74,6 +98,9 @@ pub(super) enum Queued {
     /// The changes of a structure, as they were when they were asked for.
     Apply(u64, Box<Draft>, Option<Then>),
     Define(Change),
+    Transfer(Transfer),
+    Import(Box<ImportState>),
+    RunFile(Box<ScriptState>),
     Then(Then),
 }
 
@@ -119,13 +146,14 @@ impl App {
         if let Some((pick, mut job)) = picking {
             match job.poll_now() {
                 Poll::Running => self.picking = Some((pick, job)),
-                Poll::Done(Some(path)) => {
-                    let path = match pick {
-                        Pick::Create => files::with_extension(path),
-                        Pick::Open => path,
-                    };
-                    self.leave(ctx, Then::Open(path, pick));
-                }
+                Poll::Done(Some(path)) => match pick {
+                    Pick::Create => {
+                        let path = files::with_extension(path, files::EXTENSION);
+                        self.leave(ctx, Then::Open(path, pick));
+                    }
+                    Pick::Open => self.leave(ctx, Then::Open(path, pick)),
+                    Pick::Import | Pick::Export(_) | Pick::Copy => self.picked(ctx, pick, path),
+                },
                 Poll::Done(None) => {}
                 Poll::Died => {
                     self.tell(
@@ -162,6 +190,24 @@ impl App {
             }) => match job.poll() {
                 Poll::Running => self.work = Some(Work::Save { tabs, then, job }),
                 Poll::Done((db, result)) => self.saved(ctx, db, result, tabs, then),
+                Poll::Died => self.lost_database(),
+            },
+            Some(Work::Transfer { what, mut job }) => match job.poll() {
+                Poll::Running => self.work = Some(Work::Transfer { what, job }),
+                Poll::Done(done) => self.transferred(ctx, done),
+                Poll::Died => {
+                    self.quit_when_done = false;
+                    self.tell(&format!("{what}: o motor parou."), true);
+                }
+            },
+            Some(Work::Import { state, mut job }) => match job.poll() {
+                Poll::Running => self.work = Some(Work::Import { state, job }),
+                Poll::Done((db, result)) => self.imported(ctx, db, result, state),
+                Poll::Died => self.lost_database(),
+            },
+            Some(Work::RunFile { state, mut job }) => match job.poll() {
+                Poll::Running => self.work = Some(Work::RunFile { state, job }),
+                Poll::Done((db, script, took)) => self.file_ran(ctx, db, &script, took, state),
                 Poll::Died => self.lost_database(),
             },
             Some(Work::Define { change, mut job }) => match job.poll() {
@@ -226,6 +272,9 @@ impl App {
                     self.apply_queued(ctx, tab, &draft, then);
                 }
                 Some(Queued::Define(change)) => self.define(ctx, change),
+                Some(Queued::Transfer(transfer)) => self.transfer(ctx, transfer),
+                Some(Queued::Import(state)) => self.import(ctx, state),
+                Some(Queued::RunFile(state)) => self.run_file(ctx, state),
                 Some(Queued::Then(then)) => self.proceed(ctx, then),
                 None => break,
             }

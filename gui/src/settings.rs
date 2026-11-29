@@ -8,7 +8,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::store;
+use crate::{exchange::export, store};
 
 const FILE: &str = "gui.json";
 const MAX_RECENT: usize = 40;
@@ -77,6 +77,8 @@ pub struct Settings {
     pub sidebar: bool,
     /// Whether statements run together are kept all or not at all.
     pub together: bool,
+    /// How data was last exported.
+    pub export: export::Options,
     pub window: Option<WindowSize>,
     pub recent: Vec<Recent>,
 }
@@ -88,6 +90,7 @@ impl Default for Settings {
             zoom: 1.0,
             sidebar: true,
             together: true,
+            export: export::Options::default(),
             window: None,
             recent: Vec::new(),
         }
@@ -141,6 +144,7 @@ impl Settings {
             zoom: newest(&self.zoom, &base.zoom, &file.zoom),
             sidebar: newest(&self.sidebar, &base.sidebar, &file.sidebar),
             together: newest(&self.together, &base.together, &file.together),
+            export: newest(&self.export, &base.export, &file.export),
             window: newest(&self.window, &base.window, &file.window),
             recent: self.merged_recent(base, file),
         }
@@ -266,6 +270,11 @@ mod tests {
             zoom: 1.2,
             sidebar: false,
             together: false,
+            export: export::Options {
+                separator: ';',
+                format: export::Format::Json,
+                ..Default::default()
+            },
             window: Some(WindowSize {
                 width: 1000.0,
                 height: 700.0,

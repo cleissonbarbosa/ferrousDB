@@ -7,6 +7,7 @@ use std::{
     ops::Range,
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -17,6 +18,7 @@ use ferrous_db::{
 
 use crate::{
     editor::statements::verb,
+    exchange::{import, Sheet},
     explain::{self, filter_message, io_message, message, rows_message},
     format::count,
     grid::{Align, Column, RowSource},
@@ -124,11 +126,14 @@ impl RowSource for StoredRows<'_> {
     }
 }
 
+/// Rows that are not copied to be read somewhere else.
+pub type SharedRows = Arc<Vec<Vec<Option<DataType>>>>;
+
 /// The rows a query returned.
 #[derive(Debug)]
 pub struct ResultRows {
     columns: Vec<Column>,
-    rows: Vec<Vec<Option<DataType>>>,
+    rows: SharedRows,
 }
 
 impl ResultRows {
@@ -147,8 +152,14 @@ impl ResultRows {
             .collect();
         ResultRows {
             columns,
-            rows: result.rows,
+            rows: Arc::new(result.rows),
         }
+    }
+
+    /// The names of the columns and the rows, without copying these.
+    pub fn share(&self) -> (Vec<String>, SharedRows) {
+        let names = self.columns.iter().map(|column| column.name.clone());
+        (names.collect(), Arc::clone(&self.rows))
     }
 }
 
@@ -349,6 +360,30 @@ pub fn define(db: &mut FerrousDB, statements: &[String]) -> Result<(), String> {
         let _ = db.rollback();
     }
     result?.map_err(|err| rows_message(&err))
+}
+
+/// Takes the rows of a file, all or none.
+pub fn import(
+    db: &mut FerrousDB,
+    sheet: &Sheet,
+    plan: &import::Plan,
+) -> Result<usize, import::ImportError> {
+    let result = guard(|| import::run(db, sheet, plan));
+    if db.in_transaction() {
+        // Left open by a panic.
+        let _ = db.rollback();
+    }
+    result.unwrap_or_else(|message| {
+        Err(import::ImportError {
+            line: None,
+            message,
+        })
+    })
+}
+
+/// Writes the database to another file.
+pub fn save_copy(db: &FerrousDB, path: &Path) -> Result<(), String> {
+    guard(|| db.save_copy(path))?.map_err(|err| message(&err))
 }
 
 /// What a statement gave back.

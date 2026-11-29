@@ -1,13 +1,17 @@
 //! The window: what is open, what is being done and where everything goes.
 
+mod check;
 mod command;
 mod diagram;
 mod dialogs;
+mod export;
 mod find;
 mod history;
+mod import;
 mod menu;
 mod query;
 mod review;
+mod script;
 mod session;
 mod sidebar;
 mod start;
@@ -16,6 +20,7 @@ mod structure_tab;
 mod table;
 mod table_tab;
 mod tabs;
+mod transfer;
 mod view;
 mod widgets;
 mod work;
@@ -30,23 +35,28 @@ use std::{
 use egui::{Context, Frame, Id, Margin, Panel, Ui};
 use ferrous_db::FerrousDB;
 
+use self::{
+    check::CheckState,
+    dialogs::{CellText, TextChoice},
+    export::{ExportState, Request},
+    history::HistoryState,
+    import::ImportState,
+    menu::{ContextMenu, MenuState},
+    script::ScriptState,
+    sidebar::SidebarState,
+    start::StartState,
+    structure_tab::Focus,
+    table_tab::Copied,
+    tabs::TabsState,
+    transfer::Transfer,
+    work::{Queued, Work},
+};
 pub use self::{
     command::Command,
     diagram::DiagramTab,
     session::{Content, QueryTab, Session},
     structure_tab::StructureTab,
     table_tab::TableTab,
-};
-use self::{
-    dialogs::{CellText, TextChoice},
-    history::HistoryState,
-    menu::{ContextMenu, MenuState},
-    sidebar::SidebarState,
-    start::StartState,
-    structure_tab::Focus,
-    table_tab::Copied,
-    tabs::TabsState,
-    work::{Queued, Work},
 };
 use crate::{
     engine,
@@ -102,6 +112,12 @@ enum Dialog {
     DropTable {
         name: String,
     },
+    Import(Box<ImportState>),
+    Script(Box<ScriptState>),
+    Export(Box<ExportState>),
+    Check(Box<CheckState>),
+    /// Whether a file is to be replaced.
+    Replace(Box<Transfer>),
     History(HistoryState),
     ClearHistory(HistoryState),
     /// The text of a cell of a tab. Without a row, it is of a result, which
@@ -136,6 +152,8 @@ pub struct App {
     home: Option<PathBuf>,
     picker: Picker,
     picking: Option<(Pick, Job<Option<PathBuf>>)>,
+    /// What waits for a file to be chosen.
+    exporting: Option<Box<Request>>,
     work: Option<Work>,
     /// What waits for the work to end.
     queued: VecDeque<Queued>,
@@ -147,6 +165,8 @@ pub struct App {
     table_menu_of: String,
     notice: Option<Notice>,
     dialog: Option<Dialog>,
+    /// Those that wait for it to be closed.
+    next_dialogs: VecDeque<Dialog>,
     /// Whether the dialog appears in this frame.
     dialog_fresh: bool,
     /// What had the keyboard before the dialog.
@@ -190,6 +210,7 @@ impl App {
             home: settings::home(),
             picker: files::system_picker(),
             picking: None,
+            exporting: None,
             work: None,
             queued: VecDeque::new(),
             copied: None,
@@ -198,6 +219,7 @@ impl App {
             table_menu_of: String::new(),
             notice: None,
             dialog: None,
+            next_dialogs: VecDeque::new(),
             dialog_fresh: false,
             dialog_before: None,
             restore: None,
@@ -239,6 +261,13 @@ impl App {
 
     pub fn session_mut(&mut self) -> Option<&mut Session> {
         self.session.as_mut()
+    }
+
+    /// Tells that the last check took another time, which is never the same.
+    pub fn set_check_time(&mut self, took: Duration) {
+        if let Some(Dialog::Check(state)) = &mut self.dialog {
+            state.took = took;
+        }
     }
 
     /// Whether something is being done away from the screen.
@@ -341,6 +370,22 @@ impl App {
         works || self.picking.is_some() || self.is_opening()
     }
 
+    /// Whether something that was asked for would be lost if the program ended
+    /// now.
+    fn has_unfinished(&self) -> bool {
+        let waits = |queued: &Queued| {
+            matches!(
+                queued,
+                Queued::Transfer(_)
+                    | Queued::Import(_)
+                    | Queued::RunFile(_)
+                    | Queued::Define(_)
+                    | Queued::Run(..)
+            )
+        };
+        matches!(self.work, Some(Work::Transfer { .. })) || self.queued.iter().any(waits)
+    }
+
     /// Whether this database is about to go, so that a change made now would
     /// be lost.
     fn is_opening(&self) -> bool {
@@ -380,6 +425,12 @@ impl App {
         match command {
             Command::NewDatabase | Command::OpenDatabase => !busy,
             Command::CloseDatabase => session.is_some() && !busy,
+            Command::Import => has_db && !busy,
+            Command::Export => has_db && !busy && self.can_export(),
+            Command::ExportDatabase => {
+                has_db && !busy && session.is_some_and(|session| !session.tables.is_empty())
+            }
+            Command::SaveCopy | Command::Check => has_db && !busy,
             Command::Save => match (table, structure) {
                 (Some(table), _) => !busy && (table.change_count() > 0 || table.grid.is_editing()),
                 (None, Some(structure)) => !busy && has_db && structure.is_changed(),
@@ -465,8 +516,13 @@ impl App {
             return;
         }
         match command {
-            Command::NewDatabase => self.pick(ctx, Pick::Create),
-            Command::OpenDatabase => self.pick(ctx, Pick::Open),
+            Command::NewDatabase => self.pick(ctx, Pick::Create, Some("banco.ferrous")),
+            Command::OpenDatabase => self.pick(ctx, Pick::Open, None),
+            Command::Import
+            | Command::Export
+            | Command::ExportDatabase
+            | Command::SaveCopy
+            | Command::Check => self.run_transfer(ctx, command),
             Command::CloseDatabase => self.leave(ctx, Then::CloseDatabase),
             Command::Quit => self.leave(ctx, Then::Quit),
             Command::Save if self.active_is_query() => self.save_query(ctx),
@@ -699,6 +755,7 @@ impl App {
                 let name = table.to_string();
                 self.ask(ctx, Dialog::DropTable { name });
             }
+            Command::Export => self.ask_export(ctx, Some(table)),
             _ => {}
         }
     }
@@ -1015,13 +1072,20 @@ impl App {
 
     // --------------------------------------------------- opening and closing
 
-    fn pick(&mut self, ctx: &Context, pick: Pick) {
+    /// Asks for a file. `name` is one for what is to be written.
+    fn pick(&mut self, ctx: &Context, pick: Pick, name: Option<&str>) {
+        // What was told before is of what was asked for before.
+        self.notice = None;
         let picker = Arc::clone(&self.picker);
         let folder = (self.session.as_ref().map(|session| &session.path))
             .or_else(|| self.settings.recent.first().map(|recent| &recent.path))
             .and_then(|path| path.parent())
             .map(Path::to_path_buf);
-        let job = Job::start(ctx, move || picker(pick, folder.as_deref()));
+        let start = match name {
+            Some(name) => Some(folder.unwrap_or_default().join(name)),
+            None => folder,
+        };
+        let job = Job::start(ctx, move || picker(pick, start.as_deref()));
         self.picking = Some((pick, job));
     }
 
@@ -1094,6 +1158,8 @@ impl App {
                 self.queued.push_back(Queued::Then(Then::Open(path, pick)));
             }
             Then::Open(path, pick) => self.begin_open(ctx, path, pick),
+            // What was asked for and is being done, or waits, comes first.
+            Then::Quit if self.has_unfinished() => self.quit_when_done = true,
             Then::Quit => {
                 self.leaving = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1109,8 +1175,8 @@ impl App {
         self.notice = None;
         let file = path.clone();
         let job = Job::start(ctx, move || match pick {
-            Pick::Open => engine::open(&file),
             Pick::Create => engine::create(&file),
+            _ => engine::open(&file),
         });
         self.work = Some(Work::Open { path, job });
         self.poll(ctx);
@@ -1175,7 +1241,11 @@ impl App {
                 .map(|file| file.path().to_path_buf())
         });
         if let Some(path) = dropped.filter(|_| !self.busy() && self.dialog.is_none()) {
-            self.open(ctx, &path);
+            if Self::is_data(&path) {
+                self.begin_import(ctx, &path);
+            } else {
+                self.open(ctx, &path);
+            }
         }
     }
 
@@ -1198,7 +1268,7 @@ impl App {
             Some(session) => !session.finish_edit() || !session.changed_tabs().is_empty(),
             None => false,
         };
-        if unsaved {
+        if unsaved || self.has_unfinished() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.dialog.is_none() {
                 self.leave(ctx, Then::Quit);
@@ -1266,7 +1336,10 @@ impl App {
     fn ask(&mut self, ctx: &Context, dialog: Dialog) {
         self.dialog = Some(dialog);
         self.dialog_fresh = true;
-        self.dialog_before = ctx.memory(|memory| memory.focused());
+        // One that comes right after another: what had the focus before that
+        // one is still to get it back, and only when this one is closed.
+        let before = self.restore.take().map(|(before, _)| before);
+        self.dialog_before = before.or_else(|| ctx.memory(|memory| memory.focused()));
     }
 
     fn discard(&mut self, tabs: &[u64]) {
@@ -1579,6 +1652,200 @@ mod tests {
         });
         assert_eq!(now.0, "outro");
         assert!(now.1.unwrap().contains("mudou depois do pedido"));
+    }
+
+    /// Nothing that was asked for is cut short, in silence, by quitting.
+    #[test]
+    fn quitting_waits_for_files_that_are_written() {
+        let ctx = context();
+        let mut app = app_with_changes();
+        let session = app.session.as_mut().unwrap();
+        session.open_table("b");
+        session.active_table().unwrap().0.pending.clear();
+        frame(&ctx, &mut app);
+        let path = PathBuf::from("/dados/a.csv");
+        let done = transfer::Done::Exported { path, rows: Ok(3) };
+        let (finish, job) = blocked(&ctx, done);
+        app.work = Some(Work::Transfer {
+            what: "Exportando a.csv".to_string(),
+            job,
+        });
+        app.run(&ctx, Command::Quit);
+        frame(&ctx, &mut app);
+        assert!(!app.is_leaving());
+        finish.send(()).unwrap();
+        for _ in 0..500 {
+            frame(&ctx, &mut app);
+            if app.is_leaving() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.is_leaving());
+    }
+
+    /// The same when the frame of the window is told to close.
+    #[test]
+    fn the_window_does_not_close_over_files_that_are_written() {
+        let ctx = context();
+        let mut app = App::new(None);
+        app.show_database(Path::new("/dados/a.ferrous"), FerrousDB::in_memory());
+        frame(&ctx, &mut app);
+        let path = PathBuf::from("/dados/a.csv");
+        let done = transfer::Done::Exported { path, rows: Ok(3) };
+        let (_finish, job) = blocked(&ctx, done);
+        app.work = Some(Work::Transfer {
+            what: String::new(),
+            job,
+        });
+        let mut input = egui::RawInput::default();
+        let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        window.events.push(egui::ViewportEvent::Close);
+        let mut output = ctx.run_ui(input, |ui| app.ui(ui));
+        output.textures_delta.clear();
+        let root = &output.viewport_output[&egui::ViewportId::ROOT];
+        assert!(root.commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(app.quit_when_done && !app.is_leaving());
+    }
+
+    /// The rows that were shown are known by their places, which are of other
+    /// rows once something was run.
+    #[test]
+    fn rows_that_changed_while_the_export_waited_are_not_written() {
+        let ctx = context();
+        let mut app = app_with_changes();
+        let session = app.session.as_mut().unwrap();
+        session.open_table("b");
+        session.active_table().unwrap().0.pending.clear();
+        session.open_table("a");
+        session.active_table().unwrap().0.set_filter("id > 1");
+        settle(&ctx, &mut app);
+        assert_eq!(shown(&mut app), ["2"]);
+        let path = std::env::temp_dir().join(format!("ferrous-velhas-{}.csv", std::process::id()));
+        app.ask_export(&ctx, Some("a"));
+        let Some(Dialog::Export(state)) = app.dialog.take() else {
+            panic!("it did not ask");
+        };
+        assert!(state.only_view);
+        let request = Box::new(state.request());
+        let finish = read(&ctx, &mut app);
+        app.session
+            .as_mut()
+            .unwrap()
+            .open_query("INSERT INTO a VALUES (0)");
+        app.run(&ctx, Command::Run);
+        app.transfer(&ctx, Transfer::Export(request, path.clone()));
+        finish.send(()).unwrap();
+        settle(&ctx, &mut app);
+        assert_eq!(values(&app, "a"), ["1", "2", "0"]);
+        assert!(app.notice().unwrap().contains("mudaram depois do pedido"));
+        assert!(!path.exists());
+        // Without anything in between it is written.
+        app.session.as_mut().unwrap().open_table("a");
+        settle(&ctx, &mut app);
+        app.ask_export(&ctx, Some("a"));
+        let Some(Dialog::Export(state)) = app.dialog.take() else {
+            panic!("it did not ask");
+        };
+        let request = Box::new(state.request());
+        app.transfer(&ctx, Transfer::Export(request, path.clone()));
+        settle(&ctx, &mut app);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(text, "id\r\n2\r\n");
+    }
+
+    /// A statement that was asked for is run before the program ends.
+    #[test]
+    fn quitting_waits_for_a_statement_that_waits() {
+        let ctx = context();
+        let mut app = app_with_changes();
+        let session = app.session.as_mut().unwrap();
+        session.open_table("b");
+        session.active_table().unwrap().0.pending.clear();
+        session.open_query("INSERT INTO b VALUES (9)");
+        frame(&ctx, &mut app);
+        let finish = read(&ctx, &mut app);
+        app.run(&ctx, Command::Run);
+        app.run(&ctx, Command::Quit);
+        frame(&ctx, &mut app);
+        assert!(!app.is_leaving());
+        finish.send(()).unwrap();
+        for _ in 0..500 {
+            frame(&ctx, &mut app);
+            if app.is_leaving() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.is_leaving());
+        assert_eq!(values(&app, "b"), ["1", "2", "9"]);
+    }
+
+    /// An error is not covered by what comes after it.
+    #[test]
+    fn errors_and_dialogs_wait_to_be_seen() {
+        let mut app = app_with_changes();
+        let ctx = context();
+        let path = PathBuf::from("/dados/a.csv");
+        let rows = Err("Não há espaço livre no disco.".to_string());
+        app.transferred(&ctx, transfer::Done::Exported { path, rows });
+        let path = PathBuf::from("/dados/b.csv");
+        app.transferred(&ctx, transfer::Done::Exported { path, rows: Ok(1) });
+        let told = app.notice().unwrap();
+        assert!(
+            told.contains("a.csv não foi escrito") && told.contains("b.csv"),
+            "{told}"
+        );
+        app.run(&ctx, Command::Shortcuts);
+        for _ in 0..2 {
+            let found = ferrous_db::Integrity::default();
+            app.transferred(&ctx, transfer::Done::Checked(found, Duration::ZERO));
+        }
+        assert_eq!(app.next_dialogs.len(), 2);
+    }
+
+    /// What is found waits for the question that is open.
+    #[test]
+    fn a_dialog_does_not_take_the_place_of_another() {
+        let ctx = context();
+        let mut app = app_with_changes();
+        app.run(&ctx, Command::Shortcuts);
+        let found = app
+            .session
+            .as_ref()
+            .unwrap()
+            .db
+            .as_ref()
+            .unwrap()
+            .check_integrity();
+        app.transferred(&ctx, transfer::Done::Checked(found, Duration::ZERO));
+        frame(&ctx, &mut app);
+        assert!(matches!(app.dialog, Some(Dialog::Shortcuts)));
+        events(&ctx, &mut app, vec![key(egui::Key::Escape)]);
+        frame(&ctx, &mut app);
+        assert!(matches!(app.dialog, Some(Dialog::Check(_))));
+    }
+
+    #[test]
+    fn quitting_stops_when_something_was_not_done() {
+        let ctx = context();
+        let mut app = app_with_changes();
+        let session = app.session.as_mut().unwrap();
+        session.open_table("b");
+        session.active_table().unwrap().0.pending.clear();
+        frame(&ctx, &mut app);
+        // One waits for the rows to be read, and has nowhere to be written.
+        let finish = read(&ctx, &mut app);
+        let path = std::env::temp_dir().join("nada/nenhuma/copia.ferrous");
+        app.transfer(&ctx, Transfer::Copy(path));
+        app.run(&ctx, Command::Quit);
+        frame(&ctx, &mut app);
+        assert!(!app.is_leaving());
+        finish.send(()).unwrap();
+        settle(&ctx, &mut app);
+        assert!(!app.is_leaving(), "the problem is to be seen");
+        assert!(app.notice().unwrap().starts_with("A cópia não foi feita."));
     }
 
     #[test]

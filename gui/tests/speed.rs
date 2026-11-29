@@ -223,6 +223,52 @@ fn a_frame_of_the_structure_and_of_the_diagram_is_quick() {
     check("the diagram", &times);
 }
 
+/// Writing a table to a file and reading it back.
+#[test]
+fn files_are_written_and_read_quickly() {
+    use ferrous_gui::exchange::{csv, export, import, json};
+    let db = large(rows());
+    let timed = |what: &str, start: Instant| {
+        println!("{what}: {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+    };
+    let write = |format| {
+        let options = export::Options {
+            format,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let start = Instant::now();
+        export::table(&mut out, &db, "clientes", None, options).unwrap();
+        timed(format.name(), start);
+        String::from_utf8(out).unwrap()
+    };
+    let (as_csv, as_json) = (write(export::Format::Csv), write(export::Format::Json));
+    write(export::Format::Sql);
+    let start = Instant::now();
+    let sheet = csv::read(&as_csv, csv::guess_separator(&as_csv), true).unwrap();
+    timed("reading CSV", start);
+    let start = Instant::now();
+    assert_eq!(json::read(&as_json).unwrap().rows.len(), rows());
+    timed("reading JSON", start);
+    let start = Instant::now();
+    let mut plan = import::Plan::new_table(&sheet, "copia");
+    (0..sheet.columns.len()).for_each(|column| assert!(plan.misfits(&sheet, column).is_none()));
+    timed("looking at the columns", start);
+    plan.columns[0].to = Some("codigo".to_string());
+    let mut other = FerrousDB::in_memory();
+    let start = Instant::now();
+    assert_eq!(import::run(&mut other, &sheet, &plan), Ok(rows()));
+    timed("importing", start);
+    let start = Instant::now();
+    assert!(db.check_integrity().problems.is_empty());
+    timed("checking", start);
+    let start = Instant::now();
+    let mut out = Vec::new();
+    export::database(&mut out, &db, export::Options::default()).unwrap();
+    timed("the database in SQL", start);
+}
+
 #[test]
 fn arranging_and_finding_are_quick() {
     use ferrous_gui::engine::{arrange, Arrangement};

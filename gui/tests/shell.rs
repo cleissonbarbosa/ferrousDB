@@ -135,7 +135,7 @@ fn a_database_is_opened_with_the_keyboard_and_remembered() {
     // The file is locked while it is open here, and free after.
     assert!(FerrousDB::open(&path).is_err());
     press(&mut window, Key::F10);
-    for _ in 0..3 {
+    for _ in 0..8 {
         press(&mut window, Key::ArrowDown);
     }
     assert_eq!(

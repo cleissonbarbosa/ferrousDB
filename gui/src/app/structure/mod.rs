@@ -1,6 +1,6 @@
 //! A table's structure: its columns, its indexes and the SQL they stand for.
 
-mod cells;
+pub(super) mod cells;
 mod columns;
 mod indexes;
 

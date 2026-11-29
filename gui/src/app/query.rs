@@ -185,6 +185,13 @@ fn results(
                 .show(ui, |ui| {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.label(RichText::new(told).font(theme::body()).color(t.muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let size = vec2(0.0, 24.0);
+                            let export = egui::Button::new("Exportar…").min_size(size);
+                            if ui.add(export).clicked() {
+                                view.command = Some(Command::Export);
+                            }
+                        });
                     });
                 });
             let Some(state) = tab.grids.get_mut(tab.shown) else {

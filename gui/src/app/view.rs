@@ -7,14 +7,17 @@ use egui::{vec2, Align, Context, Frame, Layout, Margin, Panel, RichText, Ui, Wid
 use ferrous_db::{sql_name, FerrousDB};
 
 use super::{
+    check,
     command::{CELL_MENU, TABLE_MENU},
     diagram,
     dialogs::{self, Choice},
-    history,
+    export, history, import,
     menu::{self, Entry},
-    query,
+    query, script,
     sidebar::{self, Object},
-    start, structure, table, tabs, widgets,
+    start, structure, table, tabs,
+    transfer::Transfer,
+    widgets,
     work::Change,
     App, Command, Content, Dialog, Session, TableTab, Then, Work, NOTICE, RECENT_IN_MENU,
 };
@@ -227,7 +230,15 @@ impl App {
                 Some(Work::Find { job, .. }) if job.elapsed() > SLOW => {
                     Some(("Buscando".to_string(), job.elapsed()))
                 }
-                Some(Work::Arrange { .. } | Work::Find { .. }) => None,
+                Some(Work::Transfer { what, job }) if job.elapsed() > SLOW => {
+                    Some((what.clone(), job.elapsed()))
+                }
+                Some(Work::Import { job, .. }) => Some(("Importando".to_string(), job.elapsed())),
+                Some(Work::RunFile { state, job }) => {
+                    let name = files::name(&state.path);
+                    Some((format!("Executando {name}"), job.elapsed()))
+                }
+                Some(Work::Arrange { .. } | Work::Find { .. } | Work::Transfer { .. }) => None,
                 None => None,
             };
             if let Some((what, time)) = working {
@@ -552,11 +563,16 @@ impl App {
     }
 
     pub(super) fn show_dialog(&mut self, ui: &Ui) {
+        let ctx = ui.ctx().clone();
+        if self.dialog.is_none() {
+            if let Some(next) = self.next_dialogs.pop_front() {
+                self.ask(&ctx, next);
+            }
+        }
         let fresh = std::mem::take(&mut self.dialog_fresh);
         let Some(dialog) = self.dialog.take() else {
             return;
         };
-        let ctx = ui.ctx().clone();
         match dialog {
             Dialog::Shortcuts => {
                 if dialogs::shortcuts(ui, fresh) {
@@ -675,6 +691,73 @@ impl App {
                     }
                 }
             }
+            Dialog::Import(mut state) => {
+                let db = self.session.as_ref().and_then(|session| session.db.clone());
+                match import::show(ui, &mut state, db.as_deref(), fresh) {
+                    None => self.dialog = Some(Dialog::Import(state)),
+                    Some(answer) => {
+                        drop(db);
+                        self.close_dialog(&ctx);
+                        if answer == import::Answer::Import {
+                            self.import(&ctx, state);
+                        }
+                    }
+                }
+            }
+            Dialog::Script(mut state) => {
+                let can = (self.session.as_ref()).is_some_and(|session| session.db.is_some());
+                match script::show(ui, &mut state, can, fresh) {
+                    None => self.dialog = Some(Dialog::Script(state)),
+                    Some(answer) => {
+                        self.close_dialog(&ctx);
+                        match answer {
+                            script::Answer::Run => self.run_file(&ctx, state),
+                            script::Answer::Edit => self.edit_file(&state),
+                            script::Answer::Close => {}
+                        }
+                    }
+                }
+            }
+            Dialog::Export(mut state) => match export::show(ui, &mut state, fresh) {
+                None => self.dialog = Some(Dialog::Export(state)),
+                Some(answer) => {
+                    self.close_dialog(&ctx);
+                    if answer == export::Answer::Choose {
+                        self.choose_export(&ctx, &state);
+                    }
+                }
+            },
+            Dialog::Replace(transfer) => {
+                let path = match &*transfer {
+                    Transfer::Export(_, path) | Transfer::Copy(path) => path.clone(),
+                    Transfer::Check => return self.close_dialog(&ctx),
+                };
+                let title = format!("Substituir {}?", files::name(&path));
+                let what = format!(
+                    "Já existe um arquivo com este nome em {}.",
+                    files::folder(&path, self.home.as_deref())
+                );
+                match dialogs::confirm(ui, &title, &what, "Substituir", fresh) {
+                    None => self.dialog = Some(Dialog::Replace(transfer)),
+                    Some(yes) => {
+                        self.close_dialog(&ctx);
+                        if yes {
+                            self.transfer(&ctx, *transfer);
+                        }
+                    }
+                }
+            }
+            Dialog::Check(mut state) => match check::show(ui, &mut state, fresh) {
+                None => self.dialog = Some(Dialog::Check(state)),
+                Some(answer) => {
+                    self.close_dialog(&ctx);
+                    if let check::Answer::Go(at) = answer {
+                        // Where the problem is gets the keyboard.
+                        self.restore = None;
+                        self.go_to_problem(&state, at);
+                    }
+                }
+            },
             Dialog::History(mut state) => {
                 let path = self.session.as_ref().map(|session| session.path.clone());
                 let Some(path) = path else {

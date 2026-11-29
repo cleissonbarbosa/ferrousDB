@@ -3,9 +3,12 @@
 
 use std::{io, ops::Range};
 
-use ferrous_db::FerrousDBError;
+use ferrous_db::{Constraint, Fault, FerrousDBError, Problem};
 
-use crate::editor::highlight::{is_name, pieces, Kind};
+use crate::{
+    editor::highlight::{is_name, pieces, Kind},
+    format::{count, thousands},
+};
 
 /// An engine error in words the person can act on.
 pub fn message(err: &FerrousDBError) -> String {
@@ -67,6 +70,55 @@ pub fn rows_message(err: &FerrousDBError) -> String {
             }
         }
         other => message(other),
+    }
+}
+
+/// Something that is wrong in a database, in a sentence.
+pub fn problem(problem: &Problem) -> String {
+    let rows = count(problem.count, "linha", "linhas");
+    let is = |one: &'static str, many: &'static str| if problem.count == 1 { one } else { many };
+    let text = match &problem.fault {
+        Fault::OtherName(name) => format!("A tabela está guardada com outro nome: {name}"),
+        Fault::NoColumns => "A tabela não tem colunas".to_string(),
+        Fault::RepeatedColumn => "Há mais de uma coluna com este nome".to_string(),
+        Fault::SeveralPrimaryKeys => "A tabela tem mais de uma chave primária".to_string(),
+        Fault::UnknownType(name) => format!("O tipo {name} não existe no FerrousDB"),
+        Fault::UnknownColumn => format!(
+            "{rows} {} valor em uma coluna que a tabela não tem",
+            is("tem", "têm")
+        ),
+        Fault::WrongType => format!("{rows} com valor de outro tipo"),
+        Fault::Broken(Constraint::NotNull) => {
+            format!("{rows} sem valor em uma coluna obrigatória")
+        }
+        Fault::Broken(Constraint::PrimaryKey) => {
+            format!("{rows} com a chave repetida ou sem valor")
+        }
+        Fault::Broken(Constraint::Unique) => {
+            format!("{rows} com valor repetido em uma coluna única")
+        }
+        Fault::Broken(Constraint::Check(condition)) => format!(
+            "{rows} que não {} à condição {condition}",
+            is("atende", "atendem")
+        ),
+        Fault::Broken(Constraint::ForeignKey {
+            ref_table,
+            ref_column,
+        }) => format!(
+            "{rows} que {} para um valor que não está em {ref_table}.{ref_column}",
+            is("aponta", "apontam")
+        ),
+        Fault::Unusable(constraint, _) => {
+            format!("{} não pode ser verificada", constraint.to_sql())
+        }
+        Fault::IndexOnNothing(name) => {
+            format!("O índice {name} é de uma coluna que não existe")
+        }
+        Fault::IndexOutOfDate(name) => format!("O índice {name} não confere com as linhas"),
+    };
+    match problem.rows.first() {
+        Some(row) => format!("{text}, a partir da linha {}.", thousands(row + 1)),
+        None => format!("{text}."),
     }
 }
 
@@ -292,6 +344,9 @@ pub fn io_message(err: &io::Error) -> String {
             "Sem permissão para usar este arquivo ou a pasta dele.".to_string()
         }
         io::ErrorKind::IsADirectory => "Isto é uma pasta, não um banco.".to_string(),
+        io::ErrorKind::InvalidInput if err.to_string().contains("copy of itself") => {
+            "A cópia não pode ser o próprio banco.".to_string()
+        }
         io::ErrorKind::StorageFull => "Não há espaço livre no disco.".to_string(),
         _ => format!("O sistema recusou a operação: {err}"),
     }
@@ -556,6 +611,44 @@ mod tests {
             let (message, _) = fail(sql);
             assert!(message.contains(words), "{sql}: {message}");
         }
+    }
+
+    #[test]
+    fn problems_are_told_with_their_rows() {
+        let mut db = FerrousDB::in_memory();
+        for sql in [
+            "CREATE TABLE mae (id INT PRIMARY KEY)",
+            "CREATE TABLE t (a INT, b INT)",
+            "INSERT INTO t VALUES (1, 1), (NULL, -1), (1, -2)",
+        ] {
+            db.execute(sql).unwrap();
+        }
+        let schema = &mut db.tables.get_mut("t").unwrap().schema;
+        schema[0].constraints = vec![
+            Constraint::NotNull,
+            Constraint::Unique,
+            Constraint::ForeignKey {
+                ref_table: "mae".to_string(),
+                ref_column: "id".to_string(),
+            },
+        ];
+        schema[1].constraints = vec![
+            Constraint::Check("b > 0".to_string()),
+            Constraint::Check("b >".to_string()),
+        ];
+        let told: Vec<String> = (db.check_integrity().problems.iter())
+            .map(problem)
+            .collect();
+        assert_eq!(
+            told,
+            [
+                "1 linha sem valor em uma coluna obrigatória, a partir da linha 2.",
+                "1 linha com valor repetido em uma coluna única, a partir da linha 3.",
+                "2 linhas que apontam para um valor que não está em mae.id, a partir da linha 1.",
+                "2 linhas que não atendem à condição b > 0, a partir da linha 2.",
+                "CHECK (b >) não pode ser verificada.",
+            ]
+        );
     }
 
     /// No message about a definition is left in the words of the engine.

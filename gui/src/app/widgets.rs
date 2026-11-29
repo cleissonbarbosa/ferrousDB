@@ -107,6 +107,114 @@ pub fn primary(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) -> Response 
     ui.add_enabled(enabled, button)
 }
 
+/// A box that is on or off, in a cell. Returns whether it was changed.
+pub fn bare_check(ui: &mut Ui, t: &Tokens, cell: Rect, id: Id, on: &mut bool, label: &str) -> bool {
+    let response = ui.interact(cell, id, Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, *on, label));
+    let square = Rect::from_center_size(cell.center(), vec2(16.0, 16.0));
+    paint_check(ui, t, square, *on, response.hovered());
+    focus_ring(ui, t, &response, cell);
+    if response.clicked() {
+        *on = !*on;
+    }
+    response.clicked()
+}
+
+fn paint_check(ui: &Ui, t: &Tokens, square: Rect, on: bool, hovered: bool) {
+    let border = Stroke::new(1.0, if hovered { t.ink } else { t.muted });
+    ui.painter()
+        .rect_stroke(square, 3.0, border, StrokeKind::Inside);
+    if on {
+        let tick = [vec2(-4.5, 0.0), vec2(-1.5, 3.5), vec2(5.0, -4.0)];
+        let points = tick.map(|offset| square.center() + offset).to_vec();
+        let stroke = Stroke::new(1.8, t.accent);
+        ui.painter().add(egui::Shape::line(points, stroke));
+    }
+}
+
+/// A box that is on or off, with what it is for.
+pub fn check_box(ui: &mut Ui, t: &Tokens, on: &mut bool, label: &str) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), theme::body(), t.ink);
+    let size = vec2(26.0 + galley.size().x + 6.0, 28.0);
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, *on, label));
+    let center = rect.left_center() + vec2(9.0, 0.0);
+    let square = Rect::from_center_size(center, vec2(16.0, 16.0));
+    paint_check(ui, t, square, *on, response.hovered());
+    let at = rect.left_center() + vec2(26.0, -galley.size().y / 2.0);
+    ui.painter().galley(at, galley, t.ink);
+    focus_ring(ui, t, &response, rect.expand2(vec2(3.0, 0.0)));
+    response
+}
+
+/// Things of which one is chosen, side by side. It is one stop of the Tab key:
+/// the arrows choose. Returns the one that was chosen now.
+pub fn segments(
+    ui: &mut Ui,
+    t: &Tokens,
+    label: &str,
+    names: &[&str],
+    chosen: usize,
+) -> Option<usize> {
+    let galleys: Vec<_> = (names.iter())
+        .map(|name| {
+            let name = name.to_string();
+            ui.painter().layout_no_wrap(name, theme::body(), t.ink)
+        })
+        .collect();
+    let width: f32 = galleys.iter().map(|galley| galley.size().x + 24.0).sum();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+    let id = ui.scope_id().with(("segments", label));
+    let response = ui.interact(rect, id, Sense::focusable_noninteractive());
+    let mut picked = None;
+    match list_key(ui, &response, false) {
+        Some(ListKey::Leave) => response.surrender_focus(),
+        Some(ListKey::Choose | ListKey::Remove) | None => {}
+        Some(key) => picked = Some(moved(key, chosen, names.len())),
+    }
+    let line = Stroke::new(1.0, t.line);
+    let mut left = rect.left();
+    for (at, galley) in galleys.into_iter().enumerate() {
+        let cell = Rect::from_min_size(
+            egui::pos2(left, rect.top()),
+            vec2(galley.size().x + 24.0, rect.height()),
+        );
+        left = cell.right();
+        let one = ui.interact(cell, id.with(at), Sense::CLICK);
+        let on = at == chosen;
+        one.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, names[at]));
+        if on || one.hovered() {
+            ui.painter().rect_filled(cell, 0.0, t.selection);
+        }
+        let color = if on { t.ink } else { t.muted };
+        let place = cell.center() - galley.size() / 2.0;
+        ui.painter()
+            .galley_with_override_text_color(place, galley, color);
+        if at > 0 {
+            let x = ui.painter().round_to_pixel_center(cell.left());
+            ui.painter().vline(x, cell.y_range(), line);
+        }
+        if one.clicked() {
+            picked = Some(at);
+        }
+    }
+    let border = Stroke::new(1.0, t.muted);
+    ui.painter()
+        .rect_stroke(rect, 3.0, border, StrokeKind::Inside);
+    focus_ring(ui, t, &response, rect);
+    response.widget_info(|| {
+        let told = format!("{label}, {}", names[chosen]);
+        WidgetInfo::labeled(Role::RadioGroup, true, told)
+    });
+    picked.filter(|at| *at != chosen)
+}
+
 /// One of the things that can be chosen in a cell.
 pub struct Choice {
     pub label: String,

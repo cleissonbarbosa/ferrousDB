@@ -146,7 +146,7 @@ fn follow(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-fn lock_path(path: &Path) -> PathBuf {
+pub(crate) fn lock_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
     PathBuf::from(name)

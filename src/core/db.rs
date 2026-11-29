@@ -696,20 +696,34 @@ impl FerrousDB {
             return Ok(());
         };
         self.lock.check()?;
+        Ok(replace_file(path, &self.encode()?, path)?)
+    }
+
+    /// The contents of the file of the database.
+    pub(super) fn encode(&self) -> Result<Vec<u8>, FerrousDBError> {
         let encoded = bincode::serialize(self)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-
-        // Opened first, because after the rename it is too late to fail.
-        let parent = ParentDir::of(path)?;
-        let tmp = temp_path(path);
-        let written = write_and_sync(&tmp, &encoded, path)
-            .and_then(|()| move_into_place(&tmp, path, &parent));
-        if let Err(err) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        Ok(())
+        Ok(encoded)
     }
+
+    /// The file of the database, if it has one.
+    pub(super) fn path(&self) -> Option<&PathBuf> {
+        self.path.as_ref()
+    }
+}
+
+/// Puts `bytes` in the file at `path`, with the permissions of `original`. An
+/// error means that the file was not touched.
+pub(super) fn replace_file(path: &Path, bytes: &[u8], original: &Path) -> io::Result<()> {
+    // Opened first, because after the rename it is too late to fail.
+    let parent = ParentDir::of(path)?;
+    let tmp = temp_path(path);
+    let written =
+        write_and_sync(&tmp, bytes, original).and_then(|()| move_into_place(&tmp, path, &parent));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Path of the statement log of the database at `path`. It is named after the
@@ -729,7 +743,7 @@ fn log_path(path: &Path) -> PathBuf {
 
 /// Path of the temporary file used while saving `path`. It sits in the same
 /// directory so the final rename stays on one filesystem.
-fn temp_path(path: &Path) -> PathBuf {
+pub(super) fn temp_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".tmp");
     PathBuf::from(name)

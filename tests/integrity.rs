@@ -1,0 +1,261 @@
+//! Finding what is wrong in a database, and copying it.
+
+mod common;
+
+use std::{collections::HashMap, fs};
+
+use common::TempDir;
+use ferrous_db::{
+    ColumnSchema, Constraint, DataType, Fault, FerrousDB, FerrousDBError, Index, IndexType, Row,
+};
+
+fn db_with(statements: &[&str]) -> FerrousDB {
+    let mut db = FerrousDB::in_memory();
+    for sql in statements {
+        db.execute(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+    db
+}
+
+fn shop() -> FerrousDB {
+    db_with(&[
+        "CREATE TABLE cities (id INT PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
+        "CREATE TABLE people (id INT PRIMARY KEY, age INT CHECK (age >= 0), \
+         city INT REFERENCES cities (id), boss INT REFERENCES people (id))",
+        "INSERT INTO cities VALUES (1, 'Rio'), (2, 'Recife')",
+        "INSERT INTO people VALUES (1, 30, 1, NULL), (2, NULL, 2, 1), (3, 5, NULL, 2)",
+        "CREATE INDEX by_city ON people (city)",
+    ])
+}
+
+/// The problems, as table, column, rows and fault.
+fn found(db: &FerrousDB) -> Vec<(String, String, Vec<usize>, Fault)> {
+    let problems = db.check_integrity().problems.into_iter();
+    problems
+        .map(|one| {
+            assert_eq!(one.rows.len().min(100), one.count.min(100));
+            let (table, column) = (
+                one.table.unwrap_or_default(),
+                one.column.unwrap_or_default(),
+            );
+            (table, column, one.rows, one.fault)
+        })
+        .collect()
+}
+
+fn set(db: &mut FerrousDB, table: &str, row: usize, column: &str, value: Option<DataType>) {
+    let data = &mut db.tables.get_mut(table).unwrap().rows[row].data;
+    match value {
+        Some(value) => data.insert(column.to_string(), value),
+        None => data.remove(column),
+    };
+}
+
+#[test]
+fn nothing_is_wrong_in_a_sound_database() {
+    let checked = shop().check_integrity();
+    assert_eq!((checked.tables, checked.rows, checked.indexes), (2, 5, 1));
+    assert!(checked.problems.is_empty());
+    assert!(FerrousDB::in_memory().check_integrity().problems.is_empty());
+}
+
+#[test]
+fn rows_that_break_a_constraint_are_told() {
+    let mut db = shop();
+    let int = |n| Some(DataType::Integer(n));
+    set(&mut db, "cities", 1, "id", int(1));
+    set(&mut db, "cities", 0, "name", None);
+    set(&mut db, "people", 0, "age", int(-1));
+    set(&mut db, "people", 2, "boss", int(9));
+    db.indexes.clear();
+    let foreign = |table: &str| {
+        Fault::Broken(Constraint::ForeignKey {
+            ref_table: table.to_string(),
+            ref_column: "id".to_string(),
+        })
+    };
+    let told = |table: &str, column: &str, rows: &[usize], fault| {
+        (table.to_string(), column.to_string(), rows.to_vec(), fault)
+    };
+    assert_eq!(
+        found(&db),
+        [
+            told("cities", "id", &[1], Fault::Broken(Constraint::PrimaryKey)),
+            told("cities", "name", &[0], Fault::Broken(Constraint::NotNull)),
+            told(
+                "people",
+                "age",
+                &[0],
+                Fault::Broken(Constraint::Check("age >= 0".to_string()))
+            ),
+            told("people", "city", &[1], foreign("cities")),
+            told("people", "boss", &[2], foreign("people")),
+        ]
+    );
+    // It only looks.
+    let before = db.clone();
+    db.check_integrity();
+    assert!(db == before);
+}
+
+#[test]
+fn values_and_definitions_that_make_no_sense_are_told() {
+    let mut db = shop();
+    set(&mut db, "people", 1, "age", Some(DataType::Boolean(true)));
+    set(&mut db, "people", 0, "gone", Some(DataType::Integer(1)));
+    let people = db.tables.get_mut("people").unwrap();
+    people.schema[1].constraints = vec![Constraint::Check("age >".to_string())];
+    people.schema[2].constraints = vec![Constraint::ForeignKey {
+        ref_table: "nothing".to_string(),
+        ref_column: "id".to_string(),
+    }];
+    people
+        .schema
+        .push(ColumnSchema::new("id".into(), "INTEGER".into()));
+    people
+        .schema
+        .push(ColumnSchema::new("x".into(), "MONEY".into()));
+    people.schema[3].constraints.push(Constraint::PrimaryKey);
+    let cities = db.tables.remove("cities").unwrap();
+    db.tables.insert("towns".to_string(), cities);
+    let faults: Vec<(String, String)> = found(&db)
+        .into_iter()
+        .map(|(table, column, _, fault)| {
+            let fault = format!("{fault:?}");
+            let kind = fault.split(['(', ' ']).next().unwrap().to_string();
+            (format!("{table}.{column}"), kind)
+        })
+        .collect();
+    let told = |place: &str, kind: &str| (place.to_string(), kind.to_string());
+    assert_eq!(
+        faults,
+        [
+            told("people.", "SeveralPrimaryKeys"),
+            told("people.age", "WrongType"),
+            told("people.age", "Unusable"),
+            told("people.city", "Unusable"),
+            told("people.boss", "Broken"),
+            told("people.id", "RepeatedColumn"),
+            told("people.x", "UnknownType"),
+            told("people.gone", "UnknownColumn"),
+            told("towns.", "OtherName"),
+        ]
+    );
+    db.tables.get_mut("people").unwrap().schema.clear();
+    assert!(found(&db).iter().any(|one| one.3 == Fault::NoColumns));
+}
+
+#[test]
+fn indexes_that_make_no_sense_are_told() {
+    let mut db = shop();
+    let rows = &mut db.tables.get_mut("people").unwrap().rows;
+    rows.push(Row {
+        data: HashMap::from([
+            ("id".to_string(), DataType::Integer(9)),
+            ("city".to_string(), DataType::Integer(1)),
+        ]),
+    });
+    let lost = Index::new("people".into(), "gone".into(), IndexType::Hash);
+    db.indexes.insert("lost".to_string(), lost);
+    let faults: Vec<Fault> = found(&db).into_iter().map(|one| one.3).collect();
+    assert_eq!(
+        faults,
+        [
+            Fault::IndexOutOfDate("by_city".to_string()),
+            Fault::IndexOnNothing("lost".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn only_some_of_many_rows_are_told() {
+    let mut db = db_with(&["CREATE TABLE t (a INT)"]);
+    let table = db.tables.get_mut("t").unwrap();
+    for _ in 0..250 {
+        table.rows.push(Row {
+            data: HashMap::new(),
+        });
+    }
+    table.schema[0].constraints.push(Constraint::NotNull);
+    let problems = db.check_integrity().problems;
+    assert_eq!((problems[0].count, problems[0].rows.len()), (250, 100));
+}
+
+#[test]
+fn a_copy_is_the_same_database() {
+    let dir = TempDir::new();
+    let mut db = FerrousDB::open(dir.db_file()).unwrap();
+    db.execute("CREATE TABLE t (a INT UNIQUE)").unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+    let copy = dir.path().join("copy.ferrous");
+    db.save_copy(&copy).unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), fs::read(dir.db_file()).unwrap());
+    let left: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("copy"))
+        .collect();
+    assert_eq!(left, ["copy.ferrous"], "nothing else is left");
+    // It is replaced whole, and is a database of its own.
+    db.execute("INSERT INTO t VALUES (3)").unwrap();
+    db.save_copy(&copy).unwrap();
+    let mut other = FerrousDB::open(&copy).unwrap();
+    assert_eq!(other.tables["t"].rows.len(), 3);
+    other.execute("INSERT INTO t VALUES (4)").unwrap();
+    assert_eq!(db.tables["t"].rows.len(), 3);
+    // One that is open is left alone.
+    let before = fs::read(&copy).unwrap();
+    let err = db.save_copy(&copy).unwrap_err();
+    assert!(
+        matches!(err, FerrousDBError::DatabaseLocked { .. }),
+        "{err}"
+    );
+    assert_eq!(fs::read(&copy).unwrap(), before);
+    drop(other);
+    db.save_copy(&copy).unwrap();
+}
+
+#[test]
+fn a_copy_that_cannot_be_made_changes_nothing() {
+    let dir = TempDir::new();
+    let mut db = FerrousDB::open(dir.db_file()).unwrap();
+    db.execute("CREATE TABLE t (a INT)").unwrap();
+    let before = fs::read(dir.db_file()).unwrap();
+    let err = db.save_copy(dir.db_file()).unwrap_err().to_string();
+    assert!(err.contains("copy of itself"), "{err}");
+    for beside in ["data.ferrous.lock", "data.ferrous.tmp"] {
+        let err = db.save_copy(dir.path().join(beside)).unwrap_err();
+        assert!(
+            err.to_string().contains("copy of itself"),
+            "{beside}: {err}"
+        );
+    }
+    assert!(db.save_copy(dir.path()).is_err(), "a directory");
+    assert!(db.save_copy(dir.path().join("no/where.ferrous")).is_err());
+    db.execute("BEGIN").unwrap();
+    db.execute("INSERT INTO t VALUES (1)").unwrap();
+    let copy = dir.path().join("copy.ferrous");
+    let err = db.save_copy(&copy).unwrap_err().to_string();
+    assert!(err.contains("transaction"), "{err}");
+    assert!(!copy.exists());
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(fs::read(dir.db_file()).unwrap(), before);
+    // One that lives in memory can be kept too.
+    let memory = db_with(&["CREATE TABLE m (a INT)"]);
+    memory.save_copy(&copy).unwrap();
+    assert!(FerrousDB::open(&copy).unwrap().tables.contains_key("m"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copy_is_as_private_as_the_database() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    let mut db = FerrousDB::open(dir.db_file()).unwrap();
+    db.execute("CREATE TABLE t (a INT)").unwrap();
+    common::set_mode(&dir.db_file(), 0o600);
+    let copy = dir.path().join("copy.ferrous");
+    db.save_copy(&copy).unwrap();
+    let mode = fs::metadata(&copy).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}

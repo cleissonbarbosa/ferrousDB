@@ -3,6 +3,7 @@
 pub mod app;
 pub mod editor;
 pub mod engine;
+pub mod exchange;
 pub mod explain;
 pub mod files;
 pub mod format;

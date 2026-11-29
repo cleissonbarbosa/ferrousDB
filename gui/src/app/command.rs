@@ -10,6 +10,11 @@ pub enum Command {
     NewDatabase,
     OpenDatabase,
     CloseDatabase,
+    Import,
+    Export,
+    ExportDatabase,
+    SaveCopy,
+    Check,
     Quit,
     Undo,
     Redo,
@@ -86,6 +91,8 @@ pub const MENUS: [Menu; 7] = [
         name: "Arquivo",
         groups: &[
             &[C::NewDatabase, C::OpenDatabase],
+            &[C::Import, C::Export, C::ExportDatabase],
+            &[C::SaveCopy, C::Check],
             &[C::CloseDatabase],
             &[C::Quit],
         ],
@@ -147,6 +154,7 @@ pub const OUTSIDE_MENUS: [Command; 4] = [C::ContextMenu, C::NextRegion, C::Previ
 /// The menu of a table in the list of objects.
 pub const TABLE_MENU: &[&[Command]] = &[
     &[C::Structure, C::RenameTable, C::CopyDefinition],
+    &[C::Export],
     &[C::DropTable],
 ];
 
@@ -174,6 +182,11 @@ impl Command {
             C::NewDatabase => "Novo banco…",
             C::OpenDatabase => "Abrir banco…",
             C::CloseDatabase => "Fechar banco",
+            C::Import => "Importar…",
+            C::Export => "Exportar…",
+            C::ExportDatabase => "Exportar banco em SQL…",
+            C::SaveCopy => "Salvar cópia do banco…",
+            C::Check => "Verificar integridade",
             C::Quit => "Sair",
             C::Undo => "Desfazer",
             C::Redo => "Refazer",
@@ -240,6 +253,8 @@ impl Command {
         match self {
             C::NewDatabase => const { &[key(CTRL, Key::N)] },
             C::OpenDatabase => const { &[key(CTRL, Key::O)] },
+            C::Import => const { &[key(CTRL, Key::I)] },
+            C::Export => const { &[key(CTRL_SHIFT, Key::E)] },
             C::Quit => const { &[key(CTRL, Key::Q)] },
             C::Undo => const { &[key(CTRL, Key::Z)] },
             C::Redo => const { &[key(CTRL_SHIFT, Key::Z), key(CTRL, Key::Y)] },
@@ -280,6 +295,9 @@ impl Command {
             C::Menu => const { &[key(NONE, Key::F10)] },
             C::Shortcuts => const { &[key(NONE, Key::F1)] },
             C::CloseDatabase
+            | C::ExportDatabase
+            | C::SaveCopy
+            | C::Check
             | C::NewTable
             | C::RenameTable
             | C::CopyDefinition
@@ -428,7 +446,7 @@ mod tests {
         for (i, command) in all.iter().enumerate() {
             assert!(!all[i + 1..].contains(command), "{command:?}");
         }
-        assert_eq!(all.len(), 61);
+        assert_eq!(all.len(), 66);
     }
 
     #[test]

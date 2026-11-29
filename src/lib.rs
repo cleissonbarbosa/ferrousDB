@@ -6,6 +6,7 @@ pub use core::db::*;
 pub use core::edits::{EditError, EditedRow, RowEdits, RowUpdate};
 pub use core::error_handling::*;
 pub use core::index::{Index, IndexType};
+pub use core::integrity::{Fault, Integrity, Problem};
 pub use core::names::sql_name;
 pub use core::parser::*;
 pub use core::query::{self, Output, ResultSet};

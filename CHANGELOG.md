@@ -88,6 +88,9 @@ commit `d1c4d81`.
   Foreign keys, conditions and indexes follow the new names. In the library,
   `FerrousDB::alter_table`, `Alteration`, `Place`, `ColumnSchema::to_sql` and
   `rename_in_condition`.
+- Library: `FerrousDB::check_integrity` looks at the whole database for rows that
+  break a constraint, values of the wrong type, and definitions and indexes that
+  make no sense. `FerrousDB::save_copy` writes the database to another file.
 - REPL: `-c`/`--command` (repeatable, stops at the first error, exit status 1),
   a database path argument, `-h` and `-V`, statements over several lines, quoted
   text over several lines, and the dot commands `.help`, `.tables`, `.schema`,
