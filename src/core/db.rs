@@ -6,8 +6,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg(feature = "gui")]
-use druid::Data;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -62,13 +60,6 @@ pub struct FerrousDB {
     /// saved data.
     #[serde(skip)]
     pub(super) transaction: Option<Transaction>,
-}
-
-#[cfg(feature = "gui")]
-impl Data for FerrousDB {
-    fn same(&self, other: &Self) -> bool {
-        self == other
-    }
 }
 
 impl Default for FerrousDB {

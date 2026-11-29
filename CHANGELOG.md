@@ -47,8 +47,9 @@ commit `d1c4d81`.
   - The `to_string` method and the `FromStr` and `FromIterator<String>` impls
     are gone.
 - The shell is called `ferrousdb`, not `repl`.
-- The old GUI is behind the `gui` feature, which is off by default, so neither the
-  library nor the shell links GTK. The `time`, `im` and `chrono` dependencies were
+- The GUI of earlier versions, the binary `gui`, is gone, and with it the `druid`
+  dependency: neither the library nor the shell links GTK. The desktop program is
+  `ferrousdb-gui`, in `gui/`. The `time`, `im` and `chrono` dependencies were
   removed.
 
 ### Added
@@ -101,12 +102,13 @@ commit `d1c4d81`.
   `<log>.1`, replacing the previous one. `SELECT` statements are logged too, and
   a `SELECT`, a `COMMIT` or a `ROLLBACK` runs even if the log cannot be written.
   The log is no more readable by others than the database is.
-- GUI: results of a `SELECT` are shown as a table, rows are shown in the order of
-  the schema, and form errors are shown in the form.
+- GUI: `ferrousdb-gui`, a new desktop program. Rows are sorted, filtered and edited
+  in a grid, and changes are reviewed as SQL before they are written; there are an
+  SQL editor, an editor and a diagram of the schema, import and export of CSV, JSON
+  and SQL, a copy of the database and a check of its integrity.
 - CI: the library and the REPL are built and tested on Linux, macOS and Windows,
-  with no GTK; the GUI is built and tested on Linux; the minimum Rust version is
-  tested; a security audit runs. Formatting and clippy run without failing the job,
-  as they do not pass yet.
+  and so is the GUI; the minimum Rust version is tested; a security audit runs.
+  Formatting and clippy run without failing the job, as they do not pass yet.
 
 - Releases: a tag builds the shell and the GUI (`ferrousdb-gui`) for Linux, macOS and
   Windows, on x86-64 and ARM64, the `.deb` and `.rpm` packages and a container image.
@@ -135,5 +137,4 @@ commit `d1c4d81`.
 - When a database is opened, each index is rebuilt from its table, so an index
   of one table no longer feeds the index of another table with the same name.
 - Columns are read and written together with their constraints.
-- The GUI shows rows in schema order and shows form errors.
 - Locked dependencies with security advisories were updated.

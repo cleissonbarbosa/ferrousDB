@@ -185,7 +185,7 @@ mod tests {
         let home = Some(Path::new("/home/ana"));
         assert_eq!(
             folder(Path::new("/home/ana/dados/a.ferrous"), home),
-            "~/dados"
+            format!("~{}dados", std::path::MAIN_SEPARATOR)
         );
         assert_eq!(folder(Path::new("/home/ana/a.ferrous"), home), "~");
         assert_eq!(

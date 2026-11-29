@@ -34,7 +34,7 @@ described in [docs/sql.md](docs/sql.md). Changes between versions are in
 | Views | No | `CREATE VIEW` is refused |
 | Triggers | No | |
 | `ALTER TABLE` | Partial | Rename a table or a column, add, drop and redefine columns. No named constraints |
-| Desktop GUI | Partial | `ferrousdb-gui`, in [gui/](gui). The old one is the optional `gui` feature, with GTK on Linux |
+| Desktop GUI | Partial | `ferrousdb-gui`, in [gui/](gui) |
 
 ## Install
 
@@ -69,8 +69,6 @@ version to its name, as in `ferrousdb:0.1.0-rc.1`.
 
 - Rust 1.89 or newer (`rust-version` in `Cargo.toml`; CI builds with that version) for
   the library and the REPL. Rust 1.95 or newer for the GUI in `gui/`.
-- For the old GUI on Linux, the GTK 3 development package. On Debian and Ubuntu:
-  `sudo apt-get install libgtk-3-dev`. Nothing else needs it.
 
 ## Run the REPL
 
@@ -137,12 +135,6 @@ are in [docs/sql.md](docs/sql.md#repl-commands-and-where-a-statement-ends).
 ```sh
 cd gui
 cargo run --release
-```
-
-The old GUI needs GTK 3 on Linux (see [Requirements](#requirements-to-build)):
-
-```sh
-cargo run --features gui --bin gui
 ```
 
 ## Use it as a library
@@ -230,11 +222,10 @@ described here. All of them are ignored by the `.gitignore` of this repository.
 
 ```sh
 cargo test --locked                  # library and REPL
-cargo test --locked --features gui   # with the old GUI (GTK 3 on Linux)
 cd gui && cargo test --locked --lib  # the GUI
 ```
 
-CI runs the first and the last on Linux, macOS and Windows, and the second on Linux.
+CI runs both on Linux, macOS and Windows.
 
 ## Documentation
 

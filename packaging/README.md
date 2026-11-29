@@ -34,7 +34,6 @@ To change the code, delete the tag and push it again, or use a new version.
 
 All for x86-64 and ARM64. Also `SHA256SUMS`, the container image
 `ghcr.io/cleissonbarbosa/ferrousdb` and, when it is turned on, the crate `ferrous_db`.
-The old GUI (`cargo run --features gui --bin gui`) is not released.
 
 ## Once, by hand
 

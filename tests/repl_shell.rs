@@ -1072,9 +1072,20 @@ fn arguments_that_are_not_utf8_do_not_panic() {
     };
     let odd = OsStr::from_bytes(b"caf\xe9.db");
 
+    // Some file systems, such as the one of macOS, refuse such a name.
+    let path = dir.path().join(odd);
+    let is_allowed = File::create(&path).is_ok();
+    if is_allowed {
+        fs::remove_file(&path).unwrap();
+    }
     let output = run_os(&[odd, OsStr::new("-c"), OsStr::new("CREATE TABLE t (a TEXT)")]);
-    assert!(output.status.success(), "{:?}", output);
-    assert!(dir.path().join(odd).exists());
+    assert_eq!(
+        output.status.code(),
+        Some(if is_allowed { 0 } else { 1 }),
+        "{:?}",
+        output
+    );
+    assert_eq!(path.exists(), is_allowed);
 
     for args in [
         &[OsStr::new("-c"), OsStr::from_bytes(b"SELEC\xff")][..],

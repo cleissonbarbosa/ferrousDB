@@ -1130,6 +1130,7 @@ mod tests {
         assert!(!dir.join("outro.db.lock").exists());
 
         assert!(say(&dir).contains("pasta"));
+        #[cfg(unix)]
         assert!(say(Path::new("/dev/null")).contains("não é um arquivo comum"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

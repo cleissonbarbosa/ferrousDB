@@ -451,12 +451,17 @@ mod tests {
 
     #[test]
     fn shortcuts_are_written_as_on_the_keys() {
-        assert_eq!(Command::ReopenTab.shortcut_text(), "Ctrl+Shift+T");
-        assert_eq!(Command::ZoomIn.shortcut_text(), "Ctrl++");
+        let mac = cfg!(target_os = "macos");
+        let on_keys = |other: &str| match mac {
+            true => other.replace("Ctrl", "Cmd"),
+            false => other.to_string(),
+        };
+        assert_eq!(Command::ReopenTab.shortcut_text(), on_keys("Ctrl+Shift+T"));
+        assert_eq!(Command::ZoomIn.shortcut_text(), on_keys("Ctrl++"));
         assert_eq!(Command::Shortcuts.shortcut_text(), "F1");
-        assert_eq!(Command::Run.shortcut_text(), "Ctrl+Enter");
+        assert_eq!(Command::Run.shortcut_text(), on_keys("Ctrl+Enter"));
         assert_eq!(Command::Discard.shortcut_text(), "");
-        assert_eq!(Command::Copy.shortcut_text(), "Ctrl+C");
+        assert_eq!(Command::Copy.shortcut_text(), on_keys("Ctrl+C"));
         assert_eq!(Command::SortAscending.shortcut_text(), "Alt+Seta para cima");
     }
 }
