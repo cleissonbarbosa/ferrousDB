@@ -1,15 +1,30 @@
 use crate::{core::error_handling::FerrousDBError, core::parser::command::SQLCommand, DataType};
-use sqlparser::ast::{Expr, GroupByExpr, Offset, Statement};
-use std::collections::HashMap;
+use sqlparser::ast::{Expr, Statement, UnaryOperator, Value};
 
-use crate::core::table::ColumnSchema;
-use sqlparser::dialect::GenericDialect;
-use sqlparser::parser::Parser;
+use super::statements::{self, Words};
+use crate::core::condition::Condition;
+use crate::core::constraints::columns_from_sql;
+use crate::core::names;
+use crate::core::parser::limits::{parse_within_limits, parser_error};
+use crate::core::query::Select;
+use sqlparser::{parser::Parser, tokenizer::Token};
 
 pub fn parse_sql(sql: &str) -> Result<SQLCommand, FerrousDBError> {
-    let dialect = GenericDialect {}; // or a more specific dialect if needed
-    let ast =
-        Parser::parse_sql(&dialect, sql).map_err(|e| FerrousDBError::ParseError(e.to_string()))?;
+    parse_within_limits(sql, |parser| read_command(parser, sql))
+}
+
+fn read_command(parser: &mut Parser, sql: &str) -> Result<SQLCommand, FerrousDBError> {
+    let words = Words::ahead_of(parser);
+    let ast = parser.parse_statements().map_err(parser_error)?;
+    // The parser takes END for the end of a block and leaves the rest unread,
+    // even if it is the WHERE of a DELETE.
+    let next = parser.peek_token();
+    if next.token != Token::EOF {
+        return Err(FerrousDBError::ParseError(format!(
+            "Unexpected {} after the statement",
+            next.token
+        )));
+    }
 
     if ast.len() != 1 {
         return Err(FerrousDBError::ParseError(
@@ -19,234 +34,574 @@ pub fn parse_sql(sql: &str) -> Result<SQLCommand, FerrousDBError> {
 
     match &ast[0] {
         Statement::CreateTable(create_table) => {
-            let table_name = create_table.name.to_string();
-            let column_names: Vec<ColumnSchema> = create_table
-                .columns
-                .iter()
-                .map(|c| ColumnSchema::new(c.name.value.clone(), c.data_type.to_string()))
-                .collect();
+            let table_name = names::plain(&create_table.name);
+            let column_names = columns_from_sql(create_table, sql)?;
             Ok(SQLCommand::CreateTable {
                 name: table_name,
                 columns: column_names,
+                if_not_exists: create_table.if_not_exists,
             })
         }
-        Statement::Insert(insert) => {
-            // For simplicity, we'll assume a single row of values
-            if let Some(query) = &insert.source {
-                if let sqlparser::ast::SetExpr::Values(values) = &*query.body {
-                    if let Some(row) = values.rows.first() {
-                        let mut values: HashMap<String, DataType> =
-                            std::collections::HashMap::new();
-                        for (col, val) in insert.columns.iter().zip(row.iter()) {
-                            values.insert(
-                                col.value.clone(),
-                                val.to_string().parse::<DataType>().unwrap(),
-                            );
-                        }
-                        Ok(SQLCommand::InsertInto {
-                            table: insert.table_name.to_string(),
-                            values,
-                        })
-                    } else {
-                        Err(FerrousDBError::ParseError(
-                            "No values provided for insert".to_string(),
-                        ))
-                    }
-                } else {
-                    Err(FerrousDBError::ParseError(
-                        "Unsupported INSERT format".to_string(),
-                    ))
-                }
-            } else {
-                Err(FerrousDBError::ParseError(
-                    "No values provided for insert".to_string(),
-                ))
-            }
-        }
-        Statement::Query(query) => {
-            if let sqlparser::ast::SetExpr::Select(select) = &*query.body {
-                if let Some(table) = select.from.first() {
-                    if let sqlparser::ast::TableFactor::Table { name, .. } = &table.relation {
-                        let mut page = 1;
-                        let mut page_size = 1000;
-
-                        // Check for LIMIT clause
-                        if let Some(limit) = &query.limit {
-                            if let Expr::Value(sqlparser::ast::Value::Number(n, _)) = limit {
-                                if let Ok(parsed_limit) = n.parse::<usize>() {
-                                    page_size = parsed_limit;
-                                }
-                            }
-                        }
-
-                        // Check for OFFSET clause
-                        if let Some(Offset { value, .. }) = &query.offset {
-                            if let Expr::Value(sqlparser::ast::Value::Number(n, _)) = value {
-                                if let Ok(parsed_offset) = n.parse::<usize>() {
-                                    page = (parsed_offset / page_size) + 1;
-                                    if parsed_offset % page_size != 0 {
-                                        page += 1;
-                                    }
-                                }
-                            }
-                        }
-
-                        // Parse GROUP BY
-                        let group_by = match &select.group_by {
-                            GroupByExpr::Expressions(exprs, _modifiers) => {
-                                exprs.first().and_then(|expr| {
-                                    if let Expr::Identifier(ident) = expr {
-                                        Some(ident.value.clone())
-                                    } else {
-                                        None
-                                    }
-                                })
-                            }
-                            _ => None,
-                        };
-
-                        // Parse ORDER BY
-                        let order_by = query
-                            .order_by
-                            .as_ref()
-                            .and_then(|orders| orders.exprs.first())
-                            .and_then(|order| {
-                                if let Expr::Identifier(ident) = &order.expr {
-                                    Some((ident.value.clone(), !order.asc.unwrap_or(true)))
-                                } else {
-                                    None
-                                }
-                            });
-
-                        Ok(SQLCommand::SelectFrom {
-                            table: name.to_string(),
-                            page_size,
-                            page,
-                            group_by,
-                            order_by,
-                        })
-                    } else {
-                        Err(FerrousDBError::ParseError(
-                            "Unsupported FROM clause".to_string(),
-                        ))
-                    }
-                } else {
-                    Err(FerrousDBError::ParseError(
-                        "No FROM clause in SELECT statement".to_string(),
-                    ))
-                }
-            } else {
-                Err(FerrousDBError::ParseError(
-                    "Unsupported query type".to_string(),
-                ))
-            }
-        }
+        Statement::Insert(insert) => statements::insert(insert, &words),
+        Statement::Query(query) => Select::from_ast(query).map(SQLCommand::SelectFrom),
         Statement::Update {
             table,
             assignments,
+            from,
             selection,
-            ..
+            returning,
         } => {
-            let table_name = table.to_string();
-            let mut update_assignments = HashMap::new();
+            statements::refuse(
+                "UPDATE",
+                &[(from.is_some(), "FROM"), (returning.is_some(), "RETURNING")],
+            )?;
+            Ok(SQLCommand::Update {
+                table: statements::plain_table("UPDATE", table, &words, 1)?,
+                assignments: statements::assignments(assignments)?,
+                condition: where_text(selection.as_ref())?,
+            })
+        }
+        Statement::Delete(delete) => Ok(SQLCommand::DeleteFrom {
+            table: statements::delete_target(delete, &words)?,
+            condition: where_text(delete.selection.as_ref())?,
+        }),
+        Statement::CreateIndex(create_index) => statements::create_index(create_index, &words),
+        statement @ Statement::Drop { .. } => statements::drop(statement),
+        statement @ (Statement::StartTransaction { .. }
+        | Statement::Commit { .. }
+        | Statement::Rollback { .. }) => statements::transaction(statement),
+        Statement::CreateView { .. } => Err(parse_error("Views are not implemented yet")),
+        _ => Err(FerrousDBError::ParseError(format!(
+            "Unsupported SQL command: {}",
+            words
+        ))),
+    }
+}
 
-            for assignment in assignments {
-                match &assignment.target {
-                    target => {
-                        if let Expr::Value(value) = &assignment.value {
-                            let column_name = target.to_string();
-                            match value {
-                                sqlparser::ast::Value::Number(n, _) => {
-                                    update_assignments
-                                        .insert(column_name, DataType::Integer(n.parse().unwrap()));
-                                }
-                                sqlparser::ast::Value::SingleQuotedString(s) => {
-                                    update_assignments
-                                        .insert(column_name, DataType::Text(s.clone()));
-                                }
-                                _ => {
-                                    return Err(FerrousDBError::ParseError(
-                                        "Unsupported value type".to_string(),
-                                    ))
-                                }
-                            }
-                        }
-                    }
+fn parse_error(message: &str) -> FerrousDBError {
+    FerrousDBError::ParseError(message.to_string())
+}
+
+/// Converts a literal written in the SQL text to the value it stands for.
+///
+/// Where only a value can be, in `VALUES`, double quotes mark text. In
+/// conditions and in `SET`, where a name can be too, they mark a name as
+/// standard SQL says, so those look for names before they get here.
+pub(crate) fn literal(expr: &Expr) -> Result<DataType, FerrousDBError> {
+    let unsupported = || {
+        FerrousDBError::ParseError(format!(
+            "Unsupported value {}: use a whole number, 'text' in quotes, true or false",
+            expr
+        ))
+    };
+    match expr {
+        Expr::Value(Value::Number(digits, _)) => digits
+            .parse()
+            .map(DataType::Integer)
+            .map_err(|_| unsupported()),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: negated,
+        } => match negated.as_ref() {
+            Expr::Value(Value::Number(digits, _)) => format!("-{}", digits)
+                .parse()
+                .map(DataType::Integer)
+                .map_err(|_| unsupported()),
+            _ => Err(unsupported()),
+        },
+        Expr::Value(Value::SingleQuotedString(text)) => Ok(DataType::Text(text.clone())),
+        // The parser reads "text" in double quotes as a quoted name.
+        Expr::Identifier(name) if name.quote_style == Some('"') => {
+            Ok(DataType::Text(name.value.clone()))
+        }
+        Expr::Value(Value::Boolean(value)) => Ok(DataType::Boolean(*value)),
+        _ => Err(unsupported()),
+    }
+}
+
+/// The text of a `WHERE` clause, in the form `FerrousDB::update`,
+/// `FerrousDB::delete_from` and `FerrousDB::get_page_where` take.
+///
+/// A condition the database cannot evaluate is an error here. Dropping it
+/// would change, delete or return rows that were not asked for.
+fn where_text(selection: Option<&Expr>) -> Result<Option<String>, FerrousDBError> {
+    selection
+        .map(|expr| Condition::from_expr(expr)?.to_sql())
+        .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::index::IndexType;
+    use crate::core::query::{Key, OrderBy, SelectItem, Term};
+    use std::collections::HashMap;
+
+    fn text(value: &str) -> DataType {
+        DataType::Text(value.to_string())
+    }
+
+    #[test]
+    fn insert_reads_every_row_with_its_nulls() {
+        let int = |value| Some(DataType::Integer(value));
+        let names = |names: &[&str]| Some(names.iter().map(|name| name.to_string()).collect());
+        for (sql, columns, rows) in [
+            (
+                "INSERT INTO t (a, b, c, d, e) VALUES ('it''s', -7, true, \"x y\", 9999999999)",
+                names(&["a", "b", "c", "d", "e"]),
+                vec![vec![
+                    Some(text("it's")),
+                    int(-7),
+                    Some(DataType::Boolean(true)),
+                    Some(text("x y")),
+                    int(9_999_999_999),
+                ]],
+            ),
+            (
+                "INSERT INTO t (a, \"b\") VALUES (1, NULL), (null, 2)",
+                names(&["a", "b"]),
+                vec![vec![int(1), None], vec![None, int(2)]],
+            ),
+            (
+                // Whether the rows fit the table is not known here.
+                "INSERT INTO t VALUES (1), (2, 3)",
+                None,
+                vec![vec![int(1)], vec![int(2), int(3)]],
+            ),
+        ] {
+            let table = "t".to_string();
+            assert_eq!(
+                parse_sql(sql).unwrap(),
+                SQLCommand::InsertInto {
+                    table,
+                    columns,
+                    rows
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn insert_refuses_what_it_would_otherwise_drop_or_garble() {
+        for (sql, expected) in [
+            ("INSERT INTO t (a, b) VALUES (1)", "2 columns but 1 values"),
+            (
+                "INSERT INTO t (a) VALUES (1), (1, 2)",
+                "1 columns but 2 values",
+            ),
+            ("INSERT INTO t (a, a) VALUES (1, 2)", "more than once"),
+            ("INSERT INTO t (a) VALUES (1.5)", "1.5"),
+            ("INSERT INTO t (a) VALUES (bare)", "bare"),
+            ("INSERT INTO t (a) VALUES (1 + 1)", "1 + 1"),
+            ("INSERT INTO t (a) VALUES (-(1))", "-(1)"),
+            ("INSERT INTO t (a) VALUES (-'x')", "-'x'"),
+            ("INSERT INTO t (a) VALUES (DEFAULT)", "DEFAULT"),
+            ("INSERT INTO t (a) VALUES (1), (default)", "DEFAULT"),
+            ("INSERT INTO t DEFAULT VALUES", "DEFAULT VALUES"),
+            ("INSERT INTO t (a) SELECT a FROM u", "INSERT ... SELECT"),
+            ("INSERT INTO t SELECT a FROM u", "INSERT ... SELECT"),
+            ("INSERT INTO t (VALUES (1))", "found: ("),
+            (
+                "INSERT INTO t VALUES (1) UNION VALUES (2)",
+                "without VALUES",
+            ),
+            ("INSERT INTO t TABLE u", "without VALUES"),
+            ("INSERT INTO t VALUES (1), (2) LIMIT 1", "LIMIT"),
+            ("INSERT INTO t VALUES (1), (2) OFFSET 1", "OFFSET"),
+            ("INSERT INTO t VALUES (1), (2) ORDER BY 1", "ORDER BY"),
+            (
+                "INSERT INTO t VALUES (1), (2) FETCH FIRST 1 ROW ONLY",
+                "FETCH",
+            ),
+            ("INSERT INTO t VALUES (1) FOR UPDATE", "FOR"),
+            ("INSERT INTO t VALUES (1) SETTINGS x = 1", "SETTINGS"),
+            ("INSERT INTO t VALUES (1) FORMAT JSON", "FORMAT"),
+            ("INSERT INTO t WITH u AS (SELECT 1) VALUES (1)", "WITH"),
+            ("INSERT INTO t VALUES ROW (1)", "VALUES ROW"),
+            (
+                "INSERT INTO t (a) VALUES (1) ON CONFLICT DO NOTHING",
+                "ON CONFLICT",
+            ),
+            (
+                "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = 2",
+                "ON CONFLICT",
+            ),
+            (
+                "INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE a = 2",
+                "ON CONFLICT",
+            ),
+            ("INSERT INTO t (a) VALUES (1) RETURNING a", "RETURNING"),
+            ("INSERT INTO t (a) VALUES (1) AS new", "AS"),
+            ("INSERT IGNORE INTO t (a) VALUES (1)", "IGNORE"),
+            ("INSERT LOW_PRIORITY INTO t (a) VALUES (1)", "priority"),
+            ("INSERT OVERWRITE t (a) VALUES (1)", "OVERWRITE"),
+            ("INSERT INTO TABLE t (a) VALUES (1)", "TABLE"),
+            ("INSERT INTO t PARTITION (a = 1) VALUES (1)", "PARTITION"),
+            ("REPLACE INTO t (a) VALUES (1)", "REPLACE"),
+            // The parser reads LOCAL and keeps no trace of it.
+            ("INSERT INTO LOCAL t VALUES (1)", "LOCAL in INSERT"),
+            ("INSERT local t (a) VALUES (1)", "LOCAL in INSERT"),
+            (
+                ";; INSERT /* to */ INTO -- the\n Local t VALUES (1)",
+                "LOCAL in INSERT",
+            ),
+            ("INSERT OVERWRITE LOCAL t VALUES (1)", "OVERWRITE"),
+            ("INSERT INTO local (a) VALUES (1)", "found: ("),
+            // Syntax the parser itself does not know in this dialect.
+            ("INSERT OR REPLACE INTO t (a) VALUES (1)", "REPLACE"),
+            ("INSERT INTO t AS u (a) VALUES (1)", "AS"),
+            ("INSERT INTO t () VALUES ()", ")"),
+        ] {
+            let err = parse_sql(sql).expect_err(sql).to_string();
+            assert!(err.contains(expected), "{}: {}", sql, err);
+        }
+    }
+
+    #[test]
+    fn update_and_delete_keep_the_text_of_their_condition() {
+        assert_eq!(
+            parse_sql("DELETE FROM users WHERE name = 'O''Brien'").unwrap(),
+            SQLCommand::DeleteFrom {
+                table: "users".to_string(),
+                condition: Some("name = 'O''Brien'".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_sql("DELETE FROM users WHERE NOT (age < -5 OR name <> \"x\") AND active")
+                .unwrap(),
+            SQLCommand::DeleteFrom {
+                table: "users".to_string(),
+                // In a condition double quotes mark a name.
+                condition: Some("NOT (age < -5 OR name <> x) AND active".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_sql("DELETE FROM users").unwrap(),
+            SQLCommand::DeleteFrom {
+                table: "users".to_string(),
+                condition: None,
+            }
+        );
+        assert_eq!(
+            parse_sql("UPDATE users SET age = 31, active = false WHERE age = 30").unwrap(),
+            SQLCommand::Update {
+                table: "users".to_string(),
+                assignments: HashMap::from([
+                    ("age".to_string(), Some(DataType::Integer(31))),
+                    ("active".to_string(), Some(DataType::Boolean(false))),
+                ]),
+                condition: Some("age = 30".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_sql("UPDATE users SET \"age\" = NULL").unwrap(),
+            SQLCommand::Update {
+                table: "users".to_string(),
+                assignments: HashMap::from([("age".to_string(), None)]),
+                condition: None,
+            }
+        );
+    }
+
+    #[test]
+    fn update_and_delete_refuse_the_clauses_they_would_otherwise_ignore() {
+        for (sql, expected) in [
+            (
+                "UPDATE t SET a = 1 FROM u WHERE t.a = u.a",
+                "FROM in UPDATE",
+            ),
+            ("UPDATE t SET a = 1 RETURNING a", "RETURNING in UPDATE"),
+            ("UPDATE t SET a = 1 WHERE a = 2 RETURNING *", "RETURNING"),
+            ("UPDATE t JOIN u ON true SET a = 1", "JOIN in UPDATE"),
+            ("UPDATE t AS x SET a = 1", "An alias in UPDATE"),
+            ("UPDATE t x SET a = 1 WHERE a = 2", "An alias in UPDATE"),
+            ("UPDATE (SELECT 1) SET a = 1", "the name of a table"),
+            ("UPDATE t SET t.a = 1", "t.a"),
+            ("UPDATE t SET (a, b) = (1, 2)", "(a, b)"),
+            ("UPDATE t SET a = 1, \"a\" = 2", "more than once"),
+            ("UPDATE t SET a = NULL, a = 2", "more than once"),
+            ("UPDATE t SET a = DEFAULT", "DEFAULT"),
+            ("UPDATE t SET a = 1 LIMIT 1", "LIMIT"),
+            ("UPDATE t SET a = 1 ORDER BY a", "ORDER"),
+            ("UPDATE t, u SET a = 1", ","),
+            ("DELETE FROM t USING u WHERE a = 1", "USING in DELETE"),
+            (
+                "DELETE FROM t WHERE a = 1 RETURNING a",
+                "RETURNING in DELETE",
+            ),
+            ("DELETE FROM t WHERE a = 1 ORDER BY a", "ORDER BY in DELETE"),
+            ("DELETE FROM t LIMIT 1", "LIMIT in DELETE"),
+            ("DELETE FROM t ORDER BY a LIMIT 1", "ORDER BY in DELETE"),
+            ("DELETE FROM t, u", "exactly one table"),
+            ("DELETE FROM t AS x WHERE a = 1", "An alias in DELETE"),
+            ("DELETE FROM t x", "An alias in DELETE"),
+            ("DELETE FROM t JOIN u ON true", "JOIN in DELETE"),
+            ("DELETE FROM t(1)", "A table function in DELETE"),
+            ("DELETE FROM t WITH (NOLOCK)", "WITH in DELETE"),
+            ("DELETE FROM (SELECT 1)", "the name of a table"),
+            ("DELETE t FROM t", "found: t"),
+            // The parser reads GLOBAL and keeps no trace of it.
+            ("UPDATE t GLOBAL SET a = 1", "GLOBAL in UPDATE"),
+            ("UPDATE \"t\" global SET a = 1", "GLOBAL in UPDATE"),
+            ("DELETE FROM t GLOBAL WHERE a = 1", "GLOBAL in DELETE"),
+            ("; DELETE FROM a.b GLOBAL", "GLOBAL in DELETE"),
+            ("DELETE t GLOBAL", "GLOBAL in DELETE"),
+        ] {
+            let err = parse_sql(sql).expect_err(sql).to_string();
+            assert!(err.contains(expected), "{}: {}", sql, err);
+        }
+    }
+
+    /// The words that can be put in a statement or taken out of it without
+    /// making it another one or an error. None of them asks for anything that
+    /// is not done.
+    #[test]
+    fn no_word_is_read_and_forgotten() {
+        let mut ignored = Vec::new();
+        for statement in [
+            "INSERT INTO t ( a , b ) VALUES ( 1 , NULL ) , ( - 2 , 'x' )",
+            "UPDATE t SET a = 1 , b = NULL WHERE c = 2 AND d IS NULL",
+            "DELETE FROM t WHERE c = 2 OR NOT d",
+            "DELETE FROM t",
+            "DROP TABLE IF EXISTS t",
+            "DROP INDEX t",
+            "CREATE INDEX IF NOT EXISTS i ON t USING hash ( a )",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+        ] {
+            let command = parse_sql(statement).unwrap();
+            let words: Vec<&str> = statement.split(' ').collect();
+            let mut variants = Vec::new();
+            for position in 0..=words.len() {
+                for keyword in sqlparser::keywords::ALL_KEYWORDS {
+                    let mut with = words.clone();
+                    with.insert(position, keyword);
+                    variants.push((format!("+{}", keyword), with.join(" ")));
                 }
             }
-
-            let condition = selection.as_ref().and_then(|expr| {
-                if let Expr::BinaryOp { left, op, right } = expr {
-                    if let Expr::Identifier(id) = left.as_ref() {
-                        if let Expr::Value(value) = right.as_ref() {
-                            Some(format!("{}={}", id.value, value))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+            for position in 0..words.len() {
+                let mut without = words.clone();
+                let word = without.remove(position);
+                variants.push((format!("-{}", word), without.join(" ")));
+            }
+            for (change, sql) in variants {
+                if parse_sql(&sql).is_ok_and(|read| read == command) {
+                    ignored.push(format!("{} {}", words[0], change));
                 }
-            });
-
-            Ok(SQLCommand::Update {
-                table: table_name,
-                assignments: update_assignments,
-                condition,
-            })
+            }
         }
-        Statement::Delete(delete) => {
-            let table_name = if let Some(using) = &delete.using {
-                if let Some(table) = using.first() {
-                    table.relation.to_string()
-                } else {
-                    delete.tables[0].to_string()
-                }
-            } else {
-                delete.tables[0].to_string()
-            };
+        assert_eq!(
+            ignored,
+            [
+                "INSERT -INTO",
+                "DELETE -FROM",
+                "DELETE -FROM",
+                "DROP +RESTRICT",
+                "DROP +RESTRICT",
+                "CREATE +ASC",
+                "BEGIN +TRANSACTION",
+                "BEGIN +WORK",
+                "COMMIT +TRANSACTION",
+                "COMMIT +WORK",
+                "ROLLBACK +TRANSACTION",
+                "ROLLBACK +WORK",
+            ]
+        );
+    }
 
-            let condition = delete.selection.as_ref().and_then(|expr| {
-                if let Expr::BinaryOp { left, op, right } = expr {
-                    if let Expr::Identifier(id) = left.as_ref() {
-                        if let Expr::Value(value) = right.as_ref() {
-                            Some(format!("{}={}", id.value, value))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            });
-
-            Ok(SQLCommand::DeleteFrom {
-                table: table_name,
-                condition,
-            })
+    #[test]
+    fn create_and_drop_are_read_whole_or_refused() {
+        let index = |name: Option<&str>, index_type, if_not_exists| SQLCommand::CreateIndex {
+            name: name.map(str::to_string),
+            table: "t".to_string(),
+            column: "a".to_string(),
+            index_type,
+            if_not_exists,
+        };
+        let drop_table = |if_exists| SQLCommand::DropTable {
+            name: "x".to_string(),
+            if_exists,
+        };
+        let drop_index = |if_exists| SQLCommand::DropIndex {
+            name: "x".to_string(),
+            if_exists,
+        };
+        for (sql, command) in [
+            (
+                "CREATE INDEX ON t (a)",
+                index(None, IndexType::BTree, false),
+            ),
+            (
+                "CREATE INDEX x ON t (a ASC)",
+                index(Some("x"), IndexType::BTree, false),
+            ),
+            (
+                "CREATE INDEX IF NOT EXISTS x ON t USING hash (\"a\")",
+                index(Some("x"), IndexType::Hash, true),
+            ),
+            (
+                "CREATE INDEX x ON t USING BTREE (a)",
+                index(Some("x"), IndexType::BTree, false),
+            ),
+            ("DROP INDEX x", drop_index(false)),
+            ("DROP INDEX IF EXISTS x", drop_index(true)),
+            ("DROP TABLE x RESTRICT", drop_table(false)),
+            ("DROP TABLE IF EXISTS x;", drop_table(true)),
+        ] {
+            assert_eq!(parse_sql(sql).unwrap(), command, "{}", sql);
         }
-        Statement::CreateView {
-            name,
-            columns,
-            query,
-            ..
-        } => {
-            let view_name = name.to_string();
-            let column_names = columns.iter().map(|c| c.to_string()).collect();
-            let view_query = query.to_string();
 
-            Ok(SQLCommand::CreateView {
-                name: view_name,
-                query: view_query,
-                columns: column_names,
-            })
+        for (sql, expected) in [
+            ("CREATE UNIQUE INDEX x ON t (a)", "UNIQUE"),
+            ("CREATE INDEX x ON t (a, b)", "several columns"),
+            ("CREATE INDEX x ON t (lower(a))", "anything but a column"),
+            ("CREATE INDEX x ON t (a + 1)", "anything but a column"),
+            ("CREATE INDEX x ON t (t.a)", "anything but a column"),
+            ("CREATE INDEX x ON t ('a')", "anything but a column"),
+            ("CREATE INDEX x ON t (a) WHERE a > 1", "WHERE"),
+            ("CREATE INDEX x ON t (a DESC)", "DESC"),
+            ("CREATE INDEX x ON t (a NULLS FIRST)", "NULLS FIRST"),
+            ("CREATE INDEX x ON t USING gin (a)", "USING gin"),
+            ("CREATE INDEX x ON t (a) INCLUDE (b)", "INCLUDE"),
+            ("CREATE INDEX x ON t (a) NULLS NOT DISTINCT", "DISTINCT"),
+            ("CREATE INDEX x ON t (a) WITH (fillfactor = 70)", "WITH"),
+            ("CREATE INDEX CONCURRENTLY x ON t (a)", "CONCURRENTLY"),
+            // These the parser reads and forgets.
+            ("CREATE TEMPORARY INDEX x ON t (a)", "between CREATE"),
+            ("CREATE LOCAL INDEX x ON t (a)", "between CREATE"),
+            ("CREATE OR REPLACE INDEX x ON t (a)", "INDEX"),
+            ("CREATE OR ALTER INDEX x ON t (a)", "between CREATE"),
+            ("DROP TABLE a, b", "several names"),
+            ("DROP TABLE a CASCADE", "CASCADE"),
+            ("DROP TABLE a PURGE", "PURGE"),
+            ("DROP TEMPORARY TABLE a", "TEMPORARY"),
+            ("DROP INDEX a, b", "several names"),
+            ("DROP VIEW a", "DROP VIEW"),
+            ("DROP SCHEMA a", "DROP SCHEMA"),
+            ("CREATE VIEW v AS SELECT * FROM t", "Views"),
+            ("CREATE OR REPLACE VIEW v (a) AS SELECT 1", "Views"),
+            ("ALTER TABLE t ADD COLUMN a INT", "ALTER TABLE"),
+            ("TRUNCATE TABLE t", "TRUNCATE TABLE"),
+            ("SAVEPOINT s", "SAVEPOINT s"),
+            ("; /* x */ alter table t ADD COLUMN a INT", "alter table"),
+        ] {
+            let err = parse_sql(sql).expect_err(sql).to_string();
+            assert!(err.contains(expected), "{}: {}", sql, err);
         }
-        _ => Err(FerrousDBError::ParseError(
-            "Unsupported SQL command".to_string(),
-        )),
+    }
+
+    #[test]
+    fn transactions_are_plain_or_refused() {
+        for (sql, command) in [
+            ("BEGIN", SQLCommand::Begin),
+            ("begin transaction;", SQLCommand::Begin),
+            ("BEGIN WORK", SQLCommand::Begin),
+            ("START TRANSACTION", SQLCommand::Begin),
+            ("COMMIT", SQLCommand::Commit),
+            ("COMMIT TRANSACTION", SQLCommand::Commit),
+            ("END", SQLCommand::Commit),
+            ("ROLLBACK", SQLCommand::Rollback),
+            ("ROLLBACK WORK", SQLCommand::Rollback),
+        ] {
+            assert_eq!(parse_sql(sql).unwrap(), command, "{}", sql);
+        }
+        for sql in [
+            "BEGIN READ ONLY",
+            "BEGIN ISOLATION LEVEL READ UNCOMMITTED",
+            "BEGIN IMMEDIATE",
+            "START TRANSACTION READ ONLY",
+            "COMMIT AND CHAIN",
+            "ROLLBACK AND CHAIN",
+            "ROLLBACK TO s",
+            "ROLLBACK TO SAVEPOINT s",
+            "BEGIN; COMMIT",
+        ] {
+            assert!(parse_sql(sql).is_err(), "{}", sql);
+        }
+    }
+
+    #[test]
+    fn statements_that_cannot_be_honoured_are_errors() {
+        for sql in [
+            "UPDATE t SET a = a + 1",
+            "UPDATE t SET a = 1, a = 2",
+            "UPDATE t SET a = 1 WHERE b LIKE 'x%'",
+            "UPDATE t SET a = 1 WHERE b + 1 = 2",
+            "DELETE FROM t WHERE b IN (1, 2)",
+            "DELETE FROM t WHERE b BETWEEN 1 AND 2",
+            "DELETE FROM t WHERE b = 2 OR c = 1.5",
+            "SELECT * FROM t WHERE lower(b) = 'x'",
+            "SELECT * FROM t WHERE b = (SELECT 1)",
+        ] {
+            assert!(parse_sql(sql).is_err(), "{}", sql);
+        }
+    }
+
+    #[test]
+    fn select_reads_where_order_limit_and_offset() {
+        let select = |sql: &str| match parse_sql(sql) {
+            Ok(SQLCommand::SelectFrom(select)) => select,
+            other => panic!("{} was read as {:?}", sql, other),
+        };
+        let all = || Select::all_from("users");
+        let by_name = |ascending| OrderBy {
+            key: Key::Name("name".to_string()),
+            ascending,
+            nulls_first: ascending,
+        };
+
+        assert_eq!(select("SELECT * FROM users"), all());
+        assert_eq!(
+            select("SELECT * FROM users WHERE age >= 18 AND name != 'Bob' LIMIT 5"),
+            Select {
+                condition: Some("age >= 18 AND name <> 'Bob'".to_string()),
+                limit: Some(5),
+                ..all()
+            }
+        );
+        assert_eq!(
+            select("SELECT * FROM users ORDER BY name"),
+            Select {
+                order_by: vec![by_name(true)],
+                ..all()
+            }
+        );
+        assert_eq!(
+            select("SELECT * FROM users ORDER BY name DESC"),
+            Select {
+                order_by: vec![by_name(false)],
+                ..all()
+            }
+        );
+        assert_eq!(
+            select("SELECT * FROM users LIMIT 2 OFFSET 3"),
+            Select {
+                limit: Some(2),
+                offset: 3,
+                ..all()
+            }
+        );
+        assert_eq!(
+            select("SELECT * FROM users OFFSET 3"),
+            Select { offset: 3, ..all() }
+        );
+        assert_eq!(
+            select("SELECT name, age AS years FROM users LIMIT 0"),
+            Select {
+                items: vec![
+                    SelectItem::Term {
+                        term: Term::Column("name".to_string()),
+                        alias: None,
+                    },
+                    SelectItem::Term {
+                        term: Term::Column("age".to_string()),
+                        alias: Some("years".to_string()),
+                    },
+                ],
+                limit: Some(0),
+                ..all()
+            }
+        );
     }
 }

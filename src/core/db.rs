@@ -1,20 +1,42 @@
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{self, Read, Write},
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
 };
 
+#[cfg(feature = "gui")]
 use druid::Data;
 use serde::{Deserialize, Serialize};
 
 use super::{
+    condition::Condition,
+    constraints::{self, ReferencedKeys},
     error_handling::FerrousDBError,
     index::{Index, IndexType},
+    lock::{self, DatabaseLock},
+    permissions::keep_permissions,
+    query::{self, Output, ResultSet},
     row::Row,
-    table::{ColumnSchema, Constraint, Table},
+    table::{canonical_type, ColumnSchema, Table},
+    transaction::Transaction,
+    undo::{Attempt, Scope},
     write_ahead_log::WriteAheadLog,
 };
 use crate::{core::parser::command::SQLCommand, core::parser::sql_parser::parse_sql, DataType};
+
+/// File used by [`FerrousDB::new`], relative to the current directory.
+const DEFAULT_PATH: &str = "data.ferrous";
+
+/// Name of the statement log of [`DEFAULT_PATH`], kept in the same directory.
+const LOG_FILE_NAME: &str = "ferrousdb.log";
+
+/// Rows an UPDATE moves one by one in an index. Moving a row costs as much as
+/// the number of rows with the same value, so for more rows than these the
+/// index is built again, which costs less than the UPDATE has already spent
+/// on looking for them.
+const MAX_INDEX_MOVES: usize = 64;
 
 pub enum PageResult<'a> {
     TableNotFound,
@@ -22,14 +44,27 @@ pub enum PageResult<'a> {
     Page(Vec<&'a Row>),
 }
 
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 /// Represents the FerrousDB database.
 pub struct FerrousDB {
     pub tables: HashMap<String, Table>,
     pub indexes: HashMap<String, Index>,
     is_loaded: bool,
+    /// File the database is saved to, or `None` for a database that lives
+    /// only in memory. It is not part of the saved data.
+    #[serde(skip)]
+    path: Option<PathBuf>,
+    /// Keeps other sessions from opening the file. Shared by the copies of
+    /// the database, and not part of the saved data.
+    #[serde(skip)]
+    lock: DatabaseLock,
+    /// The transaction that is open, if there is one. It is not part of the
+    /// saved data.
+    #[serde(skip)]
+    pub(super) transaction: Option<Transaction>,
 }
 
+#[cfg(feature = "gui")]
 impl Data for FerrousDB {
     fn same(&self, other: &Self) -> bool {
         self == other
@@ -43,15 +78,88 @@ impl Default for FerrousDB {
 }
 
 impl FerrousDB {
+    /// Opens the database kept in `data.ferrous` in the current directory.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the file exists but cannot be read as a database, or if it
+    /// is already open. Use [`FerrousDB::open`] to handle that case instead.
     pub fn new() -> Self {
-        match FerrousDB::load_from_file("data.ferrous") {
+        match Self::open(DEFAULT_PATH) {
             Ok(db) => db,
-            Err(_) => FerrousDB {
-                tables: HashMap::new(),
-                indexes: HashMap::new(),
-                is_loaded: false,
-            },
+            Err(err) => panic!("failed to open {}: {}", DEFAULT_PATH, err),
         }
+    }
+
+    /// Opens the database stored at `path` and loads its contents.
+    ///
+    /// A missing file is not an error: the database starts empty and the file
+    /// is created by the first change.
+    ///
+    /// The database is locked until it and all its copies are dropped. Opening
+    /// it again before that, from any process, is a
+    /// [`FerrousDBError::DatabaseLocked`]. The lock is on a file beside it,
+    /// `<path>.lock`, which is not removed.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, FerrousDBError> {
+        let path = lock::resolve(path.as_ref())?;
+        if path.is_dir() {
+            // Locking it first would leave a lock file beside the directory.
+            return Err(io::Error::from(io::ErrorKind::IsADirectory).into());
+        }
+        // Locked before it is read, or another session could still change it.
+        let lock = DatabaseLock::acquire(&path)?;
+        let mut db = match fs::read(&path) {
+            Ok(bytes) => decode(&bytes).map_err(|err| FerrousDBError::CorruptDatabase {
+                path: path.display().to_string(),
+                reason: describe_decode_error(&err),
+            })?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Self::in_memory(),
+            Err(err) => return Err(err.into()),
+        };
+        // Earlier versions let a table feed the index of another, when both
+        // had an index of the same name.
+        for index in db.indexes.values_mut() {
+            if let Some(table) = db.tables.get(index.table_name()) {
+                index.rebuild(&table.rows);
+            }
+        }
+        db.is_loaded = true;
+        db.path = Some(path);
+        db.lock = lock;
+        Ok(db)
+    }
+
+    /// Creates an empty database that lives only in memory and is never
+    /// written to disk.
+    pub fn in_memory() -> Self {
+        FerrousDB {
+            tables: HashMap::new(),
+            indexes: HashMap::new(),
+            is_loaded: true,
+            path: None,
+            lock: DatabaseLock::default(),
+            transaction: None,
+        }
+    }
+
+    /// Runs `change`, which changes nothing outside `scope`, and keeps what it
+    /// did only if it succeeds and is saved. On any error the database stays
+    /// exactly as it was, in memory and on disk, however much `change` did
+    /// before it failed.
+    ///
+    /// In a transaction nothing is saved until it is committed.
+    pub(super) fn apply<T>(
+        &mut self,
+        scope: Scope<'_>,
+        change: impl FnOnce(&mut FerrousDB) -> Result<T, FerrousDBError>,
+    ) -> Result<T, FerrousDBError> {
+        let attempt = Attempt::new(self, scope);
+        let result = change(attempt.db)?;
+        if attempt.db.transaction.is_none() && attempt.changed() {
+            attempt.db.save()?;
+        }
+        attempt.keep();
+        Ok(result)
     }
 
     pub fn create_table(
@@ -59,8 +167,30 @@ impl FerrousDB {
         name: &str,
         columns: Vec<ColumnSchema>,
     ) -> Result<(), FerrousDBError> {
+        self.apply(Scope::Table(name), |db| {
+            db.create_table_in_place(name, columns)
+        })
+    }
+
+    fn create_table_in_place(
+        &mut self,
+        name: &str,
+        mut columns: Vec<ColumnSchema>,
+    ) -> Result<(), FerrousDBError> {
         if self.tables.contains_key(name) {
             return Err(FerrousDBError::TableExists(name.to_string()));
+        }
+        if name.is_empty() || columns.iter().any(|column| column.name.is_empty()) {
+            return Err(FerrousDBError::ParseError(
+                "A table and its columns need a name".to_string(),
+            ));
+        }
+        // Store one spelling per type, so `INT`, `integer` and `INTEGER`
+        // columns all accept integers.
+        for column in &mut columns {
+            column.data_type = canonical_type(&column.data_type)
+                .ok_or_else(|| FerrousDBError::UnsupportedType(column.data_type.clone()))?
+                .to_string();
         }
 
         let table = Table {
@@ -68,9 +198,8 @@ impl FerrousDB {
             schema: columns,
             rows: Vec::new(),
         };
+        constraints::check_schema(&self.tables, &table)?;
         self.tables.insert(name.to_string(), table);
-        self.save_to_file("data.ferrous")
-            .expect("Failed to save to file");
         Ok(())
     }
 
@@ -80,96 +209,9 @@ impl FerrousDB {
         column_name: &str,
         index_type: IndexType,
     ) -> Result<(), FerrousDBError> {
-        let table = self
-            .tables
-            .get(table_name)
-            .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
-
-        // Verify column exists
-        if !table.schema.iter().any(|col| col.name == column_name) {
-            return Err(FerrousDBError::ColumnNotFound(column_name.to_string()));
-        }
-
-        let index_name = format!("{}_{}", table_name, column_name);
-        let mut index = Index::new(table_name.to_string(), column_name.to_string(), index_type);
-
-        // Build initial index
-        for (row_idx, row) in table.rows.iter().enumerate() {
-            if let Some(value) = row.data.get(column_name) {
-                index.insert(value.clone(), row_idx);
-            }
-        }
-
-        self.indexes.insert(index_name, index);
-        self.save_to_file("data.ferrous")?;
-        Ok(())
-    }
-
-    fn validate_constraints(
-        &self,
-        table_name: &str,
-        values: &HashMap<String, DataType>,
-    ) -> Result<(), FerrousDBError> {
-        let table = self
-            .tables
-            .get(table_name)
-            .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
-
-        for column in &table.schema {
-            for constraint in &column.constraints {
-                match constraint {
-                    Constraint::NotNull => {
-                        if !values.contains_key(&column.name) {
-                            return Err(FerrousDBError::ConstraintViolation(format!(
-                                "NOT NULL constraint failed: {}",
-                                column.name
-                            )));
-                        }
-                    }
-                    Constraint::Unique => {
-                        if let Some(value) = values.get(&column.name) {
-                            for row in &table.rows {
-                                if let Some(existing_value) = row.data.get(&column.name) {
-                                    if existing_value == value {
-                                        return Err(FerrousDBError::ConstraintViolation(format!(
-                                            "UNIQUE constraint failed: {}",
-                                            column.name
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Constraint::ForeignKey {
-                        ref_table,
-                        ref_column,
-                    } => {
-                        if let Some(value) = values.get(&column.name) {
-                            let referenced_table = self
-                                .tables
-                                .get(ref_table)
-                                .ok_or_else(|| FerrousDBError::TableNotFound(ref_table.clone()))?;
-
-                            let found = referenced_table.rows.iter().any(|row| {
-                                if let Some(ref_value) = row.data.get(ref_column) {
-                                    ref_value == value
-                                } else {
-                                    false
-                                }
-                            });
-
-                            if !found {
-                                return Err(FerrousDBError::ConstraintViolation(format!(
-                                    "FOREIGN KEY constraint failed: {} references {}.{}",
-                                    column.name, ref_table, ref_column
-                                )));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        self.apply(Scope::Table(table_name), |db| {
+            db.add_unnamed_index(table_name, column_name, index_type)
+        })?;
         Ok(())
     }
 
@@ -178,40 +220,105 @@ impl FerrousDB {
         table_name: &str,
         values: HashMap<String, DataType>,
     ) -> Result<(), FerrousDBError> {
-        // Validate constraints before inserting
-        self.validate_constraints(table_name, &values)?;
+        self.insert_many(table_name, vec![values]).map(|_| ())
+    }
 
-        if let Some(table) = self.tables.get_mut(table_name) {
-            // Check data types match the schema
-            for (column_name, value) in &values {
-                let column_schema = table
-                    .schema
-                    .iter()
-                    .find(|col| &col.name == column_name)
-                    .ok_or(FerrousDBError::ColumnNotFound(column_name.clone()))?;
-                if value.get_type() != column_schema.data_type {
-                    return Err(FerrousDBError::TypeMismatch(column_name.clone()));
+    /// Inserts all the rows or, if one of them cannot be, none. Returns how
+    /// many they are.
+    ///
+    /// A column that a row leaves out is NULL in it. The rows are checked as a
+    /// whole, so they can reference one another in any order.
+    pub fn insert_many(
+        &mut self,
+        table_name: &str,
+        rows: Vec<HashMap<String, DataType>>,
+    ) -> Result<usize, FerrousDBError> {
+        self.apply(Scope::NewRows(table_name), |db| {
+            db.insert_in_place(table_name, rows)
+        })
+    }
+
+    fn insert_in_place(
+        &mut self,
+        table_name: &str,
+        rows: Vec<HashMap<String, DataType>>,
+    ) -> Result<usize, FerrousDBError> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
+        // One value of each column that any of the rows has.
+        let mut written: HashMap<String, DataType> = HashMap::new();
+        for row in &rows {
+            check_types(table, row)?;
+            for (column, value) in row {
+                if !written.contains_key(column) {
+                    written.insert(column.clone(), value.clone());
                 }
             }
-            let row_index = table.rows.len();
-            let row = Row {
-                data: values.clone(),
-            };
-            table.rows.push(row);
-
-            // Update indexes
-            for (column_name, value) in values {
-                let index_name = format!("{}_{}", table_name, column_name);
-                if let Some(index) = self.indexes.get_mut(&index_name) {
-                    index.insert(value, row_index);
-                }
-            }
-
-            self.save_to_file("data.ferrous")?;
-            Ok(())
-        } else {
-            Err(FerrousDBError::TableNotFound(table_name.to_string()))
         }
+
+        let first = table.rows.len();
+        table.rows.extend(rows.into_iter().map(|data| Row { data }));
+        let positions: Vec<usize> = (first..table.rows.len()).collect();
+        constraints::check_rows(&self.tables, table_name, &positions, &written)?;
+
+        if let Some(table) = self.tables.get(table_name) {
+            for index in self.indexes.values_mut() {
+                if index.table_name() != table_name {
+                    continue;
+                }
+                for (position, row) in table.rows.iter().enumerate().skip(first) {
+                    if let Some(value) = row.data.get(index.column_name()) {
+                        index.insert(value.clone(), position);
+                    }
+                }
+            }
+        }
+        Ok(positions.len())
+    }
+
+    /// Inserts rows of values that are for `columns` or, without them, for all
+    /// the columns of the table in their order. `None` is NULL.
+    fn insert_values(
+        &mut self,
+        table_name: &str,
+        columns: Option<Vec<String>>,
+        rows: Vec<Vec<Option<DataType>>>,
+    ) -> Result<usize, FerrousDBError> {
+        let table = self
+            .tables
+            .get(table_name)
+            .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
+        let columns: Vec<String> = match columns {
+            Some(columns) => {
+                // A row keeps nothing of a NULL, so nobody would notice one
+                // for a column that does not exist.
+                for column in &columns {
+                    check_column(table, column)?;
+                }
+                columns
+            }
+            None => table.schema.iter().map(|col| col.name.clone()).collect(),
+        };
+        let mut data = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.len() != columns.len() {
+                return Err(FerrousDBError::ParseError(format!(
+                    "Table '{}' has {} columns but a row has {} values",
+                    table_name,
+                    columns.len(),
+                    row.len()
+                )));
+            }
+            let values = columns.iter().cloned().zip(row);
+            data.push(
+                values
+                    .filter_map(|(column, value)| Some((column, value?)))
+                    .collect(),
+            );
+        }
+        self.insert_many(table_name, data)
     }
 
     pub fn update(
@@ -220,73 +327,92 @@ impl FerrousDB {
         assignments: HashMap<String, DataType>,
         condition: Option<String>,
     ) -> Result<usize, FerrousDBError> {
-        // Validate constraints before updating
-        self.validate_constraints(table_name, &assignments)?;
+        let assignments = assignments
+            .into_iter()
+            .map(|(column, value)| (column, Some(value)))
+            .collect();
+        self.update_values(table_name, assignments, condition)
+    }
 
+    /// Like [`FerrousDB::update`], but can also set columns to NULL, written
+    /// as `None`.
+    pub fn update_values(
+        &mut self,
+        table_name: &str,
+        assignments: HashMap<String, Option<DataType>>,
+        condition: Option<String>,
+    ) -> Result<usize, FerrousDBError> {
+        let table = self
+            .tables
+            .get(table_name)
+            .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
+        let mut written = HashMap::new();
+        for (column, value) in &assignments {
+            check_column(table, column)?;
+            if let Some(value) = value {
+                written.insert(column.clone(), value.clone());
+            }
+        }
+        check_types(table, &written)?;
+        let updated = matching_rows(table, condition.as_deref())?;
+        if updated.is_empty() {
+            return Ok(0);
+        }
+        self.apply(Scope::Rows(table_name, &updated), |db| {
+            db.update_in_place(table_name, &updated, &assignments, &written)
+        })?;
+        Ok(updated.len())
+    }
+
+    /// Writes `assignments` to the rows at the positions in `updated`.
+    /// `written` is the part of them that is not NULL.
+    fn update_in_place(
+        &mut self,
+        table_name: &str,
+        updated: &[usize],
+        assignments: &HashMap<String, Option<DataType>>,
+        written: &HashMap<String, DataType>,
+    ) -> Result<(), FerrousDBError> {
+        let keys = ReferencedKeys::before(&self.tables, table_name);
         let table = self
             .tables
             .get_mut(table_name)
             .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
-
-        let mut updated_count = 0;
-        for (row_idx, row) in table.rows.iter_mut().enumerate() {
-            let should_update = match &condition {
-                Some(cond) => {
-                    let parts: Vec<&str> = cond.split('=').collect();
-                    if parts.len() != 2 {
-                        return Err(FerrousDBError::ParseError(
-                            "Invalid condition format".to_string(),
-                        ));
-                    }
-                    if let Some(value) = row.data.get(parts[0].trim()) {
-                        match value {
-                            DataType::Integer(n) => {
-                                if let Ok(comparison_value) = parts[1].trim().trim_matches('\'').parse::<i64>() {
-                                    *n == comparison_value
-                                } else {
-                                    false
-                                }
-                            },
-                            DataType::Text(s) => s == parts[1].trim().trim_matches('\''),
-                            DataType::Boolean(b) => {
-                                if let Ok(comparison_value) = parts[1].trim().trim_matches('\'').parse::<bool>() {
-                                    *b == comparison_value
-                                } else {
-                                    false
-                                }
-                            }
-                        }
-                    } else {
-                        false
+        let mut indexes: Vec<&mut Index> = self
+            .indexes
+            .values_mut()
+            .filter(|index| {
+                index.table_name() == table_name && assignments.contains_key(index.column_name())
+            })
+            .collect();
+        for &position in updated {
+            let row = &mut table.rows[position];
+            if updated.len() <= MAX_INDEX_MOVES {
+                for index in &mut indexes {
+                    let old = row.data.get(index.column_name());
+                    let new = assignments.get(index.column_name()).cloned().flatten();
+                    match (old, new) {
+                        (Some(old), Some(new)) => index.update(old, new, position),
+                        (Some(old), None) => index.remove(old, position),
+                        (None, Some(new)) => index.insert(new, position),
+                        (None, None) => {}
                     }
                 }
-                None => true,
-            };
-
-            if should_update {
-                // Update indexes before modifying the row
-                for (col, new_value) in &assignments {
-                    let index_name = format!("{}_{}", table_name, col);
-                    if let Some(index) = self.indexes.get_mut(&index_name) {
-                        if let Some(old_value) = row.data.get(col) {
-                            index.update(old_value, new_value.clone(), row_idx);
-                        }
-                    }
-                }
-
-                // Update the row
-                for (col, value) in &assignments {
-                    if !table.schema.iter().any(|c| &c.name == col) {
-                        return Err(FerrousDBError::ColumnNotFound(col.clone()));
-                    }
-                    row.data.insert(col.clone(), value.clone());
-                }
-                updated_count += 1;
+            }
+            for (column, value) in assignments {
+                match value {
+                    Some(value) => row.data.insert(column.clone(), value.clone()),
+                    None => row.data.remove(column),
+                };
             }
         }
-
-        self.save_to_file("data.ferrous")?;
-        Ok(updated_count)
+        if updated.len() > MAX_INDEX_MOVES {
+            for index in indexes {
+                index.rebuild(&table.rows);
+            }
+        }
+        constraints::check_rows(&self.tables, table_name, updated, written)?;
+        keys.check_after(&self.tables, table_name)
     }
 
     pub fn delete_from(
@@ -296,132 +422,104 @@ impl FerrousDB {
     ) -> Result<usize, FerrousDBError> {
         let table = self
             .tables
+            .get(table_name)
+            .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
+        let deleted = matching_rows(table, condition.as_deref())?;
+        if deleted.is_empty() {
+            return Ok(0);
+        }
+        self.apply(Scope::Rows(table_name, &deleted), |db| {
+            db.delete_in_place(table_name, &deleted)
+        })?;
+        Ok(deleted.len())
+    }
+
+    /// Deletes the rows at the positions in `deleted`, which are in ascending
+    /// order.
+    fn delete_in_place(
+        &mut self,
+        table_name: &str,
+        deleted: &[usize],
+    ) -> Result<(), FerrousDBError> {
+        let keys = ReferencedKeys::before(&self.tables, table_name);
+        let table = self
+            .tables
             .get_mut(table_name)
             .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
 
-        let initial_count = table.rows.len();
-        let mut rows_to_delete = Vec::new();
+        let mut position = 0;
+        let mut next = deleted.iter().copied().peekable();
+        table.rows.retain(|_| {
+            let keep = next.next_if_eq(&position).is_none();
+            position += 1;
+            keep
+        });
 
-        // First pass: identify rows to delete
-        if let Some(cond) = condition {
-            let parts: Vec<&str> = cond.split('=').collect();
-            if parts.len() != 2 {
-                return Err(FerrousDBError::ParseError(
-                    "Invalid condition format".to_string(),
-                ));
-            }
-            let column = parts[0].trim();
-            let value = parts[1].trim().trim_matches('\'');
-
-            for (idx, row) in table.rows.iter().enumerate() {
-                if let Some(row_value) = row.data.get(column) {
-                    let should_delete = match row_value {
-                        DataType::Integer(n) => {
-                            if let Ok(comparison_value) = value.parse::<i64>() {
-                                *n == comparison_value
-                            } else {
-                                false
-                            }
-                        },
-                        DataType::Text(s) => s == value,
-                        DataType::Boolean(b) => {
-                            if let Ok(comparison_value) = value.parse::<bool>() {
-                                *b == comparison_value
-                            } else {
-                                false
-                            }
-                        }
-                    };
-                    if should_delete {
-                        rows_to_delete.push(idx);
-                    }
-                }
-            }
-        } else {
-            rows_to_delete.extend(0..table.rows.len());
-        }
-
-        // Update indexes
-        for idx in &rows_to_delete {
-            let row = &table.rows[*idx];
-            for (col_name, value) in &row.data {
-                let index_name = format!("{}_{}", table_name, col_name);
-                if let Some(index) = self.indexes.get_mut(&index_name) {
-                    index.remove(value, *idx);
-                }
+        // The rows after a deleted one move up, so the positions kept by the
+        // table's indexes are built again.
+        for index in self.indexes.values_mut() {
+            if index.table_name() == table_name {
+                index.rebuild(&table.rows);
             }
         }
-
-        // Remove rows in reverse order to maintain correct indices
-        rows_to_delete.sort_unstable_by(|a, b| b.cmp(a));
-        for idx in rows_to_delete {
-            table.rows.remove(idx);
-        }
-
-        let deleted_count = initial_count - table.rows.len();
-        self.save_to_file("data.ferrous")?;
-        Ok(deleted_count)
+        keys.check_after(&self.tables, table_name)
     }
 
+    /// One page of the rows of `table_name`. Pages are numbered from 1.
+    ///
+    /// `order_by` is a column and whether to sort it in ascending order, as
+    /// `ORDER BY` does. `group_by` keeps the first row with each value of a
+    /// column. A column the table does not have is ignored, as there is no
+    /// way to report it; [`FerrousDB::get_page_where`] does.
     pub fn get_page(
-        &mut self,
+        &self,
         table_name: &str,
         page_number: usize,
         page_size: usize,
         group_by: Option<String>,
         order_by: Option<(String, bool)>,
-    ) -> PageResult {
-        if !self.is_loaded {
-            if let Ok(mut db) = FerrousDB::load_from_file("data.ferrous") {
-                self.tables.extend(db.tables.drain());
-                self.is_loaded = true;
-            }
+    ) -> PageResult<'_> {
+        let Some(table) = self.tables.get(table_name) else {
+            return PageResult::TableNotFound;
+        };
+        let group_by = group_by.filter(|column| query::check_column(table, column).is_ok());
+        let order_by = order_by.filter(|(column, _)| query::check_column(table, column).is_ok());
+        page_of(table, None, page_number, page_size, group_by, order_by)
+    }
+
+    /// Like [`FerrousDB::get_page`], but only over the rows that satisfy
+    /// `condition`, the text of a `WHERE` clause such as
+    /// `age >= 18 AND name != 'Bob'`. A column the table does not have is an
+    /// error.
+    pub fn get_page_where(
+        &self,
+        table_name: &str,
+        condition: Option<&str>,
+        page_number: usize,
+        page_size: usize,
+        group_by: Option<String>,
+        order_by: Option<(String, bool)>,
+    ) -> Result<PageResult<'_>, FerrousDBError> {
+        let Some(table) = self.tables.get(table_name) else {
+            return Ok(PageResult::TableNotFound);
+        };
+        let filter = condition
+            .map(|condition| Condition::parse(table, condition))
+            .transpose()?;
+        if let Some(column) = &group_by {
+            query::check_column(table, column)?;
         }
-
-        if let Some(table) = self.tables.get(table_name) {
-            let mut rows: Vec<&Row> = table.rows.iter().collect();
-
-            // Apply GROUP BY if specified
-            if let Some(group_by_col) = group_by {
-                let mut grouped_rows = HashMap::new();
-                for row in rows {
-                    if let Some(value) = row.data.get(&group_by_col) {
-                        grouped_rows
-                            .entry(value.clone())
-                            .or_insert_with(Vec::new)
-                            .push(row);
-                    }
-                }
-                rows = grouped_rows
-                    .into_iter()
-                    .map(|(_, group)| group[0])
-                    .collect();
-            }
-
-            // Apply ORDER BY if specified
-            if let Some((col, is_ascending)) = order_by {
-                rows.sort_by(|a, b| {
-                    let a_val = a.data.get(&col).map(|v| v.get_value());
-                    let b_val = b.data.get(&col).map(|v| v.get_value());
-                    if is_ascending {
-                        a_val.cmp(&b_val)
-                    } else {
-                        b_val.cmp(&a_val)
-                    }
-                });
-            }
-
-            let start = (page_number - 1) * page_size;
-            let end = start + page_size;
-
-            if start >= rows.len() {
-                PageResult::PageOutOfRange
-            } else {
-                PageResult::Page(rows[start..end.min(rows.len())].to_vec())
-            }
-        } else {
-            PageResult::TableNotFound
+        if let Some((column, _)) = &order_by {
+            query::check_column(table, column)?;
         }
+        Ok(page_of(
+            table,
+            filter.as_ref(),
+            page_number,
+            page_size,
+            group_by,
+            order_by,
+        ))
     }
 
     pub fn total_pages(&self, table_name: &str, page_size: usize) -> Option<usize> {
@@ -431,48 +529,73 @@ impl FerrousDB {
             .map(|table| table.1.total_pages(page_size))
     }
 
+    /// Runs a `SELECT` without changing anything, not even the statement log.
+    /// Any other statement is an error.
+    pub fn query(&self, sql: &str) -> Result<ResultSet, FerrousDBError> {
+        match self.with_stored_names(parse_sql(sql)?) {
+            SQLCommand::SelectFrom(select) => self.select(&select),
+            _ => Err(FerrousDBError::ParseError(
+                "Only SELECT can be run as a query".to_string(),
+            )),
+        }
+    }
+
+    fn select(&self, select: &query::Select) -> Result<ResultSet, FerrousDBError> {
+        let table = self
+            .tables
+            .get(&select.table)
+            .ok_or_else(|| FerrousDBError::TableNotFound(select.table.clone()))?;
+        query::run(select, table)
+    }
+
+    /// Runs one statement and returns its outcome as text: the rows of a
+    /// `SELECT` as a table, or a message for the others.
+    ///
+    /// [`FerrousDB::execute`] returns the values themselves.
     pub fn execute_sql(&mut self, sql: &str) -> Result<String, FerrousDBError> {
-        let mut wal = WriteAheadLog::new("ferrousdb.log").unwrap();
-        wal.log(sql).unwrap();
-        let command = parse_sql(sql)?;
+        self.execute(sql).map(|output| output.to_string())
+    }
+
+    /// Runs one statement.
+    pub fn execute(&mut self, sql: &str) -> Result<Output, FerrousDBError> {
+        let command = self.with_stored_names(parse_sql(sql)?);
+        self.log_command(&command)?;
         match command {
-            SQLCommand::CreateTable { name, columns } => {
-                let columns_ref: Vec<ColumnSchema> = columns;
-                self.create_table(&name, columns_ref).unwrap();
-                Ok(format!("Table '{}' created successfully", name))
-            }
-            SQLCommand::InsertInto { table, values } => {
-                self.insert_into(&table, values).unwrap();
-                Ok(format!("Data inserted into table '{}' successfully", table))
-            }
-            SQLCommand::SelectFrom {
-                table,
-                page_size,
-                page,
-                group_by,
-                order_by,
-            } => match self.get_page(&table, page, page_size, group_by, order_by) {
-                PageResult::TableNotFound => Err(FerrousDBError::TableNotFound(format!(
-                    "Table '{}' not found",
-                    table
-                ))),
-                PageResult::PageOutOfRange => Err(FerrousDBError::ParseError(format!(
-                    "Page number {} out of range for table '{}'",
-                    page, table
-                ))),
-                PageResult::Page(rows) => {
-                    for row in rows {
-                        println!("{:?}", row);
-                    }
-                    if let Some(total_pages) = self.total_pages(&table, page_size) {
-                        println!("Page {} of {}", page, total_pages);
-                    }
-                    Ok(format!("Data selected from table '{}' successfully", table))
+            SQLCommand::CreateTable {
+                name,
+                columns,
+                if_not_exists,
+            } => {
+                if if_not_exists && self.tables.contains_key(&name) {
+                    return Ok(Output::Done(format!("Table '{}' already exists", name)));
                 }
-            },
+                self.create_table(&name, columns)?;
+                Ok(Output::Done(format!(
+                    "Table '{}' created successfully",
+                    name
+                )))
+            }
+            SQLCommand::InsertInto {
+                table,
+                columns,
+                rows,
+            } => {
+                let count = self.insert_values(&table, columns, rows)?;
+                Ok(Output::Affected {
+                    rows: count,
+                    message: match count {
+                        1 => format!("Data inserted into table '{}' successfully", table),
+                        _ => format!("{} row(s) inserted into table '{}'", count, table),
+                    },
+                })
+            }
+            SQLCommand::SelectFrom(select) => self.select(&select).map(Output::Rows),
             SQLCommand::DeleteFrom { table, condition } => {
                 match self.delete_from(&table, condition) {
-                    Ok(count) => Ok(format!("{} row(s) deleted from table '{}'", count, table)),
+                    Ok(count) => Ok(Output::Affected {
+                        rows: count,
+                        message: format!("{} row(s) deleted from table '{}'", count, table),
+                    }),
                     Err(e) => Err(e),
                 }
             }
@@ -480,87 +603,390 @@ impl FerrousDB {
                 table,
                 assignments,
                 condition,
-            } => match self.update(&table, assignments, condition) {
-                Ok(count) => Ok(format!("{} row(s) updated in table '{}'", count, table)),
+            } => match self.update_values(&table, assignments, condition) {
+                Ok(count) => Ok(Output::Affected {
+                    rows: count,
+                    message: format!("{} row(s) updated in table '{}'", count, table),
+                }),
                 Err(e) => Err(e),
             },
-            SQLCommand::CreateView {
+            SQLCommand::DropTable { name, if_exists } => {
+                if if_exists && !self.tables.contains_key(&name) {
+                    return Ok(Output::Done(format!("Table '{}' does not exist", name)));
+                }
+                self.drop_table(&name)?;
+                Ok(Output::Done(format!("Table '{}' dropped", name)))
+            }
+            SQLCommand::CreateIndex {
                 name,
-                query,
-                columns,
+                table,
+                column,
+                index_type,
+                if_not_exists,
             } => {
-                // Por enquanto apenas retornamos um erro indicando que a feature não está implementada
-                Err(FerrousDBError::ParseError(
-                    "Views are not implemented yet".to_string(),
-                ))
+                let name = match name {
+                    Some(name) if if_not_exists && self.indexes.contains_key(&name) => {
+                        return Ok(Output::Done(format!("Index '{}' already exists", name)));
+                    }
+                    Some(name) => {
+                        self.create_named_index(&name, &table, &column, index_type)?;
+                        name
+                    }
+                    None => self.apply(Scope::Table(&table), |db| {
+                        db.add_unnamed_index(&table, &column, index_type)
+                    })?,
+                };
+                let message = format!("Index '{}' created on {}.{}", name, table, column);
+                Ok(Output::Done(message))
+            }
+            SQLCommand::DropIndex { name, if_exists } => {
+                if if_exists && !self.indexes.contains_key(&name) {
+                    return Ok(Output::Done(format!("Index '{}' does not exist", name)));
+                }
+                self.drop_index(&name)?;
+                Ok(Output::Done(format!("Index '{}' dropped", name)))
+            }
+            SQLCommand::Begin => {
+                self.begin()?;
+                Ok(Output::Done("Transaction started".to_string()))
+            }
+            SQLCommand::Commit => {
+                self.commit()?;
+                Ok(Output::Done("Transaction committed".to_string()))
+            }
+            SQLCommand::Rollback => {
+                self.rollback()?;
+                Ok(Output::Done("Transaction rolled back".to_string()))
             }
         }
     }
 
-    fn save_to_file(&self, filename: &str) -> io::Result<()> {
-        let encoded: Vec<u8> = bincode::serialize(&self).expect("Failed to serialize database");
-        let mut file = File::create(filename)?;
-        file.write_all(&encoded)?;
-        Ok(())
+    /// Appends `command` to the statement log kept beside the database file.
+    /// A database that lives only in memory has no log.
+    ///
+    /// A change is refused if it cannot be logged, but nothing is ever read
+    /// back from the log, so a `SELECT` goes on without it. So do `COMMIT` and
+    /// `ROLLBACK`: refusing the first could lose a whole transaction, and the
+    /// second is the way out of one that cannot be committed.
+    fn log_command(&self, command: &SQLCommand) -> Result<(), FerrousDBError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let logged = WriteAheadLog::new(&log_path(path), path).and_then(|mut wal| wal.log(command));
+        match command {
+            SQLCommand::SelectFrom { .. } | SQLCommand::Commit | SQLCommand::Rollback => Ok(()),
+            _ => Ok(logged?),
+        }
     }
 
-    fn load_from_file(filename: &str) -> io::Result<Self> {
-        let mut file = File::open(filename)?;
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer)?;
-        let db: FerrousDB = bincode::deserialize(&buffer).expect("Failed to deserialize database");
-        Ok(db)
+    /// Writes the database to its file. Does nothing for a database that
+    /// lives only in memory.
+    ///
+    /// The new contents go to a temporary file that is flushed to disk and
+    /// then renamed over the database file, so a crash leaves either the old
+    /// file or the new one, never a partial one.
+    ///
+    /// An error means that the file was not touched.
+    pub(super) fn save(&self) -> Result<(), FerrousDBError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        self.lock.check()?;
+        let encoded = bincode::serialize(self)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
+        // Opened first, because after the rename it is too late to fail.
+        let parent = ParentDir::of(path)?;
+        let tmp = temp_path(path);
+        let written = write_and_sync(&tmp, &encoded, path)
+            .and_then(|()| move_into_place(&tmp, path, &parent));
+        if let Err(err) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
     }
+}
+
+/// Path of the statement log of the database at `path`. It is named after the
+/// database, so that those in one directory do not share a log. The default
+/// database keeps [`LOG_FILE_NAME`].
+fn log_path(path: &Path) -> PathBuf {
+    match path.file_name() {
+        Some(name) if *name != *DEFAULT_PATH => {
+            let mut log_name = OsString::from("ferrousdb-");
+            log_name.push(name);
+            log_name.push(".log");
+            path.with_file_name(log_name)
+        }
+        _ => path.with_file_name(LOG_FILE_NAME),
+    }
+}
+
+/// Path of the temporary file used while saving `path`. It sits in the same
+/// directory so the final rename stays on one filesystem.
+fn temp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    PathBuf::from(name)
+}
+
+/// Writes `bytes` to `path`, with the permissions of `original`, which it is
+/// about to replace.
+fn write_and_sync(path: &Path, bytes: &[u8], original: &Path) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    keep_permissions(original, &file)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Renames `tmp` over `path`, which is in `parent`. An error means that the
+/// rename was not done.
+///
+/// Once it is, the new contents are what everybody reads. Failing then, for
+/// the directory not being flushed, would leave the statement undone in memory
+/// and done in the file. It is done in both instead, and what is lost is that
+/// a power failure before the system flushes the directory by itself can bring
+/// the old file back.
+fn move_into_place(tmp: &Path, path: &Path, parent: &ParentDir) -> io::Result<()> {
+    fs::rename(tmp, path)?;
+    let _ = parent.sync();
+    Ok(())
+}
+
+/// The directory of a file, open to be flushed after the file is replaced.
+struct ParentDir {
+    #[cfg(unix)]
+    dir: File,
+}
+
+#[cfg(unix)]
+impl ParentDir {
+    fn of(path: &Path) -> io::Result<Self> {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let dir = File::open(parent).map_err(|err| {
+            let context = format!("cannot open the directory '{}'", parent.display());
+            io::Error::new(err.kind(), format!("{context}: {err}"))
+        })?;
+        Ok(ParentDir { dir })
+    }
+
+    /// Flushes the directory entry created by a rename, so the new file
+    /// survives a power loss.
+    fn sync(&self) -> io::Result<()> {
+        self.dir.sync_all()
+    }
+}
+
+#[cfg(not(unix))]
+impl ParentDir {
+    fn of(_path: &Path) -> io::Result<Self> {
+        Ok(ParentDir {})
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Reads the contents of a database file, in the format `bincode::serialize`
+/// writes.
+///
+/// Bytes left over are an error, unlike in `bincode::deserialize`: a file of
+/// zeros would otherwise read as an empty database, and the next change would
+/// overwrite it. The limit keeps a damaged length from asking for more memory
+/// than the file could fill.
+fn decode(bytes: &[u8]) -> Result<FerrousDB, bincode::Error> {
+    use bincode::Options;
+
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(bytes.len() as u64)
+        .deserialize(bytes)
+}
+
+fn describe_decode_error(err: &bincode::Error) -> String {
+    match **err {
+        bincode::ErrorKind::Io(ref source) if source.kind() == io::ErrorKind::UnexpectedEof => {
+            "the file is truncated".to_string()
+        }
+        _ => err.to_string(),
+    }
+}
+
+/// One page of the rows of `table` that `filter` accepts, grouped and ordered
+/// as asked.
+fn page_of<'a>(
+    table: &'a Table,
+    filter: Option<&Condition>,
+    page_number: usize,
+    page_size: usize,
+    group_by: Option<String>,
+    order_by: Option<(String, bool)>,
+) -> PageResult<'a> {
+    let rows = table
+        .rows
+        .iter()
+        .filter(|row| filter.is_none_or(|filter| filter.matches(row)));
+    // Pages are numbered from 1; page 0 is read as the first page.
+    let start = page_number.saturating_sub(1).saturating_mul(page_size);
+
+    let page: Vec<&Row> = if group_by.is_none() && order_by.is_none() {
+        rows.skip(start).take(page_size).collect()
+    } else {
+        let mut rows = match &group_by {
+            Some(column) => query::first_of_each_group(rows, column),
+            None => rows.collect(),
+        };
+        if let Some((column, ascending)) = &order_by {
+            query::sort_rows(&mut rows, column, *ascending);
+        }
+        rows.into_iter().skip(start).take(page_size).collect()
+    };
+
+    // The first page of an empty table is empty, not out of range.
+    if page.is_empty() && page_number > 1 && page_size > 0 {
+        PageResult::PageOutOfRange
+    } else {
+        PageResult::Page(page)
+    }
+}
+
+/// The positions of the rows of `table` that satisfy `condition`, or of all of
+/// them without one, in ascending order.
+fn matching_rows(table: &Table, condition: Option<&str>) -> Result<Vec<usize>, FerrousDBError> {
+    let Some(condition) = condition else {
+        return Ok((0..table.rows.len()).collect());
+    };
+    let filter = Condition::parse(table, condition)?;
+    Ok(table
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| filter.matches(row))
+        .map(|(position, _)| position)
+        .collect())
+}
+
+/// Checks that `table` has the column, and returns it.
+fn check_column<'a>(
+    table: &'a Table,
+    column_name: &str,
+) -> Result<&'a ColumnSchema, FerrousDBError> {
+    table
+        .schema
+        .iter()
+        .find(|col| col.name == column_name)
+        .ok_or_else(|| FerrousDBError::ColumnNotFound(column_name.to_string()))
+}
+
+/// Checks that every column in `values` exists in `table` and is given a
+/// value of the column's type.
+fn check_types(table: &Table, values: &HashMap<String, DataType>) -> Result<(), FerrousDBError> {
+    for (column_name, value) in values {
+        let column = check_column(table, column_name)?;
+        if canonical_type(&column.data_type) != Some(value.get_type()) {
+            return Err(FerrousDBError::TypeMismatch(column_name.clone()));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn setup() -> FerrousDB {
-        // Remove any existing test database file
-        let _ = fs::remove_file("data.ferrous");
-        FerrousDB::new()
+    /// A directory of its own for one test, removed when dropped, so tests
+    /// never share a database file.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "ferrous_db-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+
+        fn db_file(&self) -> PathBuf {
+            self.0.join("data.ferrous")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn users_schema() -> Vec<ColumnSchema> {
+        vec![
+            ColumnSchema::new("name".to_string(), "TEXT".to_string()),
+            ColumnSchema::new("age".to_string(), "INTEGER".to_string()),
+        ]
+    }
+
+    fn user(name: &str, age: i64) -> HashMap<String, DataType> {
+        HashMap::from([
+            ("name".to_string(), DataType::Text(name.to_string())),
+            ("age".to_string(), DataType::Integer(age)),
+        ])
+    }
+
+    /// A database with a `users (name TEXT, age INTEGER)` table holding
+    /// `users`, written to `path` if one is given.
+    fn users_db(path: Option<&Path>, users: &[(&str, i64)]) -> FerrousDB {
+        let mut db = match path {
+            Some(path) => FerrousDB::open(path).unwrap(),
+            None => FerrousDB::in_memory(),
+        };
+        db.create_table("users", users_schema()).unwrap();
+        for (name, age) in users {
+            db.insert_into("users", user(name, *age)).unwrap();
+        }
+        db
+    }
+
+    /// The `(name, age)` of every user, in row order.
+    fn users(db: &FerrousDB) -> Vec<(String, String)> {
+        db.tables["users"]
+            .rows
+            .iter()
+            .map(|row| (row.data["name"].get_value(), row.data["age"].get_value()))
+            .collect()
+    }
+
+    fn pairs(users: &[(&str, &str)]) -> Vec<(String, String)> {
+        users
+            .iter()
+            .map(|(name, age)| (name.to_string(), age.to_string()))
+            .collect()
     }
 
     #[test]
     fn test_create_table() {
-        let mut db = setup();
-        let result = db.create_table(
-            "users",
-            vec![
-                ColumnSchema::new("name".to_string(), "TEXT".to_string()),
-                ColumnSchema::new("age".to_string(), "INTEGER".to_string()),
-            ],
-        );
+        let mut db = FerrousDB::in_memory();
+        let result = db.create_table("users", users_schema());
         assert!(result.is_ok());
         assert_eq!(db.tables.len(), 1);
-        assert_eq!(
-            db.tables.get("users").unwrap().schema,
-            vec![
-                ColumnSchema::new("name".to_string(), "TEXT".to_string()),
-                ColumnSchema::new("age".to_string(), "INTEGER".to_string()),
-            ]
-        );
+        assert_eq!(db.tables.get("users").unwrap().schema, users_schema());
     }
 
     #[test]
     fn test_insert_into() {
-        let mut db = setup();
-        let create_result = db.create_table(
-            "users",
-            vec![
-                ColumnSchema::new("name".to_string(), "TEXT".to_string()),
-                ColumnSchema::new("age".to_string(), "INTEGER".to_string()),
-            ],
-        );
-        assert!(create_result.is_ok());
+        let mut db = FerrousDB::in_memory();
+        db.create_table("users", users_schema()).unwrap();
 
-        let mut values = HashMap::new();
-        values.insert("name".to_string(), DataType::Text("Alice".to_string()));
-        values.insert("age".to_string(), DataType::Integer(30));
-        let insert_result = db.insert_into("users", values);
+        let insert_result = db.insert_into("users", user("Alice", 30));
         assert!(insert_result.is_ok());
 
         assert_eq!(db.tables.get("users").unwrap().rows.len(), 1);
@@ -571,23 +997,13 @@ mod tests {
 
     #[test]
     fn test_select_from_with_limit_and_offset() {
-        let mut db = setup();
-        let create_result = db.create_table(
-            "users",
-            vec![
-                ColumnSchema::new("name".to_string(), "TEXT".to_string()),
-                ColumnSchema::new("age".to_string(), "INTEGER".to_string()),
-            ],
-        );
-        assert!(create_result.is_ok());
+        let mut db = FerrousDB::in_memory();
+        db.create_table("users", users_schema()).unwrap();
 
         // Insert 5 users
         for i in 1..=5 {
-            let mut values = HashMap::new();
-            values.insert("name".to_string(), DataType::Text(format!("User{}", i)));
-            values.insert("age".to_string(), DataType::Integer(20 + i));
-            let insert_result = db.insert_into("users", values);
-            assert!(insert_result.is_ok());
+            db.insert_into("users", user(&format!("User{}", i), 20 + i))
+                .unwrap();
         }
 
         // Test with limit 2 and offset 1
@@ -614,72 +1030,368 @@ mod tests {
 
     #[test]
     fn test_update() {
-        let mut db = setup();
-        let create_result = db.create_table(
-            "users",
-            vec![
-                ColumnSchema::new("name".to_string(), "TEXT".to_string()),
-                ColumnSchema::new("age".to_string(), "INTEGER".to_string()),
-            ],
-        );
-        assert!(create_result.is_ok());
+        let mut db = users_db(None, &[("Alice", 30)]);
 
-        // Insert initial data
-        let mut values = HashMap::new();
-        values.insert("name".to_string(), DataType::Text("Alice".to_string()));
-        values.insert("age".to_string(), DataType::Integer(30));
-        let insert_result = db.insert_into("users", values);
-        assert!(insert_result.is_ok());
-
-        // Verify initial data
-        match db.get_page("users", 1, 10, None, None) {
-            PageResult::Page(rows) => {
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].data.get("name").unwrap().get_value(), "Alice");
-                assert_eq!(rows[0].data.get("age").unwrap().get_value(), "30");
-            }
-            _ => panic!("Expected to find inserted row"),
-        }
-
-        // Perform update
-        let mut assignments = HashMap::new();
-        assignments.insert("age".to_string(), DataType::Integer(31));
+        let assignments = HashMap::from([("age".to_string(), DataType::Integer(31))]);
         let update_result = db.update("users", assignments, Some("name = 'Alice'".to_string()));
-        assert!(update_result.is_ok());
         assert_eq!(update_result.unwrap(), 1); // Should update exactly 1 row
 
-        // Verify the update was successful
-        match db.get_page("users", 1, 10, None, None) {
-            PageResult::Page(rows) => {
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].data.get("name").unwrap().get_value(), "Alice");
-                assert_eq!(rows[0].data.get("age").unwrap().get_value(), "31");
-            }
-            _ => panic!("Expected to find the updated row"),
-        }
+        assert_eq!(users(&db), pairs(&[("Alice", "31")]));
     }
 
     #[test]
     fn test_delete_from() {
-        let mut db = setup();
-        let create_result = db.create_table(
-            "users",
-            vec![
-                ColumnSchema::new("name".to_string(), "TEXT".to_string()),
-                ColumnSchema::new("age".to_string(), "INTEGER".to_string()),
-            ],
-        );
-        assert!(create_result.is_ok());
-
-        let mut values = HashMap::new();
-        values.insert("name".to_string(), DataType::Text("Alice".to_string()));
-        values.insert("age".to_string(), DataType::Integer(30));
-        let insert_result = db.insert_into("users", values);
-        assert!(insert_result.is_ok());
+        let mut db = users_db(None, &[("Alice", 30)]);
 
         let delete_result = db.delete_from("users", Some("name = 'Alice'".to_string()));
-        assert!(delete_result.is_ok());
+        assert_eq!(delete_result.unwrap(), 1);
 
         assert_eq!(db.tables.get("users").unwrap().rows.len(), 0);
+    }
+
+    #[test]
+    fn get_page_handles_empty_tables_page_zero_and_size_zero() {
+        let empty = users_db(None, &[]);
+        assert!(
+            matches!(empty.get_page("users", 1, 10, None, None), PageResult::Page(rows) if rows.is_empty())
+        );
+        assert!(matches!(
+            empty.get_page("users", 2, 10, None, None),
+            PageResult::PageOutOfRange
+        ));
+
+        let db = users_db(None, &[("Alice", 30), ("Bob", 25)]);
+        assert!(
+            matches!(db.get_page("users", 0, 10, None, None), PageResult::Page(rows) if rows.len() == 2)
+        );
+        assert!(
+            matches!(db.get_page("users", 1, 0, None, None), PageResult::Page(rows) if rows.is_empty())
+        );
+        assert_eq!(db.total_pages("users", 0), Some(0));
+        assert_eq!(db.total_pages("users", 1), Some(2));
+    }
+
+    #[test]
+    fn column_types_accept_the_usual_spellings() {
+        let mut db = FerrousDB::in_memory();
+        db.create_table(
+            "t",
+            vec![
+                ColumnSchema::new("a".to_string(), "int".to_string()),
+                ColumnSchema::new("b".to_string(), "VARCHAR(50)".to_string()),
+                ColumnSchema::new("c".to_string(), "Bool".to_string()),
+            ],
+        )
+        .unwrap();
+        let types: Vec<&str> = db.tables["t"]
+            .schema
+            .iter()
+            .map(|column| column.data_type.as_str())
+            .collect();
+        assert_eq!(types, ["INTEGER", "TEXT", "BOOLEAN"]);
+
+        let row = HashMap::from([
+            ("a".to_string(), DataType::Integer(1)),
+            ("b".to_string(), DataType::Text("x".to_string())),
+            ("c".to_string(), DataType::Boolean(true)),
+        ]);
+        db.insert_into("t", row).unwrap();
+
+        let unsupported = vec![ColumnSchema::new("a".to_string(), "BLOB".to_string())];
+        assert!(matches!(
+            db.create_table("u", unsupported),
+            Err(FerrousDBError::UnsupportedType(name)) if name == "BLOB"
+        ));
+        assert!(!db.tables.contains_key("u"));
+    }
+
+    #[test]
+    fn a_statement_that_fails_changes_nothing() {
+        let mut db = users_db(None, &[("Alice", 30), ("Bob", 25)]);
+        db.create_index("users", "age", IndexType::Hash).unwrap();
+        let before = db.clone();
+
+        let wrong_type = HashMap::from([("age".to_string(), DataType::Text("x".to_string()))]);
+        assert!(matches!(
+            db.insert_into("users", wrong_type.clone()),
+            Err(FerrousDBError::TypeMismatch(column)) if column == "age"
+        ));
+        assert!(matches!(
+            db.update("users", wrong_type, None),
+            Err(FerrousDBError::TypeMismatch(column)) if column == "age"
+        ));
+        let unknown = HashMap::from([("height".to_string(), DataType::Integer(1))]);
+        assert!(matches!(
+            db.update("users", unknown, None),
+            Err(FerrousDBError::ColumnNotFound(column)) if column == "height"
+        ));
+        assert!(matches!(
+            db.create_table("users", users_schema()),
+            Err(FerrousDBError::TableExists(_))
+        ));
+        assert!(matches!(
+            db.delete_from("missing", None),
+            Err(FerrousDBError::TableNotFound(_))
+        ));
+
+        assert!(db == before);
+    }
+
+    #[test]
+    fn conditions_name_an_existing_column_and_ignore_the_quotes_of_text() {
+        let mut db = users_db(None, &[("O'Brien", 30), ("a=b", 25), ("Carol", 41)]);
+        let age = |n| HashMap::from([("age".to_string(), DataType::Integer(n))]);
+
+        assert!(matches!(
+            db.update("users", age(1), Some("nome = 'Carol'".to_string())),
+            Err(FerrousDBError::ColumnNotFound(column)) if column == "nome"
+        ));
+        assert!(matches!(
+            db.delete_from("users", Some("nome = 'Carol'".to_string())),
+            Err(FerrousDBError::ColumnNotFound(_))
+        ));
+
+        let updated = db.update("users", age(31), Some("name = 'O''Brien'".to_string()));
+        assert_eq!(updated.unwrap(), 1);
+        let deleted = db.delete_from("users", Some("name = 'a=b'".to_string()));
+        assert_eq!(deleted.unwrap(), 1);
+        let deleted = db.delete_from("users", Some("age = 41".to_string()));
+        assert_eq!(deleted.unwrap(), 1);
+
+        assert_eq!(users(&db), pairs(&[("O'Brien", "31")]));
+    }
+
+    #[test]
+    fn deleting_rows_keeps_the_indexes_on_the_right_rows() {
+        let mut db = users_db(None, &[("Alice", 30), ("Bob", 25), ("Carol", 41)]);
+        db.create_index("users", "name", IndexType::Hash).unwrap();
+
+        db.delete_from("users", Some("name = 'Alice'".to_string()))
+            .unwrap();
+
+        let index = &db.indexes["users_name"];
+        assert_eq!(index.find(&DataType::Text("Alice".to_string())), None);
+        assert_eq!(
+            index.find(&DataType::Text("Bob".to_string())),
+            Some(&vec![0])
+        );
+        assert_eq!(
+            index.find(&DataType::Text("Carol".to_string())),
+            Some(&vec![1])
+        );
+    }
+
+    #[test]
+    fn execute_sql_runs_a_whole_session() {
+        let mut db = FerrousDB::in_memory();
+        let statements = [
+            "CREATE TABLE users (name VARCHAR(40), age INT)",
+            "INSERT INTO users (name, age) VALUES ('Alice', 30)",
+            "INSERT INTO users (name, age) VALUES ('Bob', -5)",
+            "INSERT INTO users (age, name) VALUES (41, 'Carol')",
+            "UPDATE users SET age = 31 WHERE name = 'Alice'",
+            "DELETE FROM users WHERE age = -5",
+            "SELECT * FROM users ORDER BY name LIMIT 10",
+        ];
+        for statement in statements {
+            db.execute_sql(statement)
+                .unwrap_or_else(|err| panic!("{}: {}", statement, err));
+        }
+
+        assert_eq!(users(&db), pairs(&[("Alice", "31"), ("Carol", "41")]));
+    }
+
+    #[test]
+    fn where_picks_the_rows_of_select_update_and_delete() {
+        let mut db = users_db(
+            None,
+            &[("Alice", 30), ("Bob", 25), ("Carol", 41), ("Dave", 17)],
+        );
+        let names = |db: &FerrousDB, condition: &str| -> Vec<String> {
+            let order = Some(("name".to_string(), true));
+            match db.get_page_where("users", Some(condition), 1, 10, None, order) {
+                Ok(PageResult::Page(rows)) => rows
+                    .iter()
+                    .map(|row| row.data["name"].get_value())
+                    .collect(),
+                _ => panic!("expected a page for {}", condition),
+            }
+        };
+
+        assert_eq!(names(&db, "age >= 30"), ["Alice", "Carol"]);
+        assert_eq!(names(&db, "age < 30 AND name != 'Bob'"), ["Dave"]);
+        assert_eq!(
+            names(&db, "name = 'Alice' OR (age > 20 AND age < 30)"),
+            ["Alice", "Bob"]
+        );
+        assert_eq!(names(&db, "age > 100"), Vec::<String>::new());
+
+        let updated = db.execute_sql("UPDATE users SET age = 18 WHERE age < 18 OR name = 'Bob'");
+        assert_eq!(updated.unwrap(), "2 row(s) updated in table 'users'");
+        let deleted = db.execute_sql("DELETE FROM users WHERE NOT (age = 18)");
+        assert_eq!(deleted.unwrap(), "2 row(s) deleted from table 'users'");
+        assert_eq!(users(&db), pairs(&[("Bob", "18"), ("Dave", "18")]));
+
+        assert!(db
+            .execute_sql("SELECT * FROM users WHERE age = 18 AND name > 'C'")
+            .is_ok());
+        assert!(matches!(
+            db.get_page_where("users", Some("height > 1"), 1, 10, None, None),
+            Err(FerrousDBError::ColumnNotFound(_))
+        ));
+        assert!(matches!(
+            db.get_page_where("missing", Some("age > 1"), 1, 10, None, None),
+            Ok(PageResult::TableNotFound)
+        ));
+    }
+
+    #[test]
+    fn execute_sql_reports_errors_instead_of_panicking() {
+        let mut db = users_db(None, &[("Alice", 30), ("Bob", 25)]);
+        let before = db.clone();
+        let rejected = [
+            "",
+            "SELEC * FROM users",
+            "CREATE TABLE users (name TEXT)",
+            "CREATE TABLE other (a BLOB)",
+            "INSERT INTO users (name, age) VALUES (30, 'Alice')",
+            "INSERT INTO users (name, height) VALUES ('Carol', 170)",
+            "INSERT INTO missing (a) VALUES (1)",
+            "INSERT INTO users (name, age) VALUES ('Carol', 41), ('Dave', 'x')",
+            "INSERT INTO users VALUES ('Carol')",
+            "INSERT INTO users (name, age) VALUES (Carol, 41)",
+            "UPDATE users SET age = 99 WHERE name LIKE 'A%'",
+            "UPDATE users SET age = 99 WHERE age = 'thirty'",
+            "UPDATE users SET age = age + 1",
+            "UPDATE users SET age = 1.5",
+            "DELETE FROM users WHERE age = 30 OR height = 1",
+            "DELETE FROM users WHERE name = Alice",
+            "DELETE FROM missing",
+            "SELECT * FROM missing",
+            "SELECT * FROM users WHERE height = 30",
+            "SELECT * FROM users WHERE age IN (25, 30)",
+        ];
+        for statement in rejected {
+            assert!(db.execute_sql(statement).is_err(), "{}", statement);
+        }
+        assert!(db == before);
+
+        assert!(db.execute_sql("SELECT * FROM users LIMIT 0").is_ok());
+        assert!(db
+            .execute_sql("SELECT * FROM users LIMIT 0 OFFSET 3")
+            .is_ok());
+        assert!(db.execute_sql("DELETE FROM users").is_ok());
+        assert!(db.execute_sql("SELECT * FROM users").is_ok());
+    }
+
+    #[test]
+    fn reopening_keeps_the_data_and_leaves_no_temporary_file() {
+        let dir = TempDir::new();
+        drop(users_db(Some(&dir.db_file()), &[("Alice", 30)]));
+        {
+            // A new session that writes before it ever reads.
+            let mut db = FerrousDB::open(dir.db_file()).unwrap();
+            db.execute_sql("CREATE TABLE logs (msg TEXT)").unwrap();
+            db.execute_sql("INSERT INTO users (name, age) VALUES ('Bob', 25)")
+                .unwrap();
+        }
+
+        let db = FerrousDB::open(dir.db_file()).unwrap();
+        assert!(db.tables.contains_key("logs"));
+        assert_eq!(users(&db), pairs(&[("Alice", "30"), ("Bob", "25")]));
+        assert!(!temp_path(&dir.db_file()).exists());
+        // The statement log sits beside the database, not in the current directory.
+        assert!(dir.0.join(LOG_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn opening_a_directory_is_an_error_and_leaves_nothing_beside_it() {
+        let dir = TempDir::new();
+        fs::create_dir(dir.db_file()).unwrap();
+
+        assert!(matches!(
+            FerrousDB::open(dir.db_file()),
+            Err(FerrousDBError::IoError(_))
+        ));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn open_reports_a_damaged_file_instead_of_panicking() {
+        let dir = TempDir::new();
+        drop(users_db(Some(&dir.db_file()), &[("Alice", 30)]));
+        let bytes = fs::read(dir.db_file()).unwrap();
+
+        fs::write(dir.db_file(), &bytes[..bytes.len() / 2]).unwrap();
+        assert!(matches!(
+            FerrousDB::open(dir.db_file()),
+            Err(FerrousDBError::CorruptDatabase { .. })
+        ));
+
+        fs::write(dir.db_file(), [0xff; 64]).unwrap();
+        assert!(matches!(
+            FerrousDB::open(dir.db_file()),
+            Err(FerrousDBError::CorruptDatabase { .. })
+        ));
+
+        // The start of both reads as a whole database.
+        let mut longer = bytes.clone();
+        longer.push(0);
+        for contents in [vec![0; 4096], longer] {
+            fs::write(dir.db_file(), &contents).unwrap();
+            assert!(matches!(
+                FerrousDB::open(dir.db_file()),
+                Err(FerrousDBError::CorruptDatabase { .. })
+            ));
+            assert_eq!(fs::read(dir.db_file()).unwrap(), contents);
+        }
+    }
+
+    /// `/dev/null` can be opened but not flushed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_in_place_is_not_an_error_when_its_directory_cannot_be_flushed() {
+        let dir = TempDir::new();
+        let path = dir.db_file();
+        fs::write(&path, "old").unwrap();
+        fs::write(temp_path(&path), "new").unwrap();
+        let parent = ParentDir {
+            dir: File::open("/dev/null").unwrap(),
+        };
+        assert!(parent.sync().is_err());
+
+        move_into_place(&temp_path(&path), &path, &parent).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert!(!temp_path(&path).exists());
+    }
+
+    #[test]
+    fn a_failed_save_changes_neither_memory_nor_the_file() {
+        let dir = TempDir::new();
+        let mut db = users_db(Some(&dir.db_file()), &[("Alice", 30)]);
+        let before = db.clone();
+        // A directory sitting where the temporary file goes makes every
+        // following save fail.
+        fs::create_dir(temp_path(&dir.db_file())).unwrap();
+
+        assert!(matches!(
+            db.insert_into("users", user("Bob", 25)),
+            Err(FerrousDBError::IoError(_))
+        ));
+        assert!(matches!(
+            db.delete_from("users", None),
+            Err(FerrousDBError::IoError(_))
+        ));
+        assert!(matches!(
+            db.create_table("logs", users_schema()),
+            Err(FerrousDBError::IoError(_))
+        ));
+
+        assert!(db == before);
+        drop((db, before));
+        let on_disk = FerrousDB::open(dir.db_file()).unwrap();
+        assert_eq!(users(&on_disk), pairs(&[("Alice", "30")]));
+        assert!(!on_disk.tables.contains_key("logs"));
     }
 }

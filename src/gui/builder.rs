@@ -1,12 +1,12 @@
-use druid::{Widget, WidgetExt, WindowConfig};
-use druid::widget::{Button, Flex, Label, Split, CrossAxisAlignment};
 use crate::app_controller::AppController;
-use crate::gui_widgets::dialogs::create_table::create_table_dialog;
+use crate::gui_widgets::dialogs::create_table::create_table_form;
 use crate::gui_widgets::sql::sql_queries;
 use crate::gui_widgets::table::list_tables::list_tables;
 use crate::gui_widgets::table::table_view::table_view;
+use crate::state::FerrousDBState;
 use crate::theme;
-use crate::FerrousDBState;
+use druid::widget::{Button, CrossAxisAlignment, Either, Flex, Label, Split};
+use druid::{Env, Widget, WidgetExt};
 
 pub fn ui_builder() -> impl Widget<FerrousDBState> {
     let left_panel = Flex::column()
@@ -18,31 +18,36 @@ pub fn ui_builder() -> impl Widget<FerrousDBState> {
         )
         .with_child(
             Button::new("Nova Tabela")
-                .on_click(|ctx, data: &mut FerrousDBState, e| {
-                    let dialog = create_table_dialog();
-                    let window_config = WindowConfig::default()
-                        .window_size((400.0, 200.1))
-                        .transparent(true);
-                    ctx.new_sub_window(window_config, dialog, data.clone(), e.clone());
-                })
-                .padding(theme::PADDING_MEDIUM)
+                .on_click(|_ctx, data: &mut FerrousDBState, _env| data.open_table_form())
+                .expand_width()
+                .padding(theme::PADDING_SMALL)
                 .background(theme::PRIMARY_COLOR)
                 .rounded(4.0)
-                .fix_width(200.0),
+                .padding(theme::PADDING_MEDIUM),
         )
         .with_flex_child(list_tables(), 1.0)
         .cross_axis_alignment(CrossAxisAlignment::Start)
-        .background(theme::BACKGROUND_COLOR)
-        .fix_width(250.0);
-
-    let right_panel = Flex::column()
-        .with_flex_child(table_view(), 1.0)
-        .with_flex_child(sql_queries(), 1.0)
         .background(theme::BACKGROUND_COLOR);
+
+    // The form is part of this window. A window of its own would work on a
+    // copy of the state, and so of the database.
+    let data_panel = Either::new(
+        |data: &FerrousDBState, _env: &Env| data.table_form.open,
+        create_table_form(),
+        table_view(),
+    );
+
+    let right_panel = Split::rows(data_panel, sql_queries())
+        .split_point(0.4)
+        .min_size(120.0, 280.0)
+        .bar_size(4.0)
+        .solid_bar(true)
+        .draggable(true);
 
     Split::columns(left_panel, right_panel)
         .split_point(0.2)
         .bar_size(1.0)
         .solid_bar(true)
+        .background(theme::BACKGROUND_COLOR)
         .controller(AppController)
 }

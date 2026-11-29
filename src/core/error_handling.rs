@@ -28,4 +28,15 @@ pub enum FerrousDBError {
 
     #[error("Constraint violation: {0}")]
     ConstraintViolation(String),
+
+    #[error("'{path}' is not a valid FerrousDB file: {reason}")]
+    CorruptDatabase { path: String, reason: String },
+
+    #[error("Unsupported column type '{0}'")]
+    UnsupportedType(String),
+
+    /// The database is open, in this process or another, by something other
+    /// than a copy of it.
+    #[error("Database '{path}' is already open in another session")]
+    DatabaseLocked { path: String },
 }

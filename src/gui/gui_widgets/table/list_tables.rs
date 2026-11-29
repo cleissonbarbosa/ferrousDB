@@ -1,9 +1,9 @@
 use druid::{
-    widget::{Flex, Label, List, Button},
+    widget::{Button, Flex, Label, List, Scroll},
     Env, Widget, WidgetExt,
 };
 
-use crate::{theme, FerrousDBState, SELECT_TABLE};
+use crate::{state::FerrousDBState, theme, SELECT_TABLE};
 
 pub fn list_tables() -> impl Widget<FerrousDBState> {
     // Header for the tables list
@@ -20,7 +20,7 @@ pub fn list_tables() -> impl Widget<FerrousDBState> {
             })
             .background(theme::SURFACE_COLOR)
             .rounded(2.0)
-            .padding(theme::PADDING_MEDIUM)
+            .padding(theme::PADDING_SMALL)
             .expand_width()
     })
     .lens(FerrousDBState::table_names);
@@ -29,7 +29,9 @@ pub fn list_tables() -> impl Widget<FerrousDBState> {
     Flex::column()
         .with_child(header)
         .with_flex_child(
-            table_list
+            Scroll::new(table_list)
+                .vertical()
+                .expand_width()
                 .background(theme::SURFACE_COLOR)
                 .rounded(4.0)
                 .padding(theme::PADDING_SMALL),

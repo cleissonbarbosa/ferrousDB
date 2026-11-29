@@ -2,96 +2,131 @@ use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
     io::{self, BufWriter, Write},
+    path::Path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json;
 
-use crate::{
-    core::parser::{command::SQLCommand, sql_parser::parse_sql},
-    DataType,
+use super::{
+    log_rotation::{rotate_if_full, MAX_LOG_BYTES},
+    permissions::keep_as_private,
 };
+use crate::{core::parser::command::SQLCommand, core::query::Select, DataType};
 
 pub struct WriteAheadLog {
     writer: BufWriter<File>,
-    log_path: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum LogEntry {
     Command(String),
-    SelectFrom {
-        table: String,
-        page_size: usize,
-        page: usize,
-        group_by: Option<String>,
-        order_by: Option<(String, bool)>,
-    },
+    SelectFrom(Select),
     DeleteFrom {
         table: String,
         condition: Option<String>,
     },
     Update {
         table: String,
-        assignments: HashMap<String, DataType>,
+        /// `None` is NULL.
+        assignments: HashMap<String, Option<DataType>>,
         condition: Option<String>,
     },
 }
 
 impl WriteAheadLog {
-    pub fn new(log_path: &str) -> io::Result<Self> {
+    /// Opens the log at `log_path` of the database at `database`.
+    pub fn new(log_path: &Path, database: &Path) -> io::Result<Self> {
+        // A full log that cannot be put aside is still written: that loses
+        // nothing, unlike refusing the statement.
+        let _ = rotate_if_full(log_path, MAX_LOG_BYTES);
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(log_path)?;
+        keep_as_private(database, &file);
         
         Ok(WriteAheadLog {
             writer: BufWriter::new(file),
-            log_path: log_path.to_string(),
         })
     }
 
-    pub fn log(&mut self, sql: &str) -> io::Result<()> {
-        let command = parse_sql(sql).unwrap();
+    /// Appends one already parsed statement to the log.
+    pub fn log(&mut self, command: &SQLCommand) -> io::Result<()> {
         let entry = match command {
-            SQLCommand::CreateTable { name, columns } => {
+            SQLCommand::CreateTable { name, columns, .. } => {
                 LogEntry::Command(format!("CREATE TABLE {} ({:?})", name, columns))
             }
-            SQLCommand::InsertInto { table, values } => {
-                LogEntry::Command(format!("INSERT INTO {} VALUES ({:?})", table, values))
-            }
-            SQLCommand::SelectFrom {
+            SQLCommand::DropTable { name, .. } => LogEntry::Command(format!("DROP TABLE {}", name)),
+            SQLCommand::CreateIndex {
+                name,
                 table,
-                page_size,
-                page,
-                group_by,
-                order_by,
-            } => LogEntry::SelectFrom {
+                column,
+                index_type,
+                ..
+            } => LogEntry::Command(format!(
+                "CREATE INDEX {} ON {} USING {:?} ({})",
+                name.as_deref().unwrap_or_default(),
                 table,
-                page_size,
-                page,
-                group_by,
-                order_by,
+                index_type,
+                column
+            )),
+            SQLCommand::DropIndex { name, .. } => LogEntry::Command(format!("DROP INDEX {}", name)),
+            SQLCommand::InsertInto {
+                table,
+                columns,
+                rows,
+            } => LogEntry::Command(insert_text(table, columns.as_deref(), rows)),
+            SQLCommand::SelectFrom(select) => LogEntry::SelectFrom(select.clone()),
+            SQLCommand::DeleteFrom { table, condition } => LogEntry::DeleteFrom {
+                table: table.clone(),
+                condition: condition.clone(),
             },
-            SQLCommand::DeleteFrom { table, condition } => {
-                LogEntry::DeleteFrom { table, condition }
-            }
             SQLCommand::Update {
                 table,
                 assignments,
                 condition,
             } => LogEntry::Update {
-                table,
-                assignments,
-                condition,
+                table: table.clone(),
+                assignments: assignments.clone(),
+                condition: condition.clone(),
             },
-            SQLCommand::CreateView { name, query, columns } => {
-                LogEntry::Command(format!("CREATE VIEW {} AS {} ({})", name, query, columns.join(", ")))
-            }
+            SQLCommand::Begin => LogEntry::Command("BEGIN".to_string()),
+            SQLCommand::Commit => LogEntry::Command("COMMIT".to_string()),
+            SQLCommand::Rollback => LogEntry::Command("ROLLBACK".to_string()),
         };
 
         let entry_str = serde_json::to_string(&entry)?;
         writeln!(self.writer, "{}", entry_str)?;
         self.writer.flush()?;
         Ok(())
+    }
+}
+
+/// The text of an INSERT.
+fn insert_text(table: &str, columns: Option<&[String]>, rows: &[Vec<Option<DataType>>]) -> String {
+    let columns = match columns {
+        Some(columns) => format!(" ({})", columns.join(", ")),
+        None => String::new(),
+    };
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let values: Vec<String> = row.iter().map(|value| value_text(value.as_ref())).collect();
+            format!("({})", values.join(", "))
+        })
+        .collect();
+    format!(
+        "INSERT INTO {}{} VALUES {}",
+        table,
+        columns,
+        rows.join(", ")
+    )
+}
+
+fn value_text(value: Option<&DataType>) -> String {
+    match value {
+        Some(DataType::Text(text)) => format!("'{}'", text.replace('\'', "''")),
+        Some(value) => value.get_value(),
+        None => "NULL".to_string(),
     }
 }

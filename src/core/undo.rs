@@ -1,0 +1,363 @@
+//! Putting the database back as it was when a statement fails.
+//!
+//! Statements change the database in place and are only checked afterwards,
+//! so each one runs inside an [`Attempt`]. The attempt keeps what the
+//! statement can change, and not the whole database: copying every row for
+//! each row inserted would make loading a table quadratic.
+
+use std::{collections::HashMap, mem};
+
+use super::{db::FerrousDB, index::Index, row::Row, table::Table};
+
+/// What a statement can change. It must not change anything else.
+pub(super) enum Scope<'a> {
+    /// Rows added after those the table has, and the indexes of the table.
+    NewRows(&'a str),
+    /// The rows at these positions, in ascending order, which are either all
+    /// changed or all deleted, and the indexes of the table.
+    Rows(&'a str, &'a [usize]),
+    /// The table and its indexes, including whether they exist.
+    Table(&'a str),
+}
+
+/// A statement being run. Unless it is kept, everything it did is undone when
+/// it is dropped, be it because of an error or of a panic.
+pub(super) struct Attempt<'a> {
+    pub(super) db: &'a mut FerrousDB,
+    /// `None` once there is nothing to undo.
+    before: Option<Before>,
+}
+
+/// What was there before the statement.
+enum Before {
+    Rows {
+        table: String,
+        /// How many rows the table had.
+        count: usize,
+        /// The rows that were in place of those that can change.
+        rows: Vec<(usize, Row)>,
+    },
+    Table {
+        name: String,
+        table: Option<Table>,
+        indexes: HashMap<String, Index>,
+    },
+}
+
+impl<'a> Attempt<'a> {
+    pub(super) fn new(db: &'a mut FerrousDB, scope: Scope<'_>) -> Self {
+        let before = match scope {
+            Scope::NewRows(table) => Before::rows(db, table, &[]),
+            Scope::Rows(table, positions) => Before::rows(db, table, positions),
+            Scope::Table(name) => Before::Table {
+                name: name.to_string(),
+                table: db.tables.get(name).cloned(),
+                indexes: indexes_of(db, name)
+                    .map(|(key, index)| (key.clone(), index.clone()))
+                    .collect(),
+            },
+        };
+        Attempt {
+            db,
+            before: Some(before),
+        }
+    }
+
+    /// Whether the statement left anything different from how it was.
+    pub(super) fn changed(&self) -> bool {
+        match &self.before {
+            None => false,
+            Some(Before::Rows { table, count, rows }) => {
+                let now = rows_of(self.db, table);
+                now.len() != *count
+                    || rows
+                        .iter()
+                        .any(|(position, row)| now.get(*position) != Some(row))
+            }
+            Some(Before::Table {
+                name,
+                table,
+                indexes,
+            }) => {
+                indexes_of(self.db, name).count() != indexes.len()
+                    || indexes_of(self.db, name).any(|(key, index)| indexes.get(key) != Some(index))
+                    || self.db.tables.get(name) != table.as_ref()
+            }
+        }
+    }
+
+    /// Makes what the statement did final.
+    pub(super) fn keep(mut self) {
+        self.before = None;
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        match self.before.take() {
+            None => {}
+            Some(Before::Rows { table, count, rows }) => {
+                restore_rows(self.db, &table, count, rows);
+            }
+            Some(Before::Table {
+                name,
+                table,
+                indexes,
+            }) => {
+                self.db
+                    .indexes
+                    .retain(|_, index| index.table_name() != name);
+                self.db.indexes.extend(indexes);
+                match table {
+                    Some(table) => self.db.tables.insert(name, table),
+                    None => self.db.tables.remove(&name),
+                };
+            }
+        }
+    }
+}
+
+impl Before {
+    fn rows(db: &FerrousDB, table: &str, positions: &[usize]) -> Self {
+        let now = rows_of(db, table);
+        Before::Rows {
+            table: table.to_string(),
+            count: now.len(),
+            rows: positions
+                .iter()
+                .filter_map(|&position| Some((position, now.get(position)?.clone())))
+                .collect(),
+        }
+    }
+}
+
+/// Puts back `rows` at the positions they had, in a table that had `count`
+/// rows.
+fn restore_rows(db: &mut FerrousDB, name: &str, count: usize, rows: Vec<(usize, Row)>) {
+    let Some(table) = db.tables.get_mut(name) else {
+        return;
+    };
+    let indexes = db
+        .indexes
+        .values_mut()
+        .filter(|index| index.table_name() == name);
+
+    if table.rows.len() > count {
+        for index in indexes {
+            let column = index.column_name().to_string();
+            // From the last row, so that the list of the rows of a value only
+            // ever loses its end.
+            for (position, row) in table.rows.iter().enumerate().skip(count).rev() {
+                if let Some(value) = row.data.get(&column) {
+                    index.remove(value, position);
+                }
+            }
+        }
+        table.rows.truncate(count);
+        return;
+    }
+
+    if table.rows.len() < count {
+        let mut left = mem::take(&mut table.rows).into_iter();
+        for (position, row) in rows {
+            let before = position.saturating_sub(table.rows.len());
+            table.rows.extend(left.by_ref().take(before));
+            table.rows.push(row);
+        }
+        table.rows.extend(left);
+    } else {
+        for (position, row) in rows {
+            table.rows[position] = row;
+        }
+    }
+    for index in indexes {
+        index.rebuild(&table.rows);
+    }
+}
+
+fn rows_of<'a>(db: &'a FerrousDB, table: &str) -> &'a [Row] {
+    db.tables.get(table).map_or(&[], |table| &table.rows)
+}
+
+/// The indexes of `table`, with the names they have.
+pub(super) fn indexes_of<'a>(
+    db: &'a FerrousDB,
+    table: &'a str,
+) -> impl Iterator<Item = (&'a String, &'a Index)> {
+    db.indexes
+        .iter()
+        .filter(move |(_, index)| index.table_name() == table)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DataType, FerrousDBError, IndexType};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    /// Tables `t` and `other`, with the same ten rows and an index on `n`.
+    fn db() -> FerrousDB {
+        let mut db = FerrousDB::in_memory();
+        for table in ["t", "other"] {
+            db.execute_sql(&format!("CREATE TABLE {} (n INT, s TEXT)", table))
+                .unwrap();
+            db.create_index(table, "n", IndexType::BTree).unwrap();
+            for n in 0..10 {
+                db.execute_sql(&format!("INSERT INTO {} VALUES ({}, 'x')", table, n % 3))
+                    .unwrap();
+            }
+        }
+        db
+    }
+
+    fn row(n: i64) -> Row {
+        Row {
+            data: HashMap::from([("n".to_string(), DataType::Integer(n))]),
+        }
+    }
+
+    /// Runs a change that fails after it was made, by an error and by a panic,
+    /// and checks that it left nothing behind.
+    fn undone(scope: impl Fn() -> Scope<'static>, change: impl Fn(&mut FerrousDB)) {
+        let mut db = db();
+        let before = db.clone();
+
+        let result: Result<(), _> = db.apply(scope(), |db| {
+            change(db);
+            assert!(*db != before, "the change changes nothing");
+            Err(FerrousDBError::RecoveryError("failed".to_string()))
+        });
+        assert!(matches!(result, Err(FerrousDBError::RecoveryError(_))));
+        assert!(db == before, "after an error");
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            db.apply(scope(), |db| -> Result<(), FerrousDBError> {
+                change(db);
+                panic!("on purpose");
+            })
+        }));
+        assert!(panicked.is_err());
+        assert!(db == before, "after a panic");
+    }
+
+    #[test]
+    fn new_rows_are_taken_back_with_their_index_entries() {
+        undone(
+            || Scope::NewRows("t"),
+            |db| {
+                let rows = &mut db.tables.get_mut("t").unwrap().rows;
+                let index = db.indexes.get_mut("t_n").unwrap();
+                for n in [1, 7, 1] {
+                    index.insert(DataType::Integer(n), rows.len());
+                    rows.push(row(n));
+                }
+            },
+        );
+        // The rows alone, when they are refused before they are indexed.
+        undone(
+            || Scope::NewRows("t"),
+            |db| db.tables.get_mut("t").unwrap().rows.push(row(1)),
+        );
+    }
+
+    #[test]
+    fn changed_rows_get_their_values_back() {
+        undone(
+            || Scope::Rows("t", &[0, 4, 9]),
+            |db| {
+                let rows = &mut db.tables.get_mut("t").unwrap().rows;
+                rows[0] = row(2);
+                rows[4] = row(50);
+                rows[9].data.clear();
+                db.indexes.get_mut("t_n").unwrap().rebuild(rows);
+            },
+        );
+    }
+
+    #[test]
+    fn deleted_rows_go_back_to_where_they_were() {
+        for positions in [
+            &[0][..],
+            &[9],
+            &[0, 1, 2],
+            &[0, 3, 4, 9],
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        ] {
+            undone(
+                move || Scope::Rows("t", positions),
+                |db| {
+                    let table = db.tables.get_mut("t").unwrap();
+                    for &position in positions.iter().rev() {
+                        table.rows.remove(position);
+                    }
+                    let index = db.indexes.get_mut("t_n").unwrap();
+                    index.rebuild(&table.rows);
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_comes_back_or_goes_away_with_its_indexes() {
+        undone(
+            || Scope::Table("t"),
+            |db| {
+                db.tables.remove("t");
+                db.indexes.remove("t_n");
+            },
+        );
+        undone(
+            || Scope::Table("new"),
+            |db| {
+                let mut table = db.tables["t"].clone();
+                table.name = "new".to_string();
+                db.tables.insert("new".to_string(), table);
+                let index = Index::new("new".to_string(), "n".to_string(), IndexType::Hash);
+                db.indexes.insert("new_n".to_string(), index);
+            },
+        );
+        undone(
+            || Scope::Table("t"),
+            |db| {
+                let mut index = Index::new("t".to_string(), "s".to_string(), IndexType::Hash);
+                index.rebuild(&db.tables["t"].rows);
+                db.indexes.insert("another".to_string(), index);
+            },
+        );
+    }
+
+    #[test]
+    fn a_change_is_told_from_none() {
+        let mut db = db();
+        for scope in [
+            Scope::NewRows("t"),
+            Scope::Rows("t", &[0, 9]),
+            Scope::Table("t"),
+            Scope::Table("missing"),
+            Scope::NewRows("missing"),
+        ] {
+            assert!(!Attempt::new(&mut db, scope).changed());
+        }
+
+        let changed = |scope, change: fn(&mut FerrousDB)| {
+            let mut db = self::db();
+            let attempt = Attempt::new(&mut db, scope);
+            change(attempt.db);
+            attempt.changed()
+        };
+        fn rows(db: &mut FerrousDB) -> &mut Vec<Row> {
+            &mut db.tables.get_mut("t").unwrap().rows
+        }
+        assert!(changed(Scope::NewRows("t"), |db| rows(db).push(row(1))));
+        assert!(changed(Scope::Rows("t", &[9]), |db| rows(db)[9] = row(1)));
+        assert!(changed(Scope::Rows("t", &[0]), |db| {
+            rows(db).remove(0);
+        }));
+        assert!(changed(Scope::Table("t"), |db| {
+            db.indexes.remove("t_n");
+        }));
+        assert!(changed(Scope::Table("t"), |db| {
+            db.tables.remove("t");
+        }));
+    }
+}

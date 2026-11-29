@@ -1,0 +1,518 @@
+# SQL reference
+
+This page describes the SQL that FerrousDB runs today, as the `repl` binary and
+`FerrousDB::execute_sql` / `FerrousDB::execute` accept it. Anything that is not
+described here is refused with an error such as `Parse error: ...` or
+`Unsupported ...`. Nothing is silently ignored: a statement either does what it
+says or does not change the database.
+
+The output blocks below are copied from a run of the `repl` binary. Lines are
+the messages it prints; `Error:` lines are errors and the statement changed
+nothing.
+
+- [Statements](#statements)
+- [Names and quotes](#names-and-quotes)
+- [Types and literals](#types-and-literals)
+- [NULL and three-valued logic](#null-and-three-valued-logic)
+- [Conditions (WHERE, CHECK)](#conditions-where-check)
+- [SELECT](#select)
+- [Constraints](#constraints)
+- [Indexes](#indexes)
+- [Transactions](#transactions)
+- [Parser limits](#parser-limits)
+- [Error messages](#error-messages)
+- [REPL commands and where a statement ends](#repl-commands-and-where-a-statement-ends)
+
+## Statements
+
+| Statement | Form accepted |
+|-----------|---------------|
+| Create a table | `CREATE TABLE [IF NOT EXISTS] name (column definition, ... [, table constraint, ...])` |
+| Drop a table | `DROP TABLE [IF EXISTS] name` (`RESTRICT` is accepted; `CASCADE` is not) |
+| Create an index | `CREATE INDEX [IF NOT EXISTS] [name] ON table [USING BTREE \| HASH] (column)` |
+| Drop an index | `DROP INDEX [IF EXISTS] name` |
+| Insert | `INSERT INTO table [(column, ...)] VALUES (value, ...), (value, ...), ...` |
+| Select | `SELECT [DISTINCT] item, ... FROM table [[AS] alias] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` |
+| Update | `UPDATE table SET column = value, ... [WHERE ...]` |
+| Delete | `DELETE FROM table [WHERE ...]` (`DELETE table WHERE ...` is also read) |
+| Transaction | `BEGIN`, `BEGIN WORK`, `BEGIN TRANSACTION`, `START TRANSACTION`, `COMMIT`, `COMMIT WORK`, `END` (same as `COMMIT`), `ROLLBACK`, `ROLLBACK WORK`, `ROLLBACK TRANSACTION` |
+
+Keywords are not case sensitive. Names are (see below). A statement may end with
+`;`; several statements may share a line when each ends with `;`. SQL comments
+(`-- ...` and `/* ... */`) are allowed.
+
+Refused, with the message in brackets:
+
+- `ALTER TABLE`, `TRUNCATE`, `EXPLAIN`, `SET`, `PRAGMA` (`Unsupported SQL command`).
+- `CREATE VIEW` (`Views are not implemented yet`).
+- `INSERT ... SELECT` (`INSERT without VALUES, as in INSERT ... SELECT, is not supported`),
+  `INSERT ... DEFAULT VALUES`, `INSERT OR IGNORE`, `INSERT OR REPLACE`.
+- `CREATE TABLE ... AS SELECT`, `CREATE TABLE ... LIKE`, `OR REPLACE`, `TEMPORARY`.
+- `DROP TABLE a, b` (`DROP with several names is not supported`) and `DROP ... CASCADE`.
+- `CREATE UNIQUE INDEX` (`UNIQUE in CREATE INDEX is not supported`), an index on
+  several columns, `USING GIST` and other index methods.
+- `SAVEPOINT`, `ROLLBACK TO`, `COMMIT AND CHAIN`.
+
+A `CREATE TABLE` without columns (`CREATE TABLE e;`, `CREATE TABLE d ();`) fails
+with `Parse error: Table e needs at least one column`.
+
+## Names and quotes
+
+- Table and column names are case sensitive: after `CREATE TABLE Parent`,
+  `SELECT * FROM parent` fails with `Table 'parent' not found`.
+- A name can be written with double quotes or backticks. Quote a name that is not
+  a plain word, such as one with a space. The quotes are not part of the name.
+
+```sql
+CREATE TABLE "my table" ("select" INT, "a b" TEXT);
+INSERT INTO "my table" VALUES (1, 'x');
+SELECT "select", "a b" FROM "my table";
+```
+
+```text
+Table 'my table' created successfully
+Data inserted into table 'my table' successfully
+select | a b
+-------+----
+     1 | x
+(1 row)
+```
+
+- Double quotes mean different things in different places. This is the most
+  common surprise.
+  - In `VALUES`, `"text"` is a text value: `INSERT INTO v VALUES ("dq", 1, false)` stores `dq`.
+  - In `SET`, `"name"` is a column name. Copying a column is not supported, so it is an error.
+  - In a `WHERE` clause and in a `CHECK`, `"name"` is a column name, as in standard SQL.
+    `CHECK (s <> "bad")` fails at `CREATE TABLE` with `Column 'bad' not found`.
+- A single quote inside a text is written twice: `'it''s'`.
+
+`WHERE city = "Rio"` looks for a column called `Rio`:
+
+```sql
+SELECT id FROM sales WHERE city = "Rio";
+SELECT id FROM sales WHERE city = 'Rio';
+```
+
+```text
+Error: Column 'Rio' not found
+id
+--
+ 1
+ 2
+(2 rows)
+```
+
+## Types and literals
+
+| Declared type | Stored as | Notes |
+|---------------|-----------|-------|
+| `INTEGER`, `INT`, `BIGINT`, `SMALLINT` | `INTEGER` | 64-bit signed integer, from -9223372036854775808 to 9223372036854775807 |
+| `TEXT`, `VARCHAR`, `CHAR`, `STRING` | `TEXT` | Any length. `VARCHAR(2)` accepts a 21-character text |
+| `BOOLEAN`, `BOOL` | `BOOLEAN` | `true` or `false` |
+
+- The declared type name is case insensitive. A length in brackets is read and
+  dropped: `.schema` shows `TEXT` for `VARCHAR(10)`.
+- Any other type is refused: `CREATE TABLE f (a FLOAT)` fails with
+  `Unsupported column type 'FLOAT'`. `NUMBER` and `DECIMAL(10,2)` are refused the same way.
+- `NULL` is allowed in any column that has no `NOT NULL` and no `PRIMARY KEY`.
+- Literals are whole numbers (with an optional minus sign), `'text'`, `"text"`
+  where a value is expected, `true` and `false`. Other literals and expressions
+  are refused: `1 + 1`, `'a' || 'b'`, a decimal such as `2.5`, and a number that
+  does not fit 64 bits. The message is `Unsupported value ...`.
+- A value is checked against its column when it is written. Inserts and updates do
+  not convert: a text `'5'` is not stored in an `INTEGER` column, and `'true'` is
+  not stored in a `BOOLEAN` column.
+
+```sql
+CREATE TABLE v (a VARCHAR(2), n INT, b BOOLEAN NOT NULL);
+INSERT INTO v VALUES ('it''s longer than two', 1, true);
+INSERT INTO v VALUES ('x', '5', true);
+INSERT INTO v VALUES ('x', 1, 'true');
+INSERT INTO v VALUES ("dq", 1, false);
+SELECT * FROM v;
+```
+
+```text
+Table 'v' created successfully
+Data inserted into table 'v' successfully
+Error: Type mismatch for column 'n'
+Error: Type mismatch for column 'b'
+Data inserted into table 'v' successfully
+a                    | n | b
+---------------------+---+------
+it's longer than two | 1 | true
+dq                   | 1 | false
+(2 rows)
+```
+
+- `INSERT` may leave columns out of its column list; they get `NULL`.
+  `INSERT INTO people (id, name) VALUES (3, 'Cy')` stores `NULL` in `age` and `active`
+  (see the first example in [README](../README.md#run-the-repl)).
+- A multi-row `INSERT` is all or nothing: if one row fails, no row of that statement is kept.
+
+## NULL and three-valued logic
+
+- A comparison with `NULL` is unknown, not false. `WHERE price = NULL` matches no row; use `IS NULL` and `IS NOT NULL`.
+- `AND`, `OR` and `NOT` use SQL's three-valued logic. A `WHERE` keeps only the rows where the condition is true.
+- A `CHECK` passes when its condition is true *or unknown*, so `CHECK (x > 1)` accepts `NULL`.
+- A `UNIQUE` column accepts several `NULL`s. A `PRIMARY KEY` column accepts none.
+- `COUNT(*)` counts all rows; `COUNT(column)` counts the non-`NULL` values. `SUM`, `MIN` and `MAX` ignore `NULL`s.
+  `SUM` over no non-`NULL` values is `NULL`; `COUNT(*)` over no rows is `0`.
+- `DISTINCT` and `GROUP BY` treat all `NULL`s as one value, and a `NULL` group is a group of its own.
+- `ORDER BY` puts `NULL` first in `ASC` and last in `DESC`. `NULLS FIRST` and `NULLS LAST` override that.
+
+## Conditions (WHERE, CHECK)
+
+Conditions are used by `SELECT`, `UPDATE`, `DELETE` and by `CHECK`.
+
+- Comparisons: `=`, `!=` or `<>`, `<`, `<=`, `>`, `>=`.
+- `IS NULL`, `IS NOT NULL`, `AND`, `OR`, `NOT` and parentheses.
+- Either side can be a column, a literal, or another column. A column may be
+  written with its table name or alias: `v.n = 1`, `s.price = 7`.
+- Refused: `BETWEEN`, `LIKE`, `IN` and any other operator or function
+  (`Unsupported condition ... use =, !=, <, <=, >, >=, IS NULL, AND, OR, NOT and parentheses`), and subqueries.
+
+Types:
+
+- A literal compared with a column is converted to the column's type when that is
+  possible. `n = '1'` on an `INTEGER` column finds the integer 1; `a = 1` on a `TEXT` column looks for `'1'`; `b = 'true'` on a `BOOLEAN` column finds `true`.
+- When the literal cannot be converted, the statement fails: `Type mismatch for column 'n'`
+  (for example `n = 'abc'`, or `b = 1`).
+- Two columns of different types cannot be compared (`n = a` fails with `Type mismatch for column 'n'`).
+- Two literals of different types cannot be compared (`1 = 'a'` fails with `Cannot compare 1 with "a"`).
+
+```sql
+SELECT a FROM v WHERE n = '1';
+SELECT a FROM v WHERE n = 'abc';
+SELECT a FROM v WHERE a = 1;
+SELECT a FROM v WHERE n = a;
+```
+
+```text
+a
+--------------------
+it's longer than two
+dq
+(2 rows)
+Error: Type mismatch for column 'n'
+a
+-
+(0 rows)
+Error: Type mismatch for column 'n'
+```
+
+The third query is not an error: `a` is a `TEXT` column, so `1` is compared as
+`'1'`, and no row has that value.
+
+## SELECT
+
+```text
+SELECT [DISTINCT] item [AS alias], ...
+FROM table [[AS] alias]
+[WHERE condition]
+[GROUP BY column-or-position, ...]
+[HAVING condition on aggregates]
+[ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...]
+[LIMIT n] [OFFSET n]
+```
+
+- Items are `*`, columns (optionally qualified), or aggregates: `COUNT(*)`,
+  `COUNT(col)`, `SUM(col)`, `MIN(col)`, `MAX(col)`, each optionally with `DISTINCT` inside the brackets.
+- Items that are not columns or aggregates are refused, as are literals:
+  `SELECT 1.5 FROM z` fails with `SELECT does not support the expression 1.5: use columns and COUNT, SUM, MIN or MAX of a column`.
+- `SELECT 1 FROM z` is refused the same way. `SELECT` without a `FROM` fails with `No FROM clause in SELECT statement`.
+- `AVG` is refused: `SELECT does not support AVG, as there is no decimal type to hold it: use SUM and COUNT`.
+- `SUM` adds integers and fails with `SUM(a) does not fit an INTEGER: ...` only when the total does not fit 64 bits.
+- `SUM` over a `TEXT` column fails: `SELECT SUM(note) FROM sales` gives `Type mismatch for column 'note'`. `MIN` and `MAX` work on text, compared by code point.
+- Without `ORDER BY`, rows come in insertion order, and groups in the order of their first row.
+- `ORDER BY` accepts a column, an alias from the select list, a position (`ORDER BY 1`), or a qualified column (`ORDER BY big.t`).
+- `GROUP BY` accepts a column or a position. A column in the select list that is neither grouped nor inside an aggregate fails with
+  `Column 'id' has to be in GROUP BY or in an aggregate such as MIN(id)`.
+- `HAVING` tests aggregates: `HAVING COUNT(*) > 1`.
+- `LIMIT 0` returns no rows. A negative `LIMIT` fails with `LIMIT needs a number of rows, not -1`.
+  `OFFSET` works without `LIMIT`.
+- Refused clauses and forms: `JOIN`, `UNION` and other set operations, subqueries in `FROM`, `WITH`,
+  window functions (`OVER`), `FETCH` (use `LIMIT`), `TOP`, `DISTINCT ON`, `FOR UPDATE`, `INTO`.
+  Each one is named in its error message.
+
+```sql
+SELECT city, COUNT(*), SUM(price), MIN(price), MAX(note) FROM sales GROUP BY city;
+SELECT city, COUNT(price) AS n FROM sales GROUP BY city HAVING COUNT(price) > 0 ORDER BY n DESC;
+SELECT COUNT(DISTINCT price), SUM(DISTINCT price) FROM sales;
+SELECT AVG(price) FROM sales;
+SELECT city FROM sales UNION SELECT city FROM sales;
+SELECT id FROM sales GROUP BY city;
+```
+
+```text
+city | COUNT(*) | SUM(price) | MIN(price) | MAX(note)
+-----+----------+------------+------------+----------
+Rio  |        2 |         10 |         10 | a
+Sao  |        2 |         14 |          7 | d
+NULL |        1 |          3 |          3 | c
+(3 rows)
+city | n
+-----+--
+Sao  | 2
+Rio  | 1
+NULL | 1
+(3 rows)
+COUNT(DISTINCT price) | SUM(DISTINCT price)
+----------------------+--------------------
+                    3 |                  20
+(1 row)
+Error: Parse error: SELECT does not support AVG, as there is no decimal type to hold it: use SUM and COUNT
+Error: Parse error: SELECT does not support UNION
+Error: Parse error: Column 'id' has to be in GROUP BY or in an aggregate such as MIN(id)
+```
+
+Ordering with `NULL`s (the same table, `price` is `10, NULL, 7, 3, 7` for ids `1..5`):
+
+```sql
+SELECT id FROM sales ORDER BY price;
+SELECT id FROM sales ORDER BY price DESC;
+SELECT id FROM sales ORDER BY price DESC NULLS FIRST;
+```
+
+```text
+id
+--
+ 2
+ 4
+ 3
+ 5
+ 1
+(5 rows)
+id
+--
+ 1
+ 3
+ 5
+ 4
+ 2
+(5 rows)
+id
+--
+ 2
+ 1
+ 3
+ 5
+ 4
+(5 rows)
+```
+
+## Constraints
+
+Column constraints, written after the type:
+
+| Constraint | Meaning |
+|------------|---------|
+| `NOT NULL` | The column cannot be `NULL`. |
+| `UNIQUE` | No two rows have the same non-`NULL` value. |
+| `PRIMARY KEY` | `UNIQUE` and `NOT NULL` at once. A table has at most one. |
+| `CHECK (condition)` | Every row must satisfy the condition, or make it unknown (see [NULL](#null-and-three-valued-logic)). The condition may name only columns of the table, and it must name at least one. |
+| `REFERENCES table (column)` | Every non-`NULL` value must be a value of `column` in `table`. The types must be the same. |
+
+The same constraints can be written as table constraints, each for one column:
+`PRIMARY KEY (c)`, `UNIQUE (c)`, `FOREIGN KEY (c) REFERENCES t (d)` and `CHECK (condition)`.
+
+```sql
+CREATE TABLE p (id INT PRIMARY KEY, code TEXT UNIQUE, n INTEGER NOT NULL CHECK (n > 0));
+INSERT INTO p VALUES (1, 'a', 5);
+INSERT INTO p VALUES (1, 'b', 5);
+INSERT INTO p VALUES (2, 'a', 5);
+INSERT INTO p VALUES (3, 'c', 0);
+INSERT INTO p VALUES (4, NULL, 1);
+INSERT INTO p VALUES (NULL, 'd', 1);
+INSERT INTO p VALUES (5, 'e', NULL);
+CREATE TABLE c (id INT REFERENCES p (id), x INT);
+INSERT INTO c VALUES (1, 1);
+INSERT INTO c VALUES (99, 1);
+DELETE FROM p WHERE id = 1;
+SELECT * FROM p;
+```
+
+```text
+Table 'p' created successfully
+Data inserted into table 'p' successfully
+Error: Constraint violation: PRIMARY KEY constraint failed: id
+Error: Constraint violation: UNIQUE constraint failed: code
+Error: Constraint violation: CHECK constraint failed: n > 0
+Data inserted into table 'p' successfully
+Error: Constraint violation: PRIMARY KEY constraint failed: id
+Error: Constraint violation: NOT NULL constraint failed: n
+Table 'c' created successfully
+Data inserted into table 'c' successfully
+Error: Constraint violation: FOREIGN KEY constraint failed: id references p.id
+Error: Constraint violation: FOREIGN KEY constraint failed: c.id references p.id
+id | code | n
+---+------+--
+ 1 | a    | 5
+ 4 | NULL | 1
+(2 rows)
+```
+
+- A statement that breaks a constraint changes nothing, even when only some of its
+  rows break it.
+- A foreign key blocks changes that would leave a child row without its parent:
+  inserting a child with a missing parent, changing or deleting a referenced value,
+  and dropping the parent table (`Table 'parent' cannot be dropped: child.pid references it`).
+- A `NULL` in a foreign key column is allowed.
+- The referenced table and column must exist when the table is created
+  (`Table 'nope' not found`, `Column 'parent.nope' not found`), and the two columns must have the same type.
+- Refused in a column or table definition: named constraints (`CONSTRAINT k`),
+  `DEFAULT`, `COLLATE`, `GENERATED`, `AUTO_INCREMENT`, `ON DELETE CASCADE` and other
+  referential actions (`NO ACTION` and `RESTRICT` are accepted), `UNIQUE` or
+  `PRIMARY KEY` over several columns, two primary keys in one table, a column
+  listed twice, and a column declared both `NULL` and `NOT NULL`.
+- `CREATE TABLE IF NOT EXISTS t ...` on an existing table does nothing and prints
+  `Table 't' already exists`.
+
+Constraints are printed by `.schema` in the form that `CREATE TABLE` accepts:
+
+```text
+CREATE TABLE c6 (x INTEGER REFERENCES parent (id) CHECK (x > 0));
+```
+
+## Indexes
+
+```sql
+CREATE TABLE t (a INT, b TEXT);
+CREATE INDEX ON t (a);
+CREATE INDEX byb ON t USING HASH (b);
+CREATE INDEX ON t (a, b);
+.indexes
+.schema
+```
+
+```text
+Table 't' created successfully
+Index 't_a' created on t.a
+Index 'byb' created on t.b
+Error: Parse error: An index on several columns is not supported
+byb on t (b)
+t_a on t (a)
+CREATE TABLE t (a INTEGER, b TEXT);
+```
+
+- `USING BTREE` is the default. `USING HASH` is accepted and keeps equality only.
+- Without a name the index is called `<table>_<column>`.
+- A column has at most one index. A second `CREATE INDEX` on the same column fails with
+  `Column a of table 't' already has an index, 't_a'`.
+- `CREATE INDEX IF NOT EXISTS name ...` prints `Index 'name' already exists` when it exists.
+- `DROP TABLE` drops the table's indexes too.
+- `INSERT`, `UPDATE` and `DELETE` keep the indexes up to date. **Queries do not use them yet**:
+  the select code never reads an index, so creating one changes nothing about how a
+  query runs. An index is not a constraint either.
+- `DROP INDEX nope` fails with `Index on 'nope' not found`. The wording says "on" although the name given is the index's name.
+
+## Transactions
+
+```sql
+CREATE TABLE t (a INT UNIQUE);
+BEGIN;
+INSERT INTO t VALUES (1);
+INSERT INTO t VALUES (1);
+INSERT INTO t VALUES (2);
+SELECT * FROM t ORDER BY a;
+ROLLBACK;
+SELECT * FROM t;
+BEGIN;
+INSERT INTO t VALUES (3);
+COMMIT;
+BEGIN;
+INSERT INTO t VALUES (4);
+```
+
+```text
+Table 't' created successfully
+Transaction started
+Data inserted into table 't' successfully
+Error: Constraint violation: UNIQUE constraint failed: a
+Data inserted into table 't' successfully
+a
+-
+1
+2
+(2 rows)
+Transaction rolled back
+a
+-
+(0 rows)
+Transaction started
+Data inserted into table 't' successfully
+Transaction committed
+Transaction started
+Data inserted into table 't' successfully
+Warning: the transaction was not committed, so it was rolled back
+```
+
+- Between `BEGIN` and `COMMIT` the changes are seen by the session but not written to the file. `COMMIT` writes them all at once; `ROLLBACK` drops them.
+- A statement that fails inside a transaction undoes only itself. The transaction goes on (the second `INSERT` above).
+- Create and drop statements are part of the transaction too: `CREATE TABLE`, `DROP TABLE` and `CREATE INDEX` are rolled back by `ROLLBACK`.
+- One transaction at a time: `BEGIN` inside a transaction fails with `Parse error: A transaction is already open`.
+- `COMMIT` or `ROLLBACK` without an open transaction fails with `There is no transaction to COMMIT` (or `ROLLBACK`).
+- If `COMMIT` cannot write the file, it fails (for example `IO error: Permission denied (os error 13)`), and the transaction stays open with its changes. It can be committed again or rolled back.
+- When the REPL ends with a transaction open, the transaction is rolled back and the REPL prints a warning. With `--command` the same is an error and the exit status is 1.
+- A process that is killed while a transaction is open loses the transaction; the file keeps the state from before `BEGIN`.
+- `SAVEPOINT`, `ROLLBACK TO`, `COMMIT AND CHAIN` and nested transactions are refused.
+- Outside a transaction every change is its own transaction: it is saved to the file before the statement reports success.
+
+## Parser limits
+
+- A statement can be up to 16 MiB of SQL text.
+- At most 50 brackets can be open at once. In a test, `SELECT COUNT(*) FROM z WHERE`
+  followed by 46 pairs of parentheses around `a = 1` ran, and 47 pairs failed with
+  `Parse error: The SQL is too complex: it has more than 50 levels of nesting`.
+  Keep nesting well below this.
+- A statement can have at most 25,000 operators and keywords. A chain such as
+  `a = 1 OR a = 2 OR ...` of 1,000 terms runs; a chain of 30,000 `a = 1 OR` terms
+  fails with `Parse error: the statement has more than 25000 operators and keywords`.
+- `.read` files may read one another up to 16 levels deep.
+
+## Error messages
+
+| Message | Meaning |
+|---------|---------|
+| `Table 'x' not found` / `Table 'x' already exists` | Unknown or duplicate table. |
+| `Column 'x' not found` | Unknown column, or a `"name"` in a condition that is not a column. |
+| `Type mismatch for column 'x'` | A value does not fit the column's type. |
+| `Constraint violation: PRIMARY KEY / UNIQUE / CHECK / NOT NULL / FOREIGN KEY constraint failed: ...` | A constraint rejected the statement. |
+| `Constraint violation: Table 'x' cannot be dropped: t.c references it` | A foreign key of another table still points at the table. |
+| `Unsupported column type 'T'` | The type is not INTEGER, TEXT or BOOLEAN (or a synonym). |
+| `Parse error: ...` | The SQL is not accepted. The rest of the message says why, or quotes the SQL parser. |
+| `IO error: ...` | The file could not be read or written. |
+| `Database '...' is already open in another session` | Another process has the file open. |
+| `'...' is not a valid FerrousDB file: ...` | The file is damaged, truncated, or has bytes after the data. |
+
+## REPL commands and where a statement ends
+
+Dot commands (also `exit` and `quit` without the dot):
+
+| Command | Does |
+|---------|------|
+| `.help` | Prints the list of commands and the rule below. |
+| `.tables` | Lists the tables, one per line. |
+| `.schema [TABLE]` | Prints `CREATE TABLE` for every table, or for one. |
+| `.indexes [TABLE]` | Lists the indexes as `name on table (column)`. |
+| `.read FILE` | Runs the statements in the file. Errors name the file and the lines. |
+| `.exit`, `.quit`, `exit`, `quit` | Leaves the REPL. |
+
+```text
+Error: unknown command '.nothing': type .help for the list
+Error: .tables takes no argument
+Error: cannot read 'missing.sql': No such file or directory (os error 2)
+```
+
+A statement ends with `;`. Several statements on one line are run in order.
+
+- A statement that is whole on one line runs without a `;`, unless it is an
+  `UPDATE` or `DELETE`.
+- A statement that goes on over several lines runs at a blank line, at a `;`, or when
+  the next statement starts.
+- An `UPDATE` or `DELETE` without a `;` waits for the same signal, because the next
+  line may narrow its condition. A `DELETE FROM t` followed by a line that starts with
+  `SELECT` runs the delete at that moment. A program that writes one to a pipe and
+  waits for the answer has to write the `;`.
+- A blank line inside a quoted text is part of the text.
+- In a file given to `.read`, and in `--command`, the text is complete, so blank lines end nothing.

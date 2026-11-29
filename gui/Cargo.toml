@@ -1,0 +1,25 @@
+[package]
+name = "ferrous_gui"
+version = "0.0.1"
+edition = "2021"
+publish = false
+description = "Desktop client for FerrousDB"
+
+# Its own workspace, so building the GUI never touches the engine's lock file.
+[workspace]
+
+[dependencies]
+eframe = { version = "0.37.0", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "glow",
+    "wayland",
+    "x11",
+] }
+egui = { version = "0.37.0", default-features = false }
+
+[dev-dependencies]
+egui_kittest = { version = "0.37.0", features = ["snapshot", "wgpu"] }
+
+[profile.dev.package."*"]
+opt-level = 2

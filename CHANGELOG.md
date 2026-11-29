@@ -1,0 +1,123 @@
+# Changelog
+
+The version in `Cargo.toml` is still `0.0.1`, and there are no tags. Changes are
+listed since commit `d1c4d81`.
+
+## Unreleased
+
+### Breaking changes
+
+- Rust 1.89 or newer is required (`rust-version` in `Cargo.toml`). The lock on
+  the database file uses `File::try_lock`, which needs it.
+- A database file can be open in one session at a time. A second
+  `FerrousDB::open` of the same file, from any process, fails with
+  `FerrousDBError::DatabaseLocked`. The lock is the file `<database>.lock`, which
+  is kept.
+- A database file with bytes after its saved contents is refused with
+  `is not a valid FerrousDB file`. Earlier versions read it, and the next change
+  overwrote those bytes.
+- Comparing values of different types is an error.
+  - A column compared with a value that cannot be converted to its type fails with
+    `Type mismatch for column '...'`. A value that can be converted is, as in
+    `age = '30'` on an `INTEGER` column.
+  - Two columns of different types fail the same way.
+  - Two literals of different types fail with `Cannot compare ...`.
+- A `SELECT` with a clause the engine does not support is refused with an error.
+  Earlier versions read some fields of a `SELECT` and ignored the rest, so a
+  clause such as `DISTINCT` could be dropped without a message.
+- A word that the SQL parser reads and then keeps nowhere is refused, instead of
+  being dropped. Examples are `GENERATED` in `a INT GENERATED` and `OR ALTER`.
+- Double quotes mark a name, not text, in conditions and in `SET`. Text goes in
+  single quotes. In `VALUES` they still mark text.
+- Empty table and column names are refused.
+- Quotes are not part of a name: `t`, `"t"` and `` `t` `` name the same table.
+  Tables that earlier versions stored with the quotes are still found, without
+  them, unless another table has that name.
+- `SQLCommand` changed:
+  - `CreateView` is gone. `CREATE VIEW` is still refused, now by the parser, with
+    the same message `Views are not implemented yet`.
+  - `SelectFrom { table, page_size, page, group_by, order_by }` is now
+    `SelectFrom(Select)`. `Select` holds the items, `DISTINCT`, the condition,
+    `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `OFFSET`.
+  - `InsertInto` holds `columns: Option<Vec<String>>` and `rows` instead of a map
+    of values.
+  - `Update` assigns `Option<DataType>`, where `None` is `NULL`.
+  - `CreateTable` gained `if_not_exists`. New variants: `DropTable`, `CreateIndex`,
+    `DropIndex`, `Begin`, `Commit`, `Rollback`.
+  - The `to_string` method and the `FromStr` and `FromIterator<String>` impls
+    are gone.
+- The GUI is behind the `gui` feature, which is on by default. The `time`, `im`
+  and `chrono` dependencies were removed. Library users who must not link GTK
+  set `default-features = false`.
+
+### Added
+
+- Indexes: ordered indexes, of kind `BTREE` (default) or `HASH`, kept up
+  to date by every change; the index code supports range scans and ordered
+  iteration. `CREATE INDEX [IF NOT EXISTS]
+  [name] ON table [USING ...] (column)`, `DROP INDEX [IF EXISTS]`, and the REPL
+  command `.indexes`. Queries do not use the indexes yet.
+- Constraints: `NOT NULL`, `UNIQUE`, `PRIMARY KEY`, `CHECK` and `REFERENCES`, read
+  from `CREATE TABLE` and enforced on every change. A change that breaks one
+  leaves the database as it was.
+- SQL: multi-row `INSERT`, `NULL` values, `DROP TABLE` (refused while another
+  table references it), `CREATE TABLE IF NOT EXISTS`, `DROP ... IF EXISTS`, and
+  `BEGIN`, `COMMIT`, `ROLLBACK` (`START TRANSACTION`, `END` and the `WORK` and
+  `TRANSACTION` words are read too).
+- Transactions in the library: `begin`, `commit`, `rollback`, `in_transaction`
+  and `transaction`, which commits its closure's work or undoes it.
+- `WHERE` conditions with `=`, `!=`/`<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`,
+  `IS NULL`, `IS NOT NULL` and parentheses, in `SELECT`, `UPDATE`, `DELETE` and
+  `CHECK`. Literals are converted to the type of the column they are compared
+  with.
+- `SELECT`: `DISTINCT`, `GROUP BY`, `HAVING`, the aggregates `COUNT`, `SUM`,
+  `MIN` and `MAX` (with `DISTINCT` inside them), `ORDER BY` with `NULLS FIRST` and
+  `NULLS LAST`, positions and aliases, qualified column names and table aliases.
+- Library: `FerrousDB::execute` returns an `Output` (`Rows(ResultSet)`,
+  `Affected` or `Done`). `FerrousDB::query` runs a `SELECT` and returns a
+  `ResultSet`. Also `insert_many`, `update_values`, `drop_table`, `drop_index`
+  and `create_named_index`. The crate root exports `Output`, `ResultSet`,
+  `Index`, `IndexType` and `sql_name`.
+- REPL: `-c`/`--command` (repeatable, stops at the first error, exit status 1),
+  a database path argument, `-h` and `-V`, statements over several lines, quoted
+  text over several lines, and the dot commands `.help`, `.tables`, `.schema`,
+  `.indexes`, `.read FILE`, `.exit`/`.quit`.
+- Locking: the database file is locked while it is open, through `<database>.lock`.
+- Statement log: `ferrousdb.log` beside the database (named after the database
+  for other names, as `ferrousdb-<name>.log`). When it reaches 4 MiB it is moved to
+  `<log>.1`, replacing the previous one. `SELECT` statements are logged too, and
+  a `SELECT`, a `COMMIT` or a `ROLLBACK` runs even if the log cannot be written.
+  The log is no more readable by others than the database is.
+- GUI: results of a `SELECT` are shown as a table, rows are shown in the order of
+  the schema, and form errors are shown in the form.
+- CI: the library and the REPL are built and tested on Linux, macOS and Windows,
+  with no GTK; the GUI is built and tested on Linux; the minimum Rust version is
+  tested; a security audit runs. Formatting and clippy run without failing the job,
+  as they do not pass yet.
+
+### Fixed
+
+- Two sessions on one file no longer undo each other's changes.
+- `UPDATE` and `DELETE` refuse the clauses they used to ignore, such as `LIMIT`,
+  `USING`, `FROM` and `RETURNING`, and an `UPDATE` or `DELETE` typed in the REPL
+  without a `;` waits for the rest of its condition. Both could change or delete
+  more rows than were asked for.
+- `LIMIT` and `OFFSET` count rows, `ORDER BY` sorts integers by value, a `SELECT`
+  returns only the columns it names, and the hidden limit of 1000 rows is gone.
+- A file of zeros is no longer read as an empty database and overwritten.
+- A save that fails leaves the file as it was, also when the directory cannot be
+  read.
+- The permissions of the database file are kept when it is saved.
+- A copy of the database made inside a transaction can end its own transaction.
+- An unfinished line no longer joins the statement that follows it, and carriage
+  returns inside quoted text are kept.
+- Text left over after a statement is refused (`Unexpected ... after the
+  statement`), not ignored.
+- Conditions keep their exact meaning, and SQL that is too deep to parse (more
+  than 25,000 operators and keywords, or more than 50 open brackets) is an error
+  rather than a crash.
+- When a database is opened, each index is rebuilt from its table, so an index
+  of one table no longer feeds the index of another table with the same name.
+- Columns are read and written together with their constraints.
+- The GUI shows rows in schema order and shows form errors.
+- Locked dependencies with security advisories were updated.

@@ -1,6 +1,19 @@
 use serde::{Deserialize, Serialize};
 
-use super::row::Row;
+use super::{constraints::column_from_text, error_handling::FerrousDBError, row::Row};
+
+/// The name stored for a column type, accepting the usual SQL spellings
+/// (`INT`, `varchar(50)`, `bool`, ...). `None` for a type there are no values
+/// for.
+pub(crate) fn canonical_type(declared: &str) -> Option<&'static str> {
+    let base = declared.split('(').next().unwrap_or(declared);
+    match base.trim().to_uppercase().as_str() {
+        "INTEGER" | "INT" | "BIGINT" | "SMALLINT" => Some("INTEGER"),
+        "TEXT" | "VARCHAR" | "CHAR" | "STRING" => Some("TEXT"),
+        "BOOLEAN" | "BOOL" => Some("BOOLEAN"),
+        _ => None,
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Constraint {
@@ -19,6 +32,22 @@ pub struct ColumnSchema {
     pub name: String,
     pub data_type: String,
     pub constraints: Vec<Constraint>,
+}
+
+/// Writes the constraint the way it is written in a `CREATE TABLE`.
+impl std::fmt::Display for Constraint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Constraint::NotNull => write!(f, "NOT NULL"),
+            Constraint::Unique => write!(f, "UNIQUE"),
+            Constraint::PrimaryKey => write!(f, "PRIMARY KEY"),
+            Constraint::ForeignKey {
+                ref_table,
+                ref_column,
+            } => write!(f, "REFERENCES {} ({})", ref_table, ref_column),
+            Constraint::Check(condition) => write!(f, "CHECK ({})", condition),
+        }
+    }
 }
 
 impl ColumnSchema {
@@ -43,34 +72,19 @@ impl std::fmt::Display for ColumnSchema {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.name, self.data_type)?;
         for constraint in &self.constraints {
-            write!(f, " {:?}", constraint)?;
+            write!(f, " {}", constraint)?;
         }
         Ok(())
     }
 }
 
+/// Reads a column as written in a `CREATE TABLE`, such as
+/// `age INTEGER NOT NULL`.
 impl std::str::FromStr for ColumnSchema {
-    type Err = std::fmt::Error;
+    type Err = FerrousDBError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let parts: Vec<_> = s.split_whitespace().collect();
-        if parts.len() < 2 {
-            return Err(std::fmt::Error);
-        }
-        let name = parts[0].to_string();
-        let data_type = parts[1].to_string();
-        
-        let mut constraints = Vec::new();
-        for &part in &parts[2..] {
-            match part.to_uppercase().as_str() {
-                "NOT NULL" => constraints.push(Constraint::NotNull),
-                "UNIQUE" => constraints.push(Constraint::Unique),
-                "PRIMARY KEY" => constraints.push(Constraint::PrimaryKey),
-                _ => {}
-            }
-        }
-        
-        Ok(ColumnSchema { name, data_type, constraints })
+        column_from_text(s)
     }
 }
 
@@ -114,6 +128,70 @@ impl Table {
     }
 
     pub fn total_pages(&self, page_size: usize) -> usize {
-        (self.rows.len() + page_size - 1) / page_size
+        // A page size of zero (`LIMIT 0`) holds no rows, so there are no pages.
+        if page_size == 0 {
+            return 0;
+        }
+        self.rows.len().div_ceil(page_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(name: &str, data_type: &str, constraints: Vec<Constraint>) -> ColumnSchema {
+        ColumnSchema::with_constraints(name.to_string(), data_type.to_string(), constraints)
+    }
+
+    #[test]
+    fn a_column_is_read_with_its_constraints_and_written_back() {
+        let foreign_key = Constraint::ForeignKey {
+            ref_table: "teams".to_string(),
+            ref_column: "id".to_string(),
+        };
+        let check = Constraint::Check("age >= 18 AND age <> 99".to_string());
+        for (text, expected) in [
+            ("nome TEXT", column("nome", "TEXT", vec![])),
+            ("nome VARCHAR(50)", column("nome", "VARCHAR(50)", vec![])),
+            (
+                "id INTEGER PRIMARY KEY",
+                column("id", "INTEGER", vec![Constraint::PrimaryKey]),
+            ),
+            (
+                "email TEXT NOT NULL UNIQUE",
+                column(
+                    "email",
+                    "TEXT",
+                    vec![Constraint::NotNull, Constraint::Unique],
+                ),
+            ),
+            (
+                "age INTEGER CHECK (age >= 18 AND age <> 99) REFERENCES teams (id)",
+                column("age", "INTEGER", vec![check, foreign_key]),
+            ),
+        ] {
+            assert_eq!(text.parse::<ColumnSchema>().unwrap(), expected);
+            assert_eq!(expected.to_string(), text);
+        }
+        assert_eq!(
+            "  id int primary key ".parse::<ColumnSchema>().unwrap(),
+            column("id", "INT", vec![Constraint::PrimaryKey])
+        );
+    }
+
+    #[test]
+    fn a_column_that_cannot_be_kept_as_written_is_an_error() {
+        for text in [
+            "",
+            "nome",
+            "nome TEXT NOT",
+            "nome TEXT PRIMARY",
+            "nome TEXT NOTNULL",
+            "nome TEXT DEFAULT 'x'",
+            "nome TEXT, idade INTEGER",
+        ] {
+            assert!(text.parse::<ColumnSchema>().is_err(), "{}", text);
+        }
     }
 }

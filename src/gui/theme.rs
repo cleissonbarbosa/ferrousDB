@@ -55,6 +55,9 @@ pub const BACKGROUND_COLOR: Key<Color> = Key::new("ferrousdb.background-color");
 pub const TEXT_COLOR: Key<Color> = Key::new("ferrousdb.text-color");
 pub const BUTTON_HOVER_COLOR: Key<Color> = Key::new("ferrousdb.button-hover-color");
 pub const SURFACE_COLOR: Key<Color> = Key::new("ferrousdb.surface-color");
+pub const ERROR_COLOR: Key<Color> = Key::new("ferrousdb.error-color");
+/// Color of the message in the result area, which follows the outcome.
+pub const RESULT_COLOR: Key<Color> = Key::new("ferrousdb.result-color");
 
 // Spacing
 pub const PADDING_SMALL: f64 = 4.0;
@@ -69,7 +72,7 @@ pub const TEXT_SIZE_MEDIUM: f64 = 14.0;
 pub const TEXT_SIZE_LARGE: f64 = 16.0;
 
 // Theme colors
-fn get_dark_theme() -> [(Key<Color>, Color); 6] {
+fn get_dark_theme() -> [(Key<Color>, Color); 8] {
     [
         (PRIMARY_COLOR, Color::rgb8(0x64, 0xff, 0xda)),      // Ciano claro
         (SECONDARY_COLOR, Color::rgb8(0x00, 0xb8, 0xd4)),    // Ciano mais escuro
@@ -77,6 +80,8 @@ fn get_dark_theme() -> [(Key<Color>, Color); 6] {
         (TEXT_COLOR, Color::rgb8(0xe0, 0xe0, 0xe0)),         // Cinza claro
         (BUTTON_HOVER_COLOR, Color::rgb8(0x80, 0xff, 0xdb)), // Ciano mais claro
         (SURFACE_COLOR, Color::rgb8(0x2d, 0x2d, 0x2d)),      // Cinza escuro para superfícies
+        (ERROR_COLOR, Color::rgb8(0xff, 0x6e, 0x6e)),        // Vermelho claro
+        (RESULT_COLOR, Color::rgb8(0xe0, 0xe0, 0xe0)),       // Cinza claro
     ]
 }
 
