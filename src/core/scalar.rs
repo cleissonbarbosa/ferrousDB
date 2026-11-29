@@ -1,0 +1,1004 @@
+//! Expressions that have a value, such as `price * 2` and `LOWER(name)`:
+//! reading them from SQL and writing them back, checking them against a table
+//! and computing them.
+//!
+//! Reading one takes two steps. [`Scalar::from_expr`] looks at how it is
+//! written, and [`Scalar::bind`] at what it is about: the columns it names and
+//! the types of what it is made of. Only then can it be computed.
+//!
+//! The parser nests a chain such as `a + b - c` one level per operator, up to
+//! thousands of them. A [`Scalar`] keeps it as a list, so that nothing that
+//! walks one ever recurses more than the brackets in it allow.
+
+use std::{borrow::Cow, cmp::Ordering};
+
+use sqlparser::ast::{self, BinaryOperator, CastKind, Expr, Ident, UnaryOperator};
+
+use super::{
+    condition::{self, Condition},
+    error_handling::FerrousDBError,
+    names, params,
+    parser::sql_parser::literal,
+    row::{Real, Row, Slot},
+    table::{canonical_type, Table},
+};
+use crate::DataType;
+
+/// The stored type of an expression, or `None` where there is no telling, as
+/// with NULL.
+pub(crate) type Kind = Option<&'static str>;
+
+const NUMBERS: &[&str] = &["INTEGER", "REAL"];
+
+/// An expression with a value.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Scalar {
+    Column(Column),
+    Value(DataType),
+    Null,
+    Negative(Box<Scalar>),
+    /// Operators of one precedence, applied from left to right.
+    Chain(Box<Scalar>, Vec<(Operator, Scalar)>),
+    /// A value read as one of another stored type.
+    Cast(Box<Scalar>, &'static str),
+    Call(Function, Vec<Scalar>),
+    /// Whether a condition is true.
+    Condition(Box<Condition>),
+}
+
+/// A column that an expression names.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Column {
+    /// The name of its table, where that is written.
+    pub(crate) qualifier: Option<String>,
+    pub(crate) name: String,
+    /// Where its values are, once that is known. Until then the expression is
+    /// never computed.
+    pub(crate) slot: Option<Slot>,
+}
+
+impl Column {
+    pub(crate) fn named(name: impl Into<String>) -> Self {
+        Column {
+            qualifier: None,
+            name: name.into(),
+            slot: None,
+        }
+    }
+
+    fn value<'a>(&self, row: &'a Row) -> Option<Cow<'a, DataType>> {
+        row.at(self.slot?)
+    }
+
+    fn not_found(&self) -> FerrousDBError {
+        FerrousDBError::ColumnNotFound(match &self.qualifier {
+            Some(qualifier) => format!("{qualifier}.{}", self.name),
+            None => self.name.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Operator {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    Concatenate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Function {
+    Lower,
+    Upper,
+    Length,
+    Trim,
+    Substr,
+    Replace,
+    Abs,
+    Coalesce,
+    NullIf,
+}
+
+/// Says what the names in an expression stand for, when it is read.
+pub(crate) trait Names {
+    /// A name, in parts.
+    fn column(&self, parts: &[Ident]) -> Result<Column, FerrousDBError>;
+
+    /// What stands for the value of an aggregate, such as `COUNT(*)`.
+    fn aggregate(&self, function: &ast::Function) -> Result<Column, FerrousDBError> {
+        Err(parse_error(format!(
+            "The aggregate {function} cannot be used here"
+        )))
+    }
+}
+
+/// Names of columns without the one of their table.
+pub(crate) struct Unqualified;
+
+impl Names for Unqualified {
+    fn column(&self, parts: &[Ident]) -> Result<Column, FerrousDBError> {
+        match parts {
+            [name] => Ok(Column::named(&name.value)),
+            _ => Err(parse_error(format!(
+                "Unsupported name {}: name the column without its table",
+                Expr::CompoundIdentifier(parts.to_vec())
+            ))),
+        }
+    }
+}
+
+/// Any name, with the one of its table if that is written.
+pub(crate) struct AsWritten;
+
+impl Names for AsWritten {
+    fn column(&self, parts: &[Ident]) -> Result<Column, FerrousDBError> {
+        let (name, qualifier) = match parts {
+            [qualifier @ .., name] => (name, qualifier),
+            [] => return Err(parse_error("A name needs a part")),
+        };
+        Ok(Column {
+            qualifier: (!qualifier.is_empty()).then(|| joined(qualifier)),
+            ..Column::named(&name.value)
+        })
+    }
+}
+
+/// A name in parts, without the quotes it may be written with.
+pub(crate) fn joined(parts: &[Ident]) -> String {
+    let parts: Vec<&str> = parts.iter().map(|part| part.value.as_str()).collect();
+    parts.join(".")
+}
+
+/// Where the values of columns are.
+pub(crate) trait Columns {
+    fn find(&self, column: &Column) -> Result<Slot, FerrousDBError>;
+
+    fn kind(&self, slot: Slot) -> Kind;
+}
+
+impl Columns for Table {
+    fn find(&self, column: &Column) -> Result<Slot, FerrousDBError> {
+        let slot = match column.qualifier {
+            None => self.slot(&column.name),
+            Some(_) => None,
+        };
+        slot.ok_or_else(|| column.not_found())
+    }
+
+    fn kind(&self, slot: Slot) -> Kind {
+        self.type_at(slot)
+    }
+}
+
+impl Operator {
+    fn from_sql(operator: &BinaryOperator) -> Option<Self> {
+        match operator {
+            BinaryOperator::Plus => Some(Operator::Add),
+            BinaryOperator::Minus => Some(Operator::Subtract),
+            BinaryOperator::Multiply => Some(Operator::Multiply),
+            BinaryOperator::Divide => Some(Operator::Divide),
+            BinaryOperator::Modulo => Some(Operator::Remainder),
+            BinaryOperator::StringConcat => Some(Operator::Concatenate),
+            _ => None,
+        }
+    }
+
+    /// Whether it is applied before `+` and `-`. The parser takes `||` for one
+    /// that is.
+    fn is_tight(self) -> bool {
+        !matches!(self, Operator::Add | Operator::Subtract)
+    }
+
+    fn symbol(self) -> &'static str {
+        match self {
+            Operator::Add => "+",
+            Operator::Subtract => "-",
+            Operator::Multiply => "*",
+            Operator::Divide => "/",
+            Operator::Remainder => "%",
+            Operator::Concatenate => "||",
+        }
+    }
+
+    fn apply(self, left: &DataType, right: &DataType) -> Result<DataType, FerrousDBError> {
+        use Operator::*;
+        let failed = |why: &str| {
+            let symbol = self.symbol();
+            let (left, right) = (shown(left), shown(right));
+            FerrousDBError::Evaluation(format!("{left} {symbol} {right} {why}"))
+        };
+        let (left, right) = match (left, right) {
+            (DataType::Text(left), DataType::Text(right)) if self == Concatenate => {
+                return Ok(DataType::Text(format!("{left}{right}")));
+            }
+            (DataType::Integer(left), DataType::Integer(right)) if self != Concatenate => {
+                let result = match self {
+                    Add => left.checked_add(*right),
+                    Subtract => left.checked_sub(*right),
+                    Multiply => left.checked_mul(*right),
+                    Divide | Remainder if *right == 0 => return Err(failed("divides by zero")),
+                    Divide => left.checked_div(*right),
+                    // What is left of the smallest number is zero too.
+                    _ => Some(left.wrapping_rem(*right)),
+                };
+                let result = result.ok_or_else(|| failed("does not fit an INTEGER"))?;
+                return Ok(DataType::Integer(result));
+            }
+            (left, right) if self != Concatenate => (number(left), number(right)),
+            _ => (None, None),
+        };
+        let (Some(left), Some(right)) = (left, right) else {
+            return Err(failed("has values of the wrong type"));
+        };
+        let result = match self {
+            Add => left + right,
+            Subtract => left - right,
+            Multiply => left * right,
+            Divide | Remainder if right == 0.0 => return Err(failed("divides by zero")),
+            Divide => left / right,
+            _ => left % right,
+        };
+        let result = Real::new(result).ok_or_else(|| failed("does not fit a REAL"))?;
+        Ok(DataType::Real(result))
+    }
+}
+
+fn number(value: &DataType) -> Option<f64> {
+    match value {
+        DataType::Integer(number) => Some(*number as f64),
+        DataType::Real(number) => Some(number.get()),
+        _ => None,
+    }
+}
+
+impl Function {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name.to_uppercase().as_str() {
+            "LOWER" => Function::Lower,
+            "UPPER" => Function::Upper,
+            "LENGTH" => Function::Length,
+            "TRIM" => Function::Trim,
+            "SUBSTR" => Function::Substr,
+            "REPLACE" => Function::Replace,
+            "ABS" => Function::Abs,
+            "COALESCE" => Function::Coalesce,
+            "NULLIF" => Function::NullIf,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Function::Lower => "LOWER",
+            Function::Upper => "UPPER",
+            Function::Length => "LENGTH",
+            Function::Trim => "TRIM",
+            Function::Substr => "SUBSTR",
+            Function::Replace => "REPLACE",
+            Function::Abs => "ABS",
+            Function::Coalesce => "COALESCE",
+            Function::NullIf => "NULLIF",
+        }
+    }
+
+    /// The fewest and the most values it takes.
+    fn takes(self) -> (usize, usize) {
+        match self {
+            Function::Lower | Function::Upper | Function::Length => (1, 1),
+            Function::Trim | Function::Abs => (1, 1),
+            Function::Substr => (2, 3),
+            Function::Replace => (3, 3),
+            Function::Coalesce => (2, usize::MAX),
+            Function::NullIf => (2, 2),
+        }
+    }
+
+    /// A call of it, if it takes as many values.
+    fn call(self, arguments: Vec<Scalar>) -> Result<Scalar, FerrousDBError> {
+        let (fewest, most) = self.takes();
+        if (fewest..=most).contains(&arguments.len()) {
+            return Ok(Scalar::Call(self, arguments));
+        }
+        let takes = match (fewest, most) {
+            (fewest, usize::MAX) => format!("at least {fewest} values"),
+            (1, 1) => "1 value".to_string(),
+            (fewest, most) if fewest == most => format!("{fewest} values"),
+            (fewest, most) => format!("{fewest} or {most} values"),
+        };
+        Err(parse_error(format!(
+            "{} takes {takes}, not {}",
+            self.name(),
+            arguments.len()
+        )))
+    }
+
+    /// Checks the types of the values it is called with, and gives that of the
+    /// result.
+    fn bind(self, arguments: &mut [Scalar], columns: &dyn Columns) -> Result<Kind, FerrousDBError> {
+        let kinds = arguments
+            .iter_mut()
+            .map(|argument| argument.bind(columns))
+            .collect::<Result<Vec<Kind>, _>>()?;
+        let needs = |at: usize, types: &[&str]| match (arguments.get(at), kinds.get(at)) {
+            (Some(argument), Some(kind)) => needs(self.name(), argument, *kind, types),
+            _ => Ok(()),
+        };
+        match self {
+            Function::Lower | Function::Upper | Function::Trim => {
+                needs(0, &["TEXT"])?;
+                Ok(Some("TEXT"))
+            }
+            Function::Length => {
+                needs(0, &["TEXT", "BLOB"])?;
+                Ok(Some("INTEGER"))
+            }
+            Function::Substr => {
+                needs(0, &["TEXT"])?;
+                needs(1, &["INTEGER"])?;
+                needs(2, &["INTEGER"])?;
+                Ok(Some("TEXT"))
+            }
+            Function::Replace => {
+                for at in 0..3 {
+                    needs(at, &["TEXT"])?;
+                }
+                Ok(Some("TEXT"))
+            }
+            Function::Abs => {
+                needs(0, &["INTEGER", "REAL"])?;
+                Ok(kinds[0])
+            }
+            Function::Coalesce => same_kind(arguments.iter_mut().zip(kinds)),
+            Function::NullIf => {
+                let [left, right] = arguments else {
+                    return Ok(None);
+                };
+                check_comparable(left, kinds[0], right, kinds[1])?;
+                Ok(kinds[0])
+            }
+        }
+    }
+
+    fn value<'a>(
+        self,
+        arguments: &'a [Scalar],
+        row: &'a Row,
+    ) -> Result<Option<Cow<'a, DataType>>, FerrousDBError> {
+        if self == Function::Coalesce {
+            for argument in arguments {
+                if let Some(value) = argument.eval(row)? {
+                    return Ok(Some(value));
+                }
+            }
+            return Ok(None);
+        }
+        let values = arguments
+            .iter()
+            .map(|argument| argument.eval(row))
+            .collect::<Result<Vec<_>, _>>()?;
+        if self == Function::NullIf {
+            let [left, right] = <[_; 2]>::try_from(values).unwrap_or_default();
+            let are_equal = match (&left, &right) {
+                (Some(left), Some(right)) => condition::compare(left, right),
+                _ => None,
+            };
+            return Ok(left.filter(|_| are_equal != Some(Ordering::Equal)));
+        }
+        let mut known = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Some(value) => known.push(value),
+                None => return Ok(None),
+            }
+        }
+        let known: Vec<&DataType> = known.iter().map(Cow::as_ref).collect();
+        self.of_values(&known).map(|value| Some(Cow::Owned(value)))
+    }
+
+    /// Its result, for values that are not NULL.
+    fn of_values(self, values: &[&DataType]) -> Result<DataType, FerrousDBError> {
+        Ok(match (self, values) {
+            (Function::Lower, [DataType::Text(text)]) => DataType::Text(text.to_lowercase()),
+            (Function::Upper, [DataType::Text(text)]) => DataType::Text(text.to_uppercase()),
+            (Function::Trim, [DataType::Text(text)]) => {
+                DataType::Text(text.trim_matches(' ').to_string())
+            }
+            (Function::Length, [DataType::Text(text)]) => length(text.chars().count()),
+            (Function::Length, [DataType::Blob(bytes)]) => length(bytes.len()),
+            (Function::Substr, [DataType::Text(text), DataType::Integer(start)]) => {
+                DataType::Text(substr(text, *start, None)?)
+            }
+            (
+                Function::Substr,
+                [DataType::Text(text), DataType::Integer(start), DataType::Integer(count)],
+            ) => DataType::Text(substr(text, *start, Some(*count))?),
+            (
+                Function::Replace,
+                [DataType::Text(text), DataType::Text(from), DataType::Text(to)],
+            ) => DataType::Text(match from.is_empty() {
+                true => text.clone(),
+                false => text.replace(from.as_str(), to),
+            }),
+            (Function::Abs, [DataType::Integer(number)]) => {
+                DataType::Integer(number.checked_abs().ok_or_else(|| {
+                    let why = format!("ABS({number}) does not fit an INTEGER");
+                    FerrousDBError::Evaluation(why)
+                })?)
+            }
+            (Function::Abs, [value @ DataType::Real(number)]) => {
+                let positive = Real::new(number.get().abs());
+                positive.map_or_else(|| (*value).clone(), DataType::Real)
+            }
+            _ => {
+                let name = self.name();
+                return Err(FerrousDBError::Evaluation(format!(
+                    "{name} was given values of the wrong type"
+                )));
+            }
+        })
+    }
+}
+
+fn length(count: usize) -> DataType {
+    DataType::Integer(i64::try_from(count).unwrap_or(i64::MAX))
+}
+
+/// The characters of `text` from `start` on, which is 1 for the first and -1
+/// for the last.
+fn substr(text: &str, start: i64, count: Option<i64>) -> Result<String, FerrousDBError> {
+    let characters = text.chars().count() as i128;
+    let first = match start {
+        0 => {
+            return Err(FerrousDBError::Evaluation(
+                "SUBSTR counts from 1, or from -1 at the end, so it cannot start at 0".to_string(),
+            ))
+        }
+        1.. => i128::from(start) - 1,
+        _ => characters + i128::from(start),
+    };
+    let end = match count {
+        None => characters,
+        Some(count @ 0..) => first + i128::from(count),
+        Some(count) => {
+            return Err(FerrousDBError::Evaluation(format!(
+                "SUBSTR cannot take {count} characters"
+            )))
+        }
+    };
+    let within = |at: i128| usize::try_from(at.clamp(0, characters)).unwrap_or(0);
+    let (first, end) = (within(first), within(end));
+    let taken = text.chars().skip(first).take(end.saturating_sub(first));
+    Ok(taken.collect())
+}
+
+/// Fails if an operator or a function takes other types than that of `scalar`.
+pub(crate) fn needs(
+    what: &str,
+    scalar: &Scalar,
+    kind: Kind,
+    types: &[&str],
+) -> Result<(), FerrousDBError> {
+    match kind {
+        Some(kind) if !types.contains(&kind) => Err(parse_error(format!(
+            "{what} takes {}, and {} is {kind}",
+            types.join(" or "),
+            scalar.brief()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Fails if two expressions are of types that cannot be compared.
+pub(crate) fn check_comparable(
+    left: &Scalar,
+    left_kind: Kind,
+    right: &Scalar,
+    right_kind: Kind,
+) -> Result<(), FerrousDBError> {
+    match (left_kind, right_kind) {
+        (Some(one), Some(other)) if !condition::comparable(one, other) => {
+            Err(match (left, right) {
+                (Scalar::Column(column), Scalar::Column(_) | Scalar::Value(_))
+                | (Scalar::Value(_), Scalar::Column(column)) => {
+                    FerrousDBError::TypeMismatch(column.name.clone())
+                }
+                (Scalar::Value(left), Scalar::Value(right)) => {
+                    parse_error(format!("Cannot compare {left} with {right}"))
+                }
+                _ => parse_error(format!(
+                    "Cannot compare {} with {}",
+                    left.brief(),
+                    right.brief()
+                )),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The type that all of some expressions are of. Whole numbers become reals
+/// among reals.
+pub(crate) fn same_kind<'a>(
+    scalars: impl Iterator<Item = (&'a mut Scalar, Kind)>,
+) -> Result<Kind, FerrousDBError> {
+    let mut scalars: Vec<(&mut Scalar, Kind)> = scalars.collect();
+    let known = |(scalar, kind): &(&mut Scalar, Kind)| kind.map(|kind| (scalar.brief(), kind));
+    let mut kinds = scalars.iter().filter_map(known);
+    let Some((first, kind)) = kinds.next() else {
+        return Ok(None);
+    };
+    if let Some((other, other_kind)) = kinds.find(|(_, other)| !condition::comparable(kind, other))
+    {
+        return Err(parse_error(format!(
+            "{first} is {kind} and {other} is {other_kind}: they have to be of one type"
+        )));
+    }
+    if !scalars.iter().any(|(_, kind)| *kind == Some("REAL")) {
+        return Ok(Some(kind));
+    }
+    for (scalar, kind) in &mut scalars {
+        if *kind == Some("INTEGER") {
+            let whole = std::mem::replace(&mut **scalar, Scalar::Null);
+            **scalar = Scalar::Cast(Box::new(whole), "REAL");
+        }
+    }
+    Ok(Some("REAL"))
+}
+
+/// Whether some values of one type can be read as the other.
+fn can_be_read_as(from: &str, to: &str) -> bool {
+    from == to
+        || matches!(
+            (from, to),
+            ("TEXT", "INTEGER" | "REAL" | "BOOLEAN")
+                | ("REAL", "INTEGER" | "TEXT")
+                | ("INTEGER", "REAL" | "TEXT")
+                | ("BOOLEAN", "TEXT")
+        )
+}
+
+impl Scalar {
+    /// Reads an expression. What its names are about is left for
+    /// [`Scalar::bind`].
+    pub(crate) fn from_expr(expr: &Expr, names: &dyn Names) -> Result<Scalar, FerrousDBError> {
+        match expr {
+            Expr::Nested(inner) => Scalar::from_expr(inner, names),
+            _ if condition::is_condition(expr) => Condition::from_expr(expr, names)
+                .map(|condition| Scalar::Condition(condition.into())),
+            _ => Scalar::operand(expr, names),
+        }
+    }
+
+    /// Reads what an operator is applied to, where a condition has to be in
+    /// brackets. Without them `a < b < c` and `a = b IS NULL` would be read as
+    /// what few would take them for, and long chains of them would be as deep
+    /// as they are long.
+    pub(crate) fn operand(expr: &Expr, names: &dyn Names) -> Result<Scalar, FerrousDBError> {
+        match expr {
+            Expr::Nested(inner) => Scalar::from_expr(inner, names),
+            _ if params::is_null(expr) => Ok(Scalar::Null),
+            Expr::Identifier(name) => {
+                let column = names.column(std::slice::from_ref(name))?;
+                Ok(Scalar::Column(column))
+            }
+            Expr::CompoundIdentifier(parts) => names.column(parts).map(Scalar::Column),
+            Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr: inner,
+            } => match literal(expr) {
+                Ok(value) => Ok(Scalar::Value(value)),
+                // A number that does not fit.
+                Err(err) if matches!(**inner, Expr::Value(ast::Value::Number(..))) => Err(err),
+                Err(_) => negative(Scalar::operand(inner, names)?),
+            },
+            Expr::BinaryOp { op, .. } => {
+                let last = Operator::from_sql(op).ok_or_else(|| unsupported(expr))?;
+                Scalar::chain(expr, last.is_tight(), names)
+            }
+            Expr::Cast {
+                kind: CastKind::Cast,
+                expr: inner,
+                data_type,
+                format: None,
+            } => {
+                let written = data_type.to_string();
+                let to =
+                    canonical_type(&written).ok_or(FerrousDBError::UnsupportedType(written))?;
+                Ok(Scalar::Cast(Scalar::from_expr(inner, names)?.into(), to))
+            }
+            Expr::Trim {
+                expr: inner,
+                trim_where: None,
+                trim_what: None,
+                trim_characters: None,
+            } => Function::Trim.call(vec![Scalar::from_expr(inner, names)?]),
+            Expr::Substring {
+                expr: text,
+                substring_from: Some(from),
+                substring_for,
+                special: _,
+            } => {
+                let arguments = [Some(text), Some(from), substring_for.as_ref()];
+                let arguments = arguments.into_iter().flatten();
+                let arguments = arguments.map(|argument| Scalar::from_expr(argument, names));
+                Function::Substr.call(arguments.collect::<Result<_, _>>()?)
+            }
+            Expr::Function(function) => Scalar::call(function, names),
+            Expr::Value(_) => literal(expr).map(Scalar::Value),
+            _ => Err(unsupported(expr)),
+        }
+    }
+
+    /// Reads operators of one precedence. They are nested to the left, so they
+    /// are walked in a loop.
+    fn chain(expr: &Expr, tight: bool, names: &dyn Names) -> Result<Scalar, FerrousDBError> {
+        let mut links = Vec::new();
+        let mut first = expr;
+        while let Expr::BinaryOp { left, op, right } = first {
+            match Operator::from_sql(op) {
+                Some(operator) if operator.is_tight() == tight => {
+                    links.push((operator, right));
+                    first = left;
+                }
+                _ => break,
+            }
+        }
+        let first = Scalar::operand(first, names)?;
+        let links = links.into_iter().rev();
+        let links = links.map(|(operator, right)| Ok((operator, Scalar::operand(right, names)?)));
+        Ok(Scalar::Chain(
+            Box::new(first),
+            links.collect::<Result<_, FerrousDBError>>()?,
+        ))
+    }
+
+    fn call(function: &ast::Function, names: &dyn Names) -> Result<Scalar, FerrousDBError> {
+        let name = names::plain(&function.name);
+        if is_aggregate(&name) {
+            return names.aggregate(function).map(Scalar::Column);
+        }
+        let Some(known) = Function::named(&name) else {
+            return Err(parse_error(format!("Unknown function {name}")));
+        };
+        let wrong = || parse_error(format!("Unsupported call {function}"));
+        let ast::Function {
+            name: _,
+            parameters: ast::FunctionArguments::None,
+            args: ast::FunctionArguments::List(list),
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group,
+        } = function
+        else {
+            return Err(wrong());
+        };
+        let ast::FunctionArgumentList {
+            duplicate_treatment: None,
+            args,
+            clauses,
+        } = list
+        else {
+            return Err(wrong());
+        };
+        if !within_group.is_empty() || !clauses.is_empty() {
+            return Err(wrong());
+        }
+        let arguments = args.iter().map(|argument| match argument {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr)) => {
+                Scalar::from_expr(expr, names)
+            }
+            _ => Err(wrong()),
+        });
+        known.call(arguments.collect::<Result<_, _>>()?)
+    }
+
+    /// Looks for the columns it names and checks the types in it. Gives that of
+    /// its value.
+    pub(crate) fn bind(&mut self, columns: &dyn Columns) -> Result<Kind, FerrousDBError> {
+        match self {
+            Scalar::Column(column) => {
+                let slot = columns.find(column)?;
+                column.slot = Some(slot);
+                Ok(columns.kind(slot))
+            }
+            Scalar::Value(value) => Ok(Some(value.get_type())),
+            Scalar::Null => Ok(None),
+            Scalar::Negative(inner) => {
+                let kind = inner.bind(columns)?;
+                needs("-", inner, kind, NUMBERS)?;
+                Ok(kind)
+            }
+            Scalar::Chain(first, links) => {
+                let mut kind = first.bind(columns)?;
+                let mut before = Some(&**first);
+                for (operator, right) in links {
+                    let right_kind = right.bind(columns)?;
+                    let types = match operator {
+                        Operator::Concatenate => &["TEXT"],
+                        _ => NUMBERS,
+                    };
+                    let symbol = operator.symbol();
+                    match before.take() {
+                        Some(left) => needs(symbol, left, kind, types)?,
+                        None => needs_result(symbol, kind, types)?,
+                    }
+                    needs(symbol, right, right_kind, types)?;
+                    kind = match (operator, kind, right_kind) {
+                        (Operator::Concatenate, ..) => Some("TEXT"),
+                        (_, Some("REAL"), _) | (_, _, Some("REAL")) => Some("REAL"),
+                        (_, Some("INTEGER"), Some("INTEGER")) => Some("INTEGER"),
+                        _ => None,
+                    };
+                }
+                Ok(kind)
+            }
+            Scalar::Cast(inner, to) => {
+                let kind = inner.bind(columns)?;
+                if let Some(from) = kind.filter(|from| !can_be_read_as(from, to)) {
+                    return Err(parse_error(format!(
+                        "{} is {from}, which is never read as {to}",
+                        inner.brief()
+                    )));
+                }
+                Ok(Some(to))
+            }
+            Scalar::Call(function, arguments) => function.bind(arguments, columns),
+            Scalar::Condition(condition) => {
+                condition.bind(columns)?;
+                Ok(Some("BOOLEAN"))
+            }
+        }
+    }
+
+    /// Its value for a row, where `None` is NULL.
+    pub(crate) fn eval<'a>(
+        &'a self,
+        row: &'a Row,
+    ) -> Result<Option<Cow<'a, DataType>>, FerrousDBError> {
+        Ok(match self {
+            Scalar::Column(column) => column.value(row),
+            Scalar::Value(value) => Some(Cow::Borrowed(value)),
+            Scalar::Null => None,
+            Scalar::Negative(inner) => match inner.eval(row)? {
+                Some(value) => Some(Cow::Owned(negated(&value).ok_or_else(|| {
+                    FerrousDBError::Evaluation(format!("-({}) has no value", shown(&value)))
+                })?)),
+                None => None,
+            },
+            Scalar::Chain(first, links) => {
+                let mut result = first.eval(row)?;
+                for (operator, right) in links {
+                    result = match (result, right.eval(row)?) {
+                        (Some(left), Some(right)) => {
+                            Some(Cow::Owned(operator.apply(&left, &right)?))
+                        }
+                        _ => None,
+                    };
+                }
+                result
+            }
+            Scalar::Cast(inner, to) => match inner.eval(row)? {
+                Some(value) if value.get_type() == *to => Some(value),
+                Some(value) => {
+                    let converted = condition::converted(to, value.clone().into_owned());
+                    Some(Cow::Owned(converted.ok_or_else(|| {
+                        let value = shown(&value);
+                        FerrousDBError::Evaluation(format!("{value} cannot be read as {to}"))
+                    })?))
+                }
+                None => None,
+            },
+            Scalar::Call(function, arguments) => function.value(arguments, row)?,
+            Scalar::Condition(condition) => {
+                let holds = condition.test(row)?;
+                holds.map(|holds| Cow::Owned(DataType::Boolean(holds)))
+            }
+        })
+    }
+
+    /// Writes it as SQL, with the columns as `sql_name` says.
+    pub(crate) fn write(&self, text: &mut String, sql_name: &dyn Fn(&Column) -> String) {
+        match self {
+            Scalar::Column(column) => text.push_str(&sql_name(column)),
+            Scalar::Value(DataType::Text(value)) => {
+                text.push('\'');
+                text.push_str(&value.replace('\'', "''"));
+                text.push('\'');
+            }
+            Scalar::Value(value) => text.push_str(&value.get_value()),
+            Scalar::Null => text.push_str("NULL"),
+            Scalar::Negative(inner) => {
+                text.push('-');
+                // Two signs would start a comment.
+                let is_negative = match &**inner {
+                    Scalar::Value(value) => value.get_value().starts_with('-'),
+                    Scalar::Negative(_) => true,
+                    _ => false,
+                };
+                let grouped = is_negative || matches!(**inner, Scalar::Chain(..));
+                inner.write_grouped(text, sql_name, grouped);
+            }
+            Scalar::Chain(first, links) => {
+                let tight = links.iter().any(|(operator, _)| operator.is_tight());
+                // Those of the other precedence need no brackets if they are
+                // applied first.
+                let grouped = |operand: &Scalar| match operand {
+                    Scalar::Chain(_, links) => {
+                        tight || !links.iter().any(|(operator, _)| operator.is_tight())
+                    }
+                    _ => false,
+                };
+                first.write_grouped(text, sql_name, grouped(first));
+                for (operator, right) in links {
+                    text.push(' ');
+                    text.push_str(operator.symbol());
+                    text.push(' ');
+                    right.write_grouped(text, sql_name, grouped(right));
+                }
+            }
+            Scalar::Cast(inner, to) => {
+                text.push_str("CAST(");
+                inner.write(text, sql_name);
+                text.push_str(" AS ");
+                text.push_str(to);
+                text.push(')');
+            }
+            Scalar::Call(function, arguments) => {
+                text.push_str(function.name());
+                text.push('(');
+                for (position, argument) in arguments.iter().enumerate() {
+                    if position > 0 {
+                        text.push_str(", ");
+                    }
+                    argument.write(text, sql_name);
+                }
+                text.push(')');
+            }
+            Scalar::Condition(condition) => {
+                text.push('(');
+                condition.write(text, sql_name);
+                text.push(')');
+            }
+        }
+    }
+
+    fn write_grouped(
+        &self,
+        text: &mut String,
+        sql_name: &dyn Fn(&Column) -> String,
+        grouped: bool,
+    ) {
+        if grouped {
+            text.push('(');
+        }
+        self.write(text, sql_name);
+        if grouped {
+            text.push(')');
+        }
+    }
+
+    /// It as SQL for a message, cut if it is long.
+    pub(crate) fn brief(&self) -> String {
+        let mut text = String::new();
+        self.write(&mut text, &|column| condition::sql_column(column, false));
+        cut(&text)
+    }
+
+    /// Calls `visit` with each column it names, in the order they are written.
+    pub(crate) fn each_column<'a>(&'a self, visit: &mut dyn FnMut(&'a Column)) {
+        match self {
+            Scalar::Column(column) => visit(column),
+            Scalar::Value(_) | Scalar::Null => {}
+            Scalar::Negative(inner) | Scalar::Cast(inner, _) => inner.each_column(visit),
+            Scalar::Chain(first, links) => {
+                first.each_column(visit);
+                for (_, right) in links {
+                    right.each_column(visit);
+                }
+            }
+            Scalar::Call(_, arguments) => {
+                for argument in arguments {
+                    argument.each_column(visit);
+                }
+            }
+            Scalar::Condition(condition) => condition.each_column(visit),
+        }
+    }
+
+    pub(crate) fn change_columns(&mut self, change: &mut dyn FnMut(&mut Column)) {
+        match self {
+            Scalar::Column(column) => change(column),
+            Scalar::Value(_) | Scalar::Null => {}
+            Scalar::Negative(inner) | Scalar::Cast(inner, _) => inner.change_columns(change),
+            Scalar::Chain(first, links) => {
+                first.change_columns(change);
+                for (_, right) in links {
+                    right.change_columns(change);
+                }
+            }
+            Scalar::Call(_, arguments) => {
+                for argument in arguments {
+                    argument.change_columns(change);
+                }
+            }
+            Scalar::Condition(condition) => condition.change_columns(change),
+        }
+    }
+}
+
+/// The opposite of `scalar`, which is a value if that one is.
+fn negative(scalar: Scalar) -> Result<Scalar, FerrousDBError> {
+    let Scalar::Value(value) = scalar else {
+        return Ok(Scalar::Negative(scalar.into()));
+    };
+    if let Some(value) = negated(&value) {
+        return Ok(Scalar::Value(value));
+    }
+    let kind = Some(value.get_type());
+    let scalar = Scalar::Value(value);
+    needs("-", &scalar, kind, NUMBERS)?;
+    Ok(Scalar::Negative(scalar.into()))
+}
+
+/// The opposite of a number, if there is one.
+fn negated(value: &DataType) -> Option<DataType> {
+    match value {
+        DataType::Integer(number) => number.checked_neg().map(DataType::Integer),
+        DataType::Real(number) => Real::new(-number.get()).map(DataType::Real),
+        _ => None,
+    }
+}
+
+/// Like [`needs`], for what operators before this one give.
+fn needs_result(what: &str, kind: Kind, types: &[&str]) -> Result<(), FerrousDBError> {
+    match kind {
+        Some(kind) if !types.contains(&kind) => Err(parse_error(format!(
+            "{what} takes {}, and what is before it is {kind}",
+            types.join(" or ")
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `name` is that of a function over the rows of a group.
+pub(crate) fn is_aggregate(name: &str) -> bool {
+    matches!(
+        name.to_uppercase().as_str(),
+        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+    )
+}
+
+/// A value for a message, cut if it is long.
+fn shown(value: &DataType) -> String {
+    cut(&value.to_string())
+}
+
+fn cut(text: &str) -> String {
+    const MOST: usize = 60;
+    match text.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+fn unsupported(expr: &Expr) -> FerrousDBError {
+    let what = match expr {
+        Expr::Subquery(_) | Expr::Exists { .. } => "Subqueries are not supported, as in",
+        Expr::Cast { .. } => "Unsupported conversion, use CAST(value AS type):",
+        _ if condition::is_condition(expr) => {
+            "A condition that something is applied to needs brackets:"
+        }
+        _ => {
+            "Unsupported expression, use values, columns, + - * / % ||, CAST and the functions \
+             LOWER, UPPER, LENGTH, TRIM, SUBSTR, REPLACE, ABS, COALESCE and NULLIF:"
+        }
+    };
+    parse_error(format!("{what} {}", cut(&expr.to_string())))
+}
+
+fn parse_error(message: impl Into<String>) -> FerrousDBError {
+    FerrousDBError::ParseError(message.into())
+}

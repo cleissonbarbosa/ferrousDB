@@ -130,6 +130,10 @@ enum Condition {
     Compare(Operand, &'static str, Operand),
     IsNull(String, bool),
     Flag(String),
+    /// Whether it is not, the column and the pattern.
+    Like(bool, String, String),
+    In(bool, Operand, Vec<Operand>),
+    Between(bool, Operand, Operand, Operand),
     And(Vec<Condition>),
     Or(Vec<Condition>),
     Not(Box<Condition>),
@@ -181,6 +185,16 @@ impl Operand {
     }
 }
 
+fn is_like(text: &[char], pattern: &[char]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some(('%', rest)) => (0..=text.len()).any(|skip| is_like(&text[skip..], rest)),
+        Some((wanted, rest)) => text.split_first().is_some_and(|(found, text)| {
+            (*wanted == '_' || found == wanted) && is_like(text, rest)
+        }),
+    }
+}
+
 /// `name`, sometimes in the quotes it does not need.
 fn spelling(name: &str, rng: &mut Rng) -> String {
     match rng.below(8) {
@@ -201,10 +215,39 @@ impl Condition {
             };
         }
         let (column, kind) = table.columns[rng.below(table.columns.len())].clone();
-        match rng.below(9) {
+        match rng.below(14) {
             0 => Condition::IsNull(column, false),
             1 => Condition::IsNull(column, true),
             2 if kind == Type::Boolean => Condition::Flag(column),
+            9 | 10 if kind == Type::Text => {
+                let pieces = ["%", "_", "a", "b", "10", "'", "\\", " ", "😀", "A"];
+                let pattern = (0..rng.below(4)).map(|_| rng.pick(&pieces)).collect();
+                Condition::Like(rng.one_in(3), column, pattern)
+            }
+            11..=13 => {
+                let same_type: Vec<&(String, Type)> = table
+                    .columns
+                    .iter()
+                    .filter(|(_, other)| *other == kind)
+                    .collect();
+                let operand = |rng: &mut Rng| match rng.below(6) {
+                    0 => Operand::Null,
+                    1 => Operand::Column(rng.pick(&same_type).0.clone()),
+                    _ => Operand::Value(kind.value(rng)),
+                };
+                let negated = rng.one_in(3);
+                let column = match rng.one_in(4) {
+                    true => operand(rng),
+                    false => Operand::Column(column),
+                };
+                match rng.one_in(2) {
+                    true => {
+                        let list = (0..1 + rng.below(4)).map(|_| operand(rng)).collect();
+                        Condition::In(negated, column, list)
+                    }
+                    false => Condition::Between(negated, column, operand(rng), operand(rng)),
+                }
+            }
             choice => {
                 let operator = rng.pick(&["=", "=", "<>", "!=", "<", "<=", ">", ">="]);
                 let same_type: Vec<&(String, Type)> = table
@@ -237,6 +280,20 @@ impl Condition {
             Condition::IsNull(column, false) => format!("{} IS NULL", spelling(column, rng)),
             Condition::IsNull(column, true) => format!("{} IS NOT NULL", spelling(column, rng)),
             Condition::Flag(column) => spelling(column, rng),
+            Condition::Like(negated, column, pattern) => {
+                let not = if *negated { " NOT" } else { "" };
+                format!("{}{} LIKE {}", spelling(column, rng), not, quote(pattern))
+            }
+            Condition::In(negated, operand, list) => {
+                let not = if *negated { " NOT" } else { "" };
+                let list: Vec<String> = list.iter().map(|item| item.sql(rng)).collect();
+                format!("{}{} IN ({})", operand.sql(rng), not, list.join(", "))
+            }
+            Condition::Between(negated, operand, low, high) => {
+                let not = if *negated { " NOT" } else { "" };
+                let (low, high) = (low.sql(rng), high.sql(rng));
+                format!("{}{} BETWEEN {} AND {}", operand.sql(rng), not, low, high)
+            }
             Condition::And(parts) => {
                 let parts: Vec<String> = parts
                     .iter()
@@ -284,6 +341,27 @@ impl Condition {
                 DataType::Boolean(flag) => Some(*flag),
                 _ => unreachable!("only BOOLEAN columns stand alone"),
             },
+            Condition::Like(negated, column, pattern) => match row.get(column)? {
+                DataType::Text(text) => {
+                    let text: Vec<char> = text.chars().collect();
+                    let pattern: Vec<char> = pattern.chars().collect();
+                    Some(is_like(&text, &pattern) != *negated)
+                }
+                _ => unreachable!("only TEXT columns are LIKE a pattern"),
+            },
+            // As standard SQL defines them.
+            Condition::In(negated, operand, list) => {
+                let equal = |item: &Operand| Condition::Compare(operand.clone(), "=", item.clone());
+                let one_is = Condition::Or(list.iter().map(equal).collect());
+                one_is.test(row).map(|holds| holds != *negated)
+            }
+            Condition::Between(negated, operand, low, high) => {
+                let within = Condition::And(vec![
+                    Condition::Compare(operand.clone(), ">=", low.clone()),
+                    Condition::Compare(operand.clone(), "<=", high.clone()),
+                ]);
+                within.test(row).map(|holds| holds != *negated)
+            }
             Condition::And(parts) => {
                 let tests: Vec<Option<bool>> = parts.iter().map(|part| part.test(row)).collect();
                 if tests.contains(&Some(false)) {
@@ -348,10 +426,13 @@ const REFUSED: &[&str] = &[
     "missing = 1",
     "missing IS NULL",
     "missing",
-    "c0 LIKE 'a%'",
-    "c0 IN (1, 2)",
-    "c0 BETWEEN 1 AND 2",
-    "c0 + 1 = 2",
+    "c0 LIKE missing",
+    "c0 IN (1, 'x', true)",
+    "c0 IN (SELECT 1)",
+    "c0 BETWEEN 1 AND missing",
+    "c0 ^ 1 = 2",
+    "c0 || 1 = c0",
+    "missing(c0) = c0",
     "c0 = (SELECT 1)",
     "c0 = 1 = 1",
     "1",

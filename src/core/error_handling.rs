@@ -14,6 +14,10 @@ pub enum FerrousDBError {
     #[error("Parse error: {0}")]
     ParseError(String),
 
+    /// An expression that has no value, such as `1 / 0`.
+    #[error("Evaluation error: {0}")]
+    Evaluation(String),
+
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
 

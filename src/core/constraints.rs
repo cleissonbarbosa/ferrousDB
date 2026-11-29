@@ -370,10 +370,16 @@ pub(crate) fn references_to<'a>(
 /// Whether the condition of a CHECK is true or unknown for every row in
 /// `rows`.
 fn check_holds(table: &Table, text: &str, rows: &[&Row]) -> Result<bool, FerrousDBError> {
-    let condition = Condition::parse(table, text).map_err(|err| {
+    let fault = |err: FerrousDBError| {
         FerrousDBError::ConstraintViolation(format!("CHECK {} cannot be evaluated: {}", text, err))
-    })?;
-    Ok(!rows.iter().any(|row| condition.is_false(row)))
+    };
+    let condition = Condition::parse(table, text).map_err(fault)?;
+    for row in rows {
+        if condition.is_false(row).map_err(fault)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The values the rows have in the column at a position, but for NULL.
@@ -495,7 +501,7 @@ pub(crate) fn column_from_definition(
                 *on_update,
             )?),
             ColumnOption::Check(condition) => {
-                let condition = Condition::from_expr(condition)?;
+                let condition = Condition::unqualified(condition)?;
                 first_column(&condition)?;
                 constraints.push(Constraint::Check(condition.to_sql()?))
             }
@@ -567,7 +573,7 @@ fn table_constraint(constraint: &TableConstraint) -> Result<(String, Constraint)
             refuse_name(name.as_ref())?;
             // A CHECK is tested on whole rows, so it means the same wherever
             // it is kept.
-            let condition = Condition::from_expr(expr)?;
+            let condition = Condition::unqualified(expr)?;
             let column = first_column(&condition)?.to_string();
             Ok((column, Constraint::Check(condition.to_sql()?)))
         }

@@ -172,7 +172,7 @@ fn number(digits: &str) -> Option<DataType> {
 /// would change, delete or return rows that were not asked for.
 fn where_text(selection: Option<&Expr>) -> Result<Option<String>, FerrousDBError> {
     selection
-        .map(|expr| Condition::from_expr(expr)?.to_sql())
+        .map(|expr| Condition::unqualified(expr)?.to_sql())
         .transpose()
 }
 
@@ -591,12 +591,12 @@ mod tests {
         for sql in [
             "UPDATE t SET a = a + 1",
             "UPDATE t SET a = 1, a = 2",
-            "UPDATE t SET a = 1 WHERE b LIKE 'x%'",
-            "UPDATE t SET a = 1 WHERE b + 1 = 2",
-            "DELETE FROM t WHERE b IN (1, 2)",
-            "DELETE FROM t WHERE b BETWEEN 1 AND 2",
+            "UPDATE t SET a = 1 WHERE b SIMILAR TO 'x%'",
+            "UPDATE t SET a = 1 WHERE b ^ 1 = 2",
+            "DELETE FROM t WHERE b IN (SELECT 1)",
+            "DELETE FROM t WHERE b = 1 = 2",
             "DELETE FROM t WHERE b = 2 OR c = 1e400",
-            "SELECT * FROM t WHERE lower(b) = 'x'",
+            "SELECT * FROM t WHERE soundex(b) = 'x'",
             "SELECT * FROM t WHERE b = (SELECT 1)",
         ] {
             assert!(parse_sql(sql).is_err(), "{}", sql);

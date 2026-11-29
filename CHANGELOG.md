@@ -22,6 +22,8 @@ commit `d1c4d81`.
     `age = '30'` on an `INTEGER` column.
   - Two columns of different types fail the same way.
   - Two literals of different types fail with `Cannot compare ...`.
+- `FerrousDBError` has another variant, `Evaluation`, for what has no value: a division by
+  zero or a number that does not fit is an error, and not `NULL`.
 - A `SELECT` with a clause the engine does not support is refused with an error.
   Earlier versions read some fields of a `SELECT` and ignored the rest, so a
   clause such as `DISTINCT` could be dropped without a message.
@@ -84,6 +86,9 @@ commit `d1c4d81`.
   `IS NULL`, `IS NOT NULL` and parentheses, in `SELECT`, `UPDATE`, `DELETE` and
   `CHECK`. Literals are converted to the type of the column they are compared
   with.
+- In conditions: `LIKE`, `ILIKE`, `IN`, `BETWEEN` and their opposites, the operators `+`, `-`,
+  `*`, `/`, `%` and `||`, `CAST`, and the functions `LOWER`, `UPPER`, `LENGTH`, `TRIM`,
+  `SUBSTR`, `REPLACE`, `ABS`, `COALESCE` and `NULLIF`. `LIKE` is case sensitive.
 - Types `REAL` (`FLOAT`, `DOUBLE`, `DOUBLE PRECISION`) and `BLOB`, with the literals
   `2.5`, `1e3` and `x'0AFF'`. `INTEGER` and `REAL` are compared without rounding.
 - Every row has an id, which `rowid` reads. It never changes and is not used again.

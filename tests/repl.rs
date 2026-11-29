@@ -131,7 +131,7 @@ fn rejected_statements_are_reported_and_change_nothing() {
          CREATE TABLE users (name TEXT)\n\
          INSERT INTO users (name, age) VALUES (30, 'Alice')\n\
          INSERT INTO users (name, age) VALUES ('Alice', 30)\n\
-         UPDATE users SET age = 99 WHERE name LIKE 'A%'\n\
+         UPDATE users SET age = 99 WHERE name SIMILAR TO 'A%'\n\
          UPDATE users SET age = 99 WHERE idade > 10\n\
          DELETE FROM users WHERE name = 'Zed'\n\
          SELECT * FROM users LIMIT 0\n\

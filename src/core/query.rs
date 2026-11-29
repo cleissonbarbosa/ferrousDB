@@ -13,6 +13,7 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
     cmp::Ordering,
     collections::{HashMap, HashSet},
     fmt,
@@ -25,6 +26,7 @@ use super::{
     condition::Condition,
     error_handling::FerrousDBError,
     row::{DataType, Real, Row, Slot},
+    scalar::{joined, Column, Names},
     table::{ColumnSchema, Table},
 };
 
@@ -412,7 +414,7 @@ impl Select {
         let condition = select
             .selection
             .as_ref()
-            .map(|expr| condition_text(expr, &source))
+            .map(|expr| Condition::from_expr(expr, &source)?.to_sql())
             .transpose()?;
         let items = select
             .projection
@@ -604,22 +606,19 @@ impl Source {
         };
         Ok(Source { table, qualifier })
     }
+}
 
-    /// The column of a name such as `t.a`, which has to be of this table.
-    fn column(&self, parts: &[ast::Ident]) -> Result<String, FerrousDBError> {
-        match parts.split_last() {
-            Some((column, qualifier)) if joined(qualifier) == self.qualifier => {
-                Ok(column.value.clone())
+/// A condition names the columns without their table.
+impl Names for Source {
+    fn column(&self, parts: &[ast::Ident]) -> Result<Column, FerrousDBError> {
+        match parts {
+            [name] => Ok(Column::named(&name.value)),
+            [qualifier @ .., name] if joined(qualifier) == self.qualifier => {
+                Ok(Column::named(&name.value))
             }
             _ => Err(FerrousDBError::ColumnNotFound(joined(parts))),
         }
     }
-}
-
-/// A name in parts, without the quotes it may be written with.
-fn joined(parts: &[ast::Ident]) -> String {
-    let parts: Vec<&str> = parts.iter().map(|part| part.value.as_str()).collect();
-    parts.join(".")
 }
 
 fn select_item(item: &ast::SelectItem, source: &Source) -> Result<SelectItem, FerrousDBError> {
@@ -669,7 +668,7 @@ fn column(expr: &ast::Expr, source: &Source) -> Result<String, FerrousDBError> {
     match expr {
         ast::Expr::Nested(inner) => column(inner, source),
         ast::Expr::Identifier(name) => Ok(name.value.clone()),
-        ast::Expr::CompoundIdentifier(parts) => source.column(parts),
+        ast::Expr::CompoundIdentifier(parts) => Ok(source.column(parts)?.name),
         _ => Err(unsupported(format!(
             "the expression {}: use columns and COUNT, SUM, AVG, MIN or MAX of a column",
             expr
@@ -771,44 +770,50 @@ fn row_count(clause: &str, expr: &ast::Expr) -> Result<usize, FerrousDBError> {
     count.ok_or_else(|| parse_error(format!("{} needs a number of rows, not {}", clause, expr)))
 }
 
-/// The text of a `WHERE` clause, in the form [`Condition::parse`] takes.
-fn condition_text(expr: &ast::Expr, source: &Source) -> Result<String, FerrousDBError> {
-    let mut expr = expr.clone();
-    for operand in operands_mut(&mut expr) {
-        unqualify(operand, source)?;
-    }
-    Condition::from_expr(&expr)?.to_sql()
+/// The names of a `HAVING`, where an aggregate is a column called as it is
+/// printed.
+struct GroupNames<'a> {
+    source: &'a Source,
+    terms: RefCell<Vec<Term>>,
 }
 
-fn having(expr: &ast::Expr, source: &Source) -> Result<Having, FerrousDBError> {
-    let mut expr = expr.clone();
-    let mut terms: Vec<Term> = Vec::new();
-    for operand in operands_mut(&mut expr) {
-        unqualify(operand, source)?;
-        let term = match operand {
-            ast::Expr::Function(function) => {
-                let aggregate = aggregate(function, source)?;
-                let name = ast::Ident::with_quote('`', aggregate.to_string());
-                *operand = ast::Expr::Identifier(name);
-                Term::Aggregate(aggregate)
-            }
-            ast::Expr::Identifier(name) => Term::Column(name.value.clone()),
-            _ => continue,
-        };
+impl GroupNames<'_> {
+    fn add(&self, term: Term) -> Result<Column, FerrousDBError> {
+        let name = term.to_string();
+        let mut terms = self.terms.borrow_mut();
         if !terms.contains(&term) {
-            let name = term.to_string();
             if terms.iter().any(|other| other.to_string() == name) {
                 return Err(ambiguous(&name));
             }
             terms.push(term);
         }
+        Ok(Column::named(name))
     }
-    let condition = Condition::from_expr(&expr)?;
-    let text = condition.to_sql_with_names(|name| {
-        let term = terms.iter().find(|term| term.to_string() == name);
+}
+
+impl Names for GroupNames<'_> {
+    fn column(&self, parts: &[ast::Ident]) -> Result<Column, FerrousDBError> {
+        let column = self.source.column(parts)?;
+        self.add(Term::Column(column.name))
+    }
+
+    fn aggregate(&self, function: &ast::Function) -> Result<Column, FerrousDBError> {
+        self.add(Term::Aggregate(aggregate(function, self.source)?))
+    }
+}
+
+fn having(expr: &ast::Expr, source: &Source) -> Result<Having, FerrousDBError> {
+    let names = GroupNames {
+        source,
+        terms: RefCell::default(),
+    };
+    let condition = Condition::from_expr(expr, &names)?;
+    let terms = names.terms.into_inner();
+    let text = condition.to_sql_with_names(&|column| {
+        let term = terms.iter().find(|term| term.to_string() == column.name);
         match term {
             Some(term) => TermSql(term).to_string(),
-            None => Name(name).to_string(),
+            None => Name(&column.name).to_string(),
         }
     });
     Ok(Having {
@@ -822,36 +827,24 @@ fn ambiguous(name: &str) -> FerrousDBError {
     parse_error(format!("The name '{}' is ambiguous", name))
 }
 
-/// What the operators of a condition are applied to.
-///
-/// The parser nests a chain such as `a AND b AND c` one level per operator,
-/// so this is a loop: a long chain must not turn into deep recursion.
-fn operands_mut(expr: &mut ast::Expr) -> Vec<&mut ast::Expr> {
-    let mut operands = Vec::new();
-    let mut pending = vec![expr];
-    while let Some(expr) = pending.pop() {
-        match expr {
-            ast::Expr::BinaryOp { left, right, .. } => {
-                pending.push(right);
-                pending.push(left);
+/// The rows that satisfy `filter`, up to one that it has no value for, which
+/// `failed` says.
+pub(crate) fn matching<'a, 'f>(
+    rows: &'a [Row],
+    filter: Option<&'f Condition>,
+    failed: &'f mut Result<(), FerrousDBError>,
+) -> impl Iterator<Item = &'a Row> + use<'a, 'f> {
+    let tested = rows.iter().map_while(move |row| {
+        let matches = filter.map_or(Ok(true), |filter| filter.matches(row));
+        match matches {
+            Ok(matches) => Some(matches.then_some(row)),
+            Err(err) => {
+                *failed = Err(err);
+                None
             }
-            ast::Expr::UnaryOp { expr: inner, .. }
-            | ast::Expr::Nested(inner)
-            | ast::Expr::IsNull(inner)
-            | ast::Expr::IsNotNull(inner) => pending.push(inner),
-            operand => operands.push(operand),
         }
-    }
-    operands
-}
-
-/// Turns `t.a` into `a`, as a condition names columns without their table.
-fn unqualify(operand: &mut ast::Expr, source: &Source) -> Result<(), FerrousDBError> {
-    if let ast::Expr::CompoundIdentifier(parts) = operand {
-        let name = source.column(parts)?;
-        *operand = ast::Expr::Identifier(ast::Ident::with_quote('`', name));
-    }
-    Ok(())
+    });
+    tested.flatten()
 }
 
 /// Runs `select` on `table`.
@@ -869,10 +862,8 @@ pub(crate) fn run_typed(
         .as_deref()
         .map(|condition| Condition::parse(table, condition))
         .transpose()?;
-    let rows = table
-        .rows
-        .iter()
-        .filter(|row| filter.as_ref().is_none_or(|filter| filter.matches(row)));
+    let mut failed = Ok(());
+    let rows = matching(&table.rows, filter.as_ref(), &mut failed);
 
     let outputs = outputs(&select.items, table)?;
     let order = select
@@ -907,7 +898,13 @@ pub(crate) fn run_typed(
             .transpose()?;
         let mut groups = grouping.groups(rows)?;
         if let Some(filter) = &filter {
-            groups.retain(|group| filter.matches(group));
+            let mut kept = Vec::with_capacity(groups.len());
+            for group in groups {
+                if filter.matches(&group)? {
+                    kept.push(group);
+                }
+            }
+            groups = kept;
         }
         plan.rows(groups.iter().map(Vec::as_slice))
     } else {
@@ -924,6 +921,8 @@ pub(crate) fn run_typed(
             row,
         }))
     };
+
+    failed?;
 
     let types = outputs.iter().map(|output| {
         let data_type = term_type(&output.term, table)?;
@@ -1449,7 +1448,7 @@ impl GroupFilter {
         Ok(GroupFilter { condition, slots })
     }
 
-    fn matches(&self, group: &Group) -> bool {
+    fn matches(&self, group: &Group) -> Result<bool, FerrousDBError> {
         let values = self
             .slots
             .iter()
@@ -1927,11 +1926,27 @@ mod tests {
             ["5"]
         );
         assert!(rows("SELECT COUNT(*) FROM items HAVING COUNT(*) > 5").is_empty());
+        assert_eq!(
+            rows("SELECT city FROM items GROUP BY city HAVING COUNT(*) BETWEEN 1 AND 1"),
+            ["Lisboa"]
+        );
+        assert_eq!(
+            rows(
+                "SELECT city FROM items GROUP BY items.city HAVING SUM(items.price) / COUNT(*) = 5"
+            ),
+            ["Porto"]
+        );
+        assert_eq!(
+            rows(
+                "SELECT city FROM items GROUP BY city HAVING LENGTH(MIN(city)) IN (6, MAX(price))"
+            ),
+            ["Lisboa"]
+        );
 
         for sql in [
             "SELECT city FROM items HAVING city = 'Porto'",
             "SELECT city FROM items GROUP BY city HAVING price = 1",
-            "SELECT city FROM items GROUP BY city HAVING COUNT(*) BETWEEN 1 AND 2",
+            "SELECT city FROM items GROUP BY city HAVING price BETWEEN 1 AND 2",
             "SELECT city FROM items GROUP BY city HAVING MEDIAN(price) > 1",
             "SELECT city FROM items GROUP BY city HAVING COUNT(*) > 1 AND `COUNT(*)` = 'x'",
             "SELECT city FROM items WHERE COUNT(*) > 1",

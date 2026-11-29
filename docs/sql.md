@@ -15,6 +15,7 @@ nothing.
 - [Types and literals](#types-and-literals)
 - [Parameters](#parameters)
 - [NULL and three-valued logic](#null-and-three-valued-logic)
+- [Expressions](#expressions)
 - [Conditions (WHERE, CHECK)](#conditions-where-check)
 - [SELECT](#select)
 - [Constraints](#constraints)
@@ -232,16 +233,102 @@ let found = db.query_with("SELECT id FROM people WHERE name = ?1 OR age = ?2", p
 - `DISTINCT` and `GROUP BY` treat all `NULL`s as one value, and a `NULL` group is a group of its own.
 - `ORDER BY` puts `NULL` first in `ASC` and last in `DESC`. `NULLS FIRST` and `NULLS LAST` override that.
 
+## Expressions
+
+An expression is a value made of columns and literals. Conditions take them.
+
+| Expression | Gives |
+|------------|-------|
+| `a + b`, `a - b`, `a * b`, `-a` | An `INTEGER` of two `INTEGER`s, and a `REAL` if one of them is a `REAL` |
+| `a / b`, `a % b` | The same. Between `INTEGER`s the division leaves the fraction out: `7 / 2` is 3 and `-7 / 2` is -3 |
+| `a \|\| b` | `TEXT`, of two `TEXT`s. Use `CAST` to join a number |
+| `LOWER(a)`, `UPPER(a)`, `TRIM(a)` | `TEXT`, of a `TEXT`. `TRIM` takes the spaces from both ends |
+| `LENGTH(a)` | The number of characters of a `TEXT`, or of bytes of a `BLOB` |
+| `SUBSTR(a, start [, count])` | A part of a `TEXT`. The first character is 1, and the last one is -1. `SUBSTRING(a, 1, 2)` and `SUBSTRING(a FROM 1 FOR 2)` are read too |
+| `REPLACE(a, from, to)` | `TEXT`, of three `TEXT`s |
+| `ABS(a)` | A number without its sign |
+| `COALESCE(a, b, ...)` | The first one that is not `NULL`. They have to be of one type; whole numbers become `REAL` among `REAL`s |
+| `NULLIF(a, b)` | `a`, or `NULL` if it is equal to `b` |
+| `CAST(a AS type)` | The value read as another type |
+| `(condition)` | A `BOOLEAN`, as in `(a > 1) = b` |
+
+- What is computed from a `NULL` is `NULL`, except in `COALESCE`, `NULLIF` and conditions.
+- `*`, `/`, `%` and `||` are applied before `+` and `-`, from left to right.
+- Types are checked before any row is read: `name + 1` fails with
+  `+ takes INTEGER or REAL, and name is TEXT`. Nothing is converted without `CAST`.
+- What has no value is an error, and not `NULL`: a division by zero, an `INTEGER` that does
+  not fit 64 bits, a `REAL` that would be infinite, and a `CAST` of a text that is not a number.
+  The message is `Evaluation error: 10 / 0 divides by zero`. The statement changes nothing.
+  `AND` and `OR` stop at what decides them, so `n <> 0 AND 10 / n > 1` is safe.
+- `CAST` does not round: `CAST(2.5 AS INTEGER)` is an error and `CAST(2.0 AS INTEGER)` is 2.
+- Refused: other functions (`Unknown function SOUNDEX`), `a::type`, `TRY_CAST`, `^`, `&`, `|`,
+  `+a`, and subqueries.
+
 ## Conditions (WHERE, CHECK)
 
 Conditions are used by `SELECT`, `UPDATE`, `DELETE` and by `CHECK`.
 
 - Comparisons: `=`, `!=` or `<>`, `<`, `<=`, `>`, `>=`.
 - `IS NULL`, `IS NOT NULL`, `AND`, `OR`, `NOT` and parentheses.
-- Either side can be a column, a literal, or another column. A column may be
+- `a LIKE pattern`, where `%` is any text and `_` is one character. It is case sensitive in
+  all letters, unlike that of SQLite; `ILIKE` is not, also in letters such as `Ç`. With
+  `ESCAPE '!'`, the characters after a `!` stand for themselves. Without it no character does.
+- `a IN (b, c, ...)` and `a BETWEEN low AND high`, which includes both ends.
+- `NOT LIKE`, `NOT ILIKE`, `NOT IN` and `NOT BETWEEN`.
+- A `BOOLEAN` on its own: `WHERE active`, `WHERE true`.
+- Both sides can be any [expression](#expressions). In a `SELECT`, a column may be
   written with its table name or alias: `v.n = 1`, `s.price = 7`.
-- Refused: `BETWEEN`, `LIKE`, `IN` and any other operator or function
-  (`Unsupported condition ... use =, !=, <, <=, >, >=, IS NULL, AND, OR, NOT and parentheses`), and subqueries.
+- What is applied to a condition needs it in brackets, as in `(a = 1) = b` and
+  `(a < b) IS NULL`: `a < b < c` is refused.
+- Refused: `IS TRUE`, `IS DISTINCT FROM`, `SIMILAR TO`, `RLIKE`, `ANY` and `ALL`
+  (`Unsupported condition ... use =, !=, <, ...`), `EXISTS`, `IN (SELECT ...)` and other subqueries.
+
+```sql
+CREATE TABLE goods (id INT PRIMARY KEY, name TEXT, price REAL, stock INT, CHECK (price >= 0 AND name NOT LIKE ' %'));
+INSERT INTO goods VALUES (1, 'Blue pen', 1.5, 10), (2, 'red pen', 2, 0), (3, 'Book 100%', 30, NULL);
+SELECT id FROM goods WHERE name LIKE '%pen';
+SELECT id FROM goods WHERE name ILIKE 'b%' AND id IN (1, 3);
+SELECT id FROM goods WHERE price * COALESCE(stock, 1) BETWEEN 10 AND 30;
+SELECT id FROM goods WHERE stock NOT IN (0, NULL);
+SELECT id FROM goods WHERE name LIKE '%!%' ESCAPE '!';
+SELECT id FROM goods WHERE 100 / stock > 1;
+SELECT id FROM goods WHERE name + 1 = 2;
+SELECT id FROM goods WHERE name LIKE 5;
+INSERT INTO goods VALUES (4, ' x', 1, 1);
+```
+
+```text
+Table 'goods' created successfully
+3 row(s) inserted into table 'goods'
+id
+--
+ 1
+ 2
+(2 rows)
+id
+--
+ 1
+ 3
+(2 rows)
+id
+--
+ 1
+ 3
+(2 rows)
+id
+--
+(0 rows)
+id
+--
+ 3
+(1 row)
+Error: Evaluation error: 100 / 0 divides by zero
+Error: Parse error: + takes INTEGER or REAL, and name is TEXT
+Error: Parse error: LIKE takes TEXT, and 5 is INTEGER
+Error: Constraint violation: CHECK constraint failed: price >= 0 AND name NOT LIKE ' %'
+```
+
+`stock NOT IN (0, NULL)` finds nothing: no number is known to be different from `NULL`.
 
 Types:
 
@@ -252,7 +339,9 @@ Types:
 - `INTEGER` and `REAL` are compared with one another, columns and literals, as the
   numbers they are and without rounding: `n > 2.5`, `n = price`.
 - Otherwise two columns of different types cannot be compared (`n = a` fails with `Type mismatch for column 'n'`),
-  nor can two literals (`1 = 'a'` fails with `Cannot compare 1 with "a"`).
+  nor can two literals (`1 = 'a'` fails with `Cannot compare 1 with "a"`), nor two
+  expressions (`n + 1 = 'a'` fails with `Cannot compare n + 1 with 'a'`).
+- Only a literal is converted, and only next to a column, in a comparison, in `IN` and in `BETWEEN`.
 - Blobs are compared byte by byte, and with nothing but blobs.
 
 ```sql
@@ -655,6 +744,7 @@ Warning: the transaction was not committed, so it was rolled back
 | `View 'x' not found` / `View 'x' already exists` | Unknown or duplicate view. |
 | `'x' is a view, not a table` / `'x' is a table, not a view` | The statement is for the other one. |
 | `Unsupported column type 'T'` | The type is not INTEGER, REAL, TEXT, BOOLEAN or BLOB (or a synonym). |
+| `Evaluation error: ...` | Something in an expression has no value, such as `1 / 0`. |
 | `Parse error: ...` | The SQL is not accepted. The rest of the message says why, or quotes the SQL parser. |
 | `IO error: ...` | The file could not be read or written. |
 | `Database '...' is already open in another session` | Another process has the file open. |

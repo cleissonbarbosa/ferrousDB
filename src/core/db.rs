@@ -474,7 +474,13 @@ impl FerrousDB {
         let group_by = group_by.and_then(|column| table.position(&column));
         let order_by =
             order_by.and_then(|(column, ascending)| Some((table.position(&column)?, ascending)));
-        page_of(table, None, page_number, page_size, group_by, order_by)
+        page_of(
+            table.rows.iter(),
+            page_number,
+            page_size,
+            group_by,
+            order_by,
+        )
     }
 
     /// Like [`FerrousDB::get_page`], but only over the rows that satisfy
@@ -503,14 +509,10 @@ impl FerrousDB {
             .map(|(column, ascending)| Ok((query::check_column(table, &column)?, ascending)))
             .transpose()
             .map_err(|err: FerrousDBError| err)?;
-        Ok(page_of(
-            table,
-            filter.as_ref(),
-            page_number,
-            page_size,
-            group_by,
-            order_by,
-        ))
+        let mut failed = Ok(());
+        let rows = query::matching(&table.rows, filter.as_ref(), &mut failed);
+        let page = page_of(rows, page_number, page_size, group_by, order_by);
+        failed.map(|()| page)
     }
 
     pub fn total_pages(&self, table_name: &str, page_size: usize) -> Option<usize> {
@@ -870,20 +872,14 @@ impl ParentDir {
     }
 }
 
-/// One page of the rows of `table` that `filter` accepts, grouped and ordered
-/// as asked.
+/// One page of `rows`, grouped and ordered as asked.
 fn page_of<'a>(
-    table: &'a Table,
-    filter: Option<&Condition>,
+    rows: impl Iterator<Item = &'a Row>,
     page_number: usize,
     page_size: usize,
     group_by: Option<usize>,
     order_by: Option<(usize, bool)>,
 ) -> PageResult<'a> {
-    let rows = table
-        .rows
-        .iter()
-        .filter(|row| filter.is_none_or(|filter| filter.matches(row)));
     // Pages are numbered from 1; page 0 is read as the first page.
     let start = page_number.saturating_sub(1).saturating_mul(page_size);
 
@@ -915,13 +911,13 @@ fn matching_rows(table: &Table, condition: Option<&str>) -> Result<Vec<usize>, F
         return Ok((0..table.rows.len()).collect());
     };
     let filter = Condition::parse(table, condition)?;
-    Ok(table
-        .rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| filter.matches(row))
-        .map(|(position, _)| position)
-        .collect())
+    let mut matching = Vec::new();
+    for (position, row) in table.rows.iter().enumerate() {
+        if filter.matches(row)? {
+            matching.push(position);
+        }
+    }
+    Ok(matching)
 }
 
 /// A value as the column of `table` at a position keeps it, if it is one that
@@ -1334,7 +1330,8 @@ mod tests {
             "INSERT INTO users (name, age) VALUES ('Carol', 41), ('Dave', 'x')",
             "INSERT INTO users VALUES ('Carol')",
             "INSERT INTO users (name, age) VALUES (Carol, 41)",
-            "UPDATE users SET age = 99 WHERE name LIKE 'A%'",
+            "UPDATE users SET age = 99 WHERE name LIKE 5",
+            "UPDATE users SET age = 99 WHERE 1 / 0 = age",
             "UPDATE users SET age = 99 WHERE age = 'thirty'",
             "UPDATE users SET age = age + 1",
             "UPDATE users SET age = 1.5",
@@ -1343,7 +1340,7 @@ mod tests {
             "DELETE FROM missing",
             "SELECT * FROM missing",
             "SELECT * FROM users WHERE height = 30",
-            "SELECT * FROM users WHERE age IN (25, 30)",
+            "SELECT * FROM users WHERE age IN (SELECT 25)",
         ];
         for statement in rejected {
             assert!(db.execute_sql(statement).is_err(), "{}", statement);

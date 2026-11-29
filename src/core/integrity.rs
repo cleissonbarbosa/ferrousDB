@@ -271,7 +271,8 @@ fn broken_rows(
         }
         Constraint::Check(text) => {
             let condition = Condition::parse(table, text).map_err(|err| err.to_string())?;
-            in_rows(table, |row| condition.is_false(row))
+            // One that has no value for a row is not one the row satisfies.
+            in_rows(table, |row| condition.is_false(row).unwrap_or(true))
         }
     })
 }
