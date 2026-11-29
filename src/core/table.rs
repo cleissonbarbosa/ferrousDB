@@ -10,8 +10,19 @@ use super::{
 /// The name stored for a column type, accepting the usual SQL spellings
 /// (`INT`, `varchar(50)`, `bool`, ...). `None` for a type there are no values
 /// for.
+///
+/// A length in brackets is read and dropped. What follows it is not: it says
+/// what the column holds, as in the array `VARCHAR(10)[]` and in
+/// `INT(11) UNSIGNED`, so a type with anything there is not one of these.
 pub(crate) fn canonical_type(declared: &str) -> Option<&'static str> {
-    let base = declared.split('(').next().unwrap_or(declared);
+    let declared = declared.trim();
+    let base = match declared.split_once('(') {
+        Some((base, length)) => match length.find(')') {
+            Some(end) if end + 1 == length.len() => base,
+            _ => return None,
+        },
+        None => declared,
+    };
     match base.trim().to_uppercase().as_str() {
         "INTEGER" | "INT" | "BIGINT" | "SMALLINT" => Some("INTEGER"),
         "TEXT" | "VARCHAR" | "CHAR" | "STRING" => Some("TEXT"),
@@ -355,6 +366,39 @@ mod tests {
             "nome TEXT, idade INTEGER",
         ] {
             assert!(text.parse::<ColumnSchema>().is_err(), "{}", text);
+        }
+    }
+
+    #[test]
+    fn a_type_is_stored_under_one_name_whatever_its_length() {
+        for (declared, stored) in [
+            ("int", "INTEGER"),
+            ("INT(11)", "INTEGER"),
+            (" varchar (50) ", "TEXT"),
+            ("CHAR(10 CHARACTERS)", "TEXT"),
+            ("VARCHAR()", "TEXT"),
+            ("DOUBLE PRECISION", "REAL"),
+            ("FLOAT(10)", "REAL"),
+            ("bool", "BOOLEAN"),
+            ("BLOB(8)", "BLOB"),
+        ] {
+            assert_eq!(canonical_type(declared), Some(stored), "{declared}");
+        }
+        for declared in [
+            "",
+            "DATE",
+            "TEXT[]",
+            "VARCHAR(10)[]",
+            "VARCHAR(10)[3]",
+            "INT(11) UNSIGNED",
+            "INT UNSIGNED",
+            "INT(11)(2)",
+            "INT(",
+            "INT)",
+            "(INT)",
+            "DECIMAL(10,2)",
+        ] {
+            assert_eq!(canonical_type(declared), None, "{declared}");
         }
     }
 }

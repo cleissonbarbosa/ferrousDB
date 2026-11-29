@@ -172,4 +172,11 @@ commit `d1c4d81`.
 - When a database is opened, each index is rebuilt from its table, so an index
   of one table no longer feeds the index of another table with the same name.
 - Columns are read and written together with their constraints.
+- A type with something after its length is refused (`Unsupported column type
+  'VARCHAR(10)[]'`), in a column and in a `CAST`. The array `VARCHAR(10)[]` was
+  stored as `TEXT`, and `INT(11) UNSIGNED` as an `INTEGER` that took negative
+  numbers.
+- GUI: what the engine does not support in a column, a constraint or an index is
+  told in Portuguese alone, as in `O motor não aceita um índice de mais de uma
+  coluna.`, and a text of the statement with ` in ` in it is shown as it was written.
 - Locked dependencies with security advisories were updated.

@@ -417,12 +417,34 @@ fn parse(detail: &str) -> String {
         return format!("O LIMIT precisa de um número de linhas, e não de {value}.");
     }
     if let Some((what, _)) = between(&plain, "", " is not supported") {
-        return match what.rsplit_once(" in ") {
-            Some((what, statement)) => format!("O motor não aceita {what} em {statement}."),
-            None => format!("O motor não aceita {what}."),
-        };
+        return format!("O motor não aceita {}.", refused(what));
     }
     format!("O motor não aceitou o comando: {plain}")
+}
+
+/// What the engine says it does not do, without its words around what was
+/// written, which is left as it is.
+fn refused(what: &str) -> String {
+    match what {
+        "An index on several columns" => return "um índice de mais de uma coluna".to_string(),
+        "An index on anything but a column" => {
+            return "um índice do que não é uma coluna".to_string()
+        }
+        _ => {}
+    }
+    if let Some((clause, column)) = what.rsplit_once(" on column ") {
+        return format!("{clause} na coluna {column}");
+    }
+    if let Some(constraint) = what.strip_suffix(" over several columns") {
+        return format!("{constraint} com mais de uma coluna");
+    }
+    if let Some(name) = what.strip_prefix("A named constraint ") {
+        return format!("nome em restrição {name}");
+    }
+    match what.rsplit_once(" in ") {
+        Some((what, statement)) => format!("{what} em {statement}"),
+        None => what.to_string(),
+    }
 }
 
 /// What the engine says about views.
@@ -913,6 +935,53 @@ mod tests {
         ] {
             let (message, _) = fail(sql);
             assert!(message.contains(words), "{sql}: {message}");
+        }
+    }
+
+    /// What the engine does not do is told whole in the words of the window,
+    /// with none of the engine's own around what was written.
+    #[test]
+    fn what_the_engine_refuses_is_told_without_its_words() {
+        for (sql, told) in [
+            (
+                "CREATE TABLE u (id TEXT COMMENT 'a in b')",
+                "O motor não aceita COMMENT 'a in b' na coluna id.",
+            ),
+            (
+                "CREATE TABLE u (n INT, m INT GENERATED ALWAYS AS (n) STORED)",
+                "O motor não aceita GENERATED ALWAYS AS (n) STORED na coluna m.",
+            ),
+            (
+                "CREATE TABLE u (n INT, CONSTRAINT positivo CHECK (n > 0))",
+                "O motor não aceita nome em restrição (CONSTRAINT positivo).",
+            ),
+            (
+                "CREATE TABLE u (n INT, m INT, UNIQUE (n, m))",
+                "O motor não aceita UNIQUE (n, m) com mais de uma coluna.",
+            ),
+            (
+                "CREATE TABLE u (n INT REFERENCES t (a) ON DELETE SET NULL)",
+                "O motor não aceita ON DELETE SET NULL.",
+            ),
+            (
+                "CREATE INDEX i ON t (a, b)",
+                "O motor não aceita um índice de mais de uma coluna.",
+            ),
+            (
+                "CREATE INDEX i ON t (LOWER(b))",
+                "O motor não aceita um índice do que não é uma coluna.",
+            ),
+            (
+                "CREATE INDEX i ON t (a) WHERE a > 1",
+                "O motor não aceita WHERE em CREATE INDEX.",
+            ),
+            (
+                "CREATE INDEX i ON t USING GIN (b)",
+                "O motor não aceita USING GIN em CREATE INDEX.",
+            ),
+        ] {
+            let (message, _) = fail(sql);
+            assert_eq!(message, told, "{sql}");
         }
     }
 

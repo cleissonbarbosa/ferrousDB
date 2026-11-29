@@ -123,6 +123,9 @@ id
 - Any other type is refused: `CREATE TABLE f (a DATE)` fails with
   `Unsupported column type 'DATE'`. `NUMBER` and `DECIMAL(10,2)` are refused the same way:
   they promise digits that a floating point number does not keep.
+- Only the length is dropped. A type with something after it is another type, and is
+  refused: the array `VARCHAR(10)[]` fails with `Unsupported column type 'VARCHAR(10)[]'`,
+  and so do `TEXT[]` and `INT(11) UNSIGNED`. The same holds for the type of a `CAST`.
 - `NULL` is allowed in any column that has no `NOT NULL` and no `PRIMARY KEY`.
 - Literals are whole numbers (`10`), numbers with a point or an exponent (`2.5`,
   `.5`, `1e3`), both with an optional minus sign, `'text'`, bytes (`x'0AFF'`, two digits
