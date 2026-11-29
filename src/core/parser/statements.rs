@@ -22,18 +22,15 @@ use sqlparser::{
     tokenizer::Token,
 };
 
-use super::command::{Assignment, SQLCommand};
-use crate::{
-    core::{
-        alter::{Alteration, Place},
-        constraints::{column_from_definition, refuse_forgotten_words},
-        error_handling::FerrousDBError,
-        index::IndexType,
-        names,
-        query::Select,
-        scalar::{NoNames, Scalar, Unqualified},
-    },
-    DataType,
+use super::command::{Assignment, Inserted, SQLCommand};
+use crate::core::{
+    alter::{Alteration, Place},
+    constraints::{column_from_definition, refuse_forgotten_words},
+    error_handling::FerrousDBError,
+    index::IndexType,
+    names,
+    query::Select,
+    scalar::{NoNames, Scalar, Unqualified},
 };
 
 /// The words a statement starts with, and the dots between them.
@@ -125,7 +122,15 @@ pub(super) fn insert(insert: &Insert, words: &Words) -> Result<SQLCommand, Ferro
         ],
     )?;
     let Some(source) = source else {
-        return Err(unsupported("DEFAULT VALUES in INSERT"));
+        // DEFAULT VALUES, which names no columns.
+        return match columns.is_empty() {
+            true => Ok(SQLCommand::InsertInto {
+                table: names::plain(table_name),
+                columns: Some(Vec::new()),
+                rows: vec![Vec::new()],
+            }),
+            false => Err(unsupported("A list of columns with DEFAULT VALUES")),
+        };
     };
 
     let rows = rows_of(source)?
@@ -221,11 +226,15 @@ pub(super) fn assignments(
                 column
             )));
         }
-        refuse_default(written)?;
-        let scalar = Scalar::from_expr(written, &Unqualified)?;
-        let assignment = match scalar.is_constant() {
-            true => Assignment::Value(scalar.constant()?),
-            false => Assignment::Expr(scalar.to_sql()?),
+        let assignment = match is_default(written) {
+            true => Assignment::Default,
+            false => {
+                let scalar = Scalar::from_expr(written, &Unqualified)?;
+                match scalar.is_constant() {
+                    true => Assignment::Value(scalar.constant()?),
+                    false => Assignment::Expr(scalar.to_sql()?),
+                }
+            }
         };
         values.insert(column, assignment);
     }
@@ -606,21 +615,22 @@ pub(super) fn transaction(statement: &Statement) -> Result<SQLCommand, FerrousDB
     }
 }
 
-/// A value as written in the SQL text, where `None` is NULL.
-fn value(written: &Expr) -> Result<Option<DataType>, FerrousDBError> {
-    refuse_default(written)?;
-    Scalar::from_expr(written, &NoNames)?.constant()
+/// A value as written in the SQL text.
+fn value(written: &Expr) -> Result<Inserted, FerrousDBError> {
+    match is_default(written) {
+        true => Ok(Inserted::Default),
+        false => {
+            let value = Scalar::from_expr(written, &NoNames)?.constant()?;
+            Ok(Inserted::Value(value))
+        }
+    }
 }
 
-fn refuse_default(written: &Expr) -> Result<(), FerrousDBError> {
-    match written {
-        Expr::Identifier(name)
-            if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("DEFAULT") =>
-        {
-            Err(unsupported("DEFAULT as a value"))
-        }
-        _ => Ok(()),
-    }
+/// Whether it is the word DEFAULT, which a column is never called without
+/// quotes where this can be.
+fn is_default(written: &Expr) -> bool {
+    matches!(written, Expr::Identifier(name)
+        if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("DEFAULT"))
 }
 
 /// Fails for the first of `clauses` that is written in the statement.

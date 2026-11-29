@@ -32,6 +32,10 @@ pub fn sql_name(name: &str) -> String {
 /// word is nothing but a name.
 fn is_read_as_a_name(word: &str) -> bool {
     let keyword = word.to_uppercase();
+    // Where a value can be, it is the default of a column.
+    if keyword == "DEFAULT" {
+        return false;
+    }
     if ALL_KEYWORDS.binary_search(&keyword.as_str()).is_err() {
         return true;
     }

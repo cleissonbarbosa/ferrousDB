@@ -10,8 +10,9 @@ use std::{
 };
 
 use ferrous_db::{
-    command::SQLCommand, sql_parser::parse_sql, ColumnSchema, Constraint, DataType, FerrousDB,
-    FerrousDBError, PageResult,
+    command::{Inserted, SQLCommand},
+    sql_parser::parse_sql,
+    ColumnSchema, Constraint, DataType, FerrousDB, FerrousDBError, PageResult,
 };
 
 /// A directory of its own for one test, removed when dropped.
@@ -824,7 +825,10 @@ fn wide_statements_are_not_taken_for_deep_ones() {
             panic!("a wide INSERT was refused");
         };
         assert_eq!(columns.map(|columns| columns.len()), Some(20_000));
-        assert_eq!(rows[0][19_999], Some(DataType::Integer(-20_000)));
+        assert_eq!(
+            rows[0][19_999],
+            Inserted::Value(Some(DataType::Integer(-20_000)))
+        );
 
         let update = format!(
             "UPDATE t SET {}",

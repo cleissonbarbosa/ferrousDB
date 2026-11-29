@@ -175,7 +175,7 @@ fn where_text(selection: Option<&Expr>) -> Result<Option<String>, FerrousDBError
 mod tests {
     use super::*;
     use crate::core::index::IndexType;
-    use crate::core::parser::command::Assignment;
+    use crate::core::parser::command::{Assignment, Inserted};
     use crate::core::query::{Key, OrderBy, SelectItem, Term};
     use std::collections::HashMap;
 
@@ -185,32 +185,47 @@ mod tests {
 
     #[test]
     fn insert_reads_every_row_with_its_nulls() {
-        let int = |value| Some(DataType::Integer(value));
+        let some = |value| Inserted::Value(Some(value));
+        let null = || Inserted::Value(None);
+        let int = |value| some(DataType::Integer(value));
         let names = |names: &[&str]| Some(names.iter().map(|name| name.to_string()).collect());
         for (sql, columns, rows) in [
             (
                 "INSERT INTO t (a, b, c, d, e) VALUES ('it''s', -7, true, 'x y', 9999999999)",
                 names(&["a", "b", "c", "d", "e"]),
                 vec![vec![
-                    Some(text("it's")),
+                    some(text("it's")),
                     int(-7),
-                    Some(DataType::Boolean(true)),
-                    Some(text("x y")),
+                    some(DataType::Boolean(true)),
+                    some(text("x y")),
                     int(9_999_999_999),
                 ]],
             ),
             (
                 "INSERT INTO t (a, \"b\") VALUES (1, NULL), (null, 2)",
                 names(&["a", "b"]),
-                vec![vec![int(1), None], vec![None, int(2)]],
+                vec![vec![int(1), null()], vec![null(), int(2)]],
             ),
             (
                 "INSERT INTO t VALUES (1 + 1, -(2), (3)), (NULL + 1, ABS(-4), 'a' = 'b')",
                 None,
                 vec![
                     vec![int(2), int(-2), int(3)],
-                    vec![None, int(4), Some(DataType::Boolean(false))],
+                    vec![null(), int(4), some(DataType::Boolean(false))],
                 ],
+            ),
+            (
+                "INSERT INTO t VALUES (DEFAULT, default), (1, NULL)",
+                None,
+                vec![
+                    vec![Inserted::Default, Inserted::Default],
+                    vec![int(1), null()],
+                ],
+            ),
+            (
+                "INSERT INTO t DEFAULT VALUES",
+                Some(Vec::new()),
+                vec![Vec::new()],
             ),
             (
                 // Whether the rows fit the table is not known here.
@@ -254,9 +269,9 @@ mod tests {
             ("INSERT INTO t (a) VALUES (1 / 0)", "divides by zero"),
             ("INSERT INTO t (a) VALUES (COUNT(*))", "COUNT(*)"),
             ("INSERT INTO t (a) VALUES ((SELECT 1))", "Subqueries"),
-            ("INSERT INTO t (a) VALUES (DEFAULT)", "DEFAULT"),
-            ("INSERT INTO t (a) VALUES (1), (default)", "DEFAULT"),
-            ("INSERT INTO t DEFAULT VALUES", "DEFAULT VALUES"),
+            ("INSERT INTO t (a) VALUES (DEFAULT + 1)", "DEFAULT"),
+            ("INSERT INTO t (a) VALUES (\"default\")", "\"default\""),
+            ("INSERT INTO t (a) DEFAULT VALUES", "DEFAULT"),
             ("INSERT INTO t (a) SELECT a FROM u", "INSERT ... SELECT"),
             ("INSERT INTO t SELECT a FROM u", "INSERT ... SELECT"),
             ("INSERT INTO t (VALUES (1))", "found: ("),
@@ -368,6 +383,8 @@ mod tests {
             ("LOWER('A') || 'b'", value(Some(text("ab")))),
             ("1 = 1 AND NOT false", value(Some(DataType::Boolean(true)))),
             ("NULLIF(1, 1)", value(None)),
+            ("DEFAULT", Assignment::Default),
+            ("\"default\"", expr("\"default\"")),
             ("b", expr("b")),
             ("\"b\"", expr("b")),
             ("(a) + -(1)", expr("a + -1")),
@@ -406,7 +423,6 @@ mod tests {
             ("UPDATE t SET (a, b) = (1, 2)", "(a, b)"),
             ("UPDATE t SET a = 1, \"a\" = 2", "more than once"),
             ("UPDATE t SET a = NULL, a = 2", "more than once"),
-            ("UPDATE t SET a = DEFAULT", "DEFAULT"),
             ("UPDATE t SET a = 1 LIMIT 1", "LIMIT"),
             ("UPDATE t SET a = 1 ORDER BY a", "ORDER"),
             ("UPDATE t, u SET a = 1", ","),

@@ -13,12 +13,9 @@ use super::{
     permissions::keep_as_private,
     view::View,
 };
-use crate::{
-    core::{
-        parser::command::{Assignment, SQLCommand},
-        query::Select,
-    },
-    DataType,
+use crate::core::{
+    parser::command::{Assignment, Inserted, SQLCommand},
+    query::Select,
 };
 
 pub struct WriteAheadLog {
@@ -35,6 +32,7 @@ pub enum LogEntry {
     },
     Update {
         table: String,
+        /// Those that are `DEFAULT` are that word.
         assignments: HashMap<String, Assignment>,
         condition: Option<String>,
     },
@@ -112,7 +110,9 @@ impl WriteAheadLog {
                 condition,
             } => LogEntry::Update {
                 table: table.clone(),
-                assignments: assignments.clone(),
+                assignments: (assignments.iter())
+                    .map(|(column, assignment)| (column.clone(), logged(assignment)))
+                    .collect(),
                 condition: condition.clone(),
             },
             SQLCommand::Begin => LogEntry::Command("BEGIN".to_string()),
@@ -127,8 +127,18 @@ impl WriteAheadLog {
     }
 }
 
+fn logged(assignment: &Assignment) -> Assignment {
+    match assignment {
+        Assignment::Default => Assignment::Expr("DEFAULT".to_string()),
+        assignment => assignment.clone(),
+    }
+}
+
 /// The text of an INSERT.
-fn insert_text(table: &str, columns: Option<&[String]>, rows: &[Vec<Option<DataType>>]) -> String {
+fn insert_text(table: &str, columns: Option<&[String]>, rows: &[Vec<Inserted>]) -> String {
+    if columns.is_some_and(<[String]>::is_empty) {
+        return format!("INSERT INTO {table} DEFAULT VALUES");
+    }
     let columns = match columns {
         Some(columns) => format!(" ({})", columns.join(", ")),
         None => String::new(),
@@ -136,7 +146,7 @@ fn insert_text(table: &str, columns: Option<&[String]>, rows: &[Vec<Option<DataT
     let rows: Vec<String> = rows
         .iter()
         .map(|row| {
-            let values: Vec<String> = row.iter().map(|value| value_text(value.as_ref())).collect();
+            let values: Vec<String> = row.iter().map(value_text).collect();
             format!("({})", values.join(", "))
         })
         .collect();
@@ -148,10 +158,10 @@ fn insert_text(table: &str, columns: Option<&[String]>, rows: &[Vec<Option<DataT
     )
 }
 
-fn value_text(value: Option<&DataType>) -> String {
+fn value_text(value: &Inserted) -> String {
     match value {
-        Some(DataType::Text(text)) => format!("'{}'", text.replace('\'', "''")),
-        Some(value) => value.get_value(),
-        None => "NULL".to_string(),
+        Inserted::Value(Some(value)) => value.to_sql(),
+        Inserted::Value(None) => "NULL".to_string(),
+        Inserted::Default => "DEFAULT".to_string(),
     }
 }

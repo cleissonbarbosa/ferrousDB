@@ -26,7 +26,8 @@
 //!   - A column: the name (text), the type (1 byte: 1 `INTEGER`, 2 `TEXT`,
 //!     3 `BOOLEAN`, 4 `REAL`, 5 `BLOB`), how many constraints and each of them
 //!     (1 byte: 1 `NOT NULL`, 2 `UNIQUE`, 3 `PRIMARY KEY`, 4 `REFERENCES`, with
-//!     the table and the column, 5 `CHECK`, with the condition).
+//!     the table and the column, 5 `CHECK`, with the condition, 6 `DEFAULT`,
+//!     with the value, which is of the type of the column).
 //!   - A row: how much greater its id is than that of the row before, or than
 //!     zero (count), and a value for each column.
 //!   - A value: what it is (1 byte) and then the value: 0 `NULL`; 1 an integer,
@@ -180,6 +181,13 @@ fn table_contents(name: &str, table: &Table) -> Result<Vec<u8>, FerrousDBError> 
                 Constraint::Check(condition) => {
                     out.push(5);
                     put_text(&mut out, condition);
+                }
+                Constraint::Default(value) => {
+                    if stored != Some(value.get_type()) {
+                        return Err(FerrousDBError::TypeMismatch(column.name.clone()));
+                    }
+                    out.push(6);
+                    put_value(&mut out, Some(value));
                 }
             }
         }
@@ -445,7 +453,7 @@ impl<'a> Reader<'a> {
                 }
             };
             let constraints = (0..self.count(1)?)
-                .map(|_| self.constraint())
+                .map(|_| self.constraint(&data_type))
                 .collect::<Result<_, _>>()?;
             table.schema.push(ColumnSchema {
                 name,
@@ -472,7 +480,8 @@ impl<'a> Reader<'a> {
         Ok(table)
     }
 
-    fn constraint(&mut self) -> Result<Constraint, Unreadable> {
+    /// A constraint of a column of this type.
+    fn constraint(&mut self, data_type: &str) -> Result<Constraint, Unreadable> {
         Ok(match self.byte()? {
             1 => Constraint::NotNull,
             2 => Constraint::Unique,
@@ -482,6 +491,10 @@ impl<'a> Reader<'a> {
                 ref_column: self.text()?,
             },
             5 => Constraint::Check(self.text()?),
+            6 => match self.value()? {
+                Some(value) if value.get_type() == data_type => Constraint::Default(value),
+                _ => return damaged("a default is not of the type of its column"),
+            },
             other => return damaged(format!("a constraint is of no known kind, {other}")),
         })
     }

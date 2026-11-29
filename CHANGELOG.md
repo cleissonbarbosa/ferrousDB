@@ -40,8 +40,8 @@ commit `d1c4d81`.
   - `SelectFrom { table, page_size, page, group_by, order_by }` is now
     `SelectFrom(Select)`. `Select` holds the tables and how they are joined, the items,
     `DISTINCT`, the condition, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `OFFSET`.
-  - `InsertInto` holds `columns: Option<Vec<String>>` and `rows` instead of a map
-    of values.
+  - `InsertInto` holds `columns: Option<Vec<String>>` and `rows` of `Inserted` instead of
+    a map of values.
   - `Update` assigns `Assignment`: a value, where `None` is `NULL`, or an expression.
   - `CreateTable` gained `if_not_exists`. New variants: `DropTable`, `CreateIndex`,
     `DropIndex`, `Begin`, `Commit`, `Rollback`.
@@ -56,6 +56,8 @@ commit `d1c4d81`.
   name rows by their ids. The database, its tables and its indexes are no longer
   `Serialize`: `FerrousDB::to_bytes` and `from_bytes` take their place, and `bincode`
   is not a dependency anymore.
+- Library: a column that `insert_into`, `insert_many` and `RowEdits::inserts` leave out has
+  its default. `RowEdits::inserts` has an `Option` for each value, where `None` is `NULL`.
 - `1.5` is read as a `REAL` by `DataType::from_str`. `DataType` has two more variants,
   `Real` and `Blob`.
 - The names of tables that earlier versions stored with their quotes are not looked for.
@@ -90,6 +92,9 @@ commit `d1c4d81`.
   `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTR`, `REPLACE`, `ABS`, `COALESCE` and `NULLIF`. They
   can be in conditions, in every clause of a `SELECT`, in `VALUES` and in `SET`.
 - `SELECT` without `FROM`, as in `SELECT 1 + 1`.
+- `DEFAULT` in the definition of a column, as a value in `VALUES` and `SET`, and in `INSERT INTO t
+  DEFAULT VALUES`. `ADD COLUMN` fills the rows with it. In the library, `Constraint::Default` and
+  `ColumnSchema::default_value`.
 - Types `REAL` (`FLOAT`, `DOUBLE`, `DOUBLE PRECISION`) and `BLOB`, with the literals
   `2.5`, `1e3` and `x'0AFF'`. `INTEGER` and `REAL` are compared without rounding.
 - Every row has an id, which `rowid` reads. It never changes and is not used again.

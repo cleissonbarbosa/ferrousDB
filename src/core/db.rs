@@ -17,9 +17,9 @@ use super::{
     params::{self, Param},
     permissions::keep_permissions,
     query::{self, Output, ResultSet},
-    row::{Real, Row},
+    row::Row,
     scalar::{Kind, Scalar},
-    table::{canonical_type, ColumnSchema, Table},
+    table::{canonical_type, kept_as, ColumnSchema, Table},
     transaction::Transaction,
     undo::{Attempt, Scope},
     view::View,
@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{
     core::parser::{
-        command::{Assignment, SQLCommand},
+        command::{Assignment, Inserted, SQLCommand},
         sql_parser::parse_sql_with,
     },
     params, DataType,
@@ -180,7 +180,7 @@ impl FerrousDB {
     fn create_table_in_place(
         &mut self,
         name: &str,
-        mut columns: Vec<ColumnSchema>,
+        columns: Vec<ColumnSchema>,
     ) -> Result<(), FerrousDBError> {
         self.check_free(name)?;
         if name.is_empty() || columns.iter().any(|column| column.name.is_empty()) {
@@ -190,11 +190,8 @@ impl FerrousDB {
         }
         // Store one spelling per type, so `INT`, `integer` and `INTEGER`
         // columns all accept integers.
-        for column in &mut columns {
-            column.data_type = canonical_type(&column.data_type)
-                .ok_or_else(|| FerrousDBError::UnsupportedType(column.data_type.clone()))?
-                .to_string();
-        }
+        let columns = columns.into_iter().map(ColumnSchema::stored);
+        let columns = columns.collect::<Result<Vec<_>, _>>()?;
 
         let table = Table::new(name.to_string(), columns);
         constraints::check_schema(&self.tables, &table)?;
@@ -225,8 +222,9 @@ impl FerrousDB {
     /// Inserts all the rows or, if one of them cannot be, none. Returns how
     /// many they are.
     ///
-    /// A column that a row leaves out is NULL in it. The rows are checked as a
-    /// whole, so they can reference one another in any order.
+    /// A column that a row leaves out has its default in it or, without one,
+    /// is NULL. The rows are checked as a whole, so they can reference one
+    /// another in any order.
     pub fn insert_many(
         &mut self,
         table_name: &str,
@@ -235,7 +233,10 @@ impl FerrousDB {
         let table = self.table(table_name)?;
         let rows = rows
             .into_iter()
-            .map(|row| fitted_row(table, row))
+            .map(|row| {
+                let values = row.into_iter();
+                fitted_row(table, values.map(|(column, value)| (column, Some(value))))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         self.insert_listed(table_name, rows)
     }
@@ -294,14 +295,15 @@ impl FerrousDB {
     }
 
     /// Inserts rows of values that are for `columns` or, without them, for all
-    /// the columns of the table in their order. `None` is NULL.
+    /// the columns of the table in their order.
     fn insert_values(
         &mut self,
         table_name: &str,
         columns: Option<Vec<String>>,
-        rows: Vec<Vec<Option<DataType>>>,
+        rows: Vec<Vec<Inserted>>,
     ) -> Result<usize, FerrousDBError> {
         let table = self.table(table_name)?;
+        let defaults = table.defaults();
         let columns: Vec<usize> = match columns {
             Some(columns) => {
                 let columns = columns
@@ -321,11 +323,12 @@ impl FerrousDB {
                     row.len()
                 )));
             }
-            let mut values = vec![None; table.schema.len()];
+            let mut values = defaults.clone();
             for (&column, value) in columns.iter().zip(row) {
-                values[column] = value
-                    .map(|value| fitted_at(table, column, value))
-                    .transpose()?;
+                if let Inserted::Value(value) = value {
+                    let value = value.map(|value| fitted_at(table, column, value));
+                    values[column] = value.transpose()?;
+                }
             }
             data.push(values);
         }
@@ -384,6 +387,10 @@ impl FerrousDB {
         for (column, assignment) in assignments {
             match assignment {
                 Assignment::Value(value) => values.push(fitted(table, &column, value)?),
+                Assignment::Default => {
+                    let column = query::check_column(table, &column)?;
+                    values.push((column, table.schema[column].default_value().cloned()));
+                }
                 Assignment::Expr(text) => {
                     let column = query::check_column(table, &column)?;
                     let mut expression = Scalar::read(&text)?;
@@ -997,12 +1004,9 @@ fn matching_rows(table: &Table, condition: Option<&str>) -> Result<Vec<usize>, F
 /// the column can keep.
 fn fitted_at(table: &Table, column: usize, value: DataType) -> Result<DataType, FerrousDBError> {
     let schema = &table.schema[column];
-    match (canonical_type(&schema.data_type), value) {
-        // A whole number is written without a point more often than with one.
-        (Some("REAL"), DataType::Integer(number)) => Real::exact(number).map(DataType::Real),
-        (declared, value) => (declared == Some(value.get_type())).then_some(value),
-    }
-    .ok_or_else(|| FerrousDBError::TypeMismatch(schema.name.clone()))
+    canonical_type(&schema.data_type)
+        .and_then(|data_type| kept_as(data_type, value))
+        .ok_or_else(|| FerrousDBError::TypeMismatch(schema.name.clone()))
 }
 
 /// Fails if no value of type `kind` can be kept by the column of `table` at a
@@ -1030,14 +1034,15 @@ pub(super) fn fitted(
     Ok((column, value.transpose()?))
 }
 
-/// The values of a row by the name of their column, in the order of the schema.
+/// The values of a new row, in the order of the schema, of which some are given
+/// by the name of their column.
 pub(super) fn fitted_row(
     table: &Table,
-    values: HashMap<String, DataType>,
+    values: impl IntoIterator<Item = (String, Option<DataType>)>,
 ) -> Result<Vec<Option<DataType>>, FerrousDBError> {
-    let mut row = vec![None; table.schema.len()];
+    let mut row = table.defaults();
     for (column, value) in values {
-        let (column, value) = fitted(table, &column, Some(value))?;
+        let (column, value) = fitted(table, &column, value)?;
         row[column] = value;
     }
     Ok(row)

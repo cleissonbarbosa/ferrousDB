@@ -26,8 +26,9 @@ pub struct RowEdits {
     pub updates: Vec<RowUpdate>,
     /// Ids of the rows to delete.
     pub deletes: Vec<i64>,
-    /// Rows to add at the end. A column that is left out is NULL.
-    pub inserts: Vec<HashMap<String, DataType>>,
+    /// Rows to add at the end: the value of each column, where `None` is NULL.
+    /// A column that is left out has its default.
+    pub inserts: Vec<HashMap<String, Option<DataType>>>,
 }
 
 /// New values of some columns of a row.
@@ -129,7 +130,7 @@ impl FerrousDB {
                 .ok_or_else(|| FerrousDBError::TableNotFound(name.to_string()))?;
             let planned = plan(table, edits, fault)?;
             fault.row = None;
-            written.push(change(table, edits, planned)?);
+            written.push(change(table, planned)?);
             for index in self.indexes.values_mut() {
                 if index.table_name() == *name {
                     index.rebuild(table);
@@ -153,11 +154,14 @@ impl FerrousDB {
     fn check_written(
         &self,
         table: &str,
-        columns: &BTreeSet<&str>,
+        columns: &BTreeSet<usize>,
         rows: &[(usize, EditedRow)],
         fault: &mut Fault,
     ) -> Result<(), FerrousDBError> {
-        let written: HashSet<&str> = columns.iter().copied().collect();
+        let schema = &self.table(table)?.schema;
+        let written: HashSet<&str> = (columns.iter())
+            .map(|column| schema[*column].name.as_str())
+            .collect();
         let check = |rows: &[(usize, EditedRow)]| {
             let positions: Vec<usize> = rows.iter().map(|(position, _)| *position).collect();
             check_rows(&self.tables, table, &positions, &written)
@@ -249,14 +253,10 @@ fn plan(table: &Table, edits: &RowEdits, fault: &mut Fault) -> Result<Planned, F
 
 /// The rows written, by the columns that were given a value in them, with the
 /// positions they have now.
-type Written<'a> = BTreeMap<BTreeSet<&'a str>, Vec<(usize, EditedRow)>>;
+type Written = BTreeMap<BTreeSet<usize>, Vec<(usize, EditedRow)>>;
 
 /// Changes the rows, without checking anything.
-fn change<'a>(
-    table: &mut Table,
-    edits: &'a RowEdits,
-    planned: Planned,
-) -> Result<Written<'a>, FerrousDBError> {
+fn change(table: &mut Table, planned: Planned) -> Result<Written, FerrousDBError> {
     let mut written = Written::new();
     let Planned {
         updates,
@@ -264,13 +264,13 @@ fn change<'a>(
         inserts,
     } = planned;
 
-    for (at, ((row, values), update)) in updates.into_iter().zip(&edits.updates).enumerate() {
+    for (at, (row, values)) in updates.into_iter().enumerate() {
+        let given = values.iter().filter(|(_, value)| value.is_some());
+        let columns = given.map(|(column, _)| *column).collect();
         table.rows[row].values.resize(table.schema.len(), None);
         for (column, value) in values {
             table.rows[row].values[column] = value;
         }
-        let columns = update.values.iter().filter(|(_, value)| value.is_some());
-        let columns = columns.map(|(column, _)| column.as_str()).collect();
         // The rows before it that are deleted bring it forward.
         let position = row - deletes.partition_point(|&deleted| deleted < row);
         let rows = written.entry(columns).or_default();
@@ -285,8 +285,12 @@ fn change<'a>(
         keep
     });
 
-    for (at, (values, insert)) in inserts.into_iter().zip(&edits.inserts).enumerate() {
-        let columns = insert.keys().map(String::as_str).collect();
+    for (at, values) in inserts.into_iter().enumerate() {
+        let given = values
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| value.is_some());
+        let columns = given.map(|(column, _)| column).collect();
         let rows = written.entry(columns).or_default();
         rows.push((table.rows.len(), EditedRow::Insert(at)));
         table.add_row(values)?;

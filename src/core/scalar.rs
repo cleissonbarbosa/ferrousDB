@@ -925,12 +925,7 @@ impl Scalar {
     pub(crate) fn write(&self, text: &mut String, sql_name: &dyn Fn(&Column) -> String) {
         match self {
             Scalar::Column(column) => text.push_str(&sql_name(column)),
-            Scalar::Value(DataType::Text(value)) => {
-                text.push('\'');
-                text.push_str(&value.replace('\'', "''"));
-                text.push('\'');
-            }
-            Scalar::Value(value) => text.push_str(&value.get_value()),
+            Scalar::Value(value) => text.push_str(&value.to_sql()),
             Scalar::Null => text.push_str("NULL"),
             Scalar::Negative(inner) => {
                 text.push('-');

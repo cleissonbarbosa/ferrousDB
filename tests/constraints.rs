@@ -162,7 +162,8 @@ fn create_table_refuses_what_it_cannot_keep() {
     ]);
     for (definition, expected) in [
         // Things a constraint cannot hold.
-        ("(a INT DEFAULT 5)", "DEFAULT 5 on column a"),
+        ("(a INT DEFAULT (b))", "Unsupported value b"),
+        ("(a INT GENERATED ALWAYS AS (1) STORED)", "on column a"),
         ("(a INT PRIMARY KEY AUTOINCREMENT)", "AUTOINCREMENT"),
         ("(a INT AUTO_INCREMENT)", "AUTO_INCREMENT"),
         ("(a TEXT COLLATE nocase)", "COLLATE"),

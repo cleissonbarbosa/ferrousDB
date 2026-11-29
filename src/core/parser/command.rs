@@ -13,6 +13,17 @@ pub enum Assignment {
     Value(Option<DataType>),
     /// An expression on the row as it was before, as SQL.
     Expr(String),
+    /// What the column has in a row that leaves it out.
+    Default,
+}
+
+/// What an INSERT puts in a column.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Inserted {
+    /// A value, where `None` is NULL.
+    Value(Option<DataType>),
+    /// What the column has in a row that leaves it out.
+    Default,
 }
 
 #[derive(Debug, PartialEq)]
@@ -59,8 +70,8 @@ pub enum SQLCommand {
         /// The columns the values are for, or `None` for all the columns of
         /// the table in their order.
         columns: Option<Vec<String>>,
-        /// The values of each row, where `None` is NULL.
-        rows: Vec<Vec<Option<DataType>>>,
+        /// The values of each row.
+        rows: Vec<Vec<Inserted>>,
     },
     SelectFrom(Select),
     DeleteFrom {

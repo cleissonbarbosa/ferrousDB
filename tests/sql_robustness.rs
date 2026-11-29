@@ -819,6 +819,7 @@ fn is_satisfied(db: &FerrousDB, table: &Table, column: &str, constraint: &Constr
                 keys.any(|row| referenced.value(row, ref_column) == Some(value))
             })
         }),
+        Constraint::Default(_) => true,
         // Rows it is false for are those its opposite is true for.
         Constraint::Check(check) => {
             let opposite = format!("NOT ({})", check);
@@ -1683,7 +1684,9 @@ fn a_create_table_that_cannot_be_honoured_is_refused() {
         "CREATE TEMPORARY TABLE d (a INT)",
         "CREATE EXTERNAL TABLE d (a INT) STORED AS PARQUET LOCATION 'x'",
         "CREATE OR REPLACE TABLE t (a INT)",
-        "CREATE TABLE d (a INT DEFAULT 1)",
+        "CREATE TABLE d (a INT DEFAULT 'x')",
+        "CREATE TABLE d (a INT DEFAULT b)",
+        "CREATE TABLE d (a INT DEFAULT 1 DEFAULT 2)",
         "CREATE TABLE d (a INT COLLATE x)",
         "CREATE TABLE d (a INT REFERENCES missing (a))",
         "CREATE TABLE d (a INT CHECK (missing > 0))",

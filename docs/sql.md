@@ -39,7 +39,7 @@ nothing.
 | Drop an index | `DROP INDEX [IF EXISTS] name` |
 | Create a view | `CREATE VIEW [IF NOT EXISTS] name [(column, ...)] AS SELECT ...` (see [Views](#views)) |
 | Drop a view | `DROP VIEW [IF EXISTS] name` |
-| Insert | `INSERT INTO table [(column, ...)] VALUES (expression, ...), (expression, ...), ...` |
+| Insert | `INSERT INTO table [(column, ...)] VALUES (expression, ...), (expression, ...), ...`, `INSERT INTO table DEFAULT VALUES` |
 | Select | `SELECT [DISTINCT] item, ... [FROM table-or-view [[AS] alias] [JOIN ...]] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` |
 | Update | `UPDATE table SET column = expression, ... [WHERE ...]` |
 | Delete | `DELETE FROM table [WHERE ...]` (`DELETE table WHERE ...` is also read) |
@@ -54,7 +54,7 @@ Refused, with the message in brackets:
 - `ALTER INDEX`, `ALTER VIEW`, `TRUNCATE`, `EXPLAIN`, `SET`, `PRAGMA` (`Unsupported SQL command`).
 - `CREATE VIEW` with `OR REPLACE`, `MATERIALIZED`, `TEMPORARY` or `WITH CHECK OPTION`.
 - `INSERT ... SELECT` (`INSERT without VALUES, as in INSERT ... SELECT, is not supported`),
-  `INSERT ... DEFAULT VALUES`, `INSERT OR IGNORE`, `INSERT OR REPLACE`.
+  `INSERT OR IGNORE`, `INSERT OR REPLACE`.
 - `CREATE TABLE ... AS SELECT`, `CREATE TABLE ... LIKE`, `OR REPLACE`, `TEMPORARY`.
 - `DROP TABLE a, b` (`DROP with several names is not supported`) and `DROP ... CASCADE`.
 - `CREATE UNIQUE INDEX` (`UNIQUE in CREATE INDEX is not supported`), an index on
@@ -190,7 +190,8 @@ SUM(price) | AVG(price) | AVG(rowid)
   of the table, unless a rollback takes the first one back. It is not in `*`, cannot be
   written and cannot be in a `CHECK`. In a table with a column called `rowid`, the name
   is that of the column.
-- `INSERT` may leave columns out of its column list; they get `NULL`.
+- `INSERT` may leave columns out of its column list; they get their [default](#constraints) or,
+  without one, `NULL`.
   `INSERT INTO people (id, name) VALUES (3, 'Cy')` stores `NULL` in `age` and `active`
   (see the first example in [README](../README.md#run-the-repl)).
 - A multi-row `INSERT` is all or nothing: if one row fails, no row of that statement is kept.
@@ -602,9 +603,10 @@ Column constraints, written after the type:
 | `UNIQUE` | No two rows have the same non-`NULL` value. |
 | `PRIMARY KEY` | `UNIQUE` and `NOT NULL` at once. A table has at most one. |
 | `CHECK (condition)` | Every row must satisfy the condition, or make it unknown (see [NULL](#null-and-three-valued-logic)). The condition may name only columns of the table, and it must name at least one. |
+| `DEFAULT value` | What a new row has in the column when the `INSERT` leaves it out. The value is an [expression](#expressions) without columns, computed once, of the type of the column. |
 | `REFERENCES table (column)` | Every non-`NULL` value must be a value of `column` in `table`. The types must be the same. |
 
-The same constraints can be written as table constraints, each for one column:
+All but `NOT NULL` and `DEFAULT` can be written as table constraints too, each for one column:
 `PRIMARY KEY (c)`, `UNIQUE (c)`, `FOREIGN KEY (c) REFERENCES t (d)` and `CHECK (condition)`.
 
 ```sql
@@ -652,7 +654,7 @@ id | code | n
 - The referenced table and column must exist when the table is created
   (`Table 'nope' not found`, `Column 'parent.nope' not found`), and the two columns must have the same type.
 - Refused in a column or table definition: named constraints (`CONSTRAINT k`),
-  `DEFAULT`, `COLLATE`, `GENERATED`, `AUTO_INCREMENT`, `ON DELETE CASCADE` and other
+  `COLLATE`, `GENERATED`, `AUTO_INCREMENT`, `ON DELETE CASCADE` and other
   referential actions (`NO ACTION` and `RESTRICT` are accepted), `UNIQUE` or
   `PRIMARY KEY` over several columns, two primary keys in one table, a column
   listed twice, and a column declared both `NULL` and `NOT NULL`.
@@ -665,6 +667,39 @@ Constraints are printed by `.schema` in the form that `CREATE TABLE` accepts:
 CREATE TABLE c6 (x INTEGER REFERENCES parent (id) CHECK (x > 0));
 ```
 
+The word `DEFAULT` stands for the default of a column in `VALUES` and in `SET`, and
+`INSERT INTO t DEFAULT VALUES` adds a row of nothing else. A `NULL` that is written is kept as
+`NULL`. Without a default, and with `DEFAULT NULL`, it is `NULL`.
+
+```sql
+CREATE TABLE posts (id INT PRIMARY KEY, title TEXT NOT NULL DEFAULT 'Untitled', stars INT DEFAULT 0, note TEXT);
+INSERT INTO posts (id) VALUES (1);
+INSERT INTO posts VALUES (2, DEFAULT, NULL, 'x'), (3, 'Third', 2 + 3, DEFAULT);
+ALTER TABLE posts ADD COLUMN open BOOLEAN NOT NULL DEFAULT true;
+UPDATE posts SET stars = DEFAULT WHERE stars IS NULL;
+SELECT * FROM posts;
+.schema posts
+CREATE TABLE bad (n INT DEFAULT 'x');
+CREATE TABLE bad (n INT DEFAULT m, m INT);
+```
+
+```text
+Table 'posts' created successfully
+Data inserted into table 'posts' successfully
+2 row(s) inserted into table 'posts'
+Table 'posts' altered
+1 row(s) updated in table 'posts'
+id | title    | stars | note | open
+---+----------+-------+------+-----
+ 1 | Untitled |     0 | NULL | true
+ 2 | Untitled |     0 | x    | true
+ 3 | Third    |     5 | NULL | true
+(3 rows)
+CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT 'Untitled', stars INTEGER DEFAULT 0, note TEXT, open BOOLEAN NOT NULL DEFAULT true);
+Error: Type mismatch for column 'n'
+Error: Parse error: Unsupported value m: use a number, 'text' in quotes, x'..' for bytes, true or false
+```
+
 ## Changing a table
 
 ```text
@@ -675,7 +710,7 @@ ALTER TABLE name change, ...
 |--------|--------------|
 | `RENAME TO name` | Gives the table another name. |
 | `RENAME [COLUMN] name TO name` | Gives a column another name. |
-| `ADD [COLUMN] definition [FIRST \| AFTER column]` | Adds a column, at the end unless a place is given. The rows have `NULL` in it. |
+| `ADD [COLUMN] definition [FIRST \| AFTER column]` | Adds a column, at the end unless a place is given. The rows get its `DEFAULT` or, without one, `NULL`. |
 | `DROP [COLUMN] name` | Removes a column, with its values, its index and the conditions that name it alone. |
 | `MODIFY [COLUMN] definition [FIRST \| AFTER column]` | Gives the column of that name the type and the constraints written, in place of those it has. |
 
@@ -689,7 +724,8 @@ ALTER TABLE name change, ...
   to `REAL`, and `true` or `false` to `BOOLEAN`. If one value cannot be converted without
   losing something, nothing changes (`Type mismatch for column 'n'`).
 - What is new is tested on the rows there are. So `ADD COLUMN x INT NOT NULL` fails
-  if the table has rows: add it without `NOT NULL`, fill it, then use `MODIFY`.
+  if the table has rows, and `ADD COLUMN x INT NOT NULL DEFAULT 0` does not. The `DEFAULT` that
+  `MODIFY` gives a column is for the rows to come: those there are keep what they have.
 - A column cannot be dropped while a foreign key points to it, or while a condition
   names it together with another column. Nor can it lose its `UNIQUE` or
   `PRIMARY KEY`, or change type, while the foreign key of another table points to it.

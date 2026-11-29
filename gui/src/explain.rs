@@ -113,7 +113,8 @@ pub fn problem(problem: &Problem) -> String {
             "{rows} que {} para um valor que não está em {ref_table}.{ref_column}",
             is("aponta", "apontam")
         ),
-        Fault::Unusable(constraint, _) => {
+        // Every one that is wrong is one that cannot be used.
+        Fault::Broken(constraint @ Constraint::Default(_)) | Fault::Unusable(constraint, _) => {
             format!("{} não pode ser verificada", constraint.to_sql())
         }
         Fault::IndexOnNothing(name) => {

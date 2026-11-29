@@ -102,6 +102,9 @@ fn schema_of(draft: &Draft, column: &ColumnDraft, table: &str) -> ColumnSchema {
             constraints.push(constraint);
         }
     }
+    if let Some(value) = &column.default {
+        constraints.push(Constraint::Default(value.clone()));
+    }
     for condition in column.conditions() {
         constraints.push(Constraint::Check(with_names(&condition, &names)));
     }
@@ -279,6 +282,33 @@ mod tests {
         let mut draft = Draft::of(&base);
         change(&mut draft);
         statements(Some(&base), &draft)
+    }
+
+    #[test]
+    fn a_default_is_kept_whatever_changes() {
+        let mut db = db(&[
+            "CREATE TABLE t (id INT PRIMARY KEY, n INT DEFAULT 7 NOT NULL, s TEXT DEFAULT 'it''s')",
+            "INSERT INTO t (id) VALUES (1)",
+        ]);
+        assert!(changed(&db, "t", |_| {}).is_empty());
+        let statements = changed(&db, "t", |draft| {
+            draft.columns[1].unique = true;
+            draft.columns[2].name = "texto".to_string();
+            draft.columns[2].not_null = true;
+        });
+        for statement in &statements {
+            db.execute(statement.trim_end_matches(';')).unwrap();
+        }
+        let columns: Vec<String> = (db.tables["t"].schema.iter())
+            .map(ColumnSchema::to_sql)
+            .collect();
+        assert_eq!(
+            columns[1..],
+            [
+                "n INTEGER NOT NULL UNIQUE DEFAULT 7",
+                "texto TEXT NOT NULL DEFAULT 'it''s'"
+            ]
+        );
     }
 
     #[test]

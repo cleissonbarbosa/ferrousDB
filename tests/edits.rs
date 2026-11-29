@@ -11,9 +11,9 @@ fn int(value: i64) -> DataType {
     DataType::Integer(value)
 }
 
-fn row(values: &[(&str, DataType)]) -> HashMap<String, DataType> {
+fn row(values: &[(&str, DataType)]) -> HashMap<String, Option<DataType>> {
     (values.iter())
-        .map(|(column, value)| (column.to_string(), value.clone()))
+        .map(|(column, value)| (column.to_string(), Some(value.clone())))
         .collect()
 }
 

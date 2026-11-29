@@ -6,7 +6,7 @@ pub mod trial;
 
 use std::collections::{HashMap, HashSet};
 
-use ferrous_db::{rename_in_condition, ColumnSchema, Constraint, FerrousDB, IndexType};
+use ferrous_db::{rename_in_condition, ColumnSchema, Constraint, DataType, FerrousDB, IndexType};
 
 use crate::pending::ValueKind;
 
@@ -107,6 +107,8 @@ pub struct ColumnDraft {
     pub not_null: bool,
     pub unique: bool,
     pub references: Vec<Reference>,
+    /// What rows that leave it out have in it, which is kept as it is.
+    pub default: Option<DataType>,
     /// The conditions it has, as they are stored.
     checks: Vec<String>,
     /// The conditions as they are written in the field.
@@ -250,6 +252,7 @@ impl Draft {
                     not_null: has(&Constraint::NotNull),
                     unique: has(&Constraint::Unique),
                     references,
+                    default: column.default_value().cloned(),
                     check: joined(&checks),
                     checks,
                     dropped: false,
@@ -319,6 +322,7 @@ impl Draft {
                 not_null: false,
                 unique: false,
                 references: Vec::new(),
+                default: None,
                 checks: Vec::new(),
                 check: String::new(),
                 dropped: false,

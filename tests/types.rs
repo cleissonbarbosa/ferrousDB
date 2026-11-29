@@ -198,8 +198,8 @@ fn a_column_takes_only_numbers_it_can_hold() {
             values: [("price".to_string(), Some(DataType::Integer(7)))].into(),
         }],
         inserts: vec![[
-            ("id".to_string(), DataType::Integer(7)),
-            ("price".to_string(), DataType::Integer(8)),
+            ("id".to_string(), Some(DataType::Integer(7))),
+            ("price".to_string(), Some(DataType::Integer(8))),
         ]
         .into()],
         ..Default::default()
