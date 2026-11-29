@@ -52,6 +52,9 @@ Keywords are not case sensitive. Names are (see below). A statement may end with
 Refused, with the message in brackets:
 
 - `ALTER INDEX`, `ALTER VIEW`, `TRUNCATE`, `EXPLAIN`, `SET`, `PRAGMA` (`Unsupported SQL command`).
+- `CREATE TRIGGER` and `DROP TRIGGER` (`Unsupported SQL command: CREATE TRIGGER`). A trigger is
+  refused whole: the statements between its `BEGIN` and its `END;` are not run, and that `END`
+  ends no transaction.
 - `CREATE VIEW` with `OR REPLACE`, `MATERIALIZED`, `TEMPORARY` or `WITH CHECK OPTION`.
 - `INSERT ... SELECT` (`INSERT without VALUES, as in INSERT ... SELECT, is not supported`),
   `INSERT OR IGNORE`, `INSERT OR REPLACE`.
@@ -191,10 +194,10 @@ SUM(price) | AVG(price) | AVG(rowid)
   in the select list, in `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and aggregates. It
   is given when the row is inserted, never changes and is never given to another row
   of the table, unless a rollback takes the first one back. It is not in `*`, cannot be
-  written and cannot be in a `CHECK`. In a table with a column called `rowid`, the name
-  is that of the column.
+  written and cannot be in a `CHECK` or in the expression of a generated column. In a
+  table with a column called `rowid`, the name is that of the column.
 - `INSERT` may leave columns out of its column list; they get their [default](#constraints) or,
-  without one, `NULL`.
+  without one, `NULL`. A [generated column](#generated-columns) gets what is computed for it.
   `INSERT INTO people (id, name) VALUES (3, 'Cy')` stores `NULL` in `age` and `active`
   (see the first example in [README](../README.md#run-the-repl)).
 - A multi-row `INSERT` is all or nothing: if one row fails, no row of that statement is kept.
@@ -608,9 +611,10 @@ Column constraints, written after the type:
 | `PRIMARY KEY` | `UNIQUE` and `NOT NULL` at once. A table has at most one. |
 | `CHECK (condition)` | Every row must satisfy the condition, or make it unknown (see [NULL](#null-and-three-valued-logic)). The condition may name only columns of the table, and it must name at least one. |
 | `DEFAULT value` | What a new row has in the column when the `INSERT` leaves it out. The value is an [expression](#expressions) without columns, computed once, of the type of the column. |
+| `GENERATED ALWAYS AS (expression) STORED` | The database computes the column from other columns of the same row, and nothing else gives it a value (see [Generated columns](#generated-columns)). |
 | `REFERENCES table (column)` | Every non-`NULL` value must be a value of `column` in `table`. The types must be the same. |
 
-All but `NOT NULL` and `DEFAULT` can be written as table constraints too, each for one column:
+All but `NOT NULL`, `DEFAULT` and `GENERATED` can be written as table constraints too, each for one column:
 `PRIMARY KEY (c)`, `UNIQUE (c)`, `FOREIGN KEY (c) REFERENCES t (d)` and `CHECK (condition)`.
 
 ```sql
@@ -658,7 +662,8 @@ id | code | n
 - The referenced table and column must exist when the table is created
   (`Table 'nope' not found`, `Column 'parent.nope' not found`), and the two columns must have the same type.
 - Refused in a column or table definition: named constraints (`CONSTRAINT k`),
-  `COLLATE`, `GENERATED`, `AUTO_INCREMENT`, `ON DELETE CASCADE` and other
+  `COLLATE`, `GENERATED ... AS IDENTITY`, a generated column that is not `STORED`,
+  `AUTO_INCREMENT`, `ON DELETE CASCADE` and other
   referential actions (`NO ACTION` and `RESTRICT` are accepted), `UNIQUE` or
   `PRIMARY KEY` over several columns, two primary keys in one table, a column
   listed twice, and a column declared both `NULL` and `NOT NULL`.
@@ -704,6 +709,83 @@ Error: Type mismatch for column 'n'
 Error: Parse error: Unsupported value m: use a number, 'text' in quotes, x'..' for bytes, true or false
 ```
 
+### Generated columns
+
+`column type GENERATED ALWAYS AS (expression) STORED` makes a column whose values the database
+computes. `column type AS (expression) STORED` is the same. `.schema` writes the first form.
+
+- The [expression](#expressions) names columns of the same row, without the name of the
+  table. It cannot name the column itself, another generated column or `rowid`, and it has
+  no aggregates and no subqueries. One that names no column is the same value in every row.
+- The expression has to be of the type of the column, as in `SET column = expression`: a
+  whole number is kept by a `REAL` column, and `NULL` by any. Other types are refused when
+  the table is created (`Type mismatch for column 'b'`).
+- The column is computed when a row is inserted, and again when an `UPDATE` sets a column
+  that the expression names. It is computed before the constraints are checked.
+- The values are kept in the rows and in the file. They are not computed again when the
+  database is opened. The integrity check of the library (`FerrousDB::check_integrity`) and
+  of the GUI tells a row that has another value, and `UPDATE t SET column = DEFAULT`
+  computes it again.
+- Giving it a value is refused, in `INSERT` and in `UPDATE`, even when the value is `NULL`
+  (`Column 'risk_level' is generated and cannot be given a value`). The word `DEFAULT` is
+  accepted in its place and stands for what is computed.
+- `INSERT INTO t VALUES (...)` without a list of columns has a value for every column of the
+  table, so `DEFAULT` is written for a generated one.
+- If the expression has no value for a row, as in a division by zero, the statement fails
+  and changes nothing (`Column 'per_point' cannot be generated: 100 / 0 divides by zero`).
+- It can have `NOT NULL`, `UNIQUE`, `PRIMARY KEY`, `CHECK` and `REFERENCES`, be pointed to by
+  a foreign key and have an index. All of them are about the computed value.
+- Refused: `VIRTUAL`, and an expression with neither word after it, which some databases
+  read as `VIRTUAL` and others as `STORED`; a `DEFAULT` on the same column; two `GENERATED`
+  on one column; `GENERATED ... AS IDENTITY`.
+
+```sql
+CREATE TABLE r (id INT PRIMARY KEY, risk_score INT, risk_level VARCHAR(10) GENERATED ALWAYS AS (CASE WHEN risk_score >= 90 THEN 'critical' WHEN risk_score >= 70 THEN 'high' WHEN risk_score >= 40 THEN 'medium' ELSE 'low' END) STORED);
+INSERT INTO r (id, risk_score) VALUES (1, 95), (2, 70), (3, 40), (4, 0);
+INSERT INTO r VALUES (5, NULL, DEFAULT);
+SELECT * FROM r;
+INSERT INTO r VALUES (6, 50, 'high');
+UPDATE r SET risk_level = 'low';
+ALTER TABLE r ADD COLUMN per_point INT AS (100 / risk_score) STORED;
+UPDATE r SET risk_score = 75 WHERE id = 4;
+ALTER TABLE r DROP COLUMN risk_score;
+ALTER TABLE r RENAME COLUMN risk_score TO score, ADD COLUMN twice INT AS (score * 2) STORED;
+SELECT * FROM r WHERE id >= 4;
+.schema r
+CREATE TABLE bad (a INT, b INT GENERATED ALWAYS AS (a + 1));
+CREATE TABLE bad (a INT, b TEXT GENERATED ALWAYS AS (a + 1) STORED);
+CREATE TABLE bad (a INT, b INT AS (a) STORED, c INT AS (b) STORED);
+```
+
+```text
+Table 'r' created successfully
+4 row(s) inserted into table 'r'
+Data inserted into table 'r' successfully
+id | risk_score | risk_level
+---+------------+-----------
+ 1 |         95 | critical
+ 2 |         70 | high
+ 3 |         40 | medium
+ 4 |          0 | low
+ 5 |       NULL | low
+(5 rows)
+Error: Constraint violation: Column 'risk_level' is generated and cannot be given a value
+Error: Constraint violation: Column 'risk_level' is generated and cannot be given a value
+Error: Evaluation error: Column 'per_point' cannot be generated: 100 / 0 divides by zero
+1 row(s) updated in table 'r'
+Error: Constraint violation: Column 'r.risk_score' cannot be dropped: risk_level is generated from it
+Table 'r' altered
+id | score | risk_level | twice
+---+-------+------------+------
+ 4 |    75 | high       |   150
+ 5 |  NULL | low        |  NULL
+(2 rows)
+CREATE TABLE r (id INTEGER PRIMARY KEY, score INTEGER, risk_level TEXT GENERATED ALWAYS AS (CASE WHEN score >= 90 THEN 'critical' WHEN score >= 70 THEN 'high' WHEN score >= 40 THEN 'medium' ELSE 'low' END) STORED, twice INTEGER GENERATED ALWAYS AS (score * 2) STORED);
+Error: Parse error: GENERATED ALWAYS AS (a + 1) on column b is not supported: write STORED after the expression
+Error: Type mismatch for column 'b'
+Error: Parse error: Column 'c' cannot be generated from 'b', which is generated too
+```
+
 ## Changing a table
 
 ```text
@@ -714,7 +796,7 @@ ALTER TABLE name change, ...
 |--------|--------------|
 | `RENAME TO name` | Gives the table another name. |
 | `RENAME [COLUMN] name TO name` | Gives a column another name. |
-| `ADD [COLUMN] definition [FIRST \| AFTER column]` | Adds a column, at the end unless a place is given. The rows get its `DEFAULT` or, without one, `NULL`. |
+| `ADD [COLUMN] definition [FIRST \| AFTER column]` | Adds a column, at the end unless a place is given. The rows get its `DEFAULT` or, without one, `NULL`. A [generated column](#generated-columns) is computed for them. |
 | `DROP [COLUMN] name` | Removes a column, with its values, its index and the conditions that name it alone. |
 | `MODIFY [COLUMN] definition [FIRST \| AFTER column]` | Gives the column of that name the type and the constraints written, in place of those it has. |
 
@@ -722,7 +804,8 @@ ALTER TABLE name change, ...
   it gave, and all of them or none. What they leave is checked at the end.
 - `MODIFY` takes the whole definition. A constraint that is not written is gone,
   which is how one is removed: `MODIFY COLUMN age INT` leaves `age` with no constraint.
-- Foreign keys, conditions and indexes follow the new name of a table or a column.
+- Foreign keys, conditions, the expressions of generated columns and indexes follow the
+  new name of a table or a column.
 - `MODIFY` to another type converts the values: any value but a blob to `TEXT`, a text or
   a `REAL` that is a whole number to `INTEGER`, a text that is a number or a whole number
   to `REAL`, and `true` or `false` to `BOOLEAN`. If one value cannot be converted without
@@ -730,9 +813,19 @@ ALTER TABLE name change, ...
 - What is new is tested on the rows there are. So `ADD COLUMN x INT NOT NULL` fails
   if the table has rows, and `ADD COLUMN x INT NOT NULL DEFAULT 0` does not. The `DEFAULT` that
   `MODIFY` gives a column is for the rows to come: those there are keep what they have.
-- A column cannot be dropped while a foreign key points to it, or while a condition
-  names it together with another column. Nor can it lose its `UNIQUE` or
-  `PRIMARY KEY`, or change type, while the foreign key of another table points to it.
+- A generated column is computed again for every row when `MODIFY` gives it another
+  definition, and when a column its expression names is given another type. If the
+  expression is not of the type of the column anymore, or a row cannot be computed or
+  breaks a constraint with its new value, nothing changes.
+- `MODIFY` without `GENERATED` makes a generated column one like the others, with the
+  values it has. `MODIFY` with `GENERATED` on a column that was not generated replaces
+  its values by what is computed.
+- A column cannot be dropped while a foreign key points to it, while a condition
+  names it together with another column, or while a generated column is made from it
+  (`Column 'r.risk_score' cannot be dropped: risk_level is generated from it`), unless that
+  one is dropped or given another expression in the same statement. Nor can it lose its
+  `UNIQUE` or `PRIMARY KEY`, or change type, while the foreign key of another table points
+  to it.
 - No change is made that would leave a view that cannot be read (see [Views](#views)).
 - Refused: any other change, such as `ADD CONSTRAINT`, `DROP CONSTRAINT`,
   `ALTER COLUMN` and `CHANGE COLUMN`, and `IF EXISTS`, `IF NOT EXISTS`, `ONLY` and
@@ -905,12 +998,13 @@ Warning: the transaction was not committed, so it was rolled back
 | `Type mismatch for column 'x'` | A value does not fit the column's type. |
 | `Constraint violation: PRIMARY KEY / UNIQUE / CHECK / NOT NULL / FOREIGN KEY constraint failed: ...` | A constraint rejected the statement. |
 | `Constraint violation: Column 't.c' cannot be dropped: ...` / `... cannot be changed: ...` | Something else of the database needs the column as it is. |
+| `Constraint violation: Column 'c' is generated and cannot be given a value` | An `INSERT` or an `UPDATE` has a value for a generated column. |
 | `Constraint violation: Table 'x' cannot be dropped: t.c references it` | A foreign key of another table still points at the table. |
 | `Constraint violation: ... view 'v' uses it` / `... uses what it has` | A view needs what the statement would take away. |
 | `View 'x' not found` / `View 'x' already exists` | Unknown or duplicate view. |
 | `'x' is a view, not a table` / `'x' is a table, not a view` | The statement is for the other one. |
 | `Unsupported column type 'T'` | The type is not INTEGER, REAL, TEXT, BOOLEAN or BLOB (or a synonym). |
-| `Evaluation error: ...` | Something in an expression has no value, such as `1 / 0`. |
+| `Evaluation error: ...` | Something in an expression has no value, such as `1 / 0`. `Column 'c' cannot be generated: ...` is the expression of a generated column. |
 | `Parse error: ...` | The SQL is not accepted. The rest of the message says why, or quotes the SQL parser. |
 | `IO error: ...` | The file could not be read or written. |
 | `Database '...' is already open in another session` | Another process has the file open. |
@@ -948,4 +1042,6 @@ A statement ends with `;`. Several statements on one line are run in order.
   `SELECT` runs the delete at that moment. A program that writes one to a pipe and
   waits for the answer has to write the `;`.
 - A blank line inside a quoted text is part of the text.
+- A `CREATE TRIGGER` ends after the `END;` of its body. Until then, semicolons, blank lines
+  and lines that look like other statements or commands are part of it.
 - In a file given to `.read`, and in `--command`, the text is complete, so blank lines end nothing.

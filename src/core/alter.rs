@@ -11,6 +11,7 @@ use super::{
     constraints::{check_constraint, check_foreign_key, check_schema, references_to},
     db::FerrousDB,
     error_handling::FerrousDBError,
+    generated::{self, Generated},
     names::sql_name,
     row::{DataType, Row, ROW_ID},
     table::{canonical_type, ColumnSchema, Constraint, Table},
@@ -26,7 +27,8 @@ pub enum Alteration {
         to: String,
     },
     /// Adds a column, at the end unless there is a place for it. The rows get
-    /// its default or, without one, have no value in it.
+    /// its default or, without one, have no value in it. A generated column
+    /// is computed for them.
     AddColumn {
         column: ColumnSchema,
         place: Option<Place>,
@@ -35,7 +37,9 @@ pub enum Alteration {
     /// are about it alone.
     DropColumn(String),
     /// Gives the column of this name just this type and these constraints,
-    /// and maybe another place. The values are converted to the type.
+    /// and maybe another place. The values are converted to the type. Those
+    /// of a column that is generated from now on are computed, in the place
+    /// of the ones it had, and one that no longer is keeps its values.
     ModifyColumn {
         column: ColumnSchema,
         place: Option<Place>,
@@ -84,11 +88,17 @@ impl FerrousDB {
     ///
     /// They are made one after the other: each sees the names the ones before
     /// it gave. What they leave is checked at the end, so a change can need a
-    /// later one. The foreign keys and the conditions follow the names.
+    /// later one. The foreign keys, the conditions and the expressions of
+    /// generated columns follow the names.
     ///
     /// A column that a foreign key points to cannot be dropped, nor can one
-    /// that is in a condition about other columns too. No change is made that
-    /// would leave a view that cannot be read.
+    /// that is in a condition about other columns too, or that a generated
+    /// column is made from. No change is made that would leave a view that
+    /// cannot be read.
+    ///
+    /// A generated column is computed again for every row when it is new or
+    /// has another definition, and when a column it is made from has another
+    /// type.
     pub fn alter_table(
         &mut self,
         name: &str,
@@ -133,8 +143,47 @@ impl FerrousDB {
             self.check_free(&plan.name)?;
         }
         self.tables.insert(plan.name.clone(), table);
-        plan.check(&self.tables)?;
+        plan.check_definition(&self.tables)?;
+        let computed = self.compute(&plan)?;
+        plan.check_rows(&self.tables, &computed)?;
         self.check_views(&views, why)
+    }
+
+    /// Computes the generated columns that the plan leaves with other values:
+    /// the new ones, those given another definition, and those made from a
+    /// column of another type. Gives their names. The table is already there,
+    /// with a definition that was checked.
+    fn compute(&mut self, plan: &Plan) -> Result<Vec<String>, FerrousDBError> {
+        let not_found = || FerrousDBError::TableNotFound(plan.name.clone());
+        let table = self.tables.get_mut(&plan.name).ok_or_else(not_found)?;
+        let generated = Generated::of(table)?;
+        let again: Vec<_> = (generated.iter())
+            .filter(|one| {
+                let column = &plan.columns[one.position()];
+                let converted = |from: &usize| plan.columns[*from].is_converted();
+                column.source.is_none() || column.modified || one.from().iter().any(converted)
+            })
+            .collect();
+        if again.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut made = Vec::with_capacity(again.len());
+        for row in &mut table.rows {
+            for one in &again {
+                made.push((one.position(), one.value(&*row)?));
+            }
+            for (position, value) in made.drain(..) {
+                row.values[position] = value;
+            }
+        }
+        let names: Vec<String> = again.iter().map(|one| one.name().to_string()).collect();
+        for index in self.indexes.values_mut() {
+            let column = index.column_name();
+            if index.table_name() == plan.name && names.iter().any(|name| name == column) {
+                index.rebuild(table);
+            }
+        }
+        Ok(names)
     }
 
     /// Fails if a view would read something else by the name of the row id,
@@ -370,6 +419,11 @@ impl Plan {
                         *text = renamed;
                     }
                 }
+                Constraint::Generated(text) if may_name(text, from) => {
+                    if let Ok(renamed) = generated::rename_in_expression(text, &names) {
+                        *text = renamed;
+                    }
+                }
                 Constraint::ForeignKey {
                     ref_table,
                     ref_column,
@@ -420,6 +474,9 @@ impl Plan {
                     _ if index == at => continue,
                     Constraint::Check(text) if is_about_others(text, name) => {
                         format!("CHECK ({text}) names it")
+                    }
+                    Constraint::Generated(text) if is_made_from(text, name) => {
+                        format!("{} is generated from it", column.schema.name)
                     }
                     Constraint::ForeignKey {
                         ref_table,
@@ -474,7 +531,7 @@ impl Plan {
     /// Gives the rows the columns of the plan. `table` has those it had.
     fn change_rows(&self, table: &mut Table) -> Result<(), FerrousDBError> {
         struct Move<'a> {
-            /// Where the value was, if the column is not new.
+            /// Where the value was, if the column is not new and keeps it.
             from: Option<usize>,
             to: &'a str,
             /// The type to convert the value to, if it has another.
@@ -486,8 +543,11 @@ impl Plan {
             .map(|column| {
                 let source = column.source.as_ref();
                 let data_type = column.schema.data_type.as_str();
+                // Its values are not kept, so they need not be of its type.
+                let replaced = column.modified && column.schema.generated().is_some();
+                let kept = source.filter(|_| !replaced);
                 Move {
-                    from: source.and_then(|source| table.position(&source.name)),
+                    from: kept.and_then(|source| table.position(&source.name)),
                     to: &column.schema.name,
                     convert: column.is_converted().then_some(data_type),
                     default: column.schema.default_value().filter(|_| source.is_none()),
@@ -516,8 +576,8 @@ impl Plan {
         Ok(())
     }
 
-    /// Checks what the changes left. Only what is new is tested.
-    fn check(&self, tables: &HashMap<String, Table>) -> Result<(), FerrousDBError> {
+    /// Checks the definition that the changes left.
+    fn check_definition(&self, tables: &HashMap<String, Table>) -> Result<(), FerrousDBError> {
         let table = tables
             .get(&self.name)
             .ok_or_else(|| FerrousDBError::TableNotFound(self.name.clone()))?;
@@ -534,26 +594,55 @@ impl Plan {
                 }
             }
         }
-        check_schema(tables, table)?;
+        check_schema(tables, table)
+    }
 
-        let converted: Vec<&str> = (self.columns.iter())
-            .filter(|column| column.is_converted())
+    /// Checks the rows that the changes left. Only what is new is tested:
+    /// what was added, and what is about the columns that have other values,
+    /// which are those of another type and those in `computed`.
+    fn check_rows(
+        &self,
+        tables: &HashMap<String, Table>,
+        computed: &[String],
+    ) -> Result<(), FerrousDBError> {
+        let table = tables
+            .get(&self.name)
+            .ok_or_else(|| FerrousDBError::TableNotFound(self.name.clone()))?;
+        let is_other =
+            |column: &Planned| column.is_converted() || computed.contains(&column.schema.name);
+        let others: Vec<&str> = (self.columns.iter())
+            .filter(|column| is_other(column))
             .map(|column| column.schema.name.as_str())
             .collect();
         let rows: Vec<&Row> = table.rows.iter().collect();
         for column in &self.columns {
-            let all = column.source.is_none() || column.is_converted();
+            let all = column.source.is_none() || is_other(column);
             for constraint in &column.schema.constraints {
                 let is_new = all || !column.old.contains(constraint);
-                // It may be another for values of another type.
-                let is_other = match constraint {
+                // It may be another for other values.
+                let is_about_others = match constraint {
                     Constraint::Check(text) => {
-                        converted.iter().any(|column| is_named_in(text, column))
+                        others.iter().any(|column| is_named_in(text, column))
                     }
                     _ => false,
                 };
-                if is_new || is_other {
+                if is_new || is_about_others {
                     check_constraint(tables, table, &rows, &column.schema.name, constraint, true)?;
+                }
+            }
+        }
+        // What points to a column that was computed again has to find there
+        // the keys it found before.
+        for (child, key, to) in references_to(tables, &self.name) {
+            if !computed.iter().any(|name| name == to) {
+                continue;
+            }
+            let rows: Vec<&Row> = child.rows.iter().collect();
+            for constraint in &key.constraints {
+                let points_here = matches!(constraint, Constraint::ForeignKey { ref_table, ref_column }
+                    if *ref_table == self.name && ref_column == to);
+                if points_here {
+                    check_constraint(tables, child, &rows, &key.name, constraint, true)?;
                 }
             }
         }
@@ -570,6 +659,14 @@ fn may_name(text: &str, column: &str) -> bool {
 fn is_named_in(text: &str, column: &str) -> bool {
     may_name(text, column) && {
         let columns = condition::columns_in_condition(text);
+        columns.iter().any(|one| one == column)
+    }
+}
+
+/// Whether the expression of a generated column names `column`.
+fn is_made_from(text: &str, column: &str) -> bool {
+    may_name(text, column) && {
+        let columns = generated::columns_in_expression(text);
         columns.iter().any(|one| one == column)
     }
 }

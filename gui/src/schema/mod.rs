@@ -6,7 +6,10 @@ pub mod trial;
 
 use std::collections::{HashMap, HashSet};
 
-use ferrous_db::{rename_in_condition, ColumnSchema, Constraint, DataType, FerrousDB, IndexType};
+use ferrous_db::{
+    rename_in_condition, rename_in_expression, ColumnSchema, Constraint, DataType, FerrousDB,
+    IndexType,
+};
 
 use crate::pending::ValueKind;
 
@@ -109,6 +112,10 @@ pub struct ColumnDraft {
     pub references: Vec<Reference>,
     /// What rows that leave it out have in it, which is kept as it is.
     pub default: Option<DataType>,
+    /// The expression its values are computed from, if the database computes
+    /// them. It is kept as it is, but for the names of columns, which it
+    /// follows.
+    pub generated: Option<String>,
     /// The conditions it has, as they are stored.
     checks: Vec<String>,
     /// The conditions as they are written in the field.
@@ -253,6 +260,7 @@ impl Draft {
                     unique: has(&Constraint::Unique),
                     references,
                     default: column.default_value().cloned(),
+                    generated: column.generated().map(String::from),
                     check: joined(&checks),
                     checks,
                     dropped: false,
@@ -323,6 +331,7 @@ impl Draft {
                 unique: false,
                 references: Vec::new(),
                 default: None,
+                generated: None,
                 checks: Vec::new(),
                 check: String::new(),
                 dropped: false,
@@ -460,6 +469,9 @@ impl Draft {
                 } else {
                     with_names(&column.check, &names)
                 };
+                if let Some(expression) = &mut column.generated {
+                    *expression = expression_with_names(expression, &names);
+                }
             }
             if !column.dropped {
                 column.known.clone_from(&column.name);
@@ -603,6 +615,12 @@ impl<'a> Diff<'a> {
 /// read.
 fn with_names(check: &str, names: &HashMap<String, String>) -> String {
     rename_in_condition(check, names).unwrap_or_else(|_| check.trim().to_string())
+}
+
+/// The expression of a column that is computed with other names for the
+/// columns it is made from, or as it is if it cannot be read.
+fn expression_with_names(expression: &str, names: &HashMap<String, String>) -> String {
+    rename_in_expression(expression, names).unwrap_or_else(|_| expression.to_string())
 }
 
 #[cfg(test)]

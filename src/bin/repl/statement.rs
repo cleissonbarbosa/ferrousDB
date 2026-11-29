@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use ferrous_db::{command::SQLCommand, sql_parser::parse_sql, FerrousDBError};
+use ferrous_db::{
+    command::SQLCommand, sql_parser::parse_sql, statement_end::StatementEnd, FerrousDBError,
+};
 use sqlparser::{
     ast::{SetExpr, Statement},
     dialect::GenericDialect,
@@ -42,6 +44,8 @@ impl Span {
 pub enum Nesting {
     /// A quoted text or a comment has not ended.
     Quoted,
+    /// The body of a trigger has not ended.
+    Body,
     /// More parentheses were opened than closed.
     Parenthesized,
     Closed,
@@ -80,9 +84,13 @@ pub fn scan(text: &str) -> Scan {
         rest_nesting: Nesting::Closed,
     };
     let mut depth = 0usize;
+    let mut end_of_statement = StatementEnd::default();
     for TokenWithLocation { token, location } in tokens {
+        let separates = follow(&mut end_of_statement, &token);
         match token {
             Token::Whitespace(_) => continue,
+            // Of a statement inside a trigger.
+            Token::SemiColon if !separates => depth = 0,
             Token::SemiColon => {
                 let Some(end) = positions.offset_of(location, ';') else {
                     // Not expected. Leaving the rest whole makes it an error
@@ -118,10 +126,32 @@ pub fn scan(text: &str) -> Scan {
     }
     scan.rest_nesting = match (quoted, depth) {
         (true, _) => Nesting::Quoted,
+        _ if end_of_statement.is_in_body() => Nesting::Body,
         (false, 0) => Nesting::Closed,
         (false, _) => Nesting::Parenthesized,
     };
     scan
+}
+
+/// Takes a token on the way to the end of a statement. Returns whether it is
+/// the semicolon there.
+fn follow(end: &mut StatementEnd, token: &Token) -> bool {
+    match token {
+        Token::Whitespace(_) => {}
+        Token::SemiColon => return end.semicolon(),
+        Token::Word(word) if word.quote_style.is_none() => end.word(&word.value),
+        _ => end.other(),
+    }
+    false
+}
+
+/// Whether `text` leaves off in a trigger whose body has not started.
+fn is_in_header(text: &str) -> bool {
+    let mut end = StatementEnd::default();
+    for token in tokens(text) {
+        follow(&mut end, &token);
+    }
+    end.is_in_header()
 }
 
 /// Whether `token` may join expressions into a deeper one, unlike a value, a
@@ -205,6 +235,14 @@ pub fn readiness(statement: &str) -> Readiness {
             Readiness::Unfinished
         }
         Err(_) if is_select_without_from(statement) => Readiness::Unfinished,
+        // Refused already, but what follows it is not a statement of its own.
+        // Only a trigger without a body is whole for the parser.
+        Err(_)
+            if is_in_header(statement)
+                && Parser::parse_sql(&GenericDialect {}, statement).is_err() =>
+        {
+            Readiness::Unfinished
+        }
         Err(_) => Readiness::Refused,
     }
 }
@@ -257,6 +295,16 @@ pub fn starting_word(text: &str) -> Option<Keyword> {
 /// The parser is not asked first, because it takes almost any word for a name:
 /// to it, `SELECT 1` and `DELETE FROM t` together are a query.
 pub fn goes_on_with(unfinished: &str, line: &str, word: Keyword) -> bool {
+    if is_in_header(unfinished) {
+        return match word {
+            Keyword::BEGIN => true,
+            // What the trigger is for, such as `UPDATE OF a ON t`.
+            Keyword::INSERT | Keyword::UPDATE | Keyword::DELETE => {
+                matches!(words(line).nth(1), None | Some(Keyword::OF | Keyword::ON))
+            }
+            _ => false,
+        };
+    }
     let allowed = match (starting_word(unfinished), word) {
         // EXPLAIN, for instance, can hold any statement.
         (None, _) => true,
@@ -289,14 +337,16 @@ pub fn goes_on_with(unfinished: &str, line: &str, word: Keyword) -> bool {
 /// The words and symbols of `text`, as keywords. Whatever is not one, such as
 /// a name or a comma, is `NoKeyword`.
 fn words(text: &str) -> impl Iterator<Item = Keyword> {
+    tokens(text).filter_map(|token| match token {
+        Token::Whitespace(_) => None,
+        Token::Word(word) => Some(word.keyword),
+        _ => Some(Keyword::NoKeyword),
+    })
+}
+
+fn tokens(text: &str) -> impl Iterator<Item = Token> {
     let mut tokens = Vec::new();
     // An error only means that the text ends inside a quoted text.
     let _ = Tokenizer::new(&GenericDialect {}, text).tokenize_with_location_into_buf(&mut tokens);
-    tokens
-        .into_iter()
-        .filter_map(|TokenWithLocation { token, .. }| match token {
-            Token::Whitespace(_) => None,
-            Token::Word(word) => Some(word.keyword),
-            _ => Some(Keyword::NoKeyword),
-        })
+    tokens.into_iter().map(|one| one.token)
 }

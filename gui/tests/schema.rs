@@ -246,6 +246,54 @@ fn a_column_is_added_renamed_and_kept() {
     assert!(!runs[0].failed);
 }
 
+/// What a column is computed from is seen in a table that has such a column,
+/// and goes on being so through the other changes.
+#[test]
+fn what_a_column_is_computed_from_is_seen_and_kept() {
+    let mut db = store();
+    db.execute(
+        "ALTER TABLE produtos ADD COLUMN reais REAL GENERATED ALWAYS AS (centavos / 100.0) STORED",
+    )
+    .unwrap();
+    let mut window = window_with(db, Theme::Light, vec2(1360.0, 820.0));
+    session(&mut window).open_structure("produtos");
+    settle(&mut window);
+    use egui_kittest::kittest::NodeT as _;
+    let field = window.get_by_label("Calculada de, coluna 5");
+    let node = field.accesskit_node();
+    assert_eq!(node.value().as_deref(), Some("centavos / 100.0"));
+    assert!(node.is_disabled(), "it is not written here");
+    assert!(window.query_by_label("Calculada de, coluna 1").is_none());
+    assert!(statements(&mut window).is_empty());
+
+    write(&mut window, "Nome, coluna 3", "preco");
+    click(&mut window, "Única, coluna 5");
+    assert_eq!(
+        statements(&mut window),
+        ["ALTER TABLE produtos\n    RENAME COLUMN centavos TO preco,\n    MODIFY COLUMN reais REAL UNIQUE GENERATED ALWAYS AS (preco / 100.0) STORED;"]
+    );
+    ctrl(&mut window, Key::S);
+    assert_eq!(problem(&mut window), None);
+    assert_eq!(
+        columns(&mut window, "produtos")[2..],
+        [
+            "preco INTEGER NOT NULL CHECK (preco > 0)",
+            "categoria_id INTEGER NOT NULL REFERENCES categorias (id)",
+            "reais REAL UNIQUE GENERATED ALWAYS AS (preco / 100.0) STORED",
+        ]
+    );
+    let field = window.get_by_label("Calculada de, coluna 5");
+    assert_eq!(
+        field.accesskit_node().value().as_deref(),
+        Some("preco / 100.0")
+    );
+
+    // A table without one has no place for it.
+    session(&mut window).open_structure("cidades");
+    settle(&mut window);
+    assert!(window.query_by_label("Calculada de, coluna 1").is_none());
+}
+
 #[test]
 fn boxes_and_lists_change_the_definition() {
     let mut window = structure_of("clientes");

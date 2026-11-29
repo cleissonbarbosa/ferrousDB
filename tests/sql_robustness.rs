@@ -396,6 +396,10 @@ fn sensible_statement(rng: &mut Rng) -> String {
                     "MODIFY a REAL",
                     "MODIFY a INT",
                     "ADD COLUMN r REAL FIRST",
+                    "ADD COLUMN g INT GENERATED ALWAYS AS (a * 2) STORED",
+                    "ADD COLUMN g REAL AS (a + 1) STORED NOT NULL",
+                    "MODIFY g INT",
+                    "DROP COLUMN g",
                     "DROP COLUMN n",
                     "RENAME COLUMN b TO bb",
                     "RENAME TO v2",
@@ -510,6 +514,8 @@ fn statement(rng: &mut Rng) -> String {
                         " DEFAULT 1",
                         " CHECK (a > 0)",
                         " REFERENCES t (a)",
+                        " GENERATED ALWAYS AS (a) STORED",
+                        " AS (n) STORED UNIQUE",
                     ]);
                     format!("{} {}{}", rng.pick(COLUMNS), rng.pick(TYPES), constraint)
                 })
@@ -820,6 +826,24 @@ fn is_satisfied(db: &FerrousDB, table: &Table, column: &str, constraint: &Constr
             })
         }),
         Constraint::Default(_) => true,
+        // What a query computes from each row is what the row has.
+        Constraint::Generated(expression) => {
+            let name = ferrous_db::sql_name(&table.name);
+            let computed = db.query(&format!("SELECT {expression} FROM {name}"));
+            let same = |(computed, kept): (&Option<DataType>, &Option<&DataType>)| {
+                match (computed, kept) {
+                    // A whole number is kept by a column of reals.
+                    (Some(DataType::Integer(whole)), Some(DataType::Real(real))) => {
+                        real.whole() == Some(*whole)
+                    }
+                    (computed, kept) => computed.as_ref() == *kept,
+                }
+            };
+            computed.is_ok_and(|computed| {
+                let computed = computed.rows.iter().map(|row| &row[0]);
+                computed.len() == values.len() && computed.zip(&values).all(same)
+            })
+        }
         // Rows it is false for are those its opposite is true for.
         Constraint::Check(check) => {
             let opposite = format!("NOT ({})", check);

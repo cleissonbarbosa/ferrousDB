@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use super::{
     constraints::column_from_text,
     error_handling::FerrousDBError,
+    generated,
     names::sql_name,
     row::{DataType, Real, Row, Slot, ROW_ID},
 };
@@ -45,6 +46,10 @@ pub enum Constraint {
     Check(String), // Expression to check
     /// What a row that leaves the column out has in it.
     Default(DataType),
+    /// The expression that the values of the column are computed from, as
+    /// SQL. It names other columns of the same row, and the column is never
+    /// given a value.
+    Generated(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,6 +90,9 @@ impl std::fmt::Display for Constraint {
             } => write!(f, "REFERENCES {} ({})", ref_table, ref_column),
             Constraint::Check(condition) => write!(f, "CHECK ({})", condition),
             Constraint::Default(value) => write!(f, "DEFAULT {}", value.to_sql()),
+            Constraint::Generated(expression) => {
+                write!(f, "GENERATED ALWAYS AS ({}) STORED", expression)
+            }
         }
     }
 }
@@ -126,16 +134,33 @@ impl ColumnSchema {
             })
     }
 
-    /// The column with the one spelling its type is stored in, and with a
-    /// default that is of the type.
+    /// The expression its values are computed from, if it is generated.
+    pub fn generated(&self) -> Option<&str> {
+        self.constraints
+            .iter()
+            .find_map(|constraint| match constraint {
+                Constraint::Generated(expression) => Some(expression.as_str()),
+                _ => None,
+            })
+    }
+
+    /// The column with the one spelling its type is stored in, with a default
+    /// that is of the type, and with the one text there is for the expression
+    /// it is generated from.
     pub(crate) fn stored(mut self) -> Result<Self, FerrousDBError> {
         let data_type = canonical_type(&self.data_type)
             .ok_or_else(|| FerrousDBError::UnsupportedType(self.data_type.clone()))?;
         self.data_type = data_type.to_string();
         for constraint in &mut self.constraints {
-            if let Constraint::Default(value) = constraint {
-                *value = kept_as(data_type, value.clone())
-                    .ok_or_else(|| FerrousDBError::TypeMismatch(self.name.clone()))?;
+            match constraint {
+                Constraint::Default(value) => {
+                    *value = kept_as(data_type, value.clone())
+                        .ok_or_else(|| FerrousDBError::TypeMismatch(self.name.clone()))?;
+                }
+                Constraint::Generated(expression) => {
+                    *expression = generated::canonical(expression)?;
+                }
+                _ => {}
             }
         }
         Ok(self)
@@ -342,6 +367,17 @@ mod tests {
                 "age INTEGER CHECK (age >= 18 AND age <> 99) REFERENCES teams (id)",
                 column("age", "INTEGER", vec![check, foreign_key]),
             ),
+            (
+                "twice INTEGER NOT NULL GENERATED ALWAYS AS (age * 2) STORED",
+                column(
+                    "twice",
+                    "INTEGER",
+                    vec![
+                        Constraint::NotNull,
+                        Constraint::Generated("age * 2".to_string()),
+                    ],
+                ),
+            ),
         ] {
             assert_eq!(text.parse::<ColumnSchema>().unwrap(), expected);
             assert_eq!(expected.to_string(), text);
@@ -363,6 +399,12 @@ mod tests {
             "nome TEXT DEFAULT",
             "nome TEXT DEFAULT outro",
             "nome TEXT DEFAULT 'x' DEFAULT 'y'",
+            "nome TEXT GENERATED ALWAYS AS (outro)",
+            "nome TEXT GENERATED ALWAYS AS (outro) VIRTUAL",
+            "nome TEXT GENERATED ALWAYS AS (outro) STORED DEFAULT 'x'",
+            "nome TEXT AS (outro) STORED AS (outro) STORED",
+            "nome TEXT GENERATED ALWAYS AS (COUNT(*)) STORED",
+            "nome TEXT GENERATED ALWAYS AS IDENTITY",
             "nome TEXT, idade INTEGER",
         ] {
             assert!(text.parse::<ColumnSchema>().is_err(), "{}", text);

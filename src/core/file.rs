@@ -27,7 +27,10 @@
 //!     3 `BOOLEAN`, 4 `REAL`, 5 `BLOB`), how many constraints and each of them
 //!     (1 byte: 1 `NOT NULL`, 2 `UNIQUE`, 3 `PRIMARY KEY`, 4 `REFERENCES`, with
 //!     the table and the column, 5 `CHECK`, with the condition, 6 `DEFAULT`,
-//!     with the value, which is of the type of the column).
+//!     with the value, which is of the type of the column, 7 `GENERATED`, with
+//!     the expression the values of the column are computed from (text). The
+//!     rows have those values like any others: they are not computed when the
+//!     file is read).
 //!   - A row: how much greater its id is than that of the row before, or than
 //!     zero (count), and a value for each column.
 //!   - A value: what it is (1 byte) and then the value: 0 `NULL`; 1 an integer,
@@ -188,6 +191,10 @@ fn table_contents(name: &str, table: &Table) -> Result<Vec<u8>, FerrousDBError> 
                     }
                     out.push(6);
                     put_value(&mut out, Some(value));
+                }
+                Constraint::Generated(expression) => {
+                    out.push(7);
+                    put_text(&mut out, expression);
                 }
             }
         }
@@ -495,6 +502,7 @@ impl<'a> Reader<'a> {
                 Some(value) if value.get_type() == data_type => Constraint::Default(value),
                 _ => return damaged("a default is not of the type of its column"),
             },
+            7 => Constraint::Generated(self.text()?),
             other => return damaged(format!("a constraint is of no known kind, {other}")),
         })
     }
@@ -593,6 +601,8 @@ mod tests {
                 "INSERT INTO b VALUES (9223372036854775807, 3, NULL, NULL)",
                 "DELETE FROM b WHERE y = 1",
                 "CREATE TABLE \"empty one\" (a INT)",
+                "CREATE TABLE c (n INT DEFAULT 4, m INT GENERATED ALWAYS AS (n * 2) STORED)",
+                "INSERT INTO c DEFAULT VALUES",
                 "CREATE INDEX by_x ON b (x)",
                 "CREATE INDEX by_t ON a USING HASH (t)",
                 "CREATE VIEW v (n) AS SELECT COUNT(*) FROM b",

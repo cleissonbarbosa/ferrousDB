@@ -152,6 +152,7 @@ pub fn handle(
         GridEvent::Sort { column, add } => tab.sort_by_header(column, add),
         GridEvent::OpenText { at } => view.open_text = Some(at),
         GridEvent::Menu { at } => view.menu = Some(at),
+        GridEvent::Computed { at } => tab.tell_computed(at.column),
     }
 }
 

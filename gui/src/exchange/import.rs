@@ -165,10 +165,14 @@ impl Plan {
         }
     }
 
-    /// The columns of a table that have the names of those of the file.
+    /// The columns of a table that have the names of those of the file. None
+    /// goes to a column that the database computes.
     pub fn into_table(sheet: &Sheet, name: &str, schema: &[ColumnSchema]) -> Self {
         let mut taken = HashSet::new();
         let plain = |name: &str| name.trim().to_lowercase();
+        let schema: Vec<&ColumnSchema> = (schema.iter())
+            .filter(|column| column.generated().is_none())
+            .collect();
         let exact: HashSet<&str> = (sheet.columns.iter())
             .map(String::as_str)
             .filter(|name| schema.iter().any(|column| column.name == *name))
@@ -248,8 +252,18 @@ impl Plan {
                 let Some(table) = db.tables.get(name) else {
                     return Some(format!("A tabela {name} não existe mais."));
                 };
+                let is_computed = |column: &&ColumnSchema| {
+                    column.generated().is_some() && seen.contains(&column.name.as_str())
+                };
+                if let Some(column) = table.schema.iter().find(is_computed) {
+                    return Some(format!(
+                        "A coluna {} é calculada pelo banco e não recebe valores do arquivo.",
+                        column.name
+                    ));
+                }
                 let is_needed = |column: &&ColumnSchema| {
                     column.default_value().is_none()
+                        && column.generated().is_none()
                         && (column.constraints.iter())
                             .any(|one| matches!(one, Constraint::NotNull | Constraint::PrimaryKey))
                 };
@@ -273,7 +287,7 @@ impl Plan {
     /// The rows as values, or the first value that does not fit.
     ///
     /// An empty cell is NULL, and a column that the file does not fill has its
-    /// default.
+    /// default, or what the database computes for it.
     fn rows(&self, sheet: &Sheet) -> Result<Vec<ImportedRow>, ImportError> {
         let mut rows = Vec::with_capacity(sheet.rows.len());
         for row in &sheet.rows {
@@ -628,6 +642,36 @@ mod tests {
                 vec![None, seven]
             ]
         );
+    }
+
+    /// A column that the database computes is not filled by the file, even by
+    /// one that was made from the table.
+    #[test]
+    fn a_column_the_database_computes_is_not_filled_by_the_file() {
+        let mut db = FerrousDB::in_memory();
+        db.execute(
+            "CREATE TABLE p (id INT, dobro INT GENERATED ALWAYS AS (id * 2) STORED NOT NULL, \
+             nome TEXT)",
+        )
+        .unwrap();
+        let file = sheet("id,dobro,nome\n1,99,Ana\n2,,Ivo\n");
+        let schema = db.tables["p"].schema.clone();
+        let mut plan = Plan::into_table(&file, "p", &schema);
+        let to: Vec<Option<&str>> = (plan.columns.iter()).map(|one| one.to.as_deref()).collect();
+        assert_eq!(to, [Some("id"), None, Some("nome")]);
+        assert_eq!(plan.problem(&db), None);
+        assert_eq!(run(&mut db, &file, &plan), Ok(2));
+        let rows = db.query("SELECT id, dobro FROM p").unwrap().rows;
+        let int = |value| Some(DataType::Integer(value));
+        assert_eq!(rows, [vec![int(1), int(2)], vec![int(2), int(4)]]);
+
+        // Pointed to it by hand, the file is told why it cannot be.
+        plan.columns[1].to = Some("dobro".to_string());
+        let told = "A coluna dobro é calculada pelo banco e não recebe valores do arquivo.";
+        assert_eq!(plan.problem(&db).as_deref(), Some(told));
+        let before = db.clone();
+        assert!(run(&mut db, &file, &plan).is_err());
+        assert!(db == before);
     }
 
     /// Names that only look alike are told apart.

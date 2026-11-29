@@ -31,6 +31,7 @@ fn read_command(
     has_parameters: bool,
 ) -> Result<SQLCommand, FerrousDBError> {
     let words = Words::ahead_of(parser);
+    words.refuse_trigger()?;
     let ast = parser.parse_statements().map_err(parser_error)?;
     // The parser takes END for the end of a block and leaves the rest unread,
     // even if it is the WHERE of a DELETE.

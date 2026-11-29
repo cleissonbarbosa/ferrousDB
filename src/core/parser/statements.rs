@@ -22,7 +22,10 @@ use sqlparser::{
     tokenizer::Token,
 };
 
-use super::command::{Assignment, Inserted, SQLCommand};
+use super::{
+    command::{Assignment, Inserted, SQLCommand},
+    statement_end::StatementEnd,
+};
 use crate::core::{
     alter::{Alteration, Place},
     constraints::{column_from_definition, refuse_forgotten_words},
@@ -51,6 +54,26 @@ impl Words {
                 .take_while(|token| matches!(token, Token::Word(_) | Token::Period))
                 .collect(),
         )
+    }
+
+    /// Fails for a statement about a trigger. The SQL parser reads only some
+    /// of them, and says of the others that a word in them is not expected.
+    pub(super) fn refuse_trigger(&self) -> Result<(), FerrousDBError> {
+        let mut end = StatementEnd::default();
+        for token in &self.0 {
+            match token {
+                Token::Word(word) if word.quote_style.is_none() => end.word(&word.value),
+                _ => end.other(),
+            }
+        }
+        let verb = match (self.keyword(0), self.keyword(1)) {
+            _ if end.is_trigger() => "CREATE",
+            (Keyword::DROP, Keyword::TRIGGER) => "DROP",
+            _ => return Ok(()),
+        };
+        Err(FerrousDBError::ParseError(format!(
+            "Unsupported SQL command: {verb} TRIGGER"
+        )))
     }
 
     /// The keyword at `position`, if there is a word there without quotes.

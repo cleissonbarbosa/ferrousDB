@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use super::highlight::{pieces, Kind};
+use ferrous_db::statement_end::StatementEnd;
+
+use super::highlight::{is_name, pieces, Kind};
 
 /// Where each statement is in `sql`, in bytes: without the spaces around it,
 /// its semicolon and the comments before it. Comments after it are kept: one
@@ -10,12 +12,13 @@ use super::highlight::{pieces, Kind};
 /// statement could lose the end it has inside, such as its condition.
 ///
 /// A semicolon in a text, a quoted name or a comment separates nothing. Texts
-/// that the engine reads and then refuses, such as `$$a;b$$`, are kept whole
-/// too, so that no part of one is taken for a statement.
+/// that the engine reads and then refuses, such as `$$a;b$$` and triggers, are
+/// kept whole too, so that no part of one is taken for a statement.
 pub fn statements(sql: &str) -> Vec<Range<usize>> {
     let mut found = Vec::new();
     let mut start = None;
     let mut end = 0;
+    let mut follow = StatementEnd::default();
     for piece in pieces(sql) {
         match piece.kind {
             Kind::Comment => {
@@ -24,12 +27,23 @@ pub fn statements(sql: &str) -> Vec<Range<usize>> {
                 }
             }
             Kind::Plain => {
-                // The quotes of the name this is in.
+                // The quotes of the name this is in, and where the word starts
+                // that is in none.
                 let mut quote = None;
+                let mut word = None;
                 for (at, c) in sql[piece.range.clone()].char_indices() {
                     let at = piece.range.start + at;
+                    let in_word = quote.is_none() && is_name(c);
+                    if in_word {
+                        word.get_or_insert(at);
+                    } else if let Some(from) = word.take() {
+                        follow.word(&sql[from..at]);
+                    }
                     if c == ';' && quote.is_none() {
-                        found.extend(start.take().map(|start| start..end));
+                        match follow.semicolon() {
+                            true => found.extend(start.take().map(|start| start..end)),
+                            false => end = at + 1,
+                        }
                         continue;
                     }
                     match quote {
@@ -40,10 +54,20 @@ pub fn statements(sql: &str) -> Vec<Range<usize>> {
                     if !c.is_whitespace() {
                         start.get_or_insert(at);
                         end = at + c.len_utf8();
+                        if !in_word {
+                            follow.other();
+                        }
                     }
+                }
+                if let Some(from) = word {
+                    follow.word(&sql[from..piece.range.end]);
                 }
             }
             Kind::Keyword | Kind::Text | Kind::Number => {
+                match piece.kind {
+                    Kind::Keyword => follow.word(&sql[piece.range.clone()]),
+                    _ => follow.other(),
+                }
                 start.get_or_insert(piece.range.start);
                 end = piece.range.end;
             }
@@ -117,6 +141,63 @@ mod tests {
         ] {
             assert_eq!(split(sql), [sql]);
         }
+    }
+
+    /// The statements inside a trigger are part of it, up to its own end.
+    #[test]
+    fn a_trigger_is_one_statement() {
+        let body = "UPDATE t SET a = CASE WHEN a > 1 THEN 2 ELSE 3 END;\n  DELETE FROM t WHERE b = 'END;';";
+        for start in [
+            "CREATE TRIGGER g AFTER UPDATE ON t",
+            "create trigger if not exists g before insert on t for each row when new.a = old.a",
+            "CREATE TEMP TRIGGER \"end;\" INSTEAD OF DELETE ON t",
+            "CREATE OR REPLACE TRIGGER g AFTER UPDATE OF a ON t -- BEGIN; END;\n",
+            "CREATE /* TABLE */ CONSTRAINT TRIGGER g AFTER INSERT ON t",
+        ] {
+            for end in ["END", "end", "END /* ; */", "END\n"] {
+                let trigger = format!("{start}\nBEGIN\n  {body}\n{end}");
+                let sql = format!("SELECT 1; {trigger}; SELECT 2;");
+                assert_eq!(
+                    split(&sql),
+                    ["SELECT 1", trigger.trim_end(), "SELECT 2"],
+                    "{sql}"
+                );
+            }
+        }
+        // One inside another.
+        let nested = "CREATE TRIGGER g AFTER UPDATE ON t BEGIN BEGIN SELECT 1; END; SELECT 2; END";
+        assert_eq!(split(&format!("{nested}; SELECT 3")), [nested, "SELECT 3"]);
+        // Without a body there is nothing to keep together.
+        let call = "CREATE TRIGGER g AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f()";
+        assert_eq!(split(&format!("{call}; SELECT 1;")), [call, "SELECT 1"]);
+        // What is not ended may have anything in it, and runs nothing.
+        let open = "CREATE TRIGGER g AFTER UPDATE ON t BEGIN UPDATE t SET a = 1; SELECT 1;";
+        assert_eq!(split(open), [open]);
+    }
+
+    /// Words that are not those of a trigger keep nothing together.
+    #[test]
+    fn what_is_no_trigger_is_split_as_ever() {
+        assert_eq!(
+            split("BEGIN; UPDATE t SET a = 1; END; SELECT 1"),
+            ["BEGIN", "UPDATE t SET a = 1", "END", "SELECT 1"]
+        );
+        assert_eq!(
+            split("CREATE TABLE trigger (begin INT); SELECT 1; END"),
+            ["CREATE TABLE trigger (begin INT)", "SELECT 1", "END"]
+        );
+        assert_eq!(
+            split("CREATE \"TRIGGER\" g BEGIN; SELECT 1; END"),
+            ["CREATE \"TRIGGER\" g BEGIN", "SELECT 1", "END"]
+        );
+        assert_eq!(
+            split("DROP TRIGGER g; BEGIN; COMMIT"),
+            ["DROP TRIGGER g", "BEGIN", "COMMIT"]
+        );
+        assert_eq!(
+            split("SELECT 'CREATE TRIGGER g BEGIN'; SELECT 1"),
+            ["SELECT 'CREATE TRIGGER g BEGIN'", "SELECT 1"]
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use ferrous_db::{columns_in_condition, sql_name, Alteration, ColumnSchema, Constraint, Place};
 
-use super::{with_names, ColumnDraft, Definition, Diff, Draft, Reference};
+use super::{expression_with_names, with_names, ColumnDraft, Definition, Diff, Draft, Reference};
 
 /// Longest statement that is written on one line.
 const LINE: usize = 72;
@@ -104,6 +104,10 @@ fn schema_of(draft: &Draft, column: &ColumnDraft, table: &str) -> ColumnSchema {
     }
     if let Some(value) = &column.default {
         constraints.push(Constraint::Default(value.clone()));
+    }
+    if let Some(expression) = &column.generated {
+        let expression = expression_with_names(expression, &names);
+        constraints.push(Constraint::Generated(expression));
     }
     for condition in column.conditions() {
         constraints.push(Constraint::Check(with_names(&condition, &names)));
@@ -309,6 +313,81 @@ mod tests {
                 "texto TEXT NOT NULL DEFAULT 'it''s'"
             ]
         );
+    }
+
+    /// What a column is computed from is kept through the other changes, and
+    /// follows the names of the columns.
+    #[test]
+    fn what_a_column_is_computed_from_is_kept_whatever_changes() {
+        let mut db = db(&[
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, soma INT GENERATED ALWAYS AS (a + b) STORED, \
+             nota TEXT AS (CASE WHEN a > b THEN 'maior' ELSE 'menor' END) STORED NOT NULL)",
+            "INSERT INTO t (id, a, b) VALUES (1, 2, 3)",
+        ]);
+        let base = Definition::of(&db, "t").unwrap();
+        let draft = Draft::of(&base);
+        assert_eq!(draft.columns[3].generated.as_deref(), Some("a + b"));
+        assert_eq!(draft.columns[1].generated, None);
+        assert_eq!(
+            definition(&base)[0],
+            "CREATE TABLE t (\n    id INTEGER PRIMARY KEY,\n    a INTEGER,\n    b INTEGER,\n    soma INTEGER GENERATED ALWAYS AS (a + b) STORED,\n    nota TEXT GENERATED ALWAYS AS (CASE WHEN a > b THEN 'maior' ELSE 'menor' END) STORED NOT NULL\n);"
+        );
+        assert!(changed(&db, "t", |_| {}).is_empty());
+
+        // The one that is computed is changed, with a column it is made from.
+        let statements = changed(&db, "t", |draft| {
+            draft.columns[1].name = "primeiro".to_string();
+            draft.columns[3].unique = true;
+            draft.columns[4].name = "qual".to_string();
+            draft.settle_names();
+            assert_eq!(draft.columns[3].generated.as_deref(), Some("primeiro + b"));
+        });
+        assert_eq!(
+            statements,
+            ["ALTER TABLE t\n    RENAME COLUMN a TO primeiro,\n    RENAME COLUMN nota TO qual,\n    MODIFY COLUMN soma INTEGER UNIQUE GENERATED ALWAYS AS (primeiro + b) STORED;"]
+        );
+        // Before the names are settled, they are followed all the same.
+        let unsettled = changed(&db, "t", |draft| {
+            draft.columns[1].name = "primeiro".to_string();
+            draft.columns[3].unique = true;
+            draft.columns[4].name = "qual".to_string();
+        });
+        assert_eq!(unsettled, statements);
+        for statement in &statements {
+            db.execute(statement.trim_end_matches(';')).unwrap();
+        }
+        db.execute("INSERT INTO t (id, primeiro, b) VALUES (2, 9, 1)")
+            .unwrap();
+        let columns: Vec<String> = (db.tables["t"].schema.iter())
+            .map(ColumnSchema::to_sql)
+            .collect();
+        assert_eq!(
+            columns[3..],
+            [
+                "soma INTEGER UNIQUE GENERATED ALWAYS AS (primeiro + b) STORED",
+                "qual TEXT GENERATED ALWAYS AS (CASE WHEN primeiro > b THEN 'maior' ELSE 'menor' END) STORED NOT NULL",
+            ]
+        );
+        let rows = db.query("SELECT soma, qual FROM t").unwrap().rows;
+        let row = |sum, which: &str| {
+            vec![
+                Some(ferrous_db::DataType::Integer(sum)),
+                Some(ferrous_db::DataType::Text(which.to_string())),
+            ]
+        };
+        assert_eq!(rows, [row(5, "menor"), row(10, "maior")]);
+
+        // One that goes away takes with it the ones that are made from it.
+        let dropped = changed(&db, "t", |draft| {
+            draft.toggle_drop(2);
+            draft.toggle_drop(4);
+            draft.toggle_drop(5);
+        });
+        assert_eq!(
+            dropped,
+            ["ALTER TABLE t\n    DROP COLUMN primeiro,\n    DROP COLUMN soma,\n    DROP COLUMN qual;"]
+        );
+        db.execute(dropped[0].trim_end_matches(';')).unwrap();
     }
 
     #[test]

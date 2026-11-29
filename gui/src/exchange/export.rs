@@ -171,13 +171,25 @@ pub fn result(
     Ok(rows.len())
 }
 
+/// Writes the statements that add rows to a table. The columns that the
+/// database computes are left out, as it takes no value for them.
 fn insert<'a>(
     out: &mut impl Write,
     table: &Table,
     rows: impl Iterator<Item = &'a ferrous_db::Row>,
 ) -> io::Result<()> {
-    let names: Vec<String> = (table.schema.iter())
-        .map(|column| sql_name(&column.name))
+    let written: Vec<usize> = (0..table.schema.len())
+        .filter(|column| table.schema[*column].generated().is_none())
+        .collect();
+    if written.is_empty() {
+        // Every column is computed, so a row brings nothing.
+        for _ in rows {
+            writeln!(out, "INSERT INTO {} DEFAULT VALUES;", sql_name(&table.name))?;
+        }
+        return out.write_all(b"\n");
+    }
+    let names: Vec<String> = (written.iter())
+        .map(|column| sql_name(&table.schema[*column].name))
         .collect();
     let start = format!(
         "INSERT INTO {} ({}) VALUES\n",
@@ -186,8 +198,8 @@ fn insert<'a>(
     );
     let (mut count, mut bytes) = (0, 0);
     for row in rows {
-        let values: Vec<String> = (0..table.schema.len())
-            .map(|column| literal(row.get(column)))
+        let values: Vec<String> = (written.iter())
+            .map(|column| literal(row.get(*column)))
             .collect();
         let line = format!("({})", values.join(", "));
         if count > 0 && (count >= MOST_ROWS || bytes + line.len() > MOST_BYTES) {
@@ -518,6 +530,34 @@ mod tests {
         same(&run(&dump(&db, Options::default())), &db);
         db.execute("ALTER TABLE a RENAME TO z").unwrap();
         same(&run(&dump(&db, Options::default())), &db);
+    }
+
+    /// What the database computes is not written as a value, so that the
+    /// statements can be run again.
+    #[test]
+    fn a_column_the_database_computes_is_made_again_without_its_values() {
+        let db = db(&[
+            "CREATE TABLE notas (id INT PRIMARY KEY, a INT, b INT, soma INT GENERATED ALWAYS AS (a + b) STORED UNIQUE, \
+             acima INT REFERENCES notas (soma))",
+            "INSERT INTO notas (id, a, b, acima) VALUES (1, 2, 3, NULL), (2, 4, 4, 5), (3, NULL, 1, 8)",
+            "CREATE TABLE fixa (um INT AS (1) STORED, nome TEXT GENERATED ALWAYS AS ('x') STORED)",
+            "INSERT INTO fixa DEFAULT VALUES",
+            "INSERT INTO fixa DEFAULT VALUES",
+        ]);
+        let written = dump(&db, Options::default());
+        assert!(
+            written.contains("INSERT INTO notas (id, a, b, acima) VALUES\n(1, 2, 3, NULL),"),
+            "{written}"
+        );
+        assert!(
+            written.contains("soma INTEGER GENERATED ALWAYS AS (a + b) STORED UNIQUE"),
+            "{written}"
+        );
+        assert_eq!(
+            written.matches("INSERT INTO fixa DEFAULT VALUES;").count(),
+            2
+        );
+        same(&run(&written), &db);
     }
 
     #[test]

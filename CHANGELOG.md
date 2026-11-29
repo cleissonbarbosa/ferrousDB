@@ -95,6 +95,16 @@ commit `d1c4d81`.
 - `DEFAULT` in the definition of a column, as a value in `VALUES` and `SET`, and in `INSERT INTO t
   DEFAULT VALUES`. `ADD COLUMN` fills the rows with it. In the library, `Constraint::Default` and
   `ColumnSchema::default_value`.
+- Generated columns: `column type GENERATED ALWAYS AS (expression) STORED`, in `CREATE TABLE`
+  and in `ALTER TABLE`. The database computes the column from other columns of the same row
+  when a row is inserted and when one of those columns changes, and refuses a value given to
+  it. `ADD COLUMN` and `MODIFY COLUMN` compute it for the rows there are. `VIRTUAL` is refused.
+  It is constraint 7 of the file format, with the expression as text; files without one are
+  the same as before, and an earlier build refuses a file that has one. In the library,
+  `Constraint::Generated`, `ColumnSchema::generated`, `rename_in_expression` and
+  `columns_in_expression`; `check_integrity` tells a row whose value is not what is computed.
+  In the GUI, the cells of a generated column are not edited, the import does not fill it and
+  the structure editor shows its expression.
 - Types `REAL` (`FLOAT`, `DOUBLE`, `DOUBLE PRECISION`) and `BLOB`, with the literals
   `2.5`, `1e3` and `x'0AFF'`. `INTEGER` and `REAL` are compared without rounding.
 - Every row has an id, which `rowid` reads. It never changes and is not used again.
@@ -150,6 +160,10 @@ commit `d1c4d81`.
 
 ### Fixed
 
+- A `CREATE TRIGGER` is refused whole, as `Unsupported SQL command: CREATE TRIGGER`. The shell and
+  the GUI ended it at the first `;` of its body: the statements after that were run by
+  themselves, and its `END` was read as a `COMMIT`. In the GUI, that `END` also made `Tudo ou
+  nada` keep what came before an error.
 - Two sessions on one file no longer undo each other's changes.
 - `UPDATE` and `DELETE` refuse the clauses they used to ignore, such as `LIMIT`,
   `USING`, `FROM` and `RETURNING`, and an `UPDATE` or `DELETE` typed in the REPL

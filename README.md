@@ -16,7 +16,8 @@ in memory and saved to one file. It is three things:
   `PRIMARY KEY`, `CHECK` and `REFERENCES`. The types are `INTEGER`, `REAL`, `TEXT`,
   `BOOLEAN` and `BLOB`.
 - **Views:** `CREATE` and `DROP VIEW`. They are read-only.
-- **Data:** `INSERT` of one or many rows, `UPDATE`, `DELETE`, `NULL`.
+- **Data:** `INSERT` of one or many rows, `UPDATE`, `DELETE`, `NULL`, and generated columns
+  (`GENERATED ALWAYS AS (...) STORED`).
 - **Queries:** `JOIN`, `LEFT JOIN` and `CROSS JOIN`, `WHERE`, `DISTINCT`, `GROUP BY`, `HAVING`,
   `ORDER BY`, `LIMIT`, `OFFSET`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `rowid`.
 - **Expressions:** arithmetic, `||`, `LIKE`, `IN`, `BETWEEN`, `CASE`, `CAST` and functions such
@@ -28,8 +29,8 @@ in memory and saved to one file. It is three things:
   JSON and SQL.
 
 Not supported: `RIGHT`, `FULL` and `NATURAL JOIN`, subqueries, triggers, `UNION`, `WITH`,
-savepoints, `ON DELETE CASCADE` and similar actions, and exact decimal types. Each is refused
-with an error.
+savepoints, `ON DELETE CASCADE` and similar actions, `VIRTUAL` generated columns, and exact
+decimal types. Each is refused with an error.
 
 ## Install
 

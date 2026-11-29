@@ -44,6 +44,8 @@ pub struct Column {
     pub name: String,
     pub data_type: String,
     pub align: Align,
+    /// Whether the database computes its values, which nobody writes.
+    pub generated: bool,
 }
 
 impl Column {
@@ -52,6 +54,7 @@ impl Column {
             name: name.to_string(),
             data_type: data_type.to_string(),
             align,
+            generated: false,
         }
     }
 }
@@ -108,6 +111,13 @@ pub trait RowSource {
     /// Whether cells can be changed in the grid.
     fn is_editable(&self) -> bool {
         false
+    }
+
+    /// Whether the cells of a column can be changed: not those that the
+    /// database computes.
+    fn can_edit(&self, column: usize) -> bool {
+        let generated = |one: &Column| one.generated;
+        self.is_editable() && !self.columns().get(column).is_some_and(generated)
     }
 
     /// The number a row is known by, from zero. It is not the place of the row
@@ -177,6 +187,10 @@ pub enum GridEvent {
     /// The menu of the cells was asked for, at a place on the screen.
     Menu {
         at: Pos2,
+    },
+    /// Something was typed over a cell that the database computes.
+    Computed {
+        at: CellPos,
     },
 }
 
@@ -1316,7 +1330,12 @@ fn keyboard(
                 Key::Delete => events.push(GridEvent::SetNull { area }),
                 _ => move_or_select(state, key, modifiers, rows, columns, page),
             },
-            Event::Text(text) if editable && !text.trim().is_empty() => state.type_over(text),
+            Event::Text(text) if editable && !text.trim().is_empty() => {
+                match source.can_edit(state.cursor.column) {
+                    true => state.type_over(text),
+                    false => events.push(GridEvent::Computed { at: state.cursor }),
+                }
+            }
             Event::Paste(text) if editable => events.push(GridEvent::Paste { area, text }),
             // Windows turns Shift+Delete into a cut.
             Event::Cut if editable && ui.input(|i| i.modifiers.shift) => events.push(rows_deleted),
@@ -1412,7 +1431,9 @@ fn pressed_once(ui: &Ui, wanted: Key) -> bool {
 fn open_editor(state: &mut GridState, source: &dyn RowSource, events: &mut Vec<GridEvent>) {
     let at = state.cursor;
     let text = source.cell(at.row, at.column).unwrap_or_default();
-    if text.contains(['\n', '\r']) || text.chars().nth(LONGEST_EDIT).is_some() {
+    // What cannot be changed is only seen.
+    let seen = !source.can_edit(at.column);
+    if seen || text.contains(['\n', '\r']) || text.chars().nth(LONGEST_EDIT).is_some() {
         events.push(GridEvent::OpenText { at });
     } else {
         state.edit_text(text);

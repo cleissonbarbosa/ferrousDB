@@ -46,6 +46,8 @@ enum State {
     Empty,
     /// Inside a quoted text or a comment.
     Quoted,
+    /// Inside the body of a trigger.
+    Body,
     Parenthesized,
     Unfinished,
     /// Whole, but the next line may go on with it.
@@ -277,6 +279,12 @@ impl Shell {
                 source.push(line, lossy);
                 return Ok(Flow::Continue);
             }
+        } else if source.state == State::Body && blank {
+            // If it ended the trigger, what is left of the body would be run.
+            if source.is_interactive() {
+                self.out
+                    .line("(inside the body of a trigger: end it with 'END;')")?;
+            }
         } else if blank && source.mode != Mode::Script {
             return self.run_waiting(source);
         } else if source.is_ended_by(line) {
@@ -315,6 +323,7 @@ impl Shell {
         let one_line = !rest.trim().contains('\n');
         let (state, run_now) = match scan.rest_nesting {
             Nesting::Quoted => (State::Quoted, false),
+            Nesting::Body => (State::Body, false),
             Nesting::Parenthesized => (State::Parenthesized, false),
             Nesting::Closed if scan.rest.is_too_long() => (State::Refused, true),
             Nesting::Closed => match statement::readiness(rest) {

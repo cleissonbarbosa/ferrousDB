@@ -12,6 +12,7 @@ use super::{
     constraints::{self, ReferencedKeys},
     error_handling::FerrousDBError,
     file::{self, Unreadable},
+    generated::{self, Changed, Generated},
     index::{Index, IndexType},
     lock::{self, DatabaseLock},
     params::{self, Param},
@@ -223,8 +224,9 @@ impl FerrousDB {
     /// many they are.
     ///
     /// A column that a row leaves out has its default in it or, without one,
-    /// is NULL. The rows are checked as a whole, so they can reference one
-    /// another in any order.
+    /// is NULL. A generated column is computed, and a row that has a value for
+    /// one is refused. The rows are checked as a whole, so they can reference
+    /// one another in any order.
     pub fn insert_many(
         &mut self,
         table_name: &str,
@@ -242,12 +244,18 @@ impl FerrousDB {
     }
 
     /// Inserts rows of values in the order of the schema, which are of its
-    /// types.
+    /// types. What the generated columns have in them is computed here.
     fn insert_listed(
         &mut self,
         table_name: &str,
-        rows: Vec<Vec<Option<DataType>>>,
+        mut rows: Vec<Vec<Option<DataType>>>,
     ) -> Result<usize, FerrousDBError> {
+        let generated = Generated::of(self.table(table_name)?)?;
+        if !generated.is_empty() {
+            for row in &mut rows {
+                generated.fill(row)?;
+            }
+        }
         self.apply(Scope::NewRows(table_name), |db| {
             db.insert_in_place(table_name, rows)
         })
@@ -325,7 +333,9 @@ impl FerrousDB {
             }
             let mut values = defaults.clone();
             for (&column, value) in columns.iter().zip(row) {
+                // The word DEFAULT is what a generated column can be given.
                 if let Inserted::Value(value) = value {
+                    generated::refuse_value(&table.schema[column])?;
                     let value = value.map(|value| fitted_at(table, column, value));
                     values[column] = value.transpose()?;
                 }
@@ -359,7 +369,8 @@ impl FerrousDB {
     }
 
     /// Like [`FerrousDB::update`], but can also set columns to NULL, written
-    /// as `None`.
+    /// as `None`. The generated columns that are made from those that are set
+    /// are computed again, and none can be set.
     pub fn update_values(
         &mut self,
         table_name: &str,
@@ -374,7 +385,8 @@ impl FerrousDB {
     }
 
     /// Sets columns of the rows that satisfy `condition`. What is computed is
-    /// of the rows as they are before any of them changes.
+    /// of the rows as they are before any of them changes, but for the
+    /// generated columns, which are of the rows as they are left.
     fn assign(
         &mut self,
         table_name: &str,
@@ -382,17 +394,26 @@ impl FerrousDB {
         condition: Option<String>,
     ) -> Result<usize, FerrousDBError> {
         let table = self.table(table_name)?;
+        let generated = Generated::of(table)?;
         let mut values = Vec::with_capacity(assignments.len());
         let mut expressions = Vec::new();
+        // The generated columns that are set to DEFAULT.
+        let mut asked = Vec::new();
         for (column, assignment) in assignments {
             match assignment {
                 Assignment::Value(value) => values.push(fitted(table, &column, value)?),
                 Assignment::Default => {
                     let column = query::check_column(table, &column)?;
-                    values.push((column, table.schema[column].default_value().cloned()));
+                    match generated.has(column) {
+                        true => asked.push(column),
+                        false => {
+                            values.push((column, table.schema[column].default_value().cloned()))
+                        }
+                    }
                 }
                 Assignment::Expr(text) => {
                     let column = query::check_column(table, &column)?;
+                    generated::refuse_value(&table.schema[column])?;
                     let mut expression = Scalar::read(&text)?;
                     let kind = expression.bind(table)?;
                     check_fits(table, column, kind)?;
@@ -404,7 +425,11 @@ impl FerrousDB {
         if updated.is_empty() {
             return Ok(0);
         }
-        let new = match expressions.is_empty() {
+        let written = values.iter().map(|(column, _)| *column);
+        let written: Vec<usize> =
+            (written.chain(expressions.iter().map(|(column, _)| *column))).collect();
+        let computed = generated.following(&written, &asked);
+        let new = match expressions.is_empty() && computed.is_empty() {
             true => NewValues::Same(values),
             false => {
                 let mut each = Vec::with_capacity(updated.len());
@@ -416,6 +441,12 @@ impl FerrousDB {
                         let value = value.map(|value| fitted_at(table, *column, value));
                         values.push((*column, value.transpose()?));
                     }
+                    let mut made = Vec::with_capacity(computed.len());
+                    for one in &computed {
+                        let changed = Changed { row, new: &values };
+                        made.push((one.position(), one.value(changed)?));
+                    }
+                    values.append(&mut made);
                     each.push(values);
                 }
                 NewValues::Each(each)
@@ -1023,13 +1054,15 @@ fn check_fits(table: &Table, column: usize, kind: Kind) -> Result<(), FerrousDBE
     }
 }
 
-/// A value for a column of `table` and the position of the column.
+/// A value for a column of `table` and the position of the column. A
+/// generated column takes none, not even NULL.
 pub(super) fn fitted(
     table: &Table,
     column: &str,
     value: Option<DataType>,
 ) -> Result<(usize, Option<DataType>), FerrousDBError> {
     let column = query::check_column(table, column)?;
+    generated::refuse_value(&table.schema[column])?;
     let value = value.map(|value| fitted_at(table, column, value));
     Ok((column, value.transpose()?))
 }

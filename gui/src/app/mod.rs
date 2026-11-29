@@ -1053,12 +1053,13 @@ impl App {
         let long = is_text && text.text.chars().nth(table_tab::LONGEST_TEXT).is_some();
         let text = CellText {
             editable: text.editable && editable && !long,
-            error: long.then(|| {
+            error: (long.then(|| {
                 format!(
                     "Só dá para ver: textos com mais de {} caracteres são mudados com UPDATE em uma consulta.",
                     crate::format::thousands(table_tab::LONGEST_TEXT)
                 )
-            }),
+            }))
+            .or(text.error.clone()),
             ..text
         };
         self.ask(

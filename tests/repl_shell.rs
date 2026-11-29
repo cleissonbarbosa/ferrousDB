@@ -462,6 +462,82 @@ fn quoted_text_is_never_read_as_sql() {
     assert_eq!(stored[3..], expected);
 }
 
+/// Nothing inside a trigger is run, and its end ends no transaction.
+#[test]
+fn a_trigger_is_refused_whole() {
+    let refused = "Unsupported SQL command: CREATE TRIGGER";
+    for trigger in [
+        "CREATE TRIGGER g AFTER UPDATE ON t BEGIN UPDATE t SET a = 9; END;",
+        "CREATE TRIGGER IF NOT EXISTS g\nAFTER UPDATE ON t\nFOR EACH ROW\nWHEN NEW.a = OLD.a\n\
+         BEGIN\n    UPDATE t\n    SET\n        a = 9,\n        b = 'x'\n    WHERE a = NEW.a;\nEND;",
+        // What is inside looks like something else to run.
+        "CREATE TRIGGER g AFTER\nUPDATE ON t\nBEGIN\n\nDELETE FROM t;\n\n.tables\nexit\n\
+         INSERT INTO t (a) VALUES (9);\nEND;",
+        "CREATE TRIGGER g BEFORE INSERT ON t\nBEGIN\nSELECT CASE WHEN a > 1 THEN 'END;'\nELSE 'x'\n\
+         END;\nUPDATE t SET a = 9;\nEND\n;",
+        "create temp trigger g\ninsert on t begin delete from t; end;",
+    ] {
+        let after = "INSERT INTO t (a) VALUES (4)";
+        let text = format!("{trigger}\n{after};\n");
+        let in_transaction = format!("BEGIN;\n{trigger}\nROLLBACK;\n{after};\n");
+        for input in [text.as_str(), ".read script.sql\n", &in_transaction] {
+            let dir = dir_with_rows();
+            fs::write(dir.file("script.sql"), &text).unwrap();
+            let session = run(&dir, input);
+            session.assert_ok();
+            assert_eq!(session.errors(), 1, "{input}: {}", session.stdout);
+            session.assert_contains(refused);
+            session.assert_lacks("Transaction committed");
+            assert_eq!(dir.column("t", "a"), ["1", "2", "3", "4"], "{input}");
+        }
+        // Nothing goes on after the first error.
+        let dir = dir_with_rows();
+        let session = run_with(dir.path(), &["-c", &text], "");
+        assert_eq!(session.status.code(), Some(1));
+        assert!(session.stderr.contains(refused), "{}", session.stderr);
+        assert_eq!(dir.column("t", "a"), ["1", "2", "3"], "{trigger}");
+    }
+}
+
+#[test]
+fn a_trigger_that_is_not_ended_runs_nothing() {
+    for rest in [
+        "CREATE TRIGGER g AFTER UPDATE ON t BEGIN DELETE FROM t;",
+        "CREATE TRIGGER g AFTER UPDATE ON t\nBEGIN\nDELETE FROM t;\n\nDELETE FROM t;\nEND",
+        "CREATE TRIGGER g AFTER UPDATE ON t\nBEGIN\nDELETE FROM t;\n\nSELECT a FROM t;\n",
+        "CREATE TRIGGER g AFTER",
+    ] {
+        let dir = dir_with_rows();
+        let session = run(&dir, rest);
+        session.assert_ok();
+        assert_eq!(session.errors(), 1, "{rest}: {}", session.stdout);
+        session.assert_contains("Unsupported SQL command: CREATE TRIGGER");
+        assert_eq!(dir.column("t", "a"), ["1", "2", "3"], "{rest}");
+    }
+}
+
+#[test]
+fn what_is_no_trigger_ends_where_it_did() {
+    let dir = dir_with_rows();
+    let session = run(
+        &dir,
+        "BEGIN\nINSERT INTO t (a) VALUES (4)\nEND\nDROP TRIGGER g\n\
+         CREATE TRIGGER g AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f()\n\
+         INSERT INTO t (a) VALUES (5)\n\
+         CREATE TRIGGER g AFTER UPDATE ON t\nFOR EACH ROW EXECUTE FUNCTION f();\n\
+         INSERT INTO t (a) VALUES (6)\nCREATE TRIGGER g\n\nINSERT INTO t (a) VALUES (7)\n\
+         CREATE TRIGGER g AFTER\nINSERT INTO t (a) VALUES (8)\n",
+    );
+    session.assert_ok();
+    session.assert_contains("Transaction committed");
+    assert_eq!(session.errors(), 5, "{}", session.stdout);
+    session.assert_contains("Unsupported SQL command: DROP TRIGGER");
+    assert_eq!(
+        dir.column("t", "a"),
+        ["1", "2", "3", "4", "5", "6", "7", "8"]
+    );
+}
+
 #[test]
 fn comments_are_skipped() {
     let dir = dir_with_rows();
@@ -930,8 +1006,12 @@ fn errors_in_a_file_say_where_and_do_not_hide_what_follows() {
     session.assert_ok();
     session.assert_contains(" (bad.sql, lines 2 to 3)\n");
     session.assert_contains("unknown command '.bogus': type .help for the list (bad.sql, line 5)");
-    // The DELETE is part of the trigger, which is refused as a whole.
-    session.assert_contains(" (bad.sql, lines 7 to 9)\n");
+    // The DELETE and the END are part of the trigger, which is refused as a
+    // whole.
+    session.assert_contains(
+        "Error: Parse error: Unsupported SQL command: CREATE TRIGGER (bad.sql, lines 7 to 10)\n",
+    );
+    session.assert_lacks("no transaction");
     session.assert_contains(" (bad.sql, line 11)\n");
     session.assert_contains(" (bad.sql, line 12)\n");
     session.assert_contains("Error: cannot read 'missing.sql': ");

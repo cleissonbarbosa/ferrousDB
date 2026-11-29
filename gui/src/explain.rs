@@ -47,7 +47,7 @@ pub fn message(err: &FerrousDBError) -> String {
 pub fn definition_message(err: &FerrousDBError) -> String {
     match err {
         FerrousDBError::TypeMismatch(name) => format!(
-            "Os tipos não combinam em {name}: uma condição compara valores de tipos diferentes, ou uma referência aponta para uma coluna de outro tipo."
+            "Os tipos não combinam em {name}: uma condição compara valores de tipos diferentes, uma referência aponta para uma coluna de outro tipo, ou a expressão de uma coluna calculada dá um valor de outro tipo."
         ),
         other => message(other),
     }
@@ -113,6 +113,9 @@ pub fn problem(problem: &Problem) -> String {
             "{rows} que {} para um valor que não está em {ref_table}.{ref_column}",
             is("aponta", "apontam")
         ),
+        Fault::Broken(Constraint::Generated(expression)) => {
+            format!("{rows} com outro valor que o calculado por {expression}")
+        }
         // Every one that is wrong is one that cannot be used.
         Fault::Broken(constraint @ Constraint::Default(_)) | Fault::Unusable(constraint, _) => {
             format!("{} não pode ser verificada", constraint.to_sql())
@@ -152,6 +155,13 @@ fn between<'a>(text: &'a str, before: &str, after: &str) -> Option<(&'a str, &'a
 
 /// Why an expression has no value.
 fn evaluation(detail: &str) -> String {
+    if let Some((column, reason)) = between(detail, "Column '", "' cannot be generated: ") {
+        let reason = match reason.starts_with("Type mismatch") {
+            true => "O resultado não cabe no tipo dela.".to_string(),
+            false => evaluation(reason),
+        };
+        return format!("A coluna {column} não pôde ser calculada. {reason}");
+    }
     let strip = |end: &str| detail.strip_suffix(end);
     if let Some(division) = strip(" divides by zero") {
         return format!("{division} divide por zero.");
@@ -321,6 +331,34 @@ fn parse(detail: &str) -> String {
     if let Some((column, _)) = between(&plain, "Column ", " is listed more than once") {
         return format!("A coluna {column} aparece mais de uma vez.");
     }
+    if let Some((column, _)) = between(&plain, "Column '", "' cannot be generated from itself") {
+        return format!("A coluna {column} não pode ser calculada a partir dela mesma.");
+    }
+    if let Some((column, rest)) = between(&plain, "Column '", "' cannot be generated from '") {
+        let other = rest.split('\'').next().unwrap_or(rest);
+        return format!(
+            "A coluna {column} não pode ser calculada a partir de {other}, que também é calculada."
+        );
+    }
+    if let Some((column, _)) = between(
+        &plain,
+        "Column '",
+        "' is generated and cannot have a DEFAULT",
+    ) {
+        return format!("A coluna {column} é calculada pelo banco e não pode ter DEFAULT.");
+    }
+    if let Some((column, _)) = between(&plain, "Column '", "' has more than one GENERATED") {
+        return format!("A coluna {column} só pode ter uma expressão de GENERATED.");
+    }
+    if let Some((_, rest)) = between(&plain, "", " on column ") {
+        if let Some(column) =
+            rest.strip_suffix(" is not supported: write STORED after the expression")
+        {
+            return format!(
+                "Uma coluna calculada precisa ser STORED: escreva STORED depois da expressão de {column}."
+            );
+        }
+    }
     if plain.ends_with(" needs at least one column") {
         return "A tabela precisa de pelo menos uma coluna.".to_string();
     }
@@ -353,6 +391,9 @@ fn parse(detail: &str) -> String {
         return format!("Não há transação aberta para o {verb}.");
     }
     if let Some(words) = after("Unsupported SQL command: ") {
+        if words.ends_with(" TRIGGER") {
+            return format!("O motor não tem gatilhos: o comando {words} não é aceito.");
+        }
         return format!("O motor não tem o comando {words}.");
     }
     if let Some(aggregate) = plain.strip_suffix(" does not fit a REAL") {
@@ -530,6 +571,12 @@ fn constraint(detail: &str) -> String {
         format!("O valor não atende à condição da tabela: {condition}")
     } else if let Some(reference) = after("FOREIGN KEY constraint failed: ") {
         format!("A mudança quebraria uma referência entre tabelas: {reference}")
+    } else if let Some((column, _)) = between(
+        detail,
+        "Column '",
+        "' is generated and cannot be given a value",
+    ) {
+        crate::pending::computed(column)
     } else if let Some((what, rest)) = between(detail, "", " cannot be dropped: ") {
         let (kind, name) = named(what);
         format!("{kind} {name} não pode ser excluída: {}", reason(rest))
@@ -563,6 +610,8 @@ fn reason(detail: &str) -> String {
         format!("a view {view} é feita dela.")
     } else if let Some((view, _)) = between(detail, "view '", "' uses what it has") {
         format!("a view {view} precisa do que ela tem.")
+    } else if let Some(column) = detail.strip_suffix(" is generated from it") {
+        format!("a coluna {column} é calculada a partir dela.")
     } else if let Some((condition, _)) = between(detail, "CHECK (", ") names it") {
         format!("a condição {condition} a cita.")
     } else if let Some(condition) = detail.strip_prefix("it keeps CHECK (") {
@@ -948,8 +997,8 @@ mod tests {
                 "O motor não aceita COMMENT 'a in b' na coluna id.",
             ),
             (
-                "CREATE TABLE u (n INT, m INT GENERATED ALWAYS AS (n) STORED)",
-                "O motor não aceita GENERATED ALWAYS AS (n) STORED na coluna m.",
+                "CREATE TABLE u (n INT, m INT GENERATED ALWAYS AS IDENTITY)",
+                "O motor não aceita GENERATED ALWAYS AS IDENTITY na coluna m.",
             ),
             (
                 "CREATE TABLE u (n INT, CONSTRAINT positivo CHECK (n > 0))",
@@ -962,6 +1011,14 @@ mod tests {
             (
                 "CREATE TABLE u (n INT REFERENCES t (a) ON DELETE SET NULL)",
                 "O motor não aceita ON DELETE SET NULL.",
+            ),
+            (
+                "CREATE TRIGGER IF NOT EXISTS g AFTER UPDATE ON t BEGIN UPDATE t SET a = 1; END",
+                "O motor não tem gatilhos: o comando CREATE TRIGGER não é aceito.",
+            ),
+            (
+                "DROP TRIGGER g",
+                "O motor não tem gatilhos: o comando DROP TRIGGER não é aceito.",
             ),
             (
                 "CREATE INDEX i ON t (a, b)",
@@ -1020,6 +1077,106 @@ mod tests {
                 "2 linhas que não atendem à condição b > 0, a partir da linha 2.",
                 "CHECK (b >) não pode ser verificada.",
             ]
+        );
+
+        // Values that are not what the database would compute.
+        let schema = &mut db.tables.get_mut("t").unwrap().schema;
+        schema[0].constraints.clear();
+        schema[1].constraints = vec![Constraint::Generated("a * 2".to_string())];
+        let told: Vec<String> = (db.check_integrity().problems.iter())
+            .map(problem)
+            .collect();
+        assert_eq!(
+            told,
+            ["3 linhas com outro valor que o calculado por a * 2, a partir da linha 1."]
+        );
+        let schema = &mut db.tables.get_mut("t").unwrap().schema;
+        schema[1].constraints = vec![Constraint::Generated("a *".to_string())];
+        let told: Vec<String> = (db.check_integrity().problems.iter())
+            .map(problem)
+            .collect();
+        assert_eq!(
+            told,
+            ["GENERATED ALWAYS AS (a *) STORED não pode ser verificada."]
+        );
+    }
+
+    /// What the engine says about a column it computes is told in the words
+    /// of the person.
+    #[test]
+    fn what_is_wrong_with_a_computed_column_is_explained() {
+        let mut db = FerrousDB::in_memory();
+        for sql in [
+            "CREATE TABLE t (a INT, b INT, soma INT GENERATED ALWAYS AS (a + b) STORED, \
+             parte INT AS (a / b) STORED)",
+            "INSERT INTO t (a, b) VALUES (4, 2)",
+        ] {
+            db.execute(sql).unwrap();
+        }
+        for (sql, told) in [
+            (
+                "INSERT INTO t (a, soma) VALUES (1, 2)",
+                "A coluna soma é calculada pelo banco: ela não recebe valor.",
+            ),
+            (
+                "UPDATE t SET soma = NULL",
+                "A coluna soma é calculada pelo banco: ela não recebe valor.",
+            ),
+            (
+                "UPDATE t SET b = 0",
+                "A coluna parte não pôde ser calculada. 4 / 0 divide por zero.",
+            ),
+            (
+                "INSERT INTO t (a, b) VALUES (9223372036854775807, 1)",
+                "A coluna soma não pôde ser calculada. O resultado de 9223372036854775807 + 1 é grande demais para um INTEGER.",
+            ),
+            (
+                "ALTER TABLE t DROP COLUMN a",
+                "A coluna t.a não pode ser excluída: a coluna soma é calculada a partir dela.",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN c INT GENERATED ALWAYS AS (c + 1) STORED",
+                "A coluna c não pode ser calculada a partir dela mesma.",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN c INT GENERATED ALWAYS AS (soma + 1) STORED",
+                "A coluna c não pode ser calculada a partir de soma, que também é calculada.",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN c INT DEFAULT 1 GENERATED ALWAYS AS (a) STORED",
+                "A coluna c é calculada pelo banco e não pode ter DEFAULT.",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN c INT AS (a) STORED AS (b) STORED",
+                "A coluna c só pode ter uma expressão de GENERATED.",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN c INT GENERATED ALWAYS AS (a) VIRTUAL",
+                "Uma coluna calculada precisa ser STORED: escreva STORED depois da expressão de c.",
+            ),
+            (
+                "CREATE TABLE u (a INT, c INT AS (a + 1))",
+                "Uma coluna calculada precisa ser STORED: escreva STORED depois da expressão de c.",
+            ),
+            (
+                "CREATE TABLE u (a INT, c INT GENERATED ALWAYS AS IDENTITY)",
+                "O motor não aceita GENERATED ALWAYS AS IDENTITY na coluna c.",
+            ),
+            (
+                "CREATE TABLE u (a INT, c INT AS (SUM(a)) STORED)",
+                "SUM(a) é calculado sobre um grupo de linhas e não cabe aqui. Use o HAVING.",
+            ),
+        ] {
+            let err = db.execute(sql).unwrap_err();
+            assert_eq!(message(&err), told, "{sql}: {err}");
+        }
+        let err = db
+            .execute("ALTER TABLE t ADD COLUMN c TEXT GENERATED ALWAYS AS (a) STORED")
+            .unwrap_err();
+        let told = definition_message(&err);
+        assert!(
+            told.contains("a expressão de uma coluna calculada"),
+            "{told}"
         );
     }
 

@@ -79,6 +79,11 @@ pub enum RowId {
 
 /// Rows that are stored, each with an id of its own. They are read by their
 /// positions.
+/// Why a cell of a column that the database computes is not changed.
+pub fn computed(column: &str) -> String {
+    format!("A coluna {column} é calculada pelo banco: ela não recebe valor.")
+}
+
 pub trait StoredSource: RowSource {
     /// The id of the row at a position.
     fn id(&self, position: usize) -> Option<i64>;
@@ -141,7 +146,8 @@ impl Pending {
     }
 
     /// Changes one cell. Giving a stored cell the value it already has undoes
-    /// the edit. The error says why the value does not fit the column.
+    /// the edit. The error says why the value does not fit the column, or
+    /// that the column is one the database computes.
     pub fn set(
         &mut self,
         stored: &dyn StoredSource,
@@ -149,6 +155,9 @@ impl Pending {
         column: usize,
         value: Value,
     ) -> Result<(), String> {
+        if stored.columns()[column].generated {
+            return Err(computed(&stored.columns()[column].name));
+        }
         let value = value
             .map(|text| accepted(&stored.columns()[column], text))
             .transpose()?;

@@ -11,6 +11,7 @@ use super::{
     constraints::check_foreign_key,
     db::FerrousDB,
     error_handling::FerrousDBError,
+    generated::Generated,
     index::Index,
     row::{DataType, Row},
     table::{canonical_type, ColumnSchema, Constraint, Table},
@@ -275,6 +276,16 @@ fn broken_rows(
                 return Err(FerrousDBError::TypeMismatch(column.name.clone()).to_string());
             }
             None
+        }
+        Constraint::Generated(_) => {
+            let computed = Generated::column(table, position).map_err(|err| err.to_string())?;
+            // A row it cannot be computed for does not have what it should.
+            computed.and_then(|computed| {
+                in_rows(table, |row| {
+                    let value = computed.value(row);
+                    value.map_or(true, |value| value.as_ref() != row.get(position))
+                })
+            })
         }
         Constraint::Check(text) => {
             let condition = Condition::parse(table, text).map_err(|err| err.to_string())?;

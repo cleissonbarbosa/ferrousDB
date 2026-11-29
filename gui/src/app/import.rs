@@ -161,7 +161,16 @@ impl ImportState {
                 .map(|table| &table.schema);
             schema.is_some_and(|schema| {
                 let plan = Plan::into_table(&sheet, name, schema);
-                plan.columns.iter().all(|column| column.to.is_some())
+                // One that the database computes is in the file when the file
+                // was made from this table.
+                let computed = |of_file: &String| {
+                    let same = |one: &&ferrous_db::ColumnSchema| one.name == *of_file;
+                    (schema.iter().find(same)).is_some_and(|one| one.generated().is_some())
+                };
+                let columns = plan.columns.iter().zip(&sheet.columns);
+                columns
+                    .into_iter()
+                    .all(|(column, of_file)| column.to.is_some() || computed(of_file))
             })
         };
         let offered = self.offered.clone().filter(fits);
@@ -449,7 +458,8 @@ fn columns(ui: &mut Ui, t: &Tokens, state: &mut ImportState, db: Option<&Ferrous
     let is_new = matches!(plan.target, Target::New(_));
     let schema: Vec<(String, ValueKind)> = match (&plan.target, db) {
         (Target::Table(name), Some(db)) => db.tables.get(name).map_or_else(Vec::new, |table| {
-            let columns = table.schema.iter();
+            // Those that the database computes are not for the file to fill.
+            let columns = (table.schema.iter()).filter(|column| column.generated().is_none());
             columns
                 .map(|column| (column.name.clone(), ValueKind::of(&column.data_type)))
                 .collect()

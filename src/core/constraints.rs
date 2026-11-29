@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 
 use sqlparser::ast::{
     helpers::stmt_create_table::CreateTableBuilder, ColumnDef, ColumnOption, CreateTable,
-    HiveFormat, Ident, KeyOrIndexDisplay, ObjectName, ReferentialAction, Statement,
-    TableConstraint,
+    GeneratedAs, GeneratedExpressionMode, HiveFormat, Ident, KeyOrIndexDisplay, ObjectName,
+    ReferentialAction, Statement, TableConstraint,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::{Parser, ParserError};
@@ -20,10 +20,11 @@ use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 use super::{
     condition::Condition,
     error_handling::FerrousDBError,
+    generated::{self, Generated},
     names,
     parser::limits::{parse_within_limits, parser_error},
     row::Row,
-    scalar::{NoNames, Scalar},
+    scalar::{NoNames, Scalar, Unqualified},
     table::{canonical_type, ColumnSchema, Constraint, Table},
 };
 use crate::DataType;
@@ -161,6 +162,8 @@ pub(crate) fn check_schema(
         )));
     }
 
+    // What the generated columns are made from is of this table alone.
+    Generated::of(table)?;
     let mut names = HashSet::new();
     let mut primary_keys = 0;
     for column in &table.schema {
@@ -173,7 +176,7 @@ pub(crate) fn check_schema(
         check_one_default(column)?;
         for constraint in &column.constraints {
             match constraint {
-                Constraint::NotNull | Constraint::Unique => {}
+                Constraint::NotNull | Constraint::Unique | Constraint::Generated(_) => {}
                 Constraint::Default(value) => {
                     if canonical_type(&column.data_type) != Some(value.get_type()) {
                         return Err(FerrousDBError::TypeMismatch(column.name.clone()));
@@ -293,6 +296,8 @@ pub(crate) fn check_constraint(
         }
         // It says what rows get, and they may have anything else.
         Constraint::Default(_) => {}
+        // What the rows have was computed before they came here.
+        Constraint::Generated(_) => {}
     }
     Ok(())
 }
@@ -496,6 +501,7 @@ pub(crate) fn column_from_definition(
 
     let mut constraints = Vec::new();
     let mut nullable = false;
+    let mut has_default = false;
     for option in &definition.options {
         refuse_name(option.name.as_ref())?;
         match &option.option {
@@ -525,6 +531,31 @@ pub(crate) fn column_from_definition(
                 let value = Scalar::from_expr(written, &NoNames)?.constant()?;
                 // NULL is what there is without one.
                 constraints.extend(value.map(Constraint::Default));
+                has_default = true;
+            }
+            // With GENERATED ALWAYS before it or without, it is the same.
+            ColumnOption::Generated {
+                generated_as: GeneratedAs::ExpStored,
+                sequence_options: None,
+                generation_expr: Some(written),
+                generation_expr_mode: Some(GeneratedExpressionMode::Stored),
+                generated_keyword: _,
+            } => {
+                let expression = Scalar::from_expr(written, &Unqualified)?;
+                constraints.push(Constraint::Generated(generated::written(&expression)?));
+            }
+            // Without a word after it, some take it for VIRTUAL and others
+            // for STORED.
+            other @ ColumnOption::Generated {
+                generated_as: _,
+                sequence_options: None,
+                generation_expr: Some(_),
+                generation_expr_mode: _,
+                generated_keyword: _,
+            } => {
+                return Err(FerrousDBError::ParseError(format!(
+                    "{other} on column {name} is not supported: write STORED after the expression"
+                )))
             }
             ColumnOption::Check(condition) => {
                 let condition = Condition::unqualified(condition)?;
@@ -547,6 +578,11 @@ pub(crate) fn column_from_definition(
     let column =
         ColumnSchema::with_constraints(name.clone(), definition.data_type.to_string(), constraints);
     check_one_default(&column)?;
+    generated::check_alone(&column)?;
+    // Not even the one that is NULL, which is not kept.
+    if has_default && column.generated().is_some() {
+        return Err(generated::with_default(name));
+    }
     Ok(column)
 }
 

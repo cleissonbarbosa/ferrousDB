@@ -15,6 +15,7 @@ use super::{
     constraints::{check_rows, ReferencedKeys},
     db::{fitted, fitted_row, FerrousDB},
     error_handling::FerrousDBError,
+    generated::{Changed, Generated},
     row::DataType,
     table::Table,
     undo::Scope,
@@ -27,7 +28,8 @@ pub struct RowEdits {
     /// Ids of the rows to delete.
     pub deletes: Vec<i64>,
     /// Rows to add at the end: the value of each column, where `None` is NULL.
-    /// A column that is left out has its default.
+    /// A column that is left out has its default. A generated column has to
+    /// be left out, and is computed.
     pub inserts: Vec<HashMap<String, Option<DataType>>>,
 }
 
@@ -36,7 +38,8 @@ pub struct RowEdits {
 pub struct RowUpdate {
     /// Id of the row.
     pub row: i64,
-    /// The new value of each column, where `None` is NULL.
+    /// The new value of each column, where `None` is NULL. None of them is a
+    /// generated column: those that are made from these are computed again.
     pub values: HashMap<String, Option<DataType>>,
 }
 
@@ -212,6 +215,7 @@ fn plan(table: &Table, edits: &RowEdits, fault: &mut Fault) -> Result<Planned, F
             ))
         })
     };
+    let generated = Generated::of(table)?;
     let mut changed = HashSet::new();
     let mut deletes = Vec::with_capacity(edits.deletes.len());
     for &id in &edits.deletes {
@@ -237,12 +241,26 @@ fn plan(table: &Table, edits: &RowEdits, fault: &mut Fault) -> Result<Planned, F
         for (column, value) in &update.values {
             values.push(fitted(table, column, value.clone())?);
         }
+        if !generated.is_empty() {
+            let written: Vec<usize> = values.iter().map(|(column, _)| *column).collect();
+            let mut made = Vec::new();
+            for one in generated.following(&written, &[]) {
+                let changed = Changed {
+                    row: &table.rows[row],
+                    new: &values,
+                };
+                made.push((one.position(), one.value(changed)?));
+            }
+            values.append(&mut made);
+        }
         updates.push((row, values));
     }
     let mut inserts = Vec::with_capacity(edits.inserts.len());
     for (at, values) in edits.inserts.iter().enumerate() {
         fault.row = Some(EditedRow::Insert(at));
-        inserts.push(fitted_row(table, values.clone())?);
+        let mut values = fitted_row(table, values.clone())?;
+        generated.fill(&mut values)?;
+        inserts.push(values);
     }
     Ok(Planned {
         updates,
