@@ -18,6 +18,7 @@ nothing.
 - [Expressions](#expressions)
 - [Conditions (WHERE, CHECK)](#conditions-where-check)
 - [SELECT](#select)
+- [JOIN](#join)
 - [Constraints](#constraints)
 - [Changing a table](#changing-a-table)
 - [Indexes](#indexes)
@@ -39,7 +40,7 @@ nothing.
 | Create a view | `CREATE VIEW [IF NOT EXISTS] name [(column, ...)] AS SELECT ...` (see [Views](#views)) |
 | Drop a view | `DROP VIEW [IF EXISTS] name` |
 | Insert | `INSERT INTO table [(column, ...)] VALUES (value, ...), (value, ...), ...` |
-| Select | `SELECT [DISTINCT] item, ... FROM table-or-view [[AS] alias] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` |
+| Select | `SELECT [DISTINCT] item, ... FROM table-or-view [[AS] alias] [JOIN ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` |
 | Update | `UPDATE table SET column = value, ... [WHERE ...]` |
 | Delete | `DELETE FROM table [WHERE ...]` (`DELETE table WHERE ...` is also read) |
 | Transaction | `BEGIN`, `BEGIN WORK`, `BEGIN TRANSACTION`, `START TRANSACTION`, `COMMIT`, `COMMIT WORK`, `END` (same as `COMMIT`), `ROLLBACK`, `ROLLBACK WORK`, `ROLLBACK TRANSACTION` |
@@ -372,6 +373,8 @@ The third query is not an error: `a` is a `TEXT` column, so `1` is compared as
 ```text
 SELECT [DISTINCT] item [AS alias], ...
 FROM table [[AS] alias]
+[[INNER | LEFT [OUTER]] JOIN table [[AS] alias] ON condition] ...
+[CROSS JOIN table [[AS] alias]] ...
 [WHERE condition]
 [GROUP BY column-or-position, ...]
 [HAVING condition on aggregates]
@@ -393,7 +396,7 @@ FROM table [[AS] alias]
 - `HAVING` tests aggregates: `HAVING COUNT(*) > 1`.
 - `LIMIT 0` returns no rows. A negative `LIMIT` fails with `LIMIT needs a number of rows, not -1`.
   `OFFSET` works without `LIMIT`.
-- Refused clauses and forms: `JOIN`, `UNION` and other set operations, subqueries in `FROM`, `WITH`,
+- Refused clauses and forms: `UNION` and other set operations, subqueries in `FROM`, `WITH`,
   window functions (`OVER`), `FETCH` (use `LIMIT`), `TOP`, `DISTINCT ON`, `FOR UPDATE`, `INTO`.
   Each one is named in its error message.
 
@@ -464,6 +467,65 @@ id
  5
  4
 (5 rows)
+```
+
+## JOIN
+
+A `SELECT` can read several tables and views, put together from left to right.
+
+- `JOIN` (or `INNER JOIN`) has the pairs of rows that the condition in `ON` is true for.
+  `LEFT JOIN` has those too, and once each row on its left that goes with none, with `NULL`
+  in the columns of the other table. `CROSS JOIN` has every pair.
+- `ON` is any [condition](#conditions-where-check) on the tables on its left and the one it joins.
+- A name that several of the tables have needs the one of its table, or its alias:
+  `The name 'id' is ambiguous`. A table that is read twice needs an alias.
+- `*` has the columns of all the tables, and `t.*` those of one. A column of the result is
+  called as it is in its table. When two would have the same name, both have the one of
+  their table before it, such as `people.name`.
+- Rows come in the order of the first table, and then in that of the next.
+- Columns of one type that have to be equal are looked up, in an index of the joined table
+  if there is one. Other conditions are tested for every pair of rows.
+- Refused, each with its name: `RIGHT JOIN`, `FULL JOIN`, `NATURAL JOIN`, `USING`, `JOIN` without
+  `ON`, a comma in `FROM`, `rowid`, and `JOIN` in `UPDATE` and `DELETE`.
+
+```sql
+CREATE TABLE cities (id INT PRIMARY KEY, name TEXT);
+CREATE TABLE people (id INT PRIMARY KEY, name TEXT, city INT REFERENCES cities (id));
+INSERT INTO cities VALUES (1, 'Rio'), (2, 'Porto'), (3, 'Faro');
+INSERT INTO people VALUES (1, 'Ann', 1), (2, 'Bob', 2), (3, 'Cy', NULL), (4, 'Di', 1);
+SELECT p.name, c.name AS city FROM people AS p JOIN cities AS c ON p.city = c.id;
+SELECT people.name, cities.name FROM people LEFT JOIN cities ON city = cities.id WHERE people.id > 2;
+SELECT c.name, COUNT(p.id) AS people FROM cities c LEFT JOIN people p ON p.city = c.id GROUP BY c.name ORDER BY people DESC, c.name;
+SELECT name FROM people JOIN cities ON city = cities.id;
+SELECT people.id FROM people RIGHT JOIN cities ON true;
+SELECT people.id FROM people JOIN cities ON people.name = cities.id;
+```
+
+```text
+Table 'cities' created successfully
+Table 'people' created successfully
+3 row(s) inserted into table 'cities'
+4 row(s) inserted into table 'people'
+name | city
+-----+------
+Ann  | Rio
+Bob  | Porto
+Di   | Rio
+(3 rows)
+people.name | cities.name
+------------+------------
+Cy          | NULL
+Di          | Rio
+(2 rows)
+name  | people
+------+-------
+Rio   |      2
+Porto |      1
+Faro  |      0
+(3 rows)
+Error: Parse error: The name 'name' is ambiguous
+Error: Parse error: SELECT does not support RIGHT JOIN; use LEFT JOIN from the other side
+Error: Type mismatch for column 'people.name'
 ```
 
 ## Constraints
@@ -625,9 +687,9 @@ CREATE TABLE t (a INTEGER, b TEXT);
   `Column a of table 't' already has an index, 't_a'`.
 - `CREATE INDEX IF NOT EXISTS name ...` prints `Index 'name' already exists` when it exists.
 - `DROP TABLE` drops the table's indexes too.
-- `INSERT`, `UPDATE` and `DELETE` keep the indexes up to date. **Queries do not use them yet**:
-  the select code never reads an index, so creating one changes nothing about how a
-  query runs. An index is not a constraint either.
+- `INSERT`, `UPDATE` and `DELETE` keep the indexes up to date. **Only [`JOIN`](#join) uses them
+  yet**, to find the rows of the table it joins: `WHERE` and `ORDER BY` never read an index. The
+  result is the same with and without one. An index is not a constraint either.
 - `DROP INDEX nope` fails with `Index on 'nope' not found`. The wording says "on" although the name given is the index's name.
 
 ## Views

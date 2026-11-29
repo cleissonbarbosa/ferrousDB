@@ -231,9 +231,9 @@ fn sections(session: &Session, saved: &[SavedQuery], filter: &str) -> Vec<Sectio
         .map(|view| Line {
             object: Object::View(view.name.clone()),
             name: view.name.clone(),
-            note: match view.of.as_str() {
-                "" => String::new(),
-                of => format!("de {of}"),
+            note: match view.of.as_slice() {
+                [] => String::new(),
+                of => format!("de {}", of.join(", ")),
             },
             on: session.current_view() == Some(view.name.as_str()),
         })

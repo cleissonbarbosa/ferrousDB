@@ -8,8 +8,7 @@ use std::{
 };
 
 use ferrous_db::{
-    command::SQLCommand, sql_name, sql_parser::parse_sql, Alteration, ColumnSchema, Constraint,
-    DataType, FerrousDB, Table, View,
+    sql_name, Alteration, ColumnSchema, Constraint, DataType, FerrousDB, Table, View,
 };
 use serde::{Deserialize, Serialize};
 
@@ -284,28 +283,25 @@ pub fn database(out: impl Write, db: &FerrousDB, options: Options) -> io::Result
     Ok(count)
 }
 
-/// The views, each after the one it is made of, if it is made of one. Those
-/// that cannot be read are left out, as they could not be created.
+/// The views, each after those it is made of. Those that cannot be read are
+/// left out, as they could not be created.
 pub fn views_in_order(db: &FerrousDB) -> Vec<&View> {
-    let source = |view: &View| match parse_sql(&view.query) {
-        Ok(SQLCommand::SelectFrom(select)) => Some(select.table),
-        _ => None,
-    };
-    let mut left: Vec<(&View, String)> = (db.views.values())
+    let mut left: Vec<(&View, Vec<String>)> = (db.views.values())
         .filter(|view| db.view_columns(&view.name).is_ok())
-        .filter_map(|view| Some((view, source(view)?)))
+        .map(|view| (view, db.sources_of_view(&view.name)))
         .collect();
     left.sort_by(|a, b| a.0.name.cmp(&b.0.name));
     let mut order: Vec<&View> = Vec::new();
     loop {
         let before = left.len();
-        left.retain(|(view, source)| {
-            let is_there =
-                db.tables.contains_key(source) || order.iter().any(|other| other.name == *source);
-            if is_there {
+        left.retain(|(view, sources)| {
+            let are_there = sources.iter().all(|source| {
+                db.tables.contains_key(source) || order.iter().any(|other| other.name == *source)
+            });
+            if are_there {
                 order.push(view);
             }
-            !is_there
+            !are_there
         });
         if left.len() == before {
             return order;

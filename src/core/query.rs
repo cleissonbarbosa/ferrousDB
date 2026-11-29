@@ -1,5 +1,5 @@
-//! `SELECT` statements: reading them from the parsed SQL, running them over a
-//! table and printing their result.
+//! `SELECT` statements: reading them from the parsed SQL, running them over
+//! tables and printing their result.
 //!
 //! What standard SQL leaves open:
 //!
@@ -13,7 +13,6 @@
 
 use std::{
     borrow::Cow,
-    cell::RefCell,
     cmp::Ordering,
     collections::{HashMap, HashSet},
     fmt,
@@ -23,11 +22,13 @@ use serde::{Deserialize, Serialize};
 use sqlparser::{ast, keywords::ALL_KEYWORDS};
 
 use super::{
+    aggregate::{is_aggregate, Aggregate, Total},
     condition::Condition,
     error_handling::FerrousDBError,
-    row::{DataType, Real, Row, Slot},
-    scalar::{joined, Column, Names},
-    table::{ColumnSchema, Table},
+    join::Sources,
+    row::{DataType, Row, Slot},
+    scalar::{joined, AsWritten, Column, Columns, Kind, Names, Record, Scalar},
+    table::Table,
 };
 
 /// What a statement produced.
@@ -155,16 +156,19 @@ fn one_line(text: &str) -> String {
     line
 }
 
-/// A `SELECT` over one table.
+/// A `SELECT`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Select {
-    pub table: String,
+    /// What it reads, if it reads something.
+    pub from: Option<Relation>,
+    pub joins: Vec<Join>,
     /// Text of the `WHERE` clause, if there is one.
     pub condition: Option<String>,
     pub distinct: bool,
     pub items: Vec<SelectItem>,
     pub group_by: Vec<Key>,
-    pub having: Option<Having>,
+    /// Text of the `HAVING` clause, if there is one.
+    pub having: Option<String>,
     pub order_by: Vec<OrderBy>,
     /// Number of rows to return at most, or `None` for all of them.
     pub limit: Option<usize>,
@@ -172,11 +176,44 @@ pub struct Select {
     pub offset: usize,
 }
 
+/// A table or a view in the `FROM` of a `SELECT`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Relation {
+    pub table: String,
+    /// What the `SELECT` calls it, if it is not its name.
+    pub alias: Option<String>,
+}
+
+impl Relation {
+    /// What its columns may be qualified with.
+    pub(crate) fn qualifier(&self) -> &str {
+        self.alias.as_ref().unwrap_or(&self.table)
+    }
+}
+
+/// A relation that is put together with those before it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Join {
+    pub kind: JoinKind,
+    pub relation: Relation,
+    /// Text of the `ON` clause, which a `CROSS JOIN` does not have.
+    pub on: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Cross,
+}
+
 /// One item of the list between `SELECT` and `FROM`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SelectItem {
     /// `*`, every column in the order of the schema.
     Wildcard,
+    /// `t.*`, every column of one of several relations.
+    TableWildcard(String),
     Term {
         term: Term,
         alias: Option<String>,
@@ -187,26 +224,8 @@ pub enum SelectItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Term {
     Column(String),
-    Aggregate(Aggregate),
-}
-
-/// A function over the rows of a group, such as `COUNT(*)` or `SUM(price)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Aggregate {
-    pub function: AggregateFunction,
-    /// Whether equal values count only once.
-    pub distinct: bool,
-    /// The column it is computed on, or `None` for `COUNT(*)`.
-    pub column: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AggregateFunction {
-    Count,
-    Sum,
-    Avg,
-    Min,
-    Max,
+    /// Anything else, such as `t.a` and `COUNT(*)`, as SQL.
+    Expr(String),
 }
 
 /// What `GROUP BY` and `ORDER BY` refer to.
@@ -227,43 +246,58 @@ pub struct OrderBy {
     pub nulls_first: bool,
 }
 
-/// A `HAVING` clause.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Having {
-    /// The clause as SQL.
-    pub text: String,
-    /// The clause as a condition on `terms`, each of which it calls by the
-    /// name [`Term`] prints.
-    pub condition: String,
-    pub terms: Vec<Term>,
-}
-
+/// Prints the term as SQL.
 impl fmt::Display for Term {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Term::Column(name) => f.write_str(name),
-            Term::Aggregate(aggregate) => aggregate.fmt(f),
+            Term::Column(name) => Name(name).fmt(f),
+            Term::Expr(text) => f.write_str(text),
         }
     }
 }
 
-impl fmt::Display for Aggregate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.write(f, self.column.as_deref().unwrap_or("*"))
+impl Term {
+    fn of(scalar: &Scalar) -> Result<Term, FerrousDBError> {
+        match scalar {
+            Scalar::Column(Column {
+                qualifier: None,
+                name,
+                ..
+            }) => Ok(Term::Column(name.clone())),
+            scalar => scalar.to_sql().map(Term::Expr),
+        }
+    }
+
+    fn scalar(&self) -> Result<Scalar, FerrousDBError> {
+        match self {
+            Term::Column(name) => Ok(Scalar::Column(Column::named(name))),
+            Term::Expr(text) => Scalar::read(text),
+        }
     }
 }
 
-impl Aggregate {
-    fn write(&self, f: &mut fmt::Formatter<'_>, column: &str) -> fmt::Result {
-        let function = match self.function {
-            AggregateFunction::Count => "COUNT",
-            AggregateFunction::Sum => "SUM",
-            AggregateFunction::Avg => "AVG",
-            AggregateFunction::Min => "MIN",
-            AggregateFunction::Max => "MAX",
+impl fmt::Display for Relation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Name(&self.table).fmt(f)?;
+        match &self.alias {
+            Some(alias) => write!(f, " AS {}", Name(alias)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl fmt::Display for Join {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.kind {
+            JoinKind::Inner => "JOIN",
+            JoinKind::Left => "LEFT JOIN",
+            JoinKind::Cross => "CROSS JOIN",
         };
-        let distinct = if self.distinct { "DISTINCT " } else { "" };
-        write!(f, "{}({}{})", function, distinct, column)
+        write!(f, "{kind} {}", self.relation)?;
+        match &self.on {
+            Some(on) => write!(f, " ON {on}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -275,7 +309,12 @@ impl fmt::Display for Select {
             f.write_str("DISTINCT ")?;
         }
         write_list(f, &self.items)?;
-        write!(f, " FROM {}", Name(&self.table))?;
+        if let Some(from) = &self.from {
+            write!(f, " FROM {from}")?;
+        }
+        for join in &self.joins {
+            write!(f, " {join}")?;
+        }
         if let Some(condition) = &self.condition {
             write!(f, " WHERE {}", condition)?;
         }
@@ -284,7 +323,7 @@ impl fmt::Display for Select {
             write_list(f, &self.group_by)?;
         }
         if let Some(having) = &self.having {
-            write!(f, " HAVING {}", having.text)?;
+            write!(f, " HAVING {}", having)?;
         }
         if !self.order_by.is_empty() {
             f.write_str(" ORDER BY ")?;
@@ -314,8 +353,9 @@ impl fmt::Display for SelectItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SelectItem::Wildcard => f.write_str("*"),
+            SelectItem::TableWildcard(qualifier) => write!(f, "{}.*", Name(qualifier)),
             SelectItem::Term { term, alias } => {
-                TermSql(term).fmt(f)?;
+                term.fmt(f)?;
                 match alias {
                     Some(alias) => write!(f, " AS {}", Name(alias)),
                     None => Ok(()),
@@ -330,7 +370,7 @@ impl fmt::Display for Key {
         match self {
             Key::Position(position) => position.fmt(f),
             Key::Name(name) => Name(name).fmt(f),
-            Key::Term(term) => TermSql(term).fmt(f),
+            Key::Term(term) => term.fmt(f),
         }
     }
 }
@@ -347,21 +387,6 @@ impl fmt::Display for OrderBy {
             nulls_first if nulls_first == self.ascending => Ok(()),
             true => f.write_str(" NULLS FIRST"),
             false => f.write_str(" NULLS LAST"),
-        }
-    }
-}
-
-/// A term as it is written in SQL, where a name may need quotes.
-struct TermSql<'a>(&'a Term);
-
-impl fmt::Display for TermSql<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            Term::Column(name) => Name(name).fmt(f),
-            Term::Aggregate(aggregate) => match &aggregate.column {
-                Some(column) => aggregate.write(f, &Name(column).to_string()),
-                None => aggregate.write(f, "*"),
-            },
         }
     }
 }
@@ -393,7 +418,11 @@ impl Select {
     /// `SELECT * FROM table`.
     pub fn all_from(table: impl Into<String>) -> Select {
         Select {
-            table: table.into(),
+            from: Some(Relation {
+                table: table.into(),
+                alias: None,
+            }),
+            joins: Vec::new(),
             condition: None,
             distinct: false,
             items: vec![SelectItem::Wildcard],
@@ -405,28 +434,35 @@ impl Select {
         }
     }
 
+    /// The tables and views it reads.
+    pub fn relations(&self) -> impl Iterator<Item = &Relation> {
+        let joined = self.joins.iter().map(|join| &join.relation);
+        self.from.iter().chain(joined)
+    }
+
     /// Reads a parsed query. Anything in it that [`run`] would not honour is
     /// an error, so that no clause is ever ignored.
     pub(crate) fn from_ast(query: &ast::Query) -> Result<Select, FerrousDBError> {
         let select = supported_select(query)?;
-        let source = Source::from_ast(&select.from)?;
+        let (from, joins) = relations(&select.from)?;
+        let scope = Scope::new(from.iter().chain(joins.iter().map(|join| &join.relation)));
 
         let condition = select
             .selection
             .as_ref()
-            .map(|expr| Condition::from_expr(expr, &source)?.to_sql())
+            .map(|expr| Condition::from_expr(expr, &scope)?.to_sql())
             .transpose()?;
         let items = select
             .projection
             .iter()
-            .map(|item| select_item(item, &source))
+            .map(|item| select_item(item, &scope))
             .collect::<Result<_, _>>()?;
         let group_by = match &select.group_by {
             ast::GroupByExpr::Expressions(exprs, modifiers) => {
                 refuse(!modifiers.is_empty(), "WITH ROLLUP, CUBE or TOTALS")?;
                 exprs
                     .iter()
-                    .map(|expr| key(expr, &source))
+                    .map(|expr| key(expr, &scope))
                     .collect::<Result<_, _>>()?
             }
             ast::GroupByExpr::All(_) => return Err(unsupported("GROUP BY ALL")),
@@ -434,14 +470,14 @@ impl Select {
         let having = select
             .having
             .as_ref()
-            .map(|expr| having(expr, &source))
+            .map(|expr| Condition::from_expr(expr, &Groups(&scope))?.to_sql())
             .transpose()?;
         let order_by = match &query.order_by {
             Some(ast::OrderBy { exprs, interpolate }) => {
                 refuse(interpolate.is_some(), "INTERPOLATE")?;
                 exprs
                     .iter()
-                    .map(|order| order_by(order, &source))
+                    .map(|order| order_by(order, &scope))
                     .collect::<Result<_, _>>()?
             }
             None => Vec::new(),
@@ -456,8 +492,18 @@ impl Select {
             None => 0,
         };
 
+        // The alias of the only one is of no use to the rest, which does not
+        // qualify its columns.
+        let from = from.map(|relation| match joins.is_empty() {
+            true => Relation {
+                alias: None,
+                ..relation
+            },
+            false => relation,
+        });
         Ok(Select {
-            table: source.table,
+            from,
+            joins,
             condition,
             distinct: select.distinct.is_some(),
             items,
@@ -474,12 +520,12 @@ fn parse_error(message: impl Into<String>) -> FerrousDBError {
     FerrousDBError::ParseError(message.into())
 }
 
-fn unsupported(what: impl fmt::Display) -> FerrousDBError {
+pub(crate) fn unsupported(what: impl fmt::Display) -> FerrousDBError {
     parse_error(format!("SELECT does not support {}", what))
 }
 
 /// Fails if a clause that cannot be honoured is present.
-fn refuse(present: bool, clause: &str) -> Result<(), FerrousDBError> {
+pub(crate) fn refuse(present: bool, clause: &str) -> Result<(), FerrousDBError> {
     if present {
         return Err(unsupported(clause));
     }
@@ -559,69 +605,157 @@ fn supported_select(query: &ast::Query) -> Result<&ast::Select, FerrousDBError> 
     Ok(select)
 }
 
-/// The table a query reads and the name its columns may be qualified with.
-struct Source {
-    table: String,
-    qualifier: String,
+/// What a `FROM` names.
+fn relations(
+    from: &[ast::TableWithJoins],
+) -> Result<(Option<Relation>, Vec<Join>), FerrousDBError> {
+    let [ast::TableWithJoins { relation, joins }] = from else {
+        return Err(match from {
+            [] => parse_error("No FROM clause in SELECT statement"),
+            _ => unsupported("more than one table in FROM without JOIN"),
+        });
+    };
+    let first = relation_of(relation)?;
+    let mut known = vec![first.clone()];
+    let mut read = Vec::with_capacity(joins.len());
+    for join in joins {
+        let ast::Join {
+            relation,
+            global,
+            join_operator,
+        } = join;
+        refuse(*global, "GLOBAL JOIN")?;
+        let relation = relation_of(relation)?;
+        let name = relation.qualifier();
+        if known.iter().any(|other| other.qualifier() == name) {
+            return Err(parse_error(format!(
+                "FROM has two tables called {name}: give one of them another name with AS"
+            )));
+        }
+        known.push(relation.clone());
+        let (kind, on) = join_of(join_operator, &Scope::new(known.iter()))?;
+        read.push(Join { kind, relation, on });
+    }
+    Ok((Some(first), read))
 }
 
-impl Source {
-    fn from_ast(from: &[ast::TableWithJoins]) -> Result<Source, FerrousDBError> {
-        let [ast::TableWithJoins { relation, joins }] = from else {
-            return Err(match from {
-                [] => parse_error("No FROM clause in SELECT statement"),
-                _ => unsupported("more than one table in FROM"),
-            });
-        };
-        refuse(!joins.is_empty(), "JOIN")?;
-        let ast::TableFactor::Table {
-            name,
-            alias,
-            args,
-            with_hints,
-            version,
-            with_ordinality,
-            partitions,
-        } = relation
-        else {
-            return Err(unsupported(match relation {
-                ast::TableFactor::Derived { .. } => "a subquery in FROM",
-                ast::TableFactor::NestedJoin { .. } => "parentheses in FROM",
-                _ => "anything but a table in FROM",
-            }));
-        };
-        refuse(args.is_some(), "a function in FROM")?;
-        refuse(!with_hints.is_empty(), "WITH hints in FROM")?;
-        refuse(version.is_some(), "the version of a table in FROM")?;
-        refuse(*with_ordinality, "WITH ORDINALITY")?;
-        refuse(!partitions.is_empty(), "PARTITION")?;
+fn relation_of(relation: &ast::TableFactor) -> Result<Relation, FerrousDBError> {
+    let ast::TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        version,
+        with_ordinality,
+        partitions,
+    } = relation
+    else {
+        return Err(unsupported(match relation {
+            ast::TableFactor::Derived { .. } => "a subquery in FROM",
+            ast::TableFactor::NestedJoin { .. } => "parentheses in FROM",
+            _ => "anything but a table in FROM",
+        }));
+    };
+    refuse(args.is_some(), "a function in FROM")?;
+    refuse(!with_hints.is_empty(), "WITH hints in FROM")?;
+    refuse(version.is_some(), "the version of a table in FROM")?;
+    refuse(*with_ordinality, "WITH ORDINALITY")?;
+    refuse(!partitions.is_empty(), "PARTITION")?;
 
-        let table = joined(&name.0);
-        let qualifier = match alias {
-            Some(ast::TableAlias { name, columns }) => {
-                refuse(!columns.is_empty(), "renaming the columns of a table")?;
-                name.value.clone()
-            }
-            None => table.clone(),
-        };
-        Ok(Source { table, qualifier })
+    let alias = match alias {
+        Some(ast::TableAlias { name, columns }) => {
+            refuse(!columns.is_empty(), "renaming the columns of a table")?;
+            Some(name.value.clone())
+        }
+        None => None,
+    };
+    Ok(Relation {
+        table: joined(&name.0),
+        alias,
+    })
+}
+
+/// The kind of a join, and the text of its condition.
+fn join_of(
+    operator: &ast::JoinOperator,
+    scope: &Scope,
+) -> Result<(JoinKind, Option<String>), FerrousDBError> {
+    let (kind, constraint) = match operator {
+        ast::JoinOperator::Inner(constraint) => (JoinKind::Inner, constraint),
+        ast::JoinOperator::LeftOuter(constraint) => (JoinKind::Left, constraint),
+        ast::JoinOperator::CrossJoin => return Ok((JoinKind::Cross, None)),
+        ast::JoinOperator::RightOuter(_) => {
+            return Err(unsupported("RIGHT JOIN; use LEFT JOIN from the other side"))
+        }
+        ast::JoinOperator::FullOuter(_) => return Err(unsupported("FULL JOIN")),
+        ast::JoinOperator::LeftSemi(_)
+        | ast::JoinOperator::RightSemi(_)
+        | ast::JoinOperator::LeftAnti(_)
+        | ast::JoinOperator::RightAnti(_) => return Err(unsupported("SEMI JOIN or ANTI JOIN")),
+        ast::JoinOperator::CrossApply | ast::JoinOperator::OuterApply => {
+            return Err(unsupported("APPLY"))
+        }
+        ast::JoinOperator::AsOf { .. } => return Err(unsupported("ASOF JOIN")),
+    };
+    match constraint {
+        ast::JoinConstraint::On(expr) => {
+            let on = Condition::from_expr(expr, scope)?.to_sql()?;
+            Ok((kind, Some(on)))
+        }
+        ast::JoinConstraint::Using(_) => Err(unsupported("USING in JOIN; use ON")),
+        ast::JoinConstraint::Natural => Err(unsupported("NATURAL JOIN; use ON")),
+        ast::JoinConstraint::None => Err(unsupported("JOIN without ON; use CROSS JOIN")),
     }
 }
 
-/// A condition names the columns without their table.
-impl Names for Source {
+/// What the names in a statement may be qualified with.
+struct Scope {
+    qualifiers: Vec<String>,
+}
+
+impl Scope {
+    fn new<'a>(relations: impl Iterator<Item = &'a Relation>) -> Self {
+        let qualifiers = relations.map(|relation| relation.qualifier().to_string());
+        Scope {
+            qualifiers: qualifiers.collect(),
+        }
+    }
+
+    fn has(&self, qualifier: &str) -> bool {
+        self.qualifiers.iter().any(|one| one == qualifier)
+    }
+
+    fn is_single(&self) -> bool {
+        self.qualifiers.len() == 1
+    }
+}
+
+/// The columns of a relation that is the only one are named without it.
+impl Names for Scope {
     fn column(&self, parts: &[ast::Ident]) -> Result<Column, FerrousDBError> {
-        match parts {
-            [name] => Ok(Column::named(&name.value)),
-            [qualifier @ .., name] if joined(qualifier) == self.qualifier => {
-                Ok(Column::named(&name.value))
-            }
-            _ => Err(FerrousDBError::ColumnNotFound(joined(parts))),
+        let column = AsWritten { groups: false }.column(parts)?;
+        match &column.qualifier {
+            Some(qualifier) if !self.has(qualifier) => Err(column.not_found()),
+            Some(_) if self.is_single() => Ok(Column::named(column.name)),
+            _ => Ok(column),
         }
     }
 }
 
-fn select_item(item: &ast::SelectItem, source: &Source) -> Result<SelectItem, FerrousDBError> {
+/// The same names, where there are groups of rows.
+struct Groups<'a>(&'a Scope);
+
+impl Names for Groups<'_> {
+    fn column(&self, parts: &[ast::Ident]) -> Result<Column, FerrousDBError> {
+        self.0.column(parts)
+    }
+
+    fn has_groups(&self) -> bool {
+        true
+    }
+}
+
+fn select_item(item: &ast::SelectItem, scope: &Scope) -> Result<SelectItem, FerrousDBError> {
     let (expr, alias) = match item {
         ast::SelectItem::UnnamedExpr(expr) => (expr, None),
         ast::SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
@@ -631,13 +765,15 @@ fn select_item(item: &ast::SelectItem, source: &Source) -> Result<SelectItem, Fe
         }
         ast::SelectItem::QualifiedWildcard(name, options) => {
             refuse_wildcard_options(options)?;
-            if joined(&name.0) != source.qualifier {
-                return Err(FerrousDBError::TableNotFound(joined(&name.0)));
-            }
-            return Ok(SelectItem::Wildcard);
+            let qualifier = joined(&name.0);
+            return match scope.has(&qualifier) {
+                true if scope.is_single() => Ok(SelectItem::Wildcard),
+                true => Ok(SelectItem::TableWildcard(qualifier)),
+                false => Err(FerrousDBError::TableNotFound(qualifier)),
+            };
         }
     };
-    let term = term(expr, source)?;
+    let term = term(expr, scope)?;
     Ok(SelectItem::Term { term, alias })
 }
 
@@ -656,97 +792,62 @@ fn refuse_wildcard_options(options: &ast::WildcardAdditionalOptions) -> Result<(
     refuse(opt_rename.is_some(), "* RENAME")
 }
 
-fn term(expr: &ast::Expr, source: &Source) -> Result<Term, FerrousDBError> {
-    match expr {
-        ast::Expr::Nested(inner) => term(inner, source),
-        ast::Expr::Function(function) => aggregate(function, source).map(Term::Aggregate),
-        _ => column(expr, source).map(Term::Column),
-    }
-}
-
-fn column(expr: &ast::Expr, source: &Source) -> Result<String, FerrousDBError> {
-    match expr {
-        ast::Expr::Nested(inner) => column(inner, source),
-        ast::Expr::Identifier(name) => Ok(name.value.clone()),
-        ast::Expr::CompoundIdentifier(parts) => Ok(source.column(parts)?.name),
-        _ => Err(unsupported(format!(
-            "the expression {}: use columns and COUNT, SUM, AVG, MIN or MAX of a column",
-            expr
-        ))),
-    }
-}
-
-fn aggregate(function: &ast::Function, source: &Source) -> Result<Aggregate, FerrousDBError> {
-    let ast::Function {
-        name,
-        parameters,
-        args,
-        filter,
-        null_treatment,
-        over,
-        within_group,
-    } = function;
-    refuse(over.is_some(), "window functions (OVER)")?;
-    refuse(filter.is_some(), "FILTER")?;
-    refuse(null_treatment.is_some(), "IGNORE NULLS or RESPECT NULLS")?;
-    refuse(!within_group.is_empty(), "WITHIN GROUP")?;
-    refuse(
-        !matches!(parameters, ast::FunctionArguments::None),
-        "functions with parameters",
-    )?;
-
-    let function = match joined(&name.0).to_uppercase().as_str() {
-        "COUNT" => AggregateFunction::Count,
-        "SUM" => AggregateFunction::Sum,
-        "MIN" => AggregateFunction::Min,
-        "MAX" => AggregateFunction::Max,
-        "AVG" => AggregateFunction::Avg,
-        _ => return Err(unsupported(format!("the function {}", name))),
+fn term(expr: &ast::Expr, scope: &Scope) -> Result<Term, FerrousDBError> {
+    let refused = |expr: &dyn fmt::Display| {
+        unsupported(format!(
+            "the expression {expr}: use columns and COUNT, SUM, AVG, MIN or MAX of a column"
+        ))
     };
-    let wrong_arguments = || unsupported(format!("{}{}", name, args));
-    let ast::FunctionArguments::List(list) = args else {
-        return Err(wrong_arguments());
+    let is_plain = match bare(expr) {
+        ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) => true,
+        ast::Expr::Function(function) => {
+            let name = joined(&function.name.0);
+            if function.over.is_none() && !is_aggregate(&name) {
+                return Err(unsupported(format!("the function {name}")));
+            }
+            refuse(function.over.is_some(), "window functions (OVER)")?;
+            true
+        }
+        _ => false,
     };
-    let ast::FunctionArgumentList {
-        duplicate_treatment,
-        args: values,
-        clauses,
-    } = list;
-    if !clauses.is_empty() {
-        return Err(wrong_arguments());
+    if !is_plain {
+        return Err(refused(expr));
     }
-    let distinct = matches!(duplicate_treatment, Some(ast::DuplicateTreatment::Distinct));
-    let column = match values.as_slice() {
-        [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard)]
-            if function == AggregateFunction::Count && !distinct =>
+    let scalar = Scalar::from_expr(expr, &Groups(scope))?;
+    if let Scalar::Aggregate(aggregate) = &scalar {
+        if aggregate
+            .on()
+            .is_some_and(|on| !matches!(on, Scalar::Column(_)))
         {
-            None
+            return Err(refused(
+                &aggregate.on().map(Scalar::plain).unwrap_or_default(),
+            ));
         }
-        [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr))] => {
-            Some(column(expr, source)?)
-        }
-        _ => return Err(wrong_arguments()),
-    };
-    Ok(Aggregate {
-        function,
-        distinct,
-        column,
-    })
+    }
+    Term::of(&scalar)
 }
 
-fn key(expr: &ast::Expr, source: &Source) -> Result<Key, FerrousDBError> {
-    match expr {
-        ast::Expr::Nested(inner) => key(inner, source),
+/// An expression without the brackets around it.
+fn bare(expr: &ast::Expr) -> &ast::Expr {
+    let mut expr = expr;
+    while let ast::Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn key(expr: &ast::Expr, scope: &Scope) -> Result<Key, FerrousDBError> {
+    match bare(expr) {
         ast::Expr::Identifier(name) => Ok(Key::Name(name.value.clone())),
         ast::Expr::Value(ast::Value::Number(digits, _)) => digits
             .parse()
             .map(Key::Position)
             .map_err(|_| parse_error(format!("{} is not a position in the select list", digits))),
-        _ => term(expr, source).map(Key::Term),
+        expr => term(expr, scope).map(Key::Term),
     }
 }
 
-fn order_by(order: &ast::OrderByExpr, source: &Source) -> Result<OrderBy, FerrousDBError> {
+fn order_by(order: &ast::OrderByExpr, scope: &Scope) -> Result<OrderBy, FerrousDBError> {
     let ast::OrderByExpr {
         expr,
         asc,
@@ -756,7 +857,7 @@ fn order_by(order: &ast::OrderByExpr, source: &Source) -> Result<OrderBy, Ferrou
     refuse(with_fill.is_some(), "WITH FILL")?;
     let ascending = asc.unwrap_or(true);
     Ok(OrderBy {
-        key: key(expr, source)?,
+        key: key(expr, scope)?,
         ascending,
         nulls_first: nulls_first.unwrap_or(ascending),
     })
@@ -770,60 +871,7 @@ fn row_count(clause: &str, expr: &ast::Expr) -> Result<usize, FerrousDBError> {
     count.ok_or_else(|| parse_error(format!("{} needs a number of rows, not {}", clause, expr)))
 }
 
-/// The names of a `HAVING`, where an aggregate is a column called as it is
-/// printed.
-struct GroupNames<'a> {
-    source: &'a Source,
-    terms: RefCell<Vec<Term>>,
-}
-
-impl GroupNames<'_> {
-    fn add(&self, term: Term) -> Result<Column, FerrousDBError> {
-        let name = term.to_string();
-        let mut terms = self.terms.borrow_mut();
-        if !terms.contains(&term) {
-            if terms.iter().any(|other| other.to_string() == name) {
-                return Err(ambiguous(&name));
-            }
-            terms.push(term);
-        }
-        Ok(Column::named(name))
-    }
-}
-
-impl Names for GroupNames<'_> {
-    fn column(&self, parts: &[ast::Ident]) -> Result<Column, FerrousDBError> {
-        let column = self.source.column(parts)?;
-        self.add(Term::Column(column.name))
-    }
-
-    fn aggregate(&self, function: &ast::Function) -> Result<Column, FerrousDBError> {
-        self.add(Term::Aggregate(aggregate(function, self.source)?))
-    }
-}
-
-fn having(expr: &ast::Expr, source: &Source) -> Result<Having, FerrousDBError> {
-    let names = GroupNames {
-        source,
-        terms: RefCell::default(),
-    };
-    let condition = Condition::from_expr(expr, &names)?;
-    let terms = names.terms.into_inner();
-    let text = condition.to_sql_with_names(&|column| {
-        let term = terms.iter().find(|term| term.to_string() == column.name);
-        match term {
-            Some(term) => TermSql(term).to_string(),
-            None => Name(&column.name).to_string(),
-        }
-    });
-    Ok(Having {
-        text,
-        condition: condition.to_sql()?,
-        terms,
-    })
-}
-
-fn ambiguous(name: &str) -> FerrousDBError {
+pub(crate) fn ambiguous(name: &str) -> FerrousDBError {
     parse_error(format!("The name '{}' is ambiguous", name))
 }
 
@@ -847,167 +895,222 @@ pub(crate) fn matching<'a, 'f>(
     tested.flatten()
 }
 
-/// Runs `select` on `table`.
-pub(crate) fn run(select: &Select, table: &Table) -> Result<ResultSet, FerrousDBError> {
-    run_typed(select, table).map(|(result, _)| result)
+/// Runs `select` on `sources`, which are what it says it reads.
+pub(crate) fn run(select: &Select, sources: &Sources) -> Result<ResultSet, FerrousDBError> {
+    run_typed(select, sources).map(|(result, _)| result)
 }
 
-/// Runs `select` on `table`, and says the type of each column of the result.
+/// Runs `select` on `sources`, and says the type of each column of the result,
+/// where it has one.
 pub(crate) fn run_typed(
     select: &Select,
-    table: &Table,
-) -> Result<(ResultSet, Vec<String>), FerrousDBError> {
+    sources: &Sources,
+) -> Result<(ResultSet, Vec<Option<String>>), FerrousDBError> {
     let filter = select
         .condition
         .as_deref()
-        .map(|condition| Condition::parse(table, condition))
+        .map(|condition| Condition::parse(sources, condition))
         .transpose()?;
-    let mut failed = Ok(());
-    let rows = matching(&table.rows, filter.as_ref(), &mut failed);
-
-    let outputs = outputs(&select.items, table)?;
-    let order = select
-        .order_by
-        .iter()
-        .map(|order| Ok((order_term(&order.key, &outputs, table)?, order)))
-        .collect::<Result<Vec<_>, FerrousDBError>>()?;
-    let keys = select
-        .group_by
-        .iter()
-        .map(|key| group_column(key, &outputs, table))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let is_grouped = !keys.is_empty()
-        || select.having.is_some()
-        || outputs
-            .iter()
-            .map(|output| &output.term)
-            .chain(order.iter().map(|(term, _)| term))
-            .any(|term| matches!(term, Term::Aggregate(_)));
-    let rows = if is_grouped {
-        let mut grouping = Grouping {
-            table,
-            keys,
-            aggregates: Vec::new(),
-        };
-        let plan = Plan::new(select, &outputs, &order, |term| grouping.slot(term))?;
-        let filter = select
-            .having
-            .as_ref()
-            .map(|having| GroupFilter::new(having, &outputs, table, &mut grouping))
-            .transpose()?;
-        let mut groups = grouping.groups(rows)?;
-        if let Some(filter) = &filter {
-            let mut kept = Vec::with_capacity(groups.len());
-            for group in groups {
-                if filter.matches(&group)? {
-                    kept.push(group);
-                }
-            }
-            groups = kept;
+    let query = Query::new(select, sources)?;
+    let rows = match sources.only() {
+        Some(table) => {
+            let mut failed = Ok(());
+            let rows = query.rows(matching(&table.rows, filter.as_ref(), &mut failed))?;
+            failed?;
+            rows
         }
-        plan.rows(groups.iter().map(Vec::as_slice))
-    } else {
-        let plan = Plan::new(select, &outputs, &order, |term| {
-            let name = term.to_string();
-            match table.slot(&name) {
-                Some(Slot::Column(position)) => Ok(position),
-                Some(Slot::RowId) => Ok(table.schema.len()),
-                None => Err(FerrousDBError::ColumnNotFound(name)),
-            }
-        })?;
-        plan.rows(rows.map(|row| TableRow {
-            columns: table.schema.len(),
-            row,
-        }))
+        None => {
+            let joined = sources.joined(&select.joins, filter.as_ref())?;
+            query.rows(joined.iter())?
+        }
     };
-
-    failed?;
-
-    let types = outputs.iter().map(|output| {
-        let data_type = term_type(&output.term, table)?;
-        Ok(data_type.to_string())
+    let types = query.outputs.iter().map(|output| match &output.scalar {
+        // One that a table was given without being known.
+        Scalar::Column(Column {
+            slot: Some(slot), ..
+        }) if output.kind.is_none() => sources.declared(*slot).map(str::to_string),
+        _ => output.kind.map(str::to_string),
     });
-    let types = types.collect::<Result<_, FerrousDBError>>()?;
-    let result = ResultSet {
-        columns: outputs.into_iter().map(|output| output.name).collect(),
-        rows,
-    };
-    Ok((result, types))
+    let types = types.collect();
+    let columns = query.outputs.into_iter().map(|output| output.name);
+    let columns = columns.collect();
+    Ok((ResultSet { columns, rows }, types))
 }
 
 /// A column of the result.
 struct OutputColumn {
     name: String,
-    term: Term,
+    scalar: Scalar,
+    kind: Kind,
+}
+
+/// A `SELECT` that is ready to be run.
+struct Query {
+    outputs: Vec<OutputColumn>,
+    /// How rows are grouped, if they are.
+    grouping: Option<Grouping>,
+    plan: Plan,
+}
+
+impl Query {
+    fn new(select: &Select, sources: &Sources) -> Result<Query, FerrousDBError> {
+        let outputs = outputs(&select.items, sources)?;
+        let mut order = Vec::with_capacity(select.order_by.len());
+        for one in &select.order_by {
+            order.push((order_scalar(&one.key, &outputs, sources)?, one));
+        }
+        let keys = select
+            .group_by
+            .iter()
+            .map(|key| group_key(key, &outputs, sources))
+            .collect::<Result<Vec<_>, _>>()?;
+        let having = select
+            .having
+            .as_deref()
+            .map(|text| having(text, &outputs, sources))
+            .transpose()?;
+
+        let is_grouped = !keys.is_empty()
+            || having.is_some()
+            || outputs
+                .iter()
+                .map(|output| &output.scalar)
+                .chain(order.iter().map(|(scalar, _)| scalar))
+                .any(Scalar::has_aggregate);
+        let mut grouping = is_grouped.then(|| Grouping {
+            keys,
+            aggregates: Vec::new(),
+            filter: None,
+        });
+        let mut of_record = |scalar: &Scalar| {
+            let mut scalar = scalar.clone();
+            if let Some(grouping) = &mut grouping {
+                scalar.change(&mut |scalar| grouping.change(scalar))?;
+            }
+            Ok::<Scalar, FerrousDBError>(scalar)
+        };
+        let planned = outputs
+            .iter()
+            .map(|output| of_record(&output.scalar))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut sort_keys = Vec::with_capacity(order.len());
+        for (scalar, order) in order {
+            let key = of_record(&scalar)?;
+            // One row of the result may come from several with different
+            // values of the key, so there would be no telling its place.
+            if select.distinct && !planned.contains(&key) {
+                return Err(parse_error(format!(
+                    "With DISTINCT, {} has to be selected to be used in ORDER BY",
+                    scalar.plain()
+                )));
+            }
+            sort_keys.push(SortKey {
+                scalar: key,
+                direction: Direction {
+                    ascending: order.ascending,
+                    nulls_first: order.nulls_first,
+                },
+            });
+        }
+        if let (Some(grouping), Some(mut having)) = (&mut grouping, having) {
+            having.change(&mut |scalar| grouping.change(scalar))?;
+            grouping.filter = Some(having);
+        }
+        Ok(Query {
+            outputs,
+            grouping,
+            plan: Plan {
+                outputs: planned,
+                order: sort_keys,
+                distinct: select.distinct,
+                limit: select.limit,
+                offset: select.offset,
+            },
+        })
+    }
+
+    fn rows<'r, R: Record<'r>>(
+        &self,
+        rows: impl Iterator<Item = R>,
+    ) -> Result<Vec<Vec<Option<DataType>>>, FerrousDBError> {
+        match &self.grouping {
+            Some(grouping) => {
+                let groups = grouping.groups(rows)?;
+                self.plan.rows(groups.iter().map(Vec::as_slice))
+            }
+            None => self.plan.rows(rows),
+        }
+    }
 }
 
 /// The columns of the result, with `*` replaced by the columns it stands for.
-fn outputs(items: &[SelectItem], table: &Table) -> Result<Vec<OutputColumn>, FerrousDBError> {
+fn outputs(items: &[SelectItem], sources: &Sources) -> Result<Vec<OutputColumn>, FerrousDBError> {
     let mut outputs = Vec::new();
+    // Whether the name of each was given to it.
+    let mut named = Vec::new();
     for item in items {
+        let mut add = |name: String, mut scalar: Scalar, is_named: bool| {
+            let kind = scalar.bind(sources)?;
+            outputs.push(OutputColumn { name, scalar, kind });
+            named.push(is_named);
+            Ok::<(), FerrousDBError>(())
+        };
         match item {
-            SelectItem::Wildcard => outputs.extend(table.schema.iter().map(|col| OutputColumn {
-                name: col.name.clone(),
-                term: Term::Column(col.name.clone()),
-            })),
+            SelectItem::Wildcard => {
+                for column in sources.columns(None) {
+                    add(column.name.clone(), Scalar::Column(column), false)?;
+                }
+            }
+            SelectItem::TableWildcard(qualifier) => {
+                if !sources.has(qualifier) {
+                    return Err(FerrousDBError::TableNotFound(qualifier.clone()));
+                }
+                for column in sources.columns(Some(qualifier)) {
+                    add(column.name.clone(), Scalar::Column(column), false)?;
+                }
+            }
             SelectItem::Term { term, alias } => {
-                term_type(term, table)?;
-                outputs.push(OutputColumn {
-                    name: alias.clone().unwrap_or_else(|| term.to_string()),
-                    term: term.clone(),
-                });
+                let scalar = term.scalar()?;
+                let name = match (alias, &scalar) {
+                    (Some(alias), _) => alias.clone(),
+                    (None, Scalar::Column(column)) => column.name.clone(),
+                    (None, scalar) => scalar.plain(),
+                };
+                add(name, scalar, alias.is_some())?;
             }
         }
+    }
+    if sources.are_several() {
+        tell_apart(&mut outputs, &named, sources);
     }
     Ok(outputs)
 }
 
-fn slot(name: &str, table: &Table) -> Result<Slot, FerrousDBError> {
-    table
-        .slot(name)
-        .ok_or_else(|| FerrousDBError::ColumnNotFound(name.to_string()))
-}
-
-/// The stored type of a term. Fails if it names a column the table does not
-/// have, or adds up one that does not hold numbers.
-fn term_type<'a>(term: &Term, table: &'a Table) -> Result<&'a str, FerrousDBError> {
-    let column = match term {
-        Term::Column(column) => column,
-        Term::Aggregate(aggregate) => match &aggregate.column {
-            Some(column) => column,
-            None => return Ok("INTEGER"),
-        },
-    };
-    let slot = slot(column, table)?;
-    let stored = match (table.type_at(slot), slot) {
-        (None, Slot::Column(position)) => &table.schema[position].data_type,
-        (stored, _) => stored.unwrap_or("INTEGER"),
-    };
-    match term {
-        Term::Aggregate(Aggregate {
-            function: AggregateFunction::Count,
-            ..
-        }) => Ok("INTEGER"),
-        Term::Aggregate(Aggregate {
-            function: AggregateFunction::Sum | AggregateFunction::Avg,
-            ..
-        }) if !matches!(stored, "INTEGER" | "REAL") => {
-            Err(FerrousDBError::TypeMismatch(column.clone()))
+/// Puts the name of the relation before those of columns that have the name of
+/// another column of the result.
+fn tell_apart(outputs: &mut [OutputColumn], named: &[bool], sources: &Sources) {
+    let mut times: HashMap<String, usize> = HashMap::new();
+    for output in &*outputs {
+        *times.entry(output.name.clone()).or_default() += 1;
+    }
+    let all: Vec<Column> = sources.columns(None).collect();
+    for (output, is_named) in outputs.iter_mut().zip(named) {
+        if *is_named || times[&output.name] == 1 {
+            continue;
         }
-        Term::Aggregate(Aggregate {
-            function: AggregateFunction::Avg,
-            ..
-        }) => Ok("REAL"),
-        _ => Ok(stored),
+        if let Scalar::Column(column) = &output.scalar {
+            if let Some(column) = all.iter().find(|one| *one == column) {
+                output.name = column.plain();
+            }
+        }
     }
 }
 
-fn output_at(position: usize, outputs: &[OutputColumn]) -> Result<&Term, FerrousDBError> {
+fn output_at(position: usize, outputs: &[OutputColumn]) -> Result<&Scalar, FerrousDBError> {
     position
         .checked_sub(1)
         .and_then(|index| outputs.get(index))
-        .map(|output| &output.term)
+        .map(|output| &output.scalar)
         .ok_or_else(|| parse_error(format!("Position {} is not in the select list", position)))
 }
 
@@ -1015,91 +1118,119 @@ fn output_at(position: usize, outputs: &[OutputColumn]) -> Result<&Term, Ferrous
 fn output_named<'a>(
     name: &str,
     outputs: &'a [OutputColumn],
-) -> Result<Option<&'a Term>, FerrousDBError> {
-    let mut terms = outputs
+) -> Result<Option<&'a Scalar>, FerrousDBError> {
+    let mut scalars = outputs
         .iter()
         .filter(|output| output.name == name)
-        .map(|output| &output.term);
-    let first = terms.next();
-    if terms.any(|term| Some(term) != first) {
+        .map(|output| &output.scalar);
+    let first = scalars.next();
+    if scalars.any(|scalar| Some(scalar) != first) {
         return Err(ambiguous(name));
     }
     Ok(first)
 }
 
+/// Whether a name is that of a column.
+fn is_column(column: &Column, sources: &Sources) -> Result<bool, FerrousDBError> {
+    match sources.find(column) {
+        Ok(_) => Ok(true),
+        Err(FerrousDBError::ColumnNotFound(_)) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Puts what names of the select list stand for in their place, where they are
+/// not those of columns.
+fn read_aliases(
+    scalar: &mut Scalar,
+    outputs: &[OutputColumn],
+    sources: &Sources,
+) -> Result<bool, FerrousDBError> {
+    match scalar {
+        Scalar::Column(column) if column.slot.is_none() => {
+            if column.qualifier.is_none() && !is_column(column, sources)? {
+                if let Some(output) = output_named(&column.name, outputs)? {
+                    *scalar = output.clone();
+                }
+            }
+            Ok(true)
+        }
+        // It is of rows, for which there is no select list.
+        Scalar::Aggregate(_) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
 /// What an `ORDER BY` key stands for. As in standard SQL, a bare name is one
 /// of the select list before it is a column of the table.
-fn order_term(key: &Key, outputs: &[OutputColumn], table: &Table) -> Result<Term, FerrousDBError> {
-    let term = match key {
-        Key::Position(position) => output_at(*position, outputs)?.clone(),
-        Key::Name(name) => match output_named(name, outputs)? {
-            Some(term) => term.clone(),
-            None => Term::Column(name.clone()),
-        },
-        Key::Term(term) => term.clone(),
-    };
-    term_type(&term, table)?;
-    Ok(term)
-}
-
-/// The column a `GROUP BY` key stands for. As in standard SQL, a bare name is
-/// a column of the table before it is one of the select list.
-fn group_column(
+fn order_scalar(
     key: &Key,
     outputs: &[OutputColumn],
-    table: &Table,
-) -> Result<String, FerrousDBError> {
-    let term = match key {
-        Key::Position(position) => output_at(*position, outputs)?.clone(),
-        Key::Name(name) if table.slot(name).is_none() => match output_named(name, outputs)? {
-            Some(term) => term.clone(),
-            None => return Err(FerrousDBError::ColumnNotFound(name.clone())),
+    sources: &Sources,
+) -> Result<Scalar, FerrousDBError> {
+    let mut scalar = match key {
+        Key::Position(position) => return output_at(*position, outputs).cloned(),
+        Key::Name(name) => match output_named(name, outputs)? {
+            Some(scalar) => return Ok(scalar.clone()),
+            None => Scalar::Column(Column::named(name)),
         },
-        Key::Name(name) => Term::Column(name.clone()),
-        Key::Term(term) => term.clone(),
+        Key::Term(term) => term.scalar()?,
     };
-    match term {
-        Term::Column(name) => slot(&name, table).map(|_| name),
-        Term::Aggregate(aggregate) => Err(parse_error(format!(
+    scalar.change(&mut |scalar| read_aliases(scalar, outputs, sources))?;
+    scalar.bind(sources)?;
+    Ok(scalar)
+}
+
+/// What a `GROUP BY` key stands for. As in standard SQL, a bare name is a
+/// column of the table before it is one of the select list.
+fn group_key(
+    key: &Key,
+    outputs: &[OutputColumn],
+    sources: &Sources,
+) -> Result<Scalar, FerrousDBError> {
+    let mut scalar = match key {
+        Key::Position(position) => output_at(*position, outputs)?.clone(),
+        Key::Name(name) => Scalar::Column(Column::named(name)),
+        Key::Term(term) => term.scalar()?,
+    };
+    scalar.change(&mut |scalar| read_aliases(scalar, outputs, sources))?;
+    scalar.bind(sources)?;
+    match scalar.has_aggregate() {
+        true => Err(parse_error(format!(
             "{} cannot be used in GROUP BY",
-            aggregate
+            scalar.plain()
         ))),
+        false => Ok(scalar),
     }
 }
 
-/// A row of the table or a group of rows, with its values in numbered slots.
-trait Record<'a>: Copy {
-    fn value(self, slot: usize) -> Option<Cow<'a, DataType>>;
-}
-
-/// A row, with a slot for each column of the schema and then one for its id.
-#[derive(Clone, Copy)]
-struct TableRow<'a> {
-    columns: usize,
-    row: &'a Row,
-}
-
-impl<'a> Record<'a> for TableRow<'a> {
-    fn value(self, slot: usize) -> Option<Cow<'a, DataType>> {
-        self.row.at(match slot < self.columns {
-            true => Slot::Column(slot),
-            false => Slot::RowId,
-        })
-    }
+/// A `HAVING` clause, which can use names of the select list.
+fn having(
+    text: &str,
+    outputs: &[OutputColumn],
+    sources: &Sources,
+) -> Result<Condition, FerrousDBError> {
+    let mut condition = Condition::read(text, true)?;
+    condition.change(&mut |scalar| read_aliases(scalar, outputs, sources))?;
+    condition.bind(sources)?;
+    Ok(condition)
 }
 
 /// A group, with a slot for each key and then one for each aggregate.
 type Group<'a> = Vec<Option<Cow<'a, DataType>>>;
 
 impl<'a> Record<'a> for &'a [Option<Cow<'_, DataType>>] {
-    fn value(self, slot: usize) -> Option<Cow<'a, DataType>> {
-        self[slot].as_deref().map(Cow::Borrowed)
+    fn at(self, slot: Slot) -> Option<Cow<'a, DataType>> {
+        match slot {
+            Slot::Column(at) => self.get(at)?.as_deref().map(Cow::Borrowed),
+            Slot::RowId => None,
+        }
     }
 }
 
 /// How to turn records into the rows of the result.
 struct Plan {
-    outputs: Vec<usize>,
+    outputs: Vec<Scalar>,
     order: Vec<SortKey>,
     distinct: bool,
     limit: Option<usize>,
@@ -1107,54 +1238,20 @@ struct Plan {
 }
 
 struct SortKey {
-    slot: usize,
+    scalar: Scalar,
+    direction: Direction,
+}
+
+struct Direction {
     ascending: bool,
     nulls_first: bool,
 }
 
 impl Plan {
-    fn new(
-        select: &Select,
-        outputs: &[OutputColumn],
-        order: &[(Term, &OrderBy)],
-        mut slot: impl FnMut(&Term) -> Result<usize, FerrousDBError>,
-    ) -> Result<Plan, FerrousDBError> {
-        let outputs = outputs
-            .iter()
-            .map(|output| slot(&output.term))
-            .collect::<Result<Vec<_>, _>>()?;
-        let order = order
-            .iter()
-            .map(|(term, order)| {
-                let slot = slot(term)?;
-                // One row of the result may come from several with different
-                // values of the key, so there would be no telling its place.
-                if select.distinct && !outputs.contains(&slot) {
-                    return Err(parse_error(format!(
-                        "With DISTINCT, {} has to be selected to be used in ORDER BY",
-                        term
-                    )));
-                }
-                Ok(SortKey {
-                    slot,
-                    ascending: order.ascending,
-                    nulls_first: order.nulls_first,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Plan {
-            outputs,
-            order,
-            distinct: select.distinct,
-            limit: select.limit,
-            offset: select.offset,
-        })
-    }
-
-    fn rows<'a, R: Record<'a>>(
+    fn rows<'r, R: Record<'r>>(
         &self,
         records: impl Iterator<Item = R>,
-    ) -> Vec<Vec<Option<DataType>>> {
+    ) -> Result<Vec<Vec<Option<DataType>>>, FerrousDBError> {
         if self.order.is_empty() {
             return self.slice(records);
         }
@@ -1163,14 +1260,16 @@ impl Plan {
         let width = self.order.len();
         let mut values = Vec::with_capacity(records.len() * width);
         for record in &records {
-            values.extend(self.order.iter().map(|key| record.value(key.slot)));
+            for key in &self.order {
+                values.push(key.scalar.eval(*record)?);
+            }
         }
         let mut sorted: Vec<usize> = (0..records.len()).collect();
         // A stable sort, so that equal records stay in insertion order.
         sorted.sort_by(|&a, &b| {
             let keys = self.order.iter().enumerate();
             let value = |record: usize, n: usize| values[record * width + n].as_deref();
-            keys.map(|(n, key)| key.compare(value(a, n), value(b, n)))
+            keys.map(|(n, key)| key.direction.compare(value(a, n), value(b, n)))
                 .find(|ordering| ordering.is_ne())
                 .unwrap_or(Ordering::Equal)
         });
@@ -1179,25 +1278,42 @@ impl Plan {
 
     /// Reads no more records than it takes to fill the limit, and copies only
     /// the values it returns.
-    fn slice<'a, R: Record<'a>>(
+    fn slice<'r, R: Record<'r>>(
         &self,
-        records: impl Iterator<Item = R>,
-    ) -> Vec<Vec<Option<DataType>>> {
-        let values = |record: R| self.outputs.iter().map(move |slot| record.value(*slot));
+        mut records: impl Iterator<Item = R>,
+    ) -> Result<Vec<Vec<Option<DataType>>>, FerrousDBError> {
+        let limit = self.limit.unwrap_or(usize::MAX);
+        let mut left_out = self.offset;
         let mut seen = HashSet::new();
-        records
-            .filter(|record| !self.distinct || seen.insert(values(*record).collect::<Vec<_>>()))
-            .skip(self.offset)
-            .take(self.limit.unwrap_or(usize::MAX))
-            .map(|record| {
-                let values = values(record);
-                values.map(|value| value.map(Cow::into_owned)).collect()
-            })
-            .collect()
+        let mut rows = Vec::new();
+        while rows.len() < limit {
+            let Some(record) = records.next() else {
+                break;
+            };
+            // Only to tell equal rows are those that are left out computed.
+            if !self.distinct && left_out > 0 {
+                left_out -= 1;
+                continue;
+            }
+            let values = self.outputs.iter().map(|output| output.eval(record));
+            let values = values.collect::<Result<Vec<_>, _>>()?;
+            if self.distinct {
+                if !seen.insert(values.clone()) {
+                    continue;
+                }
+                if left_out > 0 {
+                    left_out -= 1;
+                    continue;
+                }
+            }
+            let values = values.into_iter().map(|value| value.map(Cow::into_owned));
+            rows.push(values.collect());
+        }
+        Ok(rows)
     }
 }
 
-impl SortKey {
+impl Direction {
     fn compare(&self, left: Option<&DataType>, right: Option<&DataType>) -> Ordering {
         match (left, right) {
             (Some(left), Some(right)) if self.ascending => left.cmp(right),
@@ -1211,49 +1327,52 @@ impl SortKey {
 }
 
 /// How rows are grouped and what is computed for each group.
-struct Grouping<'t> {
-    table: &'t Table,
-    keys: Vec<String>,
+struct Grouping {
+    keys: Vec<Scalar>,
     aggregates: Vec<Aggregate>,
+    /// Which groups are kept.
+    filter: Option<Condition>,
 }
 
-impl Grouping<'_> {
-    /// Where a group keeps the value of `term`, which is computed for every
-    /// group from now on.
-    fn slot(&mut self, term: &Term) -> Result<usize, FerrousDBError> {
-        match term {
-            Term::Column(name) => self.keys.iter().position(|key| key == name).ok_or_else(|| {
-                parse_error(format!(
-                    "Column '{}' has to be in GROUP BY or in an aggregate such as MIN({})",
-                    name, name
-                ))
-            }),
-            Term::Aggregate(aggregate) => {
+impl Grouping {
+    /// Puts where a group keeps the value of an expression in the place of the
+    /// expression. Says whether it did.
+    fn change(&mut self, scalar: &mut Scalar) -> Result<bool, FerrousDBError> {
+        let slot = match &*scalar {
+            scalar if self.keys.contains(scalar) => {
+                self.keys.iter().position(|key| key == scalar).unwrap_or(0)
+            }
+            Scalar::Aggregate(aggregate) => {
                 let known = self.aggregates.iter().position(|other| other == aggregate);
                 let index = known.unwrap_or_else(|| {
                     self.aggregates.push(aggregate.clone());
                     self.aggregates.len() - 1
                 });
-                Ok(self.keys.len() + index)
+                self.keys.len() + index
             }
-        }
+            Scalar::Column(column) => {
+                let name = column.plain();
+                return Err(parse_error(format!(
+                    "Column '{name}' has to be in GROUP BY or in an aggregate such as MIN({name})"
+                )));
+            }
+            _ => return Ok(false),
+        };
+        *scalar = Scalar::Column(Column {
+            slot: Some(Slot::Column(slot)),
+            ..Column::named(scalar.plain())
+        });
+        Ok(true)
     }
 
-    /// The groups of `rows`, in the order of their first rows. Rows without a
-    /// value for a key are a group of their own.
-    fn groups<'a>(
-        &self,
-        rows: impl Iterator<Item = &'a Row>,
+    /// The groups of `rows` that are kept, in the order of their first rows.
+    /// Rows without a value for a key are a group of their own.
+    fn groups<'a, 'r: 'a, R: Record<'r>>(
+        &'a self,
+        rows: impl Iterator<Item = R>,
     ) -> Result<Vec<Group<'a>>, FerrousDBError> {
-        let keys = self.keys.iter().map(|key| slot(key, self.table));
-        let keys = keys.collect::<Result<Vec<Slot>, _>>()?;
-        let on = self.aggregates.iter().map(|aggregate| {
-            let column = aggregate.column.as_deref();
-            column.map(|column| slot(column, self.table)).transpose()
-        });
-        let on = on.collect::<Result<Vec<Option<Slot>>, _>>()?;
-        let mut positions: HashMap<Vec<Option<Cow<'a, DataType>>>, usize> = HashMap::new();
-        let mut totals: Vec<Vec<Total>> = Vec::new();
+        let mut positions: HashMap<Group<'a>, usize> = HashMap::new();
+        let mut totals: Vec<Vec<Total<'a>>> = Vec::new();
         let new_totals = || self.aggregates.iter().map(Total::new).collect();
         if self.keys.is_empty() {
             // Without keys all rows are one group, even when there are none.
@@ -1262,14 +1381,14 @@ impl Grouping<'_> {
         }
 
         for row in rows {
-            let values: Vec<_> = keys.iter().map(|key| row.at(*key)).collect();
+            let values = self.keys.iter().map(|key| key.eval(row));
+            let values = values.collect::<Result<Group<'a>, _>>()?;
             let position = *positions.entry(values).or_insert_with(|| {
                 totals.push(new_totals());
                 totals.len() - 1
             });
-            let aggregates = self.aggregates.iter().zip(&on);
-            for (total, (aggregate, on)) in totals[position].iter_mut().zip(aggregates) {
-                total.add(aggregate, *on, row)?;
+            for total in &mut totals[position] {
+                total.add(row)?;
             }
         }
 
@@ -1278,185 +1397,20 @@ impl Grouping<'_> {
             groups[position].extend(values);
         }
         for (group, totals) in groups.iter_mut().zip(totals) {
-            for (total, aggregate) in totals.into_iter().zip(&self.aggregates) {
-                group.push(total.finish(aggregate)?);
+            for total in totals {
+                group.push(total.finish()?);
             }
         }
-        Ok(groups)
-    }
-}
-
-/// An aggregate over the rows of a group seen so far.
-struct Total<'a> {
-    value: TotalValue<'a>,
-    /// The values already counted, when equal ones count only once.
-    seen: HashSet<Cow<'a, DataType>>,
-}
-
-enum TotalValue<'a> {
-    Count(i64),
-    Sum(Sum),
-    Extreme(Option<Cow<'a, DataType>>),
-}
-
-impl<'a> Total<'a> {
-    fn new(aggregate: &Aggregate) -> Self {
-        Total {
-            value: match aggregate.function {
-                AggregateFunction::Count => TotalValue::Count(0),
-                AggregateFunction::Sum | AggregateFunction::Avg => TotalValue::Sum(Sum::default()),
-                AggregateFunction::Min | AggregateFunction::Max => TotalValue::Extreme(None),
-            },
-            seen: HashSet::new(),
-        }
-    }
-
-    /// Adds a row. `on` is where it keeps the value that counts.
-    fn add(
-        &mut self,
-        aggregate: &Aggregate,
-        on: Option<Slot>,
-        row: &'a Row,
-    ) -> Result<(), FerrousDBError> {
-        let (Some(column), Some(slot)) = (&aggregate.column, on) else {
-            if let TotalValue::Count(count) = &mut self.value {
-                *count += 1;
-            }
-            return Ok(());
+        let Some(filter) = &self.filter else {
+            return Ok(groups);
         };
-        // Aggregates of a column leave out the rows without a value for it.
-        let Some(value) = row.at(slot) else {
-            return Ok(());
-        };
-        if aggregate.distinct && !self.seen.insert(value.clone()) {
-            return Ok(());
-        }
-        match (&mut self.value, &*value) {
-            (TotalValue::Count(count), _) => *count += 1,
-            (TotalValue::Sum(sum), DataType::Integer(number)) => sum.add_whole(*number),
-            (TotalValue::Sum(sum), DataType::Real(number)) => sum.add_real(number.get()),
-            (TotalValue::Sum(_), _) => return Err(FerrousDBError::TypeMismatch(column.clone())),
-            (TotalValue::Extreme(extreme), _) => {
-                let better = match aggregate.function {
-                    AggregateFunction::Min => Ordering::Less,
-                    _ => Ordering::Greater,
-                };
-                let is_better = |extreme: &Cow<DataType>| value.cmp(extreme) == better;
-                if extreme.as_ref().is_none_or(is_better) {
-                    *extreme = Some(value);
-                }
+        let mut kept = Vec::with_capacity(groups.len());
+        for group in groups {
+            if filter.matches(group.as_slice())? {
+                kept.push(group);
             }
         }
-        Ok(())
-    }
-
-    fn finish(self, aggregate: &Aggregate) -> Result<Option<Cow<'a, DataType>>, FerrousDBError> {
-        Ok(match self.value {
-            TotalValue::Count(count) => Some(Cow::Owned(DataType::Integer(count))),
-            TotalValue::Sum(sum) if sum.count == 0 => None,
-            TotalValue::Sum(sum) => Some(Cow::Owned(match aggregate.function {
-                AggregateFunction::Avg => real(aggregate, sum.real() / sum.count as f64)?,
-                _ if sum.is_real => real(aggregate, sum.real())?,
-                _ => DataType::Integer(i64::try_from(sum.whole).map_err(|_| {
-                    let whole = sum.whole;
-                    parse_error(format!("{aggregate} does not fit an INTEGER: {whole}"))
-                })?),
-            })),
-            TotalValue::Extreme(extreme) => extreme,
-        })
-    }
-}
-
-fn real(aggregate: &Aggregate, number: f64) -> Result<DataType, FerrousDBError> {
-    let number = Real::new(number).map(DataType::Real);
-    number.ok_or_else(|| parse_error(format!("{aggregate} does not fit a REAL")))
-}
-
-/// Numbers being added up.
-#[derive(Default)]
-struct Sum {
-    count: usize,
-    /// Wide enough for the sum of any number of rows that fits in memory.
-    whole: i128,
-    is_real: bool,
-    fractions: f64,
-    /// What `fractions` lost so far by being rounded. Without it the order of
-    /// the rows would show in the result, and many small numbers would be lost
-    /// beside a large one.
-    lost: f64,
-}
-
-impl Sum {
-    fn add_whole(&mut self, number: i64) {
-        self.count += 1;
-        self.whole += i128::from(number);
-    }
-
-    /// As Neumaier adds.
-    fn add_real(&mut self, number: f64) {
-        self.count += 1;
-        self.is_real = true;
-        let sum = self.fractions + number;
-        self.lost += match self.fractions.abs() >= number.abs() {
-            true => (self.fractions - sum) + number,
-            false => (number - sum) + self.fractions,
-        };
-        self.fractions = sum;
-    }
-
-    fn real(&self) -> f64 {
-        // What was lost on the way to infinity says nothing.
-        match self.fractions.is_finite() {
-            true => self.whole as f64 + (self.fractions + self.lost),
-            // Nor is it known how far from it the sum would have come back.
-            false => self.fractions,
-        }
-    }
-}
-
-/// A `HAVING` clause, ready to be tested on groups.
-struct GroupFilter {
-    condition: Condition,
-    /// Where a group keeps the values the condition is about.
-    slots: Vec<usize>,
-}
-
-impl GroupFilter {
-    fn new(
-        having: &Having,
-        outputs: &[OutputColumn],
-        table: &Table,
-        grouping: &mut Grouping,
-    ) -> Result<GroupFilter, FerrousDBError> {
-        // The condition is read as one on a table of the values it uses.
-        let mut values = Table::new(table.name.clone(), Vec::new());
-        let mut slots = Vec::new();
-        for term in &having.terms {
-            let name = term.to_string();
-            let term = match term {
-                Term::Column(column) if table.slot(column).is_none() => {
-                    output_named(column, outputs)?
-                        .ok_or_else(|| FerrousDBError::ColumnNotFound(column.clone()))?
-                }
-                term => term,
-            };
-            let data_type = term_type(term, table)?.to_string();
-            slots.push(grouping.slot(term)?);
-            values.schema.push(ColumnSchema::new(name, data_type));
-        }
-        let condition = Condition::parse(&values, &having.condition)?;
-        Ok(GroupFilter { condition, slots })
-    }
-
-    fn matches(&self, group: &Group) -> Result<bool, FerrousDBError> {
-        let values = self
-            .slots
-            .iter()
-            .map(|slot| group[*slot].as_deref().cloned());
-        self.condition.matches(&Row {
-            id: 0,
-            values: values.collect(),
-        })
+        Ok(kept)
     }
 }
 
@@ -1479,18 +1433,23 @@ pub(crate) fn first_of_each_group<'a>(
 
 /// Sorts `rows` by `column` as `ORDER BY` does.
 pub(crate) fn sort_rows(rows: &mut [&Row], column: usize, ascending: bool) {
-    let key = SortKey {
-        slot: 0,
+    let direction = Direction {
         ascending,
         nulls_first: ascending,
     };
-    rows.sort_by(|a, b| key.compare(a.get(column), b.get(column)));
+    rows.sort_by(|a, b| direction.compare(a.get(column), b.get(column)));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::parser::{command::SQLCommand, sql_parser::parse_sql};
+    use crate::{
+        core::{
+            join::Source,
+            parser::{command::SQLCommand, sql_parser::parse_sql},
+        },
+        ColumnSchema,
+    };
     use std::cell::Cell;
 
     const LAMP: [Option<&str>; 4] = [Some("lamp"), Some("Porto"), Some("10"), Some("true")];
@@ -1537,7 +1496,12 @@ mod tests {
     }
 
     fn run_on(table: &Table, sql: &str) -> Result<ResultSet, FerrousDBError> {
-        run(&read(sql)?, table)
+        let source = Source {
+            qualifier: table.name.clone(),
+            table: Cow::Borrowed(table),
+            indexes: Vec::new(),
+        };
+        run(&read(sql)?, &Sources::new(vec![source]))
     }
 
     /// The rows `sql` returns from the items, as `lamp|10|-`.
@@ -1943,12 +1907,14 @@ mod tests {
             ["Lisboa"]
         );
 
+        // Not a name of the aggregate, which has none.
+        let sql = "SELECT city FROM items GROUP BY city HAVING COUNT(*) > 1 AND `COUNT(*)` = 'x'";
+        assert!(matches!(error(sql), FerrousDBError::ColumnNotFound(_)));
         for sql in [
             "SELECT city FROM items HAVING city = 'Porto'",
             "SELECT city FROM items GROUP BY city HAVING price = 1",
             "SELECT city FROM items GROUP BY city HAVING price BETWEEN 1 AND 2",
             "SELECT city FROM items GROUP BY city HAVING MEDIAN(price) > 1",
-            "SELECT city FROM items GROUP BY city HAVING COUNT(*) > 1 AND `COUNT(*)` = 'x'",
             "SELECT city FROM items WHERE COUNT(*) > 1",
         ] {
             assert!(
@@ -2007,13 +1973,13 @@ mod tests {
     fn names_are_read_without_their_quotes() {
         for table in ["items", "\"items\"", "`items`"] {
             assert_eq!(
-                read(&format!("SELECT * FROM {}", table)).unwrap().table,
-                "items"
+                read(&format!("SELECT * FROM {}", table)).unwrap().from,
+                Select::all_from("items").from
             );
         }
         assert_eq!(
-            read("SELECT * FROM shop.\"my items\"").unwrap().table,
-            "shop.my items"
+            read("SELECT * FROM shop.\"my items\"").unwrap().from,
+            Select::all_from("shop.my items").from
         );
         assert_eq!(
             rows("SELECT \"name\", `price` FROM items ORDER BY \"price\" DESC LIMIT 1"),
@@ -2112,11 +2078,35 @@ mod tests {
             ("SELECT TOP 1 name FROM items", "TOP"),
             ("SELECT name INTO other FROM items", "INTO"),
             ("SELECT name FROM items, items", "more than one table"),
+            ("SELECT name FROM items JOIN o", "JOIN without ON"),
+            ("SELECT name FROM items LEFT JOIN o", "JOIN without ON"),
+            ("SELECT name FROM items JOIN o USING (name)", "USING"),
+            ("SELECT name FROM items NATURAL JOIN o", "NATURAL"),
+            ("SELECT name FROM items RIGHT JOIN o ON true", "RIGHT JOIN"),
+            ("SELECT name FROM items FULL JOIN o ON true", "FULL JOIN"),
             (
-                "SELECT name FROM items JOIN o ON items.name = o.name",
-                "JOIN",
+                "SELECT name FROM items FULL OUTER JOIN o ON true",
+                "FULL JOIN",
             ),
-            ("SELECT name FROM items CROSS JOIN o", "JOIN"),
+            (
+                "SELECT name FROM items LEFT SEMI JOIN o ON true",
+                "SEMI JOIN",
+            ),
+            (
+                "SELECT name FROM items GLOBAL JOIN o ON true",
+                "GLOBAL JOIN",
+            ),
+            ("SELECT name FROM items CROSS APPLY o", "APPLY"),
+            (
+                "SELECT name FROM items JOIN (SELECT 1) x ON true",
+                "a subquery",
+            ),
+            ("SELECT name FROM items JOIN o(1) ON true", "a function"),
+            (
+                "SELECT name FROM items JOIN o AS x (a) ON true",
+                "renaming the columns",
+            ),
+            ("SELECT name FROM items JOIN u, o", "more than one table"),
             ("SELECT name FROM (SELECT name FROM items) x", "a subquery"),
             (
                 "SELECT name FROM (items JOIN o ON true)",
@@ -2268,28 +2258,28 @@ mod tests {
         let read = Cell::new(0);
         let many = || {
             read.set(0);
-            table.rows.iter().cycle().take(1000).map(|row| {
-                read.set(read.get() + 1);
-                TableRow { columns: 1, row }
-            })
+            let rows = table.rows.iter().cycle().take(1000);
+            rows.inspect(|_| read.set(read.get() + 1))
         };
+        let mut name = Scalar::Column(Column::named("name"));
+        name.bind(&table).unwrap();
         let mut plan = Plan {
-            outputs: vec![0],
+            outputs: vec![name],
             order: Vec::new(),
             distinct: false,
             limit: Some(3),
             offset: 2,
         };
-        assert_eq!(plan.rows(many()).len(), 3);
+        assert_eq!(plan.rows(many()).unwrap().len(), 3);
         assert_eq!(read.get(), 5);
 
         plan.limit = Some(0);
-        assert!(plan.rows(many()).is_empty());
+        assert!(plan.rows(many()).unwrap().is_empty());
         assert_eq!(read.get(), 0);
 
         plan.limit = Some(1);
         plan.distinct = true;
-        assert_eq!(plan.rows(many()).len(), 1);
+        assert_eq!(plan.rows(many()).unwrap().len(), 1);
         assert_eq!(read.get(), 3);
     }
 

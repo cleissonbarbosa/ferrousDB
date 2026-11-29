@@ -39,8 +39,8 @@ commit `d1c4d81`.
   - `CreateView` is gone. `CREATE VIEW` is still refused, now by the parser, with
     the same message `Views are not implemented yet`.
   - `SelectFrom { table, page_size, page, group_by, order_by }` is now
-    `SelectFrom(Select)`. `Select` holds the items, `DISTINCT`, the condition,
-    `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `OFFSET`.
+    `SelectFrom(Select)`. `Select` holds the tables and how they are joined, the items,
+    `DISTINCT`, the condition, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `OFFSET`.
   - `InsertInto` holds `columns: Option<Vec<String>>` and `rows` instead of a map
     of values.
   - `Update` assigns `Option<DataType>`, where `None` is `NULL`.
@@ -72,7 +72,7 @@ commit `d1c4d81`.
   to date by every change; the index code supports range scans and ordered
   iteration. `CREATE INDEX [IF NOT EXISTS]
   [name] ON table [USING ...] (column)`, `DROP INDEX [IF EXISTS]`, and the REPL
-  command `.indexes`. Queries do not use the indexes yet.
+  command `.indexes`. Only `JOIN` uses the indexes yet.
 - Constraints: `NOT NULL`, `UNIQUE`, `PRIMARY KEY`, `CHECK` and `REFERENCES`, read
   from `CREATE TABLE` and enforced on every change. A change that breaks one
   leaves the database as it was.
@@ -94,7 +94,10 @@ commit `d1c4d81`.
 - Every row has an id, which `rowid` reads. It never changes and is not used again.
 - Views: `CREATE VIEW [IF NOT EXISTS] name [(columns)] AS SELECT` and `DROP VIEW
   [IF EXISTS]`. What a view needs cannot be taken from it. In the library,
-  `FerrousDB::create_view`, `drop_view`, `view_table`, `view_columns` and `View`.
+  `FerrousDB::create_view`, `drop_view`, `view_table`, `view_columns`, `sources_of_view` and
+  `View`.
+- `SELECT` over several tables and views: `JOIN`, `LEFT JOIN` and `CROSS JOIN`. Equal columns
+  are looked up in an index of the joined table, if there is one.
 - `SELECT`: `DISTINCT`, `GROUP BY`, `HAVING`, the aggregates `COUNT`, `SUM`, `AVG`,
   `MIN` and `MAX` (with `DISTINCT` inside them), `ORDER BY` with `NULLS FIRST` and
   `NULLS LAST`, positions and aliases, qualified column names and table aliases.

@@ -10,13 +10,13 @@ use super::{
     error_handling::FerrousDBError,
     like::is_like,
     parser::limits::{parse_within_limits, parser_error},
-    row::{Real, Row},
-    scalar::{self, AsWritten, Column, Columns, Kind, Names, Scalar, Unqualified},
+    row::Real,
+    scalar::{self, AsWritten, Column, Columns, Kind, Names, Record, Scalar, Unqualified},
 };
 use crate::DataType;
 
 /// A condition that a row either satisfies or not.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Condition {
     Compare(Scalar, Comparison, Scalar),
     /// A BOOLEAN on its own, as in `WHERE active`.
@@ -71,7 +71,7 @@ impl Condition {
     /// column there is not, or has an operator or a function that does not
     /// take values of the types it is given.
     pub(crate) fn parse(columns: &dyn Columns, text: &str) -> Result<Condition, FerrousDBError> {
-        let mut condition = read(text)?;
+        let mut condition = Condition::read(text, false)?;
         condition.bind(columns)?;
         Ok(condition)
     }
@@ -162,6 +162,21 @@ impl Condition {
         }
     }
 
+    /// Reads all of `text` as a condition, which may be for groups of rows.
+    pub(crate) fn read(text: &str, groups: bool) -> Result<Condition, FerrousDBError> {
+        parse_within_limits(text, |parser| {
+            let expr = parser.parse_expr().map_err(parser_error)?;
+            let next = parser.peek_token();
+            if next.token != Token::EOF {
+                return Err(FerrousDBError::ParseError(format!(
+                    "Unexpected {} after the condition \"{}\"",
+                    next.token, expr
+                )));
+            }
+            Condition::from_expr(&expr, &AsWritten { groups })
+        })
+    }
+
     /// Looks for the columns the condition names and checks the types in it.
     pub(crate) fn bind(&mut self, columns: &dyn Columns) -> Result<(), FerrousDBError> {
         match self {
@@ -177,7 +192,9 @@ impl Condition {
             Condition::Test(operand) => match operand.bind(columns)? {
                 None | Some("BOOLEAN") => Ok(()),
                 Some(kind) => Err(match operand {
-                    Scalar::Column(column) => FerrousDBError::TypeMismatch(column.name.clone()),
+                    Scalar::Column(_) | Scalar::Aggregate(_) => {
+                        FerrousDBError::TypeMismatch(operand.plain())
+                    }
                     _ => FerrousDBError::ParseError(format!(
                         "{} is {kind}, which is not a condition",
                         operand.brief()
@@ -224,7 +241,7 @@ impl Condition {
         // Some names are only read as names when quoted, such as `true`.
         for quote_all_names in [false, true] {
             let text = self.to_sql_with_names(&|column| sql_column(column, quote_all_names));
-            if read(&text).is_ok_and(|condition| condition == *self) {
+            if Condition::read(&text, true).is_ok_and(|condition| condition == *self) {
                 return Ok(text);
             }
         }
@@ -347,85 +364,103 @@ impl Condition {
 
     /// Calls `visit` with each column, in the order they are written.
     pub(crate) fn each_column<'a>(&'a self, visit: &mut dyn FnMut(&'a Column)) {
+        self.visit(&mut |scalar| {
+            if let Scalar::Column(column) = scalar {
+                visit(column);
+            }
+        });
+    }
+
+    /// Calls `visit` with each expression in it, as [`Scalar::visit`] does.
+    pub(crate) fn visit<'a>(&'a self, visit: &mut dyn FnMut(&'a Scalar)) {
         match self {
             Condition::And(parts) | Condition::Or(parts) => {
                 for part in parts {
-                    part.each_column(visit);
+                    part.visit(visit);
                 }
             }
-            Condition::Not(inner) => inner.each_column(visit),
+            Condition::Not(inner) => inner.visit(visit),
             Condition::Compare(left, _, right) => {
-                left.each_column(visit);
-                right.each_column(visit);
+                left.visit(visit);
+                right.visit(visit);
             }
-            Condition::Test(operand) | Condition::IsNull { operand, .. } => {
-                operand.each_column(visit)
-            }
+            Condition::Test(operand) | Condition::IsNull { operand, .. } => operand.visit(visit),
             Condition::Like {
                 operand, pattern, ..
             } => {
-                operand.each_column(visit);
-                pattern.each_column(visit);
+                operand.visit(visit);
+                pattern.visit(visit);
             }
             Condition::In { operand, list, .. } => {
-                operand.each_column(visit);
+                operand.visit(visit);
                 for item in list {
-                    item.each_column(visit);
+                    item.visit(visit);
                 }
             }
             Condition::Between {
                 operand, low, high, ..
             } => {
                 for operand in [operand, low, high] {
-                    operand.each_column(visit);
+                    operand.visit(visit);
                 }
             }
         }
     }
 
-    /// Gives columns other names, all at the same time.
-    fn rename(&mut self, names: &HashMap<String, String>) {
-        self.change_columns(&mut |column| {
-            if let Some(new) = names.get(&column.name) {
-                column.name.clone_from(new);
-            }
-        });
-    }
-
-    pub(crate) fn change_columns(&mut self, change: &mut dyn FnMut(&mut Column)) {
+    /// Calls `change` with each expression in it, as [`Scalar::change`] does.
+    pub(crate) fn change(
+        &mut self,
+        change: &mut dyn FnMut(&mut Scalar) -> Result<bool, FerrousDBError>,
+    ) -> Result<(), FerrousDBError> {
         match self {
             Condition::And(parts) | Condition::Or(parts) => {
-                for part in parts {
-                    part.change_columns(change);
-                }
+                parts.iter_mut().try_for_each(|part| part.change(change))
             }
-            Condition::Not(inner) => inner.change_columns(change),
+            Condition::Not(inner) => inner.change(change),
             Condition::Compare(left, _, right) => {
-                left.change_columns(change);
-                right.change_columns(change);
+                left.change(change)?;
+                right.change(change)
             }
-            Condition::Test(operand) | Condition::IsNull { operand, .. } => {
-                operand.change_columns(change)
-            }
+            Condition::Test(operand) | Condition::IsNull { operand, .. } => operand.change(change),
             Condition::Like {
                 operand, pattern, ..
             } => {
-                operand.change_columns(change);
-                pattern.change_columns(change);
+                operand.change(change)?;
+                pattern.change(change)
             }
             Condition::In { operand, list, .. } => {
-                operand.change_columns(change);
-                for item in list {
-                    item.change_columns(change);
-                }
+                operand.change(change)?;
+                list.iter_mut().try_for_each(|item| item.change(change))
             }
             Condition::Between {
                 operand, low, high, ..
             } => {
-                for operand in [operand, low, high] {
-                    operand.change_columns(change);
+                let mut operands = [operand, low, high].into_iter();
+                operands.try_for_each(|operand| operand.change(change))
+            }
+        }
+    }
+
+    /// Gives columns other names, all at the same time.
+    fn rename(&mut self, names: &HashMap<String, String>) -> Result<(), FerrousDBError> {
+        self.change(&mut |scalar| {
+            if let Scalar::Column(column) = scalar {
+                if let Some(new) = names.get(&column.name) {
+                    column.name.clone_from(new);
                 }
             }
+            Ok(false)
+        })
+    }
+
+    /// The pairs of columns that have to be equal for it to be true.
+    pub(crate) fn equal_columns(&self) -> Vec<(&Column, &Column)> {
+        match self {
+            Condition::Compare(Scalar::Column(left), Comparison::Eq, Scalar::Column(right)) => {
+                vec![(left, right)]
+            }
+            Condition::And(parts) => parts.iter().flat_map(Condition::equal_columns).collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -433,19 +468,19 @@ impl Condition {
     ///
     /// As in SQL, a comparison with a value the row does not have is neither
     /// true nor false, and a row is selected only when the condition is true.
-    pub(crate) fn matches(&self, row: &Row) -> Result<bool, FerrousDBError> {
+    pub(crate) fn matches<'r, R: Record<'r>>(&self, row: R) -> Result<bool, FerrousDBError> {
         Ok(self.test(row)? == Some(true))
     }
 
     /// Whether the condition is false for `row`, as opposed to true or
     /// unknown. A CHECK refuses only the rows it is false for.
-    pub(crate) fn is_false(&self, row: &Row) -> Result<bool, FerrousDBError> {
+    pub(crate) fn is_false<'r, R: Record<'r>>(&self, row: R) -> Result<bool, FerrousDBError> {
         Ok(self.test(row)? == Some(false))
     }
 
     /// The condition on `row`, where `None` stands for "unknown". Fails if
     /// something in it has no value, such as `1 / 0`.
-    pub(crate) fn test(&self, row: &Row) -> Result<Option<bool>, FerrousDBError> {
+    pub(crate) fn test<'r, R: Record<'r>>(&self, row: R) -> Result<Option<bool>, FerrousDBError> {
         Ok(match self {
             Condition::Compare(left, comparison, right) => {
                 match (left.eval(row)?, right.eval(row)?) {
@@ -660,7 +695,7 @@ pub fn rename_in_condition(
     names: &HashMap<String, String>,
 ) -> Result<String, FerrousDBError> {
     let mut condition = read(text)?;
-    condition.rename(names);
+    condition.rename(names)?;
     condition.to_sql()
 }
 
@@ -673,19 +708,8 @@ pub fn columns_in_condition(text: &str) -> Vec<String> {
     )
 }
 
-/// Reads all of `text` as a condition.
 fn read(text: &str) -> Result<Condition, FerrousDBError> {
-    parse_within_limits(text, |parser| {
-        let expr = parser.parse_expr().map_err(parser_error)?;
-        let next = parser.peek_token();
-        if next.token != Token::EOF {
-            return Err(FerrousDBError::ParseError(format!(
-                "Unexpected {} after the condition \"{}\"",
-                next.token, expr
-            )));
-        }
-        Condition::from_expr(&expr, &AsWritten)
-    })
+    Condition::read(text, false)
 }
 
 /// Orders two values of the same type, or two numbers. Other values of
@@ -733,14 +757,14 @@ fn read_as_column(
     other: &Scalar,
     other_kind: Kind,
 ) -> Result<Kind, FerrousDBError> {
-    let (Scalar::Value(value), Scalar::Column(column), Some(declared)) =
+    let (Scalar::Value(value), Scalar::Column(_) | Scalar::Aggregate(_), Some(declared)) =
         (&mut *scalar, other, other_kind)
     else {
         return Ok(kind);
     };
     if !comparable(declared, value.get_type()) {
         *value = converted(declared, value.clone())
-            .ok_or_else(|| FerrousDBError::TypeMismatch(column.name.clone()))?;
+            .ok_or_else(|| FerrousDBError::TypeMismatch(other.plain()))?;
     }
     Ok(Some(value.get_type()))
 }
@@ -792,7 +816,10 @@ fn unsupported(expr: &Expr) -> FerrousDBError {
 mod tests {
     use super::*;
     use crate::{
-        core::{row::Slot, table::Table},
+        core::{
+            row::{Row, Slot},
+            table::Table,
+        },
         ColumnSchema,
     };
 
@@ -834,7 +861,7 @@ mod tests {
         table
             .rows
             .iter()
-            .filter(|row| parsed.matches(row).unwrap())
+            .filter(|row| parsed.matches(*row).unwrap())
             .map(|row| table.value(row, "name").unwrap().get_value())
             .collect()
     }
@@ -1461,10 +1488,14 @@ mod tests {
 
     /// Says where the columns are, each at the place of its name.
     fn place(condition: &mut Condition, names: &[String]) {
-        condition.change_columns(&mut |column| {
-            let place = names.iter().position(|name| *name == column.name);
-            column.slot = place.map(Slot::Column);
+        let placed = condition.change(&mut |scalar| {
+            if let Scalar::Column(column) = scalar {
+                let place = names.iter().position(|name| *name == column.name);
+                column.slot = place.map(Slot::Column);
+            }
+            Ok(false)
         });
+        placed.unwrap();
     }
 
     #[test]

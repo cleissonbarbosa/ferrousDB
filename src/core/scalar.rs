@@ -13,12 +13,17 @@
 use std::{borrow::Cow, cmp::Ordering};
 
 use sqlparser::ast::{self, BinaryOperator, CastKind, Expr, Ident, UnaryOperator};
+use sqlparser::tokenizer::Token;
 
 use super::{
+    aggregate::{is_aggregate, Aggregate},
     condition::{self, Condition},
     error_handling::FerrousDBError,
     names, params,
-    parser::sql_parser::literal,
+    parser::{
+        limits::{parse_within_limits, parser_error},
+        sql_parser::literal,
+    },
     row::{Real, Row, Slot},
     table::{canonical_type, Table},
 };
@@ -28,10 +33,10 @@ use crate::DataType;
 /// with NULL.
 pub(crate) type Kind = Option<&'static str>;
 
-const NUMBERS: &[&str] = &["INTEGER", "REAL"];
+pub(crate) const NUMBERS: &[&str] = &["INTEGER", "REAL"];
 
 /// An expression with a value.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Scalar {
     Column(Column),
     Value(DataType),
@@ -44,10 +49,12 @@ pub(crate) enum Scalar {
     Call(Function, Vec<Scalar>),
     /// Whether a condition is true.
     Condition(Box<Condition>),
+    /// One that is for a group of rows.
+    Aggregate(Aggregate),
 }
 
 /// A column that an expression names.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct Column {
     /// The name of its table, where that is written.
     pub(crate) qualifier: Option<String>,
@@ -55,6 +62,22 @@ pub(crate) struct Column {
     /// Where its values are, once that is known. Until then the expression is
     /// never computed.
     pub(crate) slot: Option<Slot>,
+}
+
+/// Two that are known to have their values at the same place are the same one,
+/// however they are written.
+impl PartialEq for Column {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.slot, other.slot) {
+            (Some(slot), Some(other)) => slot == other,
+            _ => {
+                let of = |column: &Column| column.slot;
+                self.qualifier == other.qualifier
+                    && self.name == other.name
+                    && of(self) == of(other)
+            }
+        }
+    }
 }
 
 impl Column {
@@ -66,15 +89,31 @@ impl Column {
         }
     }
 
-    fn value<'a>(&self, row: &'a Row) -> Option<Cow<'a, DataType>> {
+    fn value<'a, R: Record<'a>>(&self, row: R) -> Option<Cow<'a, DataType>> {
         row.at(self.slot?)
     }
 
-    fn not_found(&self) -> FerrousDBError {
-        FerrousDBError::ColumnNotFound(match &self.qualifier {
+    /// Its name, without the quotes it may need in SQL.
+    pub(crate) fn plain(&self) -> String {
+        match &self.qualifier {
             Some(qualifier) => format!("{qualifier}.{}", self.name),
             None => self.name.clone(),
-        })
+        }
+    }
+
+    pub(crate) fn not_found(&self) -> FerrousDBError {
+        FerrousDBError::ColumnNotFound(self.plain())
+    }
+}
+
+/// What keeps the values of columns, such as a row of a table.
+pub(crate) trait Record<'a>: Copy {
+    fn at(self, slot: Slot) -> Option<Cow<'a, DataType>>;
+}
+
+impl<'a> Record<'a> for &'a Row {
+    fn at(self, slot: Slot) -> Option<Cow<'a, DataType>> {
+        Row::at(self, slot)
     }
 }
 
@@ -106,11 +145,10 @@ pub(crate) trait Names {
     /// A name, in parts.
     fn column(&self, parts: &[Ident]) -> Result<Column, FerrousDBError>;
 
-    /// What stands for the value of an aggregate, such as `COUNT(*)`.
-    fn aggregate(&self, function: &ast::Function) -> Result<Column, FerrousDBError> {
-        Err(parse_error(format!(
-            "The aggregate {function} cannot be used here"
-        )))
+    /// Whether there are groups of rows, which aggregates such as `COUNT(*)`
+    /// are for.
+    fn has_groups(&self) -> bool {
+        false
     }
 }
 
@@ -130,7 +168,9 @@ impl Names for Unqualified {
 }
 
 /// Any name, with the one of its table if that is written.
-pub(crate) struct AsWritten;
+pub(crate) struct AsWritten {
+    pub(crate) groups: bool,
+}
 
 impl Names for AsWritten {
     fn column(&self, parts: &[Ident]) -> Result<Column, FerrousDBError> {
@@ -142,6 +182,10 @@ impl Names for AsWritten {
             qualifier: (!qualifier.is_empty()).then(|| joined(qualifier)),
             ..Column::named(&name.value)
         })
+    }
+
+    fn has_groups(&self) -> bool {
+        self.groups
     }
 }
 
@@ -361,10 +405,10 @@ impl Function {
         }
     }
 
-    fn value<'a>(
+    fn value<'a, 'r: 'a, R: Record<'r>>(
         self,
         arguments: &'a [Scalar],
-        row: &'a Row,
+        row: R,
     ) -> Result<Option<Cow<'a, DataType>>, FerrousDBError> {
         if self == Function::Coalesce {
             for argument in arguments {
@@ -502,7 +546,7 @@ pub(crate) fn check_comparable(
             Err(match (left, right) {
                 (Scalar::Column(column), Scalar::Column(_) | Scalar::Value(_))
                 | (Scalar::Value(_), Scalar::Column(column)) => {
-                    FerrousDBError::TypeMismatch(column.name.clone())
+                    FerrousDBError::TypeMismatch(column.plain())
                 }
                 (Scalar::Value(left), Scalar::Value(right)) => {
                     parse_error(format!("Cannot compare {left} with {right}"))
@@ -657,7 +701,12 @@ impl Scalar {
     fn call(function: &ast::Function, names: &dyn Names) -> Result<Scalar, FerrousDBError> {
         let name = names::plain(&function.name);
         if is_aggregate(&name) {
-            return names.aggregate(function).map(Scalar::Column);
+            return match names.has_groups() {
+                true => Aggregate::from_function(function, names).map(Scalar::Aggregate),
+                false => Err(parse_error(format!(
+                    "The aggregate {function} cannot be used here"
+                ))),
+            };
         }
         let Some(known) = Function::named(&name) else {
             return Err(parse_error(format!("Unknown function {name}")));
@@ -750,13 +799,14 @@ impl Scalar {
                 condition.bind(columns)?;
                 Ok(Some("BOOLEAN"))
             }
+            Scalar::Aggregate(aggregate) => aggregate.bind(columns),
         }
     }
 
     /// Its value for a row, where `None` is NULL.
-    pub(crate) fn eval<'a>(
+    pub(crate) fn eval<'a, 'r: 'a, R: Record<'r>>(
         &'a self,
-        row: &'a Row,
+        row: R,
     ) -> Result<Option<Cow<'a, DataType>>, FerrousDBError> {
         Ok(match self {
             Scalar::Column(column) => column.value(row),
@@ -795,6 +845,13 @@ impl Scalar {
             Scalar::Condition(condition) => {
                 let holds = condition.test(row)?;
                 holds.map(|holds| Cow::Owned(DataType::Boolean(holds)))
+            }
+            // Where there are groups, it has become where they keep its value.
+            Scalar::Aggregate(aggregate) => {
+                let name = aggregate.plain();
+                return Err(parse_error(format!(
+                    "The aggregate {name} cannot be used here"
+                )));
             }
         })
     }
@@ -862,6 +919,7 @@ impl Scalar {
                 condition.write(text, sql_name);
                 text.push(')');
             }
+            Scalar::Aggregate(aggregate) => aggregate.write(text, sql_name),
         }
     }
 
@@ -887,45 +945,108 @@ impl Scalar {
         cut(&text)
     }
 
-    /// Calls `visit` with each column it names, in the order they are written.
-    pub(crate) fn each_column<'a>(&'a self, visit: &mut dyn FnMut(&'a Column)) {
+    /// It as it is called in the result and in messages.
+    pub(crate) fn plain(&self) -> String {
+        let mut text = String::new();
+        self.write(&mut text, &Column::plain);
+        text
+    }
+
+    /// Calls `visit` with it and with all that it is made of, in the order it
+    /// is written.
+    pub(crate) fn visit<'a>(&'a self, visit: &mut dyn FnMut(&'a Scalar)) {
+        visit(self);
         match self {
-            Scalar::Column(column) => visit(column),
-            Scalar::Value(_) | Scalar::Null => {}
-            Scalar::Negative(inner) | Scalar::Cast(inner, _) => inner.each_column(visit),
+            Scalar::Column(_) | Scalar::Value(_) | Scalar::Null => {}
+            Scalar::Negative(inner) | Scalar::Cast(inner, _) => inner.visit(visit),
             Scalar::Chain(first, links) => {
-                first.each_column(visit);
+                first.visit(visit);
                 for (_, right) in links {
-                    right.each_column(visit);
+                    right.visit(visit);
                 }
             }
             Scalar::Call(_, arguments) => {
                 for argument in arguments {
-                    argument.each_column(visit);
+                    argument.visit(visit);
                 }
             }
-            Scalar::Condition(condition) => condition.each_column(visit),
+            Scalar::Condition(condition) => condition.visit(visit),
+            Scalar::Aggregate(aggregate) => {
+                if let Some(on) = aggregate.on() {
+                    on.visit(visit);
+                }
+            }
         }
     }
 
-    pub(crate) fn change_columns(&mut self, change: &mut dyn FnMut(&mut Column)) {
+    /// Calls `change` with it, and then with what it is made of unless that
+    /// says that it is done.
+    pub(crate) fn change(
+        &mut self,
+        change: &mut dyn FnMut(&mut Scalar) -> Result<bool, FerrousDBError>,
+    ) -> Result<(), FerrousDBError> {
+        if change(self)? {
+            return Ok(());
+        }
         match self {
-            Scalar::Column(column) => change(column),
-            Scalar::Value(_) | Scalar::Null => {}
-            Scalar::Negative(inner) | Scalar::Cast(inner, _) => inner.change_columns(change),
+            Scalar::Column(_) | Scalar::Value(_) | Scalar::Null => Ok(()),
+            Scalar::Negative(inner) | Scalar::Cast(inner, _) => inner.change(change),
             Scalar::Chain(first, links) => {
-                first.change_columns(change);
-                for (_, right) in links {
-                    right.change_columns(change);
-                }
+                first.change(change)?;
+                let mut links = links.iter_mut();
+                links.try_for_each(|(_, right)| right.change(change))
             }
             Scalar::Call(_, arguments) => {
-                for argument in arguments {
-                    argument.change_columns(change);
-                }
+                let mut arguments = arguments.iter_mut();
+                arguments.try_for_each(|argument| argument.change(change))
             }
-            Scalar::Condition(condition) => condition.change_columns(change),
+            Scalar::Condition(condition) => condition.change(change),
+            Scalar::Aggregate(aggregate) => match aggregate.on_mut() {
+                Some(on) => on.change(change),
+                None => Ok(()),
+            },
         }
+    }
+
+    /// Whether it needs a group of rows.
+    pub(crate) fn has_aggregate(&self) -> bool {
+        let mut has_one = false;
+        self.visit(&mut |scalar| has_one |= matches!(scalar, Scalar::Aggregate(_)));
+        has_one
+    }
+
+    /// Its text, which [`Scalar::read`] reads back as the same expression.
+    pub(crate) fn to_sql(&self) -> Result<String, FerrousDBError> {
+        let mut text = String::new();
+        self.write(&mut text, &|column| condition::sql_column(column, true));
+        // With only the quotes that it needs, if that is read as the same.
+        let mut short = String::new();
+        self.write(&mut short, &|column| {
+            let name = names::sql_name(&column.name);
+            match &column.qualifier {
+                Some(qualifier) => format!("{}.{name}", names::sql_name(qualifier)),
+                None => name,
+            }
+        });
+        [short, text]
+            .into_iter()
+            .find(|text| Scalar::read(text).is_ok_and(|scalar| scalar == *self))
+            .ok_or_else(|| parse_error("The expression cannot be written as text"))
+    }
+
+    /// Reads all of `text` as an expression, which may be for groups of rows.
+    pub(crate) fn read(text: &str) -> Result<Scalar, FerrousDBError> {
+        parse_within_limits(text, |parser| {
+            let expr = parser.parse_expr().map_err(parser_error)?;
+            let next = parser.peek_token();
+            if next.token != Token::EOF {
+                return Err(parse_error(format!(
+                    "Unexpected {} after the expression \"{expr}\"",
+                    next.token
+                )));
+            }
+            Scalar::from_expr(&expr, &AsWritten { groups: true })
+        })
     }
 }
 
@@ -961,14 +1082,6 @@ fn needs_result(what: &str, kind: Kind, types: &[&str]) -> Result<(), FerrousDBE
         ))),
         _ => Ok(()),
     }
-}
-
-/// Whether `name` is that of a function over the rows of a group.
-pub(crate) fn is_aggregate(name: &str) -> bool {
-    matches!(
-        name.to_uppercase().as_str(),
-        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
-    )
 }
 
 /// A value for a message, cut if it is long.

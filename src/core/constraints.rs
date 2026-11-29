@@ -375,7 +375,7 @@ fn check_holds(table: &Table, text: &str, rows: &[&Row]) -> Result<bool, Ferrous
     };
     let condition = Condition::parse(table, text).map_err(fault)?;
     for row in rows {
-        if condition.is_false(row).map_err(fault)? {
+        if condition.is_false(*row).map_err(fault)? {
             return Ok(false);
         }
     }

@@ -1,3 +1,4 @@
+mod aggregate;
 pub mod alter;
 pub mod bptree;
 pub mod condition;
@@ -10,6 +11,7 @@ pub mod error_handling;
 mod file;
 pub mod index;
 pub mod integrity;
+mod join;
 mod like;
 mod lock;
 mod log_rotation;

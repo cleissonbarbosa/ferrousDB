@@ -180,9 +180,25 @@ fn evaluation(detail: &str) -> String {
     format!("Não deu para calcular: {detail}")
 }
 
-/// What the engine says about operators, functions and parameters.
+/// What the engine says about operators, functions and parameters, and about
+/// what they name.
 fn expression(plain: &str) -> Option<String> {
     let after = |start: &str| plain.strip_prefix(start);
+    if let Some((name, _)) = between(plain, "The name '", "' is ambiguous") {
+        return Some(format!(
+            "Há mais de uma coluna chamada {name}. Escreva também a tabela, como em tabela.coluna."
+        ));
+    }
+    if let Some((name, _)) = between(plain, "FROM has two tables called ", ": give") {
+        return Some(format!(
+            "Há duas tabelas chamadas {name} no FROM. Dê outro nome a uma delas com AS."
+        ));
+    }
+    if plain == "The rows of a JOIN have no rowid" {
+        return Some(
+            "As linhas de um JOIN não têm rowid. Use a chave de uma das tabelas.".to_string(),
+        );
+    }
     let types = |types: &str| types.replace(" or ", " ou ");
 
     if let Some(name) = after("Unknown function ") {
@@ -343,6 +359,21 @@ fn parse(detail: &str) -> String {
         );
     }
     if let Some(what) = after("SELECT does not support ") {
+        let advice = match what {
+            _ if what.starts_with("RIGHT JOIN") => {
+                Some(("RIGHT JOIN", "LEFT JOIN, com as tabelas trocadas"))
+            }
+            _ if what.starts_with("USING in JOIN") => Some(("USING", "ON")),
+            _ if what.starts_with("NATURAL JOIN") => Some(("NATURAL JOIN", "JOIN com ON")),
+            _ if what.starts_with("JOIN without ON") => Some(("JOIN sem ON", "CROSS JOIN")),
+            _ if what.starts_with("more than one table in FROM") => {
+                Some(("mais de uma tabela no FROM com vírgula", "JOIN"))
+            }
+            _ => None,
+        };
+        if let Some((what, instead)) = advice {
+            return format!("O SELECT do motor não aceita {what}. Use {instead}.");
+        }
         return format!("O SELECT do motor não aceita {what}.");
     }
     if let Some((condition, _)) = between(&plain, "Unsupported condition \"", "\": use") {
@@ -562,6 +593,8 @@ fn parse_place(sql: &str, detail: &str) -> Option<Range<usize>> {
                 .map(|name| (name, ""))
         })
         .or_else(|| between(&plain, "The aggregate ", " cannot be used here"))
+        .or_else(|| between(&plain, "The name '", "' is ambiguous"))
+        .or_else(|| between(&plain, "FROM has two tables called ", ": give"))
         .or_else(|| between(&plain, "Unsupported value ", ": use"))
         .or_else(|| between(&plain, "the expression ", ": use"))
         .or_else(|| between(&plain, "Column '", "' has to be"));
@@ -731,7 +764,26 @@ mod tests {
                 "não tem a função MEDIAN",
                 "MEDIAN",
             ),
-            ("SELECT * FROM t JOIN u", "não aceita JOIN", "JOIN"),
+            (
+                "SELECT * FROM t RIGHT JOIN u ON true",
+                "não aceita RIGHT JOIN. Use LEFT JOIN",
+                "RIGHT",
+            ),
+            (
+                "SELECT * FROM t JOIN vista",
+                "não aceita JOIN sem ON. Use CROSS JOIN",
+                "JOIN",
+            ),
+            (
+                "SELECT b FROM t JOIN vista ON true",
+                "Há mais de uma coluna chamada b",
+                "b",
+            ),
+            (
+                "SELECT t.b FROM t JOIN t ON true",
+                "Há duas tabelas chamadas t",
+                "t",
+            ),
             (
                 "SELECT b FROM t UNION SELECT b FROM t",
                 "não aceita UNION",

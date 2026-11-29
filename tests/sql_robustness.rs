@@ -1622,7 +1622,7 @@ fn a_select_with_an_unknown_clause_is_refused() {
         "SELECT TOP 1 * FROM t",
         "SELECT * INTO v FROM t",
         "SELECT * FROM t, u",
-        "SELECT * FROM t JOIN u ON t.a = u.a",
+        "SELECT * FROM t RIGHT JOIN u ON t.a = u.a",
         "SELECT * FROM t(1)",
         "SELECT * FROM t PREWHERE a = 2",
         "SELECT * FROM t GROUP BY a + 1",
