@@ -67,6 +67,7 @@ fn read_command(parser: &mut Parser, sql: &str) -> Result<SQLCommand, FerrousDBE
         }),
         Statement::CreateIndex(create_index) => statements::create_index(create_index, &words),
         statement @ Statement::Drop { .. } => statements::drop(statement),
+        statement @ Statement::AlterTable { .. } => statements::alter_table(statement, sql),
         statement @ (Statement::StartTransaction { .. }
         | Statement::Commit { .. }
         | Statement::Rollback { .. }) => statements::transaction(statement),
@@ -481,10 +482,10 @@ mod tests {
             ("DROP SCHEMA a", "DROP SCHEMA"),
             ("CREATE VIEW v AS SELECT * FROM t", "Views"),
             ("CREATE OR REPLACE VIEW v (a) AS SELECT 1", "Views"),
-            ("ALTER TABLE t ADD COLUMN a INT", "ALTER TABLE"),
+            ("ALTER INDEX i RENAME TO j", "ALTER INDEX"),
             ("TRUNCATE TABLE t", "TRUNCATE TABLE"),
             ("SAVEPOINT s", "SAVEPOINT s"),
-            ("; /* x */ alter table t ADD COLUMN a INT", "alter table"),
+            ("; /* x */ alter index i RENAME TO j", "alter index"),
         ] {
             let err = parse_sql(sql).expect_err(sql).to_string();
             assert!(err.contains(expected), "{}: {}", sql, err);

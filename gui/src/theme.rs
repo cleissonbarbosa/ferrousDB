@@ -101,6 +101,11 @@ pub fn strong() -> FontId {
     FontId::new(14.0, FontFamily::Name(SEMIBOLD.into()))
 }
 
+/// For the few words that open a screen.
+pub fn title() -> FontId {
+    FontId::new(22.0, FontFamily::Name(SEMIBOLD.into()))
+}
+
 pub fn mono() -> FontId {
     FontId::new(14.0, FontFamily::Monospace)
 }
@@ -128,6 +133,7 @@ pub fn install(ctx: &egui::Context) {
             spacing.scroll.bar_width = 10.0;
             spacing.scroll.foreground_color = false;
             spacing.scroll.bar_outer_margin = 0.0;
+            spacing.scroll.fade.strength = 0.0;
             style.animation_time = 0.1;
             style.interaction.selectable_labels = false;
         });
@@ -203,7 +209,8 @@ fn visuals(dark: bool, t: &Tokens) -> Visuals {
         (&mut widgets.active, t.selection, t.accent),
         (&mut widgets.open, t.selection, t.muted),
     ] {
-        state.bg_fill = fill;
+        // Scroll bars are the only thing drawn with this one.
+        state.bg_fill = t.muted.lerp_to_gamma(t.surface, 0.45);
         state.weak_bg_fill = fill;
         state.bg_stroke = Stroke::new(1.0, border);
         state.fg_stroke = Stroke::new(1.0, t.ink);
@@ -211,6 +218,9 @@ fn visuals(dark: bool, t: &Tokens) -> Visuals {
         state.expansion = 0.0;
     }
     widgets.noninteractive.bg_stroke = hairline;
+    widgets.noninteractive.bg_fill = t.chrome;
+    widgets.hovered.bg_fill = t.muted;
+    widgets.active.bg_fill = t.muted;
     v
 }
 

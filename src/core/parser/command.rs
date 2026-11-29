@@ -1,3 +1,4 @@
+use crate::core::alter::Alteration;
 use crate::core::index::IndexType;
 use crate::core::query::Select;
 use crate::{core::table::ColumnSchema, DataType};
@@ -13,6 +14,11 @@ pub enum SQLCommand {
     DropTable {
         name: String,
         if_exists: bool,
+    },
+    AlterTable {
+        table: String,
+        /// Made one after the other.
+        changes: Vec<Alteration>,
     },
     CreateIndex {
         /// `None` to have a name picked.

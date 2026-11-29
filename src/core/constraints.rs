@@ -102,7 +102,7 @@ pub(crate) fn column_from_text(text: &str) -> Result<ColumnSchema, FerrousDBErro
 /// it does with `GENERATED` in `a INT GENERATED` and with `OR ALTER`.
 ///
 /// What is kept is what `print`, which reads the SQL again, prints.
-fn refuse_forgotten_words(
+pub(crate) fn refuse_forgotten_words(
     sql: &str,
     print: impl FnOnce(&mut Parser) -> Result<String, ParserError> + Send,
 ) -> Result<(), FerrousDBError> {
@@ -217,46 +217,60 @@ pub(crate) fn check_rows(
     }
 
     for column in &table.schema {
-        let name = &column.name;
-        let written = values.contains_key(name);
+        let written = values.contains_key(&column.name);
         for constraint in &column.constraints {
-            match constraint {
-                Constraint::NotNull => {
-                    if !all_present(&rows, name) {
-                        return Err(violation("NOT NULL", name));
-                    }
+            check_constraint(tables, table, &rows, &column.name, constraint, written)?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks a constraint of the column called `name` on some rows of its table.
+/// Without `written`, the column has the values it had, so those rows cannot
+/// have broken what depends on the others.
+pub(crate) fn check_constraint(
+    tables: &HashMap<String, Table>,
+    table: &Table,
+    rows: &[&Row],
+    name: &str,
+    constraint: &Constraint,
+    written: bool,
+) -> Result<(), FerrousDBError> {
+    match constraint {
+        Constraint::NotNull => {
+            if !all_present(rows, name) {
+                return Err(violation("NOT NULL", name));
+            }
+        }
+        Constraint::PrimaryKey => {
+            if !all_present(rows, name) || (written && !all_unique(table, rows, name)) {
+                return Err(violation("PRIMARY KEY", name));
+            }
+        }
+        Constraint::Unique => {
+            if written && !all_unique(table, rows, name) {
+                return Err(violation("UNIQUE", name));
+            }
+        }
+        Constraint::ForeignKey {
+            ref_table,
+            ref_column,
+        } => {
+            if written {
+                let parent = tables
+                    .get(ref_table)
+                    .ok_or_else(|| FerrousDBError::TableNotFound(ref_table.clone()))?;
+                if !all_found(parent, ref_column, rows, name) {
+                    return Err(violation(
+                        "FOREIGN KEY",
+                        format!("{} references {}.{}", name, ref_table, ref_column),
+                    ));
                 }
-                Constraint::PrimaryKey => {
-                    if !all_present(&rows, name) || (written && !all_unique(table, &rows, name)) {
-                        return Err(violation("PRIMARY KEY", name));
-                    }
-                }
-                Constraint::Unique => {
-                    if written && !all_unique(table, &rows, name) {
-                        return Err(violation("UNIQUE", name));
-                    }
-                }
-                Constraint::ForeignKey {
-                    ref_table,
-                    ref_column,
-                } => {
-                    if written {
-                        let parent = tables
-                            .get(ref_table)
-                            .ok_or_else(|| FerrousDBError::TableNotFound(ref_table.clone()))?;
-                        if !all_found(parent, ref_column, &rows, name) {
-                            return Err(violation(
-                                "FOREIGN KEY",
-                                format!("{} references {}.{}", name, ref_table, ref_column),
-                            ));
-                        }
-                    }
-                }
-                Constraint::Check(text) => {
-                    if !check_holds(table, text, &rows)? {
-                        return Err(violation("CHECK", text));
-                    }
-                }
+            }
+        }
+        Constraint::Check(text) => {
+            if !check_holds(table, text, rows)? {
+                return Err(violation("CHECK", text));
             }
         }
     }
@@ -314,7 +328,7 @@ impl ReferencedKeys {
 
 /// Every foreign key that points to `table_name`, as the table and column it
 /// is declared on and the column it points to.
-fn references_to<'a>(
+pub(crate) fn references_to<'a>(
     tables: &'a HashMap<String, Table>,
     table_name: &'a str,
 ) -> impl Iterator<Item = (&'a Table, &'a ColumnSchema, &'a str)> {
@@ -392,7 +406,7 @@ fn unsupported(what: impl std::fmt::Display) -> FerrousDBError {
     FerrousDBError::ParseError(format!("{} is not supported", what))
 }
 
-fn check_foreign_key(
+pub(crate) fn check_foreign_key(
     tables: &HashMap<String, Table>,
     table: &Table,
     column: &ColumnSchema,
@@ -427,7 +441,9 @@ fn check_foreign_key(
     Ok(())
 }
 
-fn column_from_definition(definition: &ColumnDef) -> Result<ColumnSchema, FerrousDBError> {
+pub(crate) fn column_from_definition(
+    definition: &ColumnDef,
+) -> Result<ColumnSchema, FerrousDBError> {
     let name = &definition.name.value;
     if definition.collation.is_some() {
         return Err(unsupported(format!("COLLATE on column {}", name)));

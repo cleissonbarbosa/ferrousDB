@@ -5,7 +5,7 @@ A Database write in rust, inspired by sqlite.
 > This project is only for educational purposes, it is not recommended to use it in production.
 
 FerrousDB is an SQL database engine written in Rust. It is a library (`ferrous_db`),
-a command-line shell (`repl`) and an optional desktop window (`gui`). The whole
+a command-line shell (`ferrousdb`) and a desktop client (`ferrousdb-gui`). The whole
 database is kept in memory and saved to one file.
 
 The SQL that is accepted, with types, NULL rules, errors and transactions, is
@@ -33,26 +33,56 @@ described in [docs/sql.md](docs/sql.md). Changes between versions are in
 | Subqueries | No | |
 | Views | No | `CREATE VIEW` is refused |
 | Triggers | No | |
-| `ALTER TABLE` | No | |
-| Desktop GUI | Partial | Optional `gui` feature, built with GTK on Linux |
+| `ALTER TABLE` | Partial | Rename a table or a column, add, drop and redefine columns. No named constraints |
+| Desktop GUI | Partial | `ferrousdb-gui`, in [gui/](gui). The old one is the optional `gui` feature, with GTK on Linux |
 
-## Requirements
+## Install
 
-- Rust 1.89 or newer (`rust-version` in `Cargo.toml`; CI builds with that version).
-- For the GUI on Linux, the GTK 3 development package. On Debian and Ubuntu:
-  `sudo apt-get install libgtk-3-dev`. The library and the REPL do not need it.
+Each [release](https://github.com/cleissonbarbosa/FerrousDB/releases) has files for
+x86-64 and ARM64:
+
+| System | Shell | GUI |
+|--------|-------|-----|
+| Debian, Ubuntu | `ferrousdb_*.deb` | `ferrousdb-gui_*.deb` |
+| Fedora, RHEL | `ferrousdb-*.rpm` | `ferrousdb-gui-*.rpm` |
+| Other Linux | `ferrousdb-*-unknown-linux-musl.tar.gz` | `ferrousdb-gui-*-unknown-linux-gnu.tar.gz` |
+| macOS | `ferrousdb-*-apple-darwin.tar.gz` | `ferrousdb-gui-*-universal-apple-darwin.dmg` |
+| Windows | `ferrousdb-*-pc-windows-msvc.zip` | `ferrousdb-gui-*-pc-windows-msvc.zip` |
+
+The files are not signed with a certificate, so macOS and Windows warn when the GUI is
+first opened. To check that a file was built by this repository:
+
+```sh
+gh attestation verify FILE --repo cleissonbarbosa/FerrousDB
+```
+
+The shell is also a container image, which keeps its databases in `/data`:
+
+```sh
+docker run --rm -it --volume ferrousdb:/data ghcr.io/cleissonbarbosa/ferrousdb data.ferrous
+```
+
+Until a version that is not a pre-release is out, the image has no `latest`: add the
+version to its name, as in `ferrousdb:0.1.0-rc.1`.
+
+## Requirements to build
+
+- Rust 1.89 or newer (`rust-version` in `Cargo.toml`; CI builds with that version) for
+  the library and the REPL. Rust 1.95 or newer for the GUI in `gui/`.
+- For the old GUI on Linux, the GTK 3 development package. On Debian and Ubuntu:
+  `sudo apt-get install libgtk-3-dev`. Nothing else needs it.
 
 ## Run the REPL
 
 ```sh
-cargo build --release --no-default-features --bin repl
-./target/release/repl data.ferrous
+cargo build --release
+./target/release/ferrousdb data.ferrous
 ```
 
-Usage, from `repl --help`:
+Usage, from `ferrousdb --help`:
 
 ```text
-Usage: repl [OPTIONS] [DATABASE]
+Usage: ferrousdb [OPTIONS] [DATABASE]
 
 Runs SQL statements on a FerrousDB database. Without --command, they are read
 from the standard input.
@@ -104,19 +134,24 @@ are in [docs/sql.md](docs/sql.md#repl-commands-and-where-a-statement-ends).
 
 ## Run the GUI
 
-On Linux, install GTK 3 first (see Requirements). The `gui` feature is on by default:
+```sh
+cd gui
+cargo run --release
+```
+
+The old GUI needs GTK 3 on Linux (see [Requirements](#requirements-to-build)):
 
 ```sh
-cargo run --bin gui
+cargo run --features gui --bin gui
 ```
 
 ## Use it as a library
 
-Add the crate by path and turn off the default features, so that GTK is not needed:
+Add the crate by path:
 
 ```toml
 [dependencies]
-ferrous_db = { path = "/path/to/FerrousDB", default-features = false }
+ferrous_db = { path = "/path/to/FerrousDB" }
 ```
 
 This program compiles and runs with that dependency (`src/main.rs`):
@@ -182,7 +217,7 @@ described here. All of them are ignored by the `.gitignore` of this repository.
   whole file. Group many changes in `BEGIN` ... `COMMIT`, or in a file run with `.read`.
 - One process at a time can have a database file open. A second open fails with
   `Database '...' is already open in another session`.
-- Not implemented: joins, subqueries, views, `ALTER TABLE`, triggers, `UNION`,
+- Not implemented: joins, subqueries, views, triggers, `UNION`,
   `WITH`, `AVG`, `DEFAULT`, savepoints, referential actions such as `ON DELETE CASCADE`,
   `FLOAT` and `DECIMAL`, `LIKE`, `IN`, `BETWEEN`, and expressions in `VALUES`, `SET`
   and `SELECT`. Each one is refused with an error. See [docs/sql.md](docs/sql.md).
@@ -194,16 +229,18 @@ described here. All of them are ignored by the `.gitignore` of this repository.
 ## Tests
 
 ```sh
-cargo test --locked --no-default-features   # library and REPL, no GTK needed
-cargo test --locked --features gui          # with the GUI (GTK 3 on Linux)
+cargo test --locked                  # library and REPL
+cargo test --locked --features gui   # with the old GUI (GTK 3 on Linux)
+cd gui && cargo test --locked --lib  # the GUI
 ```
 
-CI runs the first command on Linux, macOS and Windows, and the second on Linux.
+CI runs the first and the last on Linux, macOS and Windows, and the second on Linux.
 
 ## Documentation
 
 - [SQL reference](docs/sql.md): statements, types, NULL, constraints, transactions, errors.
 - [CHANGELOG](CHANGELOG.md).
+- [Making a release](packaging/README.md).
 
 ## License
 

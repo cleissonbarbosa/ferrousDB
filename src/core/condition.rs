@@ -1,7 +1,7 @@
 //! The conditions of `WHERE` and `CHECK`: reading them from SQL and writing
 //! them back, checking them against a table and testing rows.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashMap};
 
 use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
 use sqlparser::tokenizer::Token;
@@ -154,6 +154,36 @@ impl Condition {
         }
     }
 
+    /// Gives columns other names, all at the same time.
+    fn rename(&mut self, names: &HashMap<String, String>) {
+        let rename = |name: &mut String| {
+            if let Some(new) = names.get(name) {
+                name.clone_from(new);
+            }
+        };
+        match self {
+            Condition::Compare(left, _, right) => {
+                for operand in [left, right] {
+                    if let Operand::Column(name) = operand {
+                        rename(name);
+                    }
+                }
+            }
+            Condition::IsNull {
+                operand: Operand::Column(name),
+                ..
+            }
+            | Condition::Column(name) => rename(name),
+            Condition::IsNull { .. } => {}
+            Condition::And(parts) | Condition::Or(parts) => {
+                for part in parts {
+                    part.rename(names);
+                }
+            }
+            Condition::Not(inner) => inner.rename(names),
+        }
+    }
+
     /// Whether `row` satisfies the condition.
     ///
     /// As in SQL, a comparison with a value the row does not have is neither
@@ -296,6 +326,26 @@ impl Comparison {
             Comparison::GtEq => ordering != Ordering::Less,
         }
     }
+}
+
+/// The text of a condition with other names for its columns, all changed at
+/// the same time. Fails if it is not a condition.
+pub fn rename_in_condition(
+    text: &str,
+    names: &HashMap<String, String>,
+) -> Result<String, FerrousDBError> {
+    let mut condition = read(text, None)?;
+    condition.rename(names);
+    condition.to_sql()
+}
+
+/// The columns a condition names, or none if it is not a condition.
+pub fn columns_in_condition(text: &str) -> Vec<String> {
+    let condition = read(text, None);
+    condition.map_or_else(
+        |_| Vec::new(),
+        |condition| condition.columns().into_iter().map(String::from).collect(),
+    )
 }
 
 /// Reads all of `text` as a condition, for `table` if there is one.
@@ -477,15 +527,19 @@ fn value_for_column(
     let Some(declared) = column_type(table, column)? else {
         return Ok(value);
     };
-    let converted = match (declared, value) {
+    converted(declared, value).ok_or_else(|| FerrousDBError::TypeMismatch(column.to_string()))
+}
+
+/// A value as one of the stored type `declared`, if it can be read as one.
+pub(crate) fn converted(declared: &str, value: DataType) -> Option<DataType> {
+    match (declared, value) {
         ("INTEGER", DataType::Text(text)) => text.trim().parse().ok().map(DataType::Integer),
         ("BOOLEAN", DataType::Text(text)) => text.trim().parse().ok().map(DataType::Boolean),
         ("TEXT", DataType::Integer(number)) => Some(DataType::Text(number.to_string())),
         ("TEXT", DataType::Boolean(flag)) => Some(DataType::Text(flag.to_string())),
         (declared, value) if value.get_type() == declared => Some(value),
         _ => None,
-    };
-    converted.ok_or_else(|| FerrousDBError::TypeMismatch(column.to_string()))
+    }
 }
 
 fn unsupported(expr: &Expr) -> FerrousDBError {

@@ -1,0 +1,29 @@
+# Package of the shell, for nfpm. Paths are relative to the root of the project;
+# `stage/` is filled by build-packages.sh.
+name: ferrousdb
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: database
+priority: optional
+maintainer: Cleisson Barbosa <cleissonbarbosa@users.noreply.github.com>
+description: |
+  Shell for FerrousDB databases
+  FerrousDB is an embedded SQL database written in Rust, inspired by SQLite,
+  for educational purposes. This package has its command-line shell.
+homepage: https://github.com/cleissonbarbosa/FerrousDB
+license: MIT
+
+contents:
+  - src: stage/ferrousdb
+    dst: /usr/bin/ferrousdb
+    file_info:
+      mode: 0755
+  - src: LICENSE
+    dst: /usr/share/doc/ferrousdb/copyright
+    file_info:
+      mode: 0644
+  - src: stage/ferrousdb-third-party-licenses.html
+    dst: /usr/share/doc/ferrousdb/third-party-licenses.html
+    file_info:
+      mode: 0644

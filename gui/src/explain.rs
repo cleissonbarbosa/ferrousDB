@@ -1,0 +1,732 @@
+//! Engine errors in words the person can act on, and where they are in the
+//! statement.
+
+use std::{io, ops::Range};
+
+use ferrous_db::FerrousDBError;
+
+use crate::editor::highlight::{is_name, pieces, Kind};
+
+/// An engine error in words the person can act on.
+pub fn message(err: &FerrousDBError) -> String {
+    match err {
+        FerrousDBError::DatabaseLocked { .. } => {
+            "Este banco já está aberto em outro programa. Feche-o lá e tente de novo.".to_string()
+        }
+        FerrousDBError::CorruptDatabase { reason, .. } => {
+            format!("Este arquivo não é um banco do FerrousDB, ou está danificado ({reason}).")
+        }
+        FerrousDBError::IoError(err) => io_message(err),
+        FerrousDBError::TableNotFound(name) => format!("A tabela {name} não existe."),
+        FerrousDBError::TableExists(name) => format!("Já existe uma tabela chamada {name}."),
+        FerrousDBError::ColumnNotFound(name) => format!("A coluna {name} não existe."),
+        FerrousDBError::IndexNotFound(name) => format!("O índice {name} não existe."),
+        FerrousDBError::TypeMismatch(name) => {
+            format!("O valor não é do tipo da coluna {name}.")
+        }
+        FerrousDBError::UnsupportedType(name) => {
+            format!("O tipo {name} não existe no FerrousDB. Use INTEGER, TEXT ou BOOLEAN.")
+        }
+        FerrousDBError::ConstraintViolation(detail) => constraint(detail),
+        FerrousDBError::ParseError(detail) => parse(detail),
+        other => format!("O motor não aceitou o comando: {other}"),
+    }
+}
+
+/// The same for a definition that has no rows to be in the way.
+pub fn definition_message(err: &FerrousDBError) -> String {
+    match err {
+        FerrousDBError::TypeMismatch(name) => format!(
+            "Os tipos não combinam em {name}: uma condição compara valores de tipos diferentes, ou uma referência aponta para uma coluna de outro tipo."
+        ),
+        other => message(other),
+    }
+}
+
+/// The same for a definition that the rows may not follow.
+pub fn rows_message(err: &FerrousDBError) -> String {
+    match err {
+        FerrousDBError::TypeMismatch(name) => {
+            format!("Há um valor em {name} que não pode ser convertido para o tipo novo.")
+        }
+        FerrousDBError::ConstraintViolation(detail) => {
+            let after = |start: &str| detail.strip_prefix(start);
+            if let Some(column) = after("UNIQUE constraint failed: ") {
+                format!("Há valores repetidos em {column}.")
+            } else if let Some(column) = after("PRIMARY KEY constraint failed: ") {
+                format!("Há linhas sem valor ou com valores repetidos em {column}.")
+            } else if let Some(column) = after("NOT NULL constraint failed: ") {
+                format!("Há linhas sem valor em {column}.")
+            } else if let Some(condition) = after("CHECK constraint failed: ") {
+                format!("Há linhas que não atendem à condição {condition}.")
+            } else if let Some(reference) = after("FOREIGN KEY constraint failed: ") {
+                let reference = reference.replace(" references ", " que não estão em ");
+                format!("Há valores em {reference}.")
+            } else {
+                message(err)
+            }
+        }
+        other => message(other),
+    }
+}
+
+/// The same for the condition of a filter.
+pub fn filter_message(err: &FerrousDBError) -> String {
+    match err {
+        FerrousDBError::ParseError(detail) if detail.ends_with("found: EOF") => {
+            "O filtro está incompleto: falta algo no fim.".to_string()
+        }
+        FerrousDBError::ParseError(detail) if detail.starts_with("Unexpected ") => {
+            let (found, _) = between(detail, "Unexpected ", " after").unwrap_or(("algo", ""));
+            format!("O filtro não foi entendido: {found} não cabe depois da condição.")
+        }
+        other => message(other),
+    }
+}
+
+/// What is between two parts of a text, and what follows.
+fn between<'a>(text: &'a str, before: &str, after: &str) -> Option<(&'a str, &'a str)> {
+    let start = text.find(before)? + before.len();
+    let end = start + text[start..].find(after)?;
+    Some((&text[start..end], &text[end + after.len()..]))
+}
+
+fn parse(detail: &str) -> String {
+    let plain = without_place(detail);
+    let after = |start: &str| plain.strip_prefix(start);
+
+    if let Some((wanted, found)) = expected(&plain) {
+        return unexpected(wanted, found);
+    }
+    if plain.starts_with("Unterminated") || plain.starts_with("Expected close delimiter") {
+        return "Falta fechar as aspas que abrem aqui.".to_string();
+    }
+    if plain.contains("EOF while in a multi-line comment") {
+        return "Falta fechar o comentário que abre com /*.".to_string();
+    }
+    if plain.contains("Only single SQL statements") {
+        return "Execute um comando por vez: aqui há mais de um, ou nenhum.".to_string();
+    }
+    if plain == "Views are not implemented yet" {
+        return "O motor ainda não tem views.".to_string();
+    }
+    if let Some((table, rest)) = between(&plain, "Table '", "' already has a column '") {
+        let column = rest.trim_end_matches('\'');
+        return format!("A tabela {table} já tem a coluna {column}.");
+    }
+    if let Some((column, _)) = between(&plain, "Column ", " is listed more than once") {
+        return format!("A coluna {column} aparece mais de uma vez.");
+    }
+    if plain.ends_with(" needs at least one column") {
+        return "A tabela precisa de pelo menos uma coluna.".to_string();
+    }
+    if plain.ends_with(" has more than one PRIMARY KEY") {
+        return "A tabela só pode ter uma chave primária.".to_string();
+    }
+    if plain == "A table and its columns need a name" {
+        return "A tabela e as colunas precisam de um nome.".to_string();
+    }
+    if let Some((index, _)) = between(&plain, "Index '", "' already exists") {
+        return format!("Já existe um índice chamado {index}.");
+    }
+    if let Some((column, rest)) = between(&plain, "Column ", " of table '") {
+        if let Some((_, rest)) = between(rest, "", "' already has an index, '") {
+            let index = rest.trim_end_matches('\'');
+            return format!("A coluna {column} já tem um índice: {index}.");
+        }
+    }
+    if let Some((column, rest)) = between(&plain, "Column ", " cannot reference ") {
+        let to = rest.split(", which").next().unwrap_or(rest);
+        return format!("{column} não pode apontar para {to}, que não é chave primária nem única.");
+    }
+    if plain.starts_with("No FROM clause") {
+        return "Falta o FROM: o SELECT precisa de uma tabela.".to_string();
+    }
+    if plain == "A transaction is already open" {
+        return "Já há uma transação aberta.".to_string();
+    }
+    if let Some(verb) = after("There is no transaction to ") {
+        return format!("Não há transação aberta para o {verb}.");
+    }
+    if let Some(words) = after("Unsupported SQL command: ") {
+        return format!("O motor não tem o comando {words}.");
+    }
+    if after("SELECT does not support AVG").is_some() {
+        return "O motor não tem AVG, porque não guarda decimais. Use SUM e COUNT.".to_string();
+    }
+    if let Some(expression) = after("SELECT does not support the expression ") {
+        let expression = expression.split(": use").next().unwrap_or(expression);
+        return format!(
+            "O SELECT não aceita a expressão {expression}. Use colunas e COUNT, SUM, MIN ou MAX."
+        );
+    }
+    if let Some(what) = after("SELECT does not support ") {
+        return format!("O SELECT do motor não aceita {what}.");
+    }
+    if let Some((condition, _)) = between(&plain, "Unsupported condition \"", "\": use") {
+        return format!(
+            "A condição {condition} não é aceita. Use =, !=, <, <=, >, >=, IS NULL, AND, OR, NOT e parênteses."
+        );
+    }
+    if let Some((value, _)) = between(&plain, "Unsupported value ", ": use") {
+        return format!(
+            "O valor {value} não é aceito. Use um número inteiro, 'texto' entre aspas simples, true ou false."
+        );
+    }
+    if let Some((column, _)) = between(&plain, "Column '", "' has to be in GROUP BY") {
+        return format!(
+            "A coluna {column} precisa estar no GROUP BY, ou dentro de COUNT, SUM, MIN ou MAX."
+        );
+    }
+    if let Some((table, rest)) = between(&plain, "Table '", "' has ") {
+        if let Some((columns, rest)) = between(rest, "", " columns but a row has ") {
+            let values = rest.split(' ').next().unwrap_or(rest);
+            return format!(
+                "A tabela {table} tem {columns} colunas, mas uma linha traz {values} valores."
+            );
+        }
+    }
+    if let Some((columns, rest)) = between(&plain, "INSERT lists ", " columns but ") {
+        let values = rest.split(' ').next().unwrap_or(rest);
+        return format!("O INSERT cita {columns} colunas, mas traz {values} valores.");
+    }
+    if let Some((value, _)) = between(&plain, "LIMIT needs a number of rows, not ", "") {
+        let value = if value.is_empty() { "isto" } else { value };
+        return format!("O LIMIT precisa de um número de linhas, e não de {value}.");
+    }
+    if let Some((what, _)) = between(&plain, "", " is not supported") {
+        return match what.rsplit_once(" in ") {
+            Some((what, statement)) => format!("O motor não aceita {what} em {statement}."),
+            None => format!("O motor não aceita {what}."),
+        };
+    }
+    format!("O motor não aceitou o comando: {plain}")
+}
+
+/// What the parser expected and what it found, of an error that says so.
+fn expected(detail: &str) -> Option<(&str, &str)> {
+    let rest = detail.strip_prefix("Expected")?;
+    let rest = rest.trim_start_matches(':').trim_start();
+    let at = rest.rfind(", found: ")?;
+    let found = &rest[at + ", found: ".len()..];
+    Some((rest[..at].trim_end_matches(':'), found))
+}
+
+fn unexpected(wanted: &str, found: &str) -> String {
+    let end = found == "EOF";
+    let place = if end {
+        "no fim do comando".to_string()
+    } else {
+        format!("antes de {found}")
+    };
+    match wanted {
+        "an SQL statement" => format!("{found} não é o começo de um comando."),
+        "end of statement" => format!("{found} não era esperado aqui."),
+        "an expression" => format!("Falta um valor ou uma coluna {place}."),
+        ")" => format!("Falta fechar um parêntese {place}."),
+        "(" => format!("Falta abrir um parêntese {place}."),
+        "identifier" => format!("Falta um nome {place}."),
+        wanted => format!("Falta {wanted} {place}."),
+    }
+}
+
+/// The message of the parser without what is told in another way.
+fn without_place(detail: &str) -> String {
+    let detail = detail.trim_start_matches("sql parser error: ");
+    let end = detail.rfind(" at Line: ").unwrap_or(detail.len());
+    detail[..end].trim_end_matches('.').to_string()
+}
+
+fn constraint(detail: &str) -> String {
+    let after = |start: &str| detail.strip_prefix(start);
+    if let Some(column) = after("PRIMARY KEY constraint failed: ") {
+        format!("{column} é a chave primária: não pode repetir nem ficar vazia.")
+    } else if let Some(column) = after("UNIQUE constraint failed: ") {
+        format!("O valor de {column} já existe em outra linha, e essa coluna não aceita repetição.")
+    } else if let Some(column) = after("NOT NULL constraint failed: ") {
+        format!("A coluna {column} não pode ficar sem valor.")
+    } else if let Some(condition) = after("CHECK constraint failed: ") {
+        format!("O valor não atende à condição da tabela: {condition}")
+    } else if let Some(reference) = after("FOREIGN KEY constraint failed: ") {
+        format!("A mudança quebraria uma referência entre tabelas: {reference}")
+    } else if let Some((what, rest)) = between(detail, "", " cannot be dropped: ") {
+        let (kind, name) = named(what);
+        format!("{kind} {name} não pode ser excluída: {}", reason(rest))
+    } else if let Some((what, rest)) = between(detail, "", " cannot be changed: ") {
+        let (kind, name) = named(what);
+        format!("{kind} {name} não pode mudar assim: {}", reason(rest))
+    } else {
+        format!("A mudança não respeita uma restrição da tabela: {detail}")
+    }
+}
+
+/// The kind and the name of `Table 'x'` or `Column 'x.y'`.
+fn named(what: &str) -> (&'static str, &str) {
+    let name = between(what, "'", "'").map_or(what, |(name, _)| name);
+    let kind = if what.starts_with("Table") {
+        "A tabela"
+    } else {
+        "A coluna"
+    };
+    (kind, name)
+}
+
+/// Why something has to stay as it is.
+fn reason(detail: &str) -> String {
+    if let Some(column) = detail.strip_suffix(" references it") {
+        format!("{column} aponta para ela.")
+    } else if let Some((condition, _)) = between(detail, "CHECK (", ") names it") {
+        format!("a condição {condition} a cita.")
+    } else if let Some(condition) = detail.strip_prefix("it keeps CHECK (") {
+        let condition = condition.strip_suffix(')').unwrap_or(condition);
+        format!("ela guarda a condição {condition}, que é sobre outra coluna.")
+    } else {
+        detail.to_string()
+    }
+}
+
+pub fn io_message(err: &io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::NotFound => "O arquivo ou a pasta não existe.".to_string(),
+        io::ErrorKind::PermissionDenied => {
+            "Sem permissão para usar este arquivo ou a pasta dele.".to_string()
+        }
+        io::ErrorKind::IsADirectory => "Isto é uma pasta, não um banco.".to_string(),
+        io::ErrorKind::StorageFull => "Não há espaço livre no disco.".to_string(),
+        _ => format!("O sistema recusou a operação: {err}"),
+    }
+}
+
+/// Where in the statement an error is, in bytes, when it can be told.
+pub fn place(sql: &str, err: &FerrousDBError) -> Option<Range<usize>> {
+    match err {
+        FerrousDBError::ParseError(detail) => parse_place(sql, detail),
+        FerrousDBError::TableNotFound(name)
+        | FerrousDBError::TableExists(name)
+        | FerrousDBError::ColumnNotFound(name)
+        | FerrousDBError::TypeMismatch(name)
+        | FerrousDBError::IndexNotFound(name)
+        | FerrousDBError::UnsupportedType(name) => name_place(sql, name),
+        _ => None,
+    }
+}
+
+fn parse_place(sql: &str, detail: &str) -> Option<Range<usize>> {
+    let told = told_place(sql, detail);
+    let plain = without_place(detail);
+    if let Some((_, found)) = expected(&plain) {
+        if found == "EOF" {
+            return last_word(sql);
+        }
+        // The place the parser tells is not always the one of what it names.
+        let near = told.unwrap_or(0);
+        return closest(sql, found, near).or(told.map(|at| word_at(sql, at)));
+    }
+    if let Some(at) = told {
+        return Some(word_at(sql, at));
+    }
+    let named = between(&plain, "Unsupported condition \"", "\": use")
+        .or_else(|| between(&plain, "Unsupported value ", ": use"))
+        .or_else(|| between(&plain, "the expression ", ": use"))
+        .or_else(|| between(&plain, "Column '", "' has to be"));
+    if let Some((text, _)) = named {
+        return closest(sql, text, 0);
+    }
+    let word = plain
+        .strip_prefix("SELECT does not support ")
+        .and_then(|rest| rest.split([' ', ',']).next());
+    word.and_then(|word| closest(sql, word, 0))
+}
+
+/// The place the parser tells, in bytes.
+fn told_place(sql: &str, detail: &str) -> Option<usize> {
+    let (line, column) = between(detail, " at Line: ", ", Column: ")?;
+    let line: usize = line.parse().ok()?;
+    let digits: String = column.chars().take_while(char::is_ascii_digit).collect();
+    let column: usize = digits.parse().ok()?;
+    let mut start = 0;
+    for _ in 1..line {
+        start += sql[start..].find('\n')? + 1;
+    }
+    let text = &sql[start..];
+    let at = text.char_indices().nth(column.saturating_sub(1));
+    Some(start + at.map_or(text.len(), |(at, _)| at))
+}
+
+/// The word, or the one character, at a place.
+fn word_at(sql: &str, at: usize) -> Range<usize> {
+    let rest = &sql[at..];
+    let name = rest.find(|c| !is_name(c)).unwrap_or(rest.len());
+    if name > 0 {
+        return at..at + name;
+    }
+    match rest.chars().next() {
+        Some(c) => at..at + c.len_utf8(),
+        None => last_word(sql).unwrap_or(at..at),
+    }
+}
+
+/// The last word or character of a statement, which something is missing after.
+fn last_word(sql: &str) -> Option<Range<usize>> {
+    let code = pieces(sql)
+        .into_iter()
+        .rfind(|piece| piece.kind != Kind::Comment && !sql[piece.range.clone()].trim().is_empty());
+    let end = code?.range.end;
+    let end = sql[..end].trim_end().len();
+    let (last, c) = sql[..end].char_indices().next_back()?;
+    if !is_name(c) {
+        return Some(last..end);
+    }
+    let start = sql[..end]
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| is_name(c))
+        .last()
+        .map_or(last, |(at, _)| at);
+    Some(start..end)
+}
+
+/// Where `text` is in the code of a statement, the closest to a place.
+fn closest(sql: &str, text: &str, near: usize) -> Option<Range<usize>> {
+    if text.is_empty() {
+        return None;
+    }
+    let found = sql.match_indices(text).map(|(at, _)| at..at + text.len());
+    found
+        .filter(|range| is_whole(sql, range))
+        .min_by_key(|range| range.start.abs_diff(near))
+}
+
+/// Whether a range of text is not just a part of a longer word.
+fn is_whole(sql: &str, range: &Range<usize>) -> bool {
+    let text = &sql[range.clone()];
+    let starts = text.chars().next().is_some_and(is_name);
+    let ends = text.chars().next_back().is_some_and(is_name);
+    let before = sql[..range.start].chars().next_back().is_some_and(is_name);
+    let after = sql[range.end..].chars().next().is_some_and(is_name);
+    !(starts && before) && !(ends && after)
+}
+
+/// Where a name is written in a statement, outside texts and comments. A name
+/// such as `table.column` may be written without its table.
+fn name_place(sql: &str, name: &str) -> Option<Range<usize>> {
+    let in_code = |wanted: &str| {
+        pieces(sql).into_iter().find_map(|piece| {
+            if matches!(piece.kind, Kind::Text | Kind::Comment) {
+                return None;
+            }
+            let code = &sql[piece.range.clone()];
+            let found = code.match_indices(wanted).map(|(at, _)| {
+                let start = piece.range.start + at;
+                start..start + wanted.len()
+            });
+            found.into_iter().find(|range| is_whole(sql, range))
+        })
+    };
+    in_code(name).or_else(|| in_code(name.rsplit('.').next()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrous_db::FerrousDB;
+
+    /// Runs a statement that fails. The message, and what it points to.
+    fn fail(sql: &str) -> (String, Option<String>) {
+        let mut db = FerrousDB::in_memory();
+        for statement in [
+            "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)",
+            "INSERT INTO t VALUES (1, 'x')",
+        ] {
+            db.execute(statement).unwrap();
+        }
+        let err = db.execute(sql).expect_err(sql);
+        let place = place(sql, &err).map(|range| sql[range].to_string());
+        (message(&err), place)
+    }
+
+    /// No message of a common mistake is left in the words of the parser.
+    #[test]
+    fn common_mistakes_are_explained_and_pointed_to() {
+        for (sql, words, at) in [
+            (
+                "SELEC * FROM t",
+                "SELEC não é o começo de um comando",
+                "SELEC",
+            ),
+            ("SELECT * FORM t", "FORM não era esperado aqui", "FORM"),
+            (
+                "SELECT a, FROM t",
+                "Falta um valor ou uma coluna antes de FROM",
+                "FROM",
+            ),
+            (
+                "SELECT a FROM t WHERE",
+                "Falta um valor ou uma coluna no fim",
+                "WHERE",
+            ),
+            (
+                "SELECT a FROM t WHERE a > ",
+                "Falta um valor ou uma coluna no fim",
+                ">",
+            ),
+            (
+                "SELECT a FROM t WHERE a > -- x",
+                "Falta um valor ou uma coluna no fim",
+                ">",
+            ),
+            ("SELECT 'x FROM t", "Falta fechar as aspas", "'"),
+            ("SELECT \"a FROM t", "Falta fechar as aspas", "\""),
+            ("SELECT a FROM t\nWHERE a = = 2", "antes de =", "="),
+            (
+                "SELECT (a FROM t",
+                "Falta fechar um parêntese antes de FROM",
+                "FROM",
+            ),
+            (
+                "INSERT INTO t VALUES (1, 'a'",
+                "Falta fechar um parêntese no fim",
+                "'",
+            ),
+            ("SELECT AVG(a) FROM t", "não tem AVG", "AVG"),
+            ("SELECT * FROM t JOIN u", "não aceita JOIN", "JOIN"),
+            (
+                "SELECT b FROM t UNION SELECT b FROM t",
+                "não aceita UNION",
+                "UNION",
+            ),
+            (
+                "SELECT a FROM t WHERE b LIKE 'x'",
+                "A condição b LIKE 'x' não é aceita",
+                "b LIKE 'x'",
+            ),
+            ("SELECT 1 FROM t", "não aceita a expressão 1", "1"),
+            (
+                "SELECT b FROM t GROUP BY a",
+                "A coluna b precisa estar no GROUP BY",
+                "b",
+            ),
+            ("UPDATE t SET a = b", "O valor b não é aceito", "b"),
+            ("SELECT nada FROM t", "A coluna nada não existe", "nada"),
+            ("SELECT a FROM nada", "A tabela nada não existe", "nada"),
+            (
+                "SELECT a FROM t WHERE a = 'x'",
+                "não é do tipo da coluna a",
+                "a",
+            ),
+            (
+                "CREATE TABLE u (a FLOAT)",
+                "O tipo FLOAT não existe",
+                "FLOAT",
+            ),
+            (
+                "CREATE TABLE t (a INTEGER)",
+                "Já existe uma tabela chamada t",
+                "t",
+            ),
+            ("SELECT a b c FROM t", "c não era esperado aqui", "c"),
+        ] {
+            let (message, place) = fail(sql);
+            assert!(message.contains(words), "{sql}: {message}");
+            assert_eq!(place.as_deref(), Some(at), "{sql}");
+            assert!(!message.contains("Expected"), "{message}");
+        }
+        for (sql, words) in [
+            (
+                "INSERT INTO t VALUES (1, 'a', 3)",
+                "A tabela t tem 2 colunas, mas uma linha traz 3 valores",
+            ),
+            (
+                "INSERT INTO t (a) VALUES (1, 2)",
+                "O INSERT cita 1 colunas, mas traz 2 valores",
+            ),
+            ("CREATE VIEW v AS SELECT 1", "ainda não tem views"),
+            ("EXPLAIN SELECT * FROM t", "não tem o comando EXPLAIN"),
+            ("SELECT *", "Falta o FROM"),
+            ("COMMIT", "Não há transação aberta para o COMMIT"),
+            (
+                "CREATE UNIQUE INDEX i ON t (a)",
+                "O motor não aceita UNIQUE",
+            ),
+            ("SELECT a FROM t LIMIT -1", "O LIMIT precisa de um número"),
+            ("/* x */", "um comando por vez"),
+            ("/* x", "Falta fechar o comentário"),
+            ("INSERT INTO t VALUES (1, 'y')", "chave primária"),
+        ] {
+            let (message, _) = fail(sql);
+            assert!(message.contains(words), "{sql}: {message}");
+        }
+    }
+
+    /// No message about a definition is left in the words of the engine.
+    #[test]
+    fn mistakes_in_definitions_are_explained() {
+        let mut db = FerrousDB::in_memory();
+        for sql in [
+            "CREATE TABLE mae (id INT PRIMARY KEY, nome TEXT, n INT, CHECK (n < id))",
+            "CREATE TABLE filha (de INT REFERENCES mae (id), x INT CHECK (y > 0), y INT)",
+            "CREATE INDEX por_nome ON mae (nome)",
+        ] {
+            db.execute(sql).unwrap();
+        }
+        for (sql, words) in [
+            (
+                "ALTER TABLE mae ADD COLUMN nome TEXT",
+                "A tabela mae já tem a coluna nome.",
+            ),
+            (
+                "ALTER TABLE mae DROP COLUMN id",
+                "A coluna mae.id não pode ser excluída: filha.de aponta para ela.",
+            ),
+            (
+                "ALTER TABLE mae DROP COLUMN n",
+                "A coluna mae.n não pode ser excluída: a condição n < id a cita.",
+            ),
+            (
+                "ALTER TABLE filha DROP COLUMN x",
+                "A coluna filha.x não pode ser excluída: ela guarda a condição y > 0, que é sobre outra coluna.",
+            ),
+            (
+                "ALTER TABLE mae MODIFY COLUMN id INT",
+                "A coluna mae.id não pode mudar assim: filha.de aponta para ela.",
+            ),
+            (
+                "ALTER TABLE filha DROP COLUMN x, DROP COLUMN y, DROP COLUMN de",
+                "A tabela precisa de pelo menos uma coluna.",
+            ),
+            (
+                "ALTER TABLE mae ADD COLUMN outra INT PRIMARY KEY",
+                "A tabela só pode ter uma chave primária.",
+            ),
+            (
+                "ALTER TABLE mae RENAME COLUMN nome TO \"\"",
+                "A tabela e as colunas precisam de um nome.",
+            ),
+            (
+                "ALTER TABLE mae ADD UNIQUE (nome)",
+                "O motor não aceita ADD UNIQUE (nome) em ALTER TABLE.",
+            ),
+            ("ALTER TABLE mae RENAME TO filha", "Já existe uma tabela chamada filha."),
+            (
+                "ALTER TABLE filha MODIFY COLUMN y INT REFERENCES mae (n)",
+                "y não pode apontar para mae.n, que não é chave primária nem única.",
+            ),
+            (
+                "CREATE INDEX outro ON mae (nome)",
+                "A coluna nome já tem um índice: por_nome.",
+            ),
+            (
+                "CREATE INDEX por_nome ON mae (n)",
+                "Já existe um índice chamado por_nome.",
+            ),
+            (
+                "CREATE TABLE t (a INT, a TEXT)",
+                "A coluna a aparece mais de uma vez.",
+            ),
+        ] {
+            let err = db.execute(sql).expect_err(sql);
+            assert_eq!(message(&err), words, "{sql}");
+        }
+        let err = db.drop_table("mae").unwrap_err();
+        assert_eq!(
+            message(&err),
+            "A tabela mae não pode ser excluída: filha.de aponta para ela."
+        );
+    }
+
+    #[test]
+    fn rows_that_are_in_the_way_are_told() {
+        let mut db = FerrousDB::in_memory();
+        for sql in [
+            "CREATE TABLE mae (id INT PRIMARY KEY)",
+            "CREATE TABLE t (a INT, b TEXT)",
+            "INSERT INTO t VALUES (1, 'x'), (1, NULL)",
+        ] {
+            db.execute(sql).unwrap();
+        }
+        for (change, words) in [
+            ("a INT UNIQUE", "Há valores repetidos em a."),
+            ("b TEXT NOT NULL", "Há linhas sem valor em b."),
+            (
+                "a INT PRIMARY KEY",
+                "Há linhas sem valor ou com valores repetidos em a.",
+            ),
+            (
+                "a INT CHECK (a > 1)",
+                "Há linhas que não atendem à condição a > 1.",
+            ),
+            (
+                "a INT REFERENCES mae (id)",
+                "Há valores em a que não estão em mae.id.",
+            ),
+            (
+                "b INT",
+                "Há um valor em b que não pode ser convertido para o tipo novo.",
+            ),
+        ] {
+            let sql = format!("ALTER TABLE t MODIFY COLUMN {change}");
+            let err = db.execute(&sql).expect_err(&sql);
+            assert_eq!(rows_message(&err), words);
+        }
+    }
+
+    #[test]
+    fn names_are_pointed_to_as_whole_words_outside_texts() {
+        let column = |name: &str| FerrousDBError::ColumnNotFound(name.to_string());
+        let sql = "SELECT 'nada', nadador -- nada\n, nada FROM t";
+        let range = place(sql, &column("nada")).unwrap();
+        assert_eq!(range.start, sql.rfind("nada").unwrap());
+        let sql = "SELECT ação FROM t WHERE ção = 1";
+        let range = place(sql, &column("ção")).unwrap();
+        assert_eq!(&sql[range.clone()], "ção");
+        assert!(range.start > 20);
+        assert_eq!(place("SELECT a FROM t", &column("nada")), None);
+        let sql = "SELECT x FROM t";
+        assert_eq!(place(sql, &column("t.x")), Some(7..8));
+    }
+
+    /// Whatever the text and the place told, nothing is cut in a character.
+    #[test]
+    fn odd_places_do_not_panic() {
+        for sql in ["", "é", "SELECT ção\n😀", "\n\n", "'", "SELECT a FROM t;"] {
+            for line in 0..4 {
+                for column in [0, 1, 2, 7, 99] {
+                    let detail = format!(
+                        "sql parser error: Expected: x, found: ã at Line: {line}, Column: {column}"
+                    );
+                    let range = place(sql, &FerrousDBError::ParseError(detail));
+                    if let Some(range) = range {
+                        assert!(sql.get(range).is_some(), "{sql:?}");
+                    }
+                }
+            }
+            for detail in [
+                "",
+                "found: EOF",
+                "Expected: x, found: EOF",
+                "SELECT does not support ",
+                " at Line: 99999999999999999999, Column: x",
+            ] {
+                let err = FerrousDBError::ParseError(detail.to_string());
+                let _ = (message(&err), place(sql, &err), filter_message(&err));
+            }
+        }
+    }
+
+    #[test]
+    fn filters_are_explained_as_conditions() {
+        let db = {
+            let mut db = FerrousDB::in_memory();
+            db.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+            db
+        };
+        let say = |filter: &str| match db.get_page_where("t", Some(filter), 1, 10, None, None) {
+            Err(err) => filter_message(&err),
+            Ok(_) => panic!("{filter}"),
+        };
+        assert!(say("a >").contains("incompleto"));
+        assert!(say("a = 1 ORDER BY a").contains("ORDER não cabe depois da condição"));
+        assert!(say("a LIKE 'x'").contains("não é aceita"));
+        assert!(say("nada = 1").contains("A coluna nada não existe"));
+    }
+}

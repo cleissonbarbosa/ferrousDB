@@ -8,9 +8,10 @@
 
 use std::collections::HashMap;
 
-use sqlparser::{ast::ObjectName, tokenizer::Token};
+use sqlparser::{ast::ObjectName, keywords::ALL_KEYWORDS, tokenizer::Token};
 
 use super::{
+    alter::Alteration,
     db::FerrousDB,
     error_handling::FerrousDBError,
     parser::{
@@ -41,8 +42,13 @@ pub fn sql_name(name: &str) -> String {
 }
 
 /// Whether every statement takes `word` as the name of a table and of a
-/// column. Few keywords cannot be a name, so being one says little.
+/// column. Few keywords cannot be a name, so being one says little. Any other
+/// word is nothing but a name.
 fn is_read_as_a_name(word: &str) -> bool {
+    let keyword = word.to_uppercase();
+    if ALL_KEYWORDS.binary_search(&keyword.as_str()).is_err() {
+        return true;
+    }
     let mut db = FerrousDB::in_memory();
     let all_run = [
         format!("CREATE TABLE {word} ({word} INT, {word}_2 INT UNIQUE)"),
@@ -51,6 +57,13 @@ fn is_read_as_a_name(word: &str) -> bool {
         format!("INSERT INTO {word} VALUES (5, 6)"),
         format!("UPDATE {word} SET {word} = 7 WHERE {word} = 1"),
         format!("DELETE FROM {word} WHERE NOT ({word} <> 7) AND {word}_2 = 2"),
+        format!(
+            "ALTER TABLE {word} RENAME COLUMN {word} TO {word}_3, ADD COLUMN {word} INT, \
+             MODIFY COLUMN {word} INT FIRST, MODIFY COLUMN {word}_2 INT AFTER {word}, \
+             DROP COLUMN {word}, RENAME COLUMN {word}_3 TO {word}, \
+             MODIFY COLUMN {word} INT FIRST, RENAME TO {word}_1"
+        ),
+        format!("ALTER TABLE {word}_1 RENAME TO {word}"),
         format!("SELECT {word}, {word}_2 FROM {word} WHERE {word} = 3 ORDER BY {word}"),
     ]
     .iter()
@@ -80,6 +93,29 @@ impl FerrousDB {
                     }
                 }
                 *name = stored(&self.tables, name);
+            }
+            SQLCommand::AlterTable { table, changes } => {
+                *table = stored(&self.tables, table);
+                for change in changes {
+                    match change {
+                        Alteration::RenameTable(to) => {
+                            let other = stored(&self.tables, to);
+                            // It can lose the quotes that are part of its name.
+                            if other != *table {
+                                *to = other;
+                            }
+                        }
+                        Alteration::AddColumn { column, .. }
+                        | Alteration::ModifyColumn { column, .. } => {
+                            for constraint in &mut column.constraints {
+                                if let Constraint::ForeignKey { ref_table, .. } = constraint {
+                                    *ref_table = stored(&self.tables, ref_table);
+                                }
+                            }
+                        }
+                        Alteration::RenameColumn { .. } | Alteration::DropColumn(_) => {}
+                    }
+                }
             }
             SQLCommand::DropTable { name: table, .. }
             | SQLCommand::CreateIndex { table, .. }
@@ -175,7 +211,9 @@ mod tests {
 
     #[test]
     fn every_word_can_be_a_table_and_a_column_once_written_for_sql() {
-        for word in sqlparser::keywords::ALL_KEYWORDS {
+        // The search for a keyword needs it.
+        assert!(ALL_KEYWORDS.is_sorted());
+        for word in ALL_KEYWORDS {
             let name = sql_name(word);
             let mut db = FerrousDB::in_memory();
             for statement in [
@@ -183,6 +221,11 @@ mod tests {
                 format!("CREATE INDEX ON {name} ({name})"),
                 format!("INSERT INTO {name} ({name}, other) VALUES (1, 2), (3, 4)"),
                 format!("UPDATE {name} SET {name} = 5 WHERE {name} = 1"),
+                format!("ALTER TABLE {name} RENAME COLUMN {name} TO x, RENAME TO x"),
+                format!("ALTER TABLE x RENAME TO {name}, RENAME COLUMN x TO {name}"),
+                format!(
+                    "ALTER TABLE {name} MODIFY COLUMN {name} INT, ADD COLUMN y INT AFTER {name}"
+                ),
                 format!("DELETE FROM {name} WHERE NOT ({name} <> 5) AND other = 2"),
                 format!("SELECT {name}, other FROM {name} WHERE {name} = 3 ORDER BY {name}"),
             ] {

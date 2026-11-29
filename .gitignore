@@ -2,3 +2,10 @@
 *.socket
 *.log
 target/
+*.ferrous.lock
+*.ferrous.tmp
+*.log.1
+*/tests/**/*.png
+gui/tests/snapshots/*.png
+/dist/
+/stage/

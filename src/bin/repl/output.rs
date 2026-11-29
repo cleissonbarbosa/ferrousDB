@@ -7,7 +7,7 @@ use std::io::{self, Write};
 const MAX_MESSAGE_CHARS: usize = 2000;
 
 /// Standard output. `println!` panics when whoever was reading is gone, as in
-/// `repl | head -1`.
+/// `ferrousdb | head -1`.
 #[derive(Default)]
 pub struct Output {
     closed: bool,

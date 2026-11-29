@@ -1,8 +1,10 @@
+pub mod alter;
 pub mod bptree;
-mod condition;
+pub mod condition;
 mod constraints;
 pub mod db;
 mod definitions;
+pub mod edits;
 pub mod error_handling;
 pub mod index;
 mod lock;

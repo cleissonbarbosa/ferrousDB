@@ -1,7 +1,7 @@
 # Changelog
 
-The version in `Cargo.toml` is still `0.0.1`, and there are no tags. Changes are
-listed since commit `d1c4d81`.
+The first release is `0.1.0`, tried out as `0.1.0-rc.1`. Changes are listed since
+commit `d1c4d81`.
 
 ## Unreleased
 
@@ -46,9 +46,10 @@ listed since commit `d1c4d81`.
     `DropIndex`, `Begin`, `Commit`, `Rollback`.
   - The `to_string` method and the `FromStr` and `FromIterator<String>` impls
     are gone.
-- The GUI is behind the `gui` feature, which is on by default. The `time`, `im`
-  and `chrono` dependencies were removed. Library users who must not link GTK
-  set `default-features = false`.
+- The shell is called `ferrousdb`, not `repl`.
+- The old GUI is behind the `gui` feature, which is off by default, so neither the
+  library nor the shell links GTK. The `time`, `im` and `chrono` dependencies were
+  removed.
 
 ### Added
 
@@ -78,6 +79,15 @@ listed since commit `d1c4d81`.
   `ResultSet`. Also `insert_many`, `update_values`, `drop_table`, `drop_index`
   and `create_named_index`. The crate root exports `Output`, `ResultSet`,
   `Index`, `IndexType` and `sql_name`.
+- Library: `FerrousDB::edit_rows` updates, deletes and adds many rows at once, in
+  one or several tables, all or nothing. The rows are known by position and the
+  constraints are checked once, when all the changes are made. The error,
+  `EditError`, names the first row that breaks one.
+- `ALTER TABLE`: `RENAME TO`, `RENAME COLUMN`, `ADD COLUMN` and `MODIFY COLUMN` (with
+  `FIRST` or `AFTER`) and `DROP COLUMN`, several in one statement, all or nothing.
+  Foreign keys, conditions and indexes follow the new names. In the library,
+  `FerrousDB::alter_table`, `Alteration`, `Place`, `ColumnSchema::to_sql` and
+  `rename_in_condition`.
 - REPL: `-c`/`--command` (repeatable, stops at the first error, exit status 1),
   a database path argument, `-h` and `-V`, statements over several lines, quoted
   text over several lines, and the dot commands `.help`, `.tables`, `.schema`,
@@ -94,6 +104,9 @@ listed since commit `d1c4d81`.
   with no GTK; the GUI is built and tested on Linux; the minimum Rust version is
   tested; a security audit runs. Formatting and clippy run without failing the job,
   as they do not pass yet.
+
+- Releases: a tag builds the shell and the GUI (`ferrousdb-gui`) for Linux, macOS and
+  Windows, on x86-64 and ARM64, the `.deb` and `.rpm` packages and a container image.
 
 ### Fixed
 

@@ -1,6 +1,8 @@
 //! The data grid: draws only the rows on screen, whatever the table's size.
 
+pub mod clipboard;
 pub mod cursor;
+pub mod selection;
 pub mod viewport;
 
 use egui::{
@@ -16,10 +18,18 @@ use crate::{
 };
 pub use cursor::CellPos;
 use cursor::Motion;
+pub use selection::Area;
 
 const BAR: f32 = 10.0;
 const MIN_COLUMN: f32 = 56.0;
+/// Room for the mark of a sorted column.
+const SORT_MARK: f32 = 24.0;
 const MAX_AUTO_COLUMN: f32 = 300.0;
+/// Widest a column gets by fitting it to its contents.
+const LONGEST_COLUMN: f32 = 1200.0;
+/// Characters of the longest text that can be edited in a cell. The field lays
+/// out the whole text in every frame.
+pub const LONGEST_EDIT: usize = 10_000;
 /// Rows measured to choose the first width of each column.
 const MEASURED_ROWS: usize = 60;
 
@@ -66,6 +76,14 @@ impl RowState {
     }
 }
 
+/// How the rows are sorted by a column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sorted {
+    /// Which of the sorted columns it is, when there are others.
+    pub order: Option<usize>,
+    pub descending: bool,
+}
+
 /// Rows the grid can show. Only the visible ones are asked for.
 pub trait RowSource {
     fn columns(&self) -> &[Column];
@@ -80,6 +98,36 @@ pub trait RowSource {
     fn is_edited(&self, _row: usize, _column: usize) -> bool {
         false
     }
+
+    /// Whether cells can be changed in the grid.
+    fn is_editable(&self) -> bool {
+        false
+    }
+
+    /// The number a row is known by, from zero. It is not the place of the row
+    /// when the rows are sorted or filtered.
+    fn row_number(&self, row: usize) -> usize {
+        row
+    }
+
+    /// The highest number of a row.
+    fn last_number(&self) -> usize {
+        self.row_count()
+    }
+
+    fn sorted(&self, _column: usize) -> Option<Sorted> {
+        None
+    }
+
+    /// Whether a click on a header sorts the rows.
+    fn can_sort(&self) -> bool {
+        false
+    }
+
+    /// Whether the cell has the text being looked for.
+    fn is_match(&self, _row: usize, _column: usize) -> bool {
+        false
+    }
 }
 
 /// Something the person did in the grid.
@@ -92,10 +140,37 @@ pub enum GridEvent {
         text: String,
     },
     SetNull {
+        area: Area,
+    },
+    /// Rows from one to another, both included.
+    ToggleDelete {
+        first: usize,
+        last: usize,
+    },
+    InsertRow,
+    Copy {
+        area: Area,
+        /// The cells are also left without a value.
+        cut: bool,
+    },
+    Paste {
+        area: Area,
+        text: String,
+    },
+    /// The rows are to be sorted by a column, besides the ones they already
+    /// are sorted by or instead of them.
+    Sort {
+        column: usize,
+        add: bool,
+    },
+    /// A cell was to be opened whose text has more than one line, or is too
+    /// long to be edited in the grid.
+    OpenText {
         at: CellPos,
     },
-    ToggleDelete {
-        row: usize,
+    /// The menu of the cells was asked for, at a place on the screen.
+    Menu {
+        at: Pos2,
     },
 }
 
@@ -103,6 +178,9 @@ pub enum GridEvent {
 struct Editing {
     at: CellPos,
     text: String,
+    /// The text the editor was opened on. Closing it with the same text
+    /// changes nothing, so NULL does not turn into an empty text.
+    original: Option<String>,
     /// Typing over a cell replaces it; opening it with Enter keeps the text.
     select_all: bool,
     /// The editor still has to take the focus.
@@ -115,9 +193,17 @@ pub struct GridState {
     scroll_x: f32,
     scroll_y: f64,
     cursor: CellPos,
+    /// The other corner of the selection, when it has more than one cell.
+    reach: Option<CellPos>,
+    dragging: Option<Dragging>,
     editing: Option<Editing>,
+    /// Where the cursor was drawn last.
+    cursor_rect: Option<Rect>,
     /// Set when the cursor moved and has to be brought into view.
     reveal: bool,
+    /// Set when the keyboard has to go to the grid.
+    focus: bool,
+    id: Option<Id>,
 }
 
 impl GridState {
@@ -131,27 +217,96 @@ impl GridState {
 
     pub fn move_to(&mut self, at: CellPos) {
         self.cursor = at;
+        self.reach = None;
         self.reveal = true;
+    }
+
+    /// The selected cells. There is always at least the one of the cursor.
+    pub fn selection(&self) -> Area {
+        Area::between(self.cursor, self.reach.unwrap_or(self.cursor))
+    }
+
+    /// Selects from one cell to another, with the cursor on the first.
+    pub fn select(&mut self, from: CellPos, to: CellPos) {
+        self.cursor = from;
+        self.reach = (to != from).then_some(to);
+        self.reveal = true;
+    }
+
+    /// Where the cursor was drawn last.
+    pub fn cursor_rect(&self) -> Option<Rect> {
+        self.cursor_rect
+    }
+
+    /// The cell that has to be in view: the end of the selection that moves.
+    fn front(&self) -> CellPos {
+        self.reach.unwrap_or(self.cursor)
+    }
+
+    /// Puts the keyboard in the grid.
+    pub fn focus(&mut self) {
+        self.focus = true;
+    }
+
+    /// Takes back a call to `focus` that was not answered yet.
+    pub fn cancel_focus(&mut self) {
+        self.focus = false;
+    }
+
+    /// The widget that takes the keyboard, once it has been shown.
+    pub fn id(&self) -> Option<Id> {
+        self.id
+    }
+
+    /// Closes the open editor and returns the change it made, if any.
+    pub fn take_edit(&mut self) -> Option<GridEvent> {
+        self.editing.take()?.into_event()
     }
 
     /// Opens the editor again on a text that was not accepted.
     pub fn refuse_edit(&mut self, at: CellPos, text: String) {
         self.cursor = at;
+        self.reach = None;
         self.editing = Some(Editing {
             at,
             text,
+            original: None,
             select_all: false,
             fresh: true,
         });
     }
 
-    fn start_edit(&mut self, text: String, select_all: bool) {
+    /// Opens the editor on the text of the current cell.
+    fn edit_text(&mut self, text: String) {
+        self.reach = None;
+        self.editing = Some(Editing {
+            at: self.cursor,
+            original: Some(text.clone()),
+            text,
+            select_all: true,
+            fresh: true,
+        });
+    }
+
+    /// Opens the editor with what was typed over the current cell.
+    fn type_over(&mut self, text: String) {
+        self.reach = None;
         self.editing = Some(Editing {
             at: self.cursor,
             text,
-            select_all,
+            original: None,
+            select_all: false,
             fresh: true,
         });
+    }
+}
+
+impl Editing {
+    fn into_event(self) -> Option<GridEvent> {
+        let Editing {
+            at, text, original, ..
+        } = self;
+        (original.as_ref() != Some(&text)).then_some(GridEvent::Edit { at, text })
     }
 }
 
@@ -206,18 +361,27 @@ pub fn show(
     let id = ui.scope_id().with(("grid", label));
     let response = ui.interact(outer, id, Sense::click_and_drag());
     ui.advance_cursor_after_rect(outer);
+    state.id = Some(id);
+    let arrives = state.focus;
+    if state.focus {
+        response.request_focus();
+        // While a dialog is closing, nothing behind it can take the keyboard.
+        state.focus = ui.memory(|memory| memory.top_modal_layer().is_some());
+    }
 
     let rows = source.row_count();
     let columns = source.columns().len();
     state.cursor = state.cursor.clamped(rows, columns);
+    state.reach = (state.reach.map(|reach| reach.clamped(rows, columns)))
+        .filter(|&reach| reach != state.cursor);
     if state.widths.len() != columns {
         state.widths = measure_columns(ui, source);
     }
 
-    let layout = layout(ui, outer, state, rows);
+    let layout = layout(ui, outer, state, source);
     scroll(ui, &response, state, &layout, rows);
     // Scrolling moves the columns.
-    let layout = self::layout(ui, outer, state, rows);
+    let layout = self::layout(ui, outer, state, source);
 
     let painter = ui.painter_at(outer);
     painter.rect_filled(outer, 0.0, t.surface);
@@ -227,14 +391,15 @@ pub fn show(
     paint_cursor(&painter, t, state, &layout, &response, rows);
 
     scroll_bars(ui, id, t, state, &layout, outer, rows);
+    sort_headers(ui, id, t, &layout, outer, source, &mut events);
     resize_columns(ui, id, t, state, &layout, outer, source);
     let closed = edit_cell(ui, id, t, state, &layout, source, &mut events);
 
-    pointer(ui, &response, state, &layout, source);
+    pointer(ui, &response, state, &layout, source, &mut events);
     // Keys go last, so the key that opens the editor does not reach it as
     // well; and not at all when the editor has just used the key to close.
     if !closed {
-        keyboard(ui, &response, state, &layout, source, &mut events);
+        keyboard(ui, &response, state, &layout, source, arrives, &mut events);
     }
 
     response.widget_info(|| {
@@ -254,19 +419,26 @@ fn describe(label: &str, state: &GridState, source: &dyn RowSource) -> String {
         return format!("{label}, sem linhas");
     }
     let CellPos { row, column } = state.cursor;
+    let value = source.cell(row, column);
+    let value = value.as_deref().unwrap_or("NULL");
+    let selected = match state.selection().cells() {
+        1 => String::new(),
+        n => format!(", {} células selecionadas", thousands(n)),
+    };
     format!(
-        "{label}, linha {} de {}, coluna {}: {}",
+        "{label}, linha {} de {}, coluna {}: {}{selected}",
         thousands(row + 1),
         thousands(rows),
         columns[column].name,
-        source.cell(row, column).as_deref().unwrap_or("NULL")
+        value.chars().take(500).collect::<String>()
     )
 }
 
-fn layout(ui: &Ui, outer: Rect, state: &GridState, rows: usize) -> Layout {
+fn layout(ui: &Ui, outer: Rect, state: &GridState, source: &dyn RowSource) -> Layout {
+    let rows = source.row_count();
     let pixels_per_point = ui.ctx().pixels_per_point();
     // Wide enough for the longest word or the last row number.
-    let digits = thousands(rows).len() as f32;
+    let digits = thousands(source.last_number()).len() as f32;
     let gutter = (digits * 8.5 + 2.0 * CELL_PADDING).max(58.0).round();
     let mut body = Rect::from_min_max(
         pos2(outer.left() + gutter, outer.top() + HEADER_HEIGHT),
@@ -304,9 +476,10 @@ fn scroll(ui: &Ui, response: &Response, state: &mut GridState, layout: &Layout, 
         state.scroll_y -= delta.y as f64;
     }
     if std::mem::take(&mut state.reveal) {
-        state.scroll_y = viewport::reveal(state.cursor.row, state.scroll_y, view.y);
-        if let Some(&width) = state.widths.get(state.cursor.column) {
-            let left: f32 = state.widths[..state.cursor.column].iter().sum();
+        let front = state.front();
+        state.scroll_y = viewport::reveal(front.row, state.scroll_y, view.y);
+        if let Some(&width) = state.widths.get(front.column) {
+            let left: f32 = state.widths[..front.column].iter().sum();
             if left < state.scroll_x {
                 state.scroll_x = left;
             } else if left + width > state.scroll_x + view.x {
@@ -332,6 +505,7 @@ fn paint_rows(
     let painter = painter.with_clip_rect(body);
     let hairline = Stroke::new(1.0, t.line);
     let columns = source.columns();
+    let selected = state.reach.map(|_| state.selection());
 
     for row in viewport::visible(state.scroll_y, body.height(), source.row_count()) {
         let top = layout.row_top(row, state.scroll_y);
@@ -354,6 +528,15 @@ fn paint_rows(
             let cell = Rect::from_min_max(pos2(left, top), pos2(right, top + ROW_HEIGHT));
             if source.is_edited(row, c) && row_state != RowState::Deleted {
                 painter.rect_filled(cell, 0.0, t.edited_fill);
+            }
+            if selected.is_some_and(|area| area.contains(row, c)) {
+                painter.rect_filled(cell, 0.0, t.selection);
+            }
+            if source.is_match(row, c) {
+                let mut inside = cell.shrink(2.0);
+                inside.max -= vec2(1.0, 1.0);
+                let stroke = Stroke::new(1.0, t.accent);
+                painter.rect_stroke(inside, 2.0, stroke, StrokeKind::Inside);
             }
             let value = source.cell(row, c);
             let color = if value.is_some() { t.ink } else { t.muted };
@@ -389,16 +572,8 @@ fn cell_text(
     if room <= 0.0 || text.is_empty() {
         return;
     }
-    // A cell shows one line.
-    let one_line;
-    let text = if text.contains(['\n', '\r', '\t']) {
-        one_line = text.replace(['\n', '\r', '\t'], " ");
-        &one_line
-    } else {
-        text
-    };
     let mut job = LayoutJob::single_section(
-        text.to_string(),
+        one_line(text, room),
         TextFormat {
             font_id: theme::body(),
             color,
@@ -420,6 +595,15 @@ fn cell_text(
     painter.galley(pos2(x, y), galley, color);
 }
 
+/// The part of `text` that can be seen in `room` points, on one line. Laying
+/// out the rest of a long text would cost a lot and show nothing.
+fn one_line(text: &str, room: f32) -> String {
+    const NARROWEST: f32 = 3.0;
+    let fits = (room / NARROWEST) as usize + 1;
+    let seen = text.chars().take(fits);
+    seen.map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 fn paint_gutter(
     painter: &Painter,
     t: &Tokens,
@@ -432,16 +616,21 @@ fn paint_gutter(
     let rect = Rect::from_x_y_ranges(left..=body.left(), body.y_range());
     let painter = painter.with_clip_rect(rect);
     painter.rect_filled(rect, 0.0, t.chrome);
+    let selected = state.selection();
 
     for row in viewport::visible(state.scroll_y, body.height(), source.row_count()) {
         let top = layout.row_top(row, state.scroll_y);
         let cell = Rect::from_x_y_ranges(left..=body.left(), top..=top + ROW_HEIGHT);
         let row_state = source.row_state(row);
-        if row == state.cursor.row {
+        if (selected.top..=selected.bottom).contains(&row) {
             painter.rect_filled(cell, 0.0, t.selection);
         }
         let (text, font, color): (String, FontId, Color32) = match row_state.word() {
-            None => (thousands(row + 1), theme::body(), t.muted),
+            None => (
+                thousands(source.row_number(row) + 1),
+                theme::body(),
+                t.muted,
+            ),
             Some(word) => {
                 let color = match row_state {
                     RowState::Edited => t.edited,
@@ -476,6 +665,7 @@ fn paint_header(
     painter.rect_filled(header, 0.0, t.chrome);
 
     let visible = Rect::from_x_y_ranges(layout.body.x_range(), header.y_range());
+    let selected = state.selection();
     let clipped = painter.with_clip_rect(visible);
     for (c, column) in source.columns().iter().enumerate() {
         let (left, right) = layout.column(c);
@@ -483,7 +673,7 @@ fn paint_header(
             continue;
         }
         let cell = Rect::from_x_y_ranges(left..=right, header.y_range());
-        if c == state.cursor.column && source.row_count() > 0 {
+        if (selected.left..=selected.right).contains(&c) && source.row_count() > 0 {
             clipped.rect_filled(cell, 0.0, t.selection);
         }
         let mut job = LayoutJob::default();
@@ -497,14 +687,35 @@ fn paint_header(
             7.0,
             TextFormat::simple(theme::small(), t.muted),
         );
-        job.wrap = TextWrapping::truncate_at_width((cell.width() - 2.0 * CELL_PADDING).max(0.0));
-        let galley = clipped.layout_job(job);
-        let x = match column.align {
-            Align::Left => cell.left() + CELL_PADDING,
-            Align::Right => cell.right() - CELL_PADDING - galley.size().x,
+        let sorted = source.sorted(c);
+        // The mark takes the side the text does not start from.
+        let mark = if sorted.is_some() { SORT_MARK } else { 0.0 };
+        let room = cell.width() - 2.0 * CELL_PADDING - mark;
+        job.wrap = TextWrapping::truncate_at_width(room.max(0.0));
+        let mut galley = clipped.layout_job(job);
+        if galley.elided {
+            // The type is the first to go.
+            let mut job = LayoutJob::default();
+            let format = TextFormat::simple(theme::strong(), t.ink);
+            job.append(&column.name, 0.0, format);
+            job.wrap = TextWrapping::truncate_at_width(room.max(0.0));
+            galley = clipped.layout_job(job);
+        }
+        let (x, mark_x) = match column.align {
+            Align::Left => {
+                let x = cell.left() + CELL_PADDING;
+                (x, x + galley.size().x + mark / 2.0)
+            }
+            Align::Right => {
+                let x = cell.right() - CELL_PADDING - galley.size().x;
+                (x, x - mark / 2.0)
+            }
         };
         let y = cell.center().y - galley.size().y / 2.0;
         clipped.galley(pos2(x, y), galley, t.ink);
+        if let Some(sorted) = sorted {
+            sort_mark(&clipped, t, pos2(mark_x, cell.center().y), sorted);
+        }
         let x = clipped.round_to_pixel_center(right - 1.0);
         clipped.vline(x, header.y_range(), hairline);
     }
@@ -514,18 +725,95 @@ fn paint_header(
     painter.hline(header.x_range(), y, hairline);
 }
 
+/// A triangle that points to where the values grow, and the number of the
+/// column when there are others.
+fn sort_mark(painter: &Painter, t: &Tokens, center: Pos2, sorted: Sorted) {
+    let center = match sorted.order {
+        Some(_) => center - vec2(4.0, 0.0),
+        None => center,
+    };
+    let tip = if sorted.descending { 3.0 } else { -3.0 };
+    let points = vec![
+        center + vec2(-4.0, -tip),
+        center + vec2(4.0, -tip),
+        center + vec2(0.0, tip),
+    ];
+    painter.add(egui::Shape::convex_polygon(points, t.accent, Stroke::NONE));
+    if let Some(order) = sorted.order {
+        painter.text(
+            center + vec2(6.0, 0.0),
+            Align2::LEFT_CENTER,
+            order,
+            theme::small(),
+            t.accent,
+        );
+    }
+}
+
+/// Sorts by the header that is clicked.
+fn sort_headers(
+    ui: &Ui,
+    id: Id,
+    t: &Tokens,
+    layout: &Layout,
+    outer: Rect,
+    source: &dyn RowSource,
+    events: &mut Vec<GridEvent>,
+) {
+    if !source.can_sort() {
+        return;
+    }
+    for (c, column) in source.columns().iter().enumerate() {
+        let (left, right) = layout.column(c);
+        let body = layout.body.x_range();
+        let (left, right) = (left.max(body.min), right.min(body.max));
+        if right - left < 4.0 {
+            continue;
+        }
+        let top = outer.top();
+        let rect = Rect::from_x_y_ranges(left..=right, top..=top + HEADER_HEIGHT);
+        let response = ui.interact(rect, id.with(("header", c)), Sense::CLICK);
+        response.widget_info(|| {
+            let how = match source.sorted(c) {
+                Some(sorted) if sorted.descending => ", em ordem decrescente",
+                Some(_) => ", em ordem crescente",
+                None => "",
+            };
+            let name = &column.name;
+            WidgetInfo::labeled(
+                egui::accesskit::Role::ColumnHeader,
+                true,
+                format!("Coluna {name}{how}"),
+            )
+        });
+        if response.hovered() {
+            let y = ui.painter().round_to_pixel_center(rect.bottom() - 1.0);
+            ui.painter()
+                .hline(rect.x_range(), y, Stroke::new(1.0, t.accent));
+        }
+        if response.clicked() {
+            events.push(GridEvent::Sort {
+                column: c,
+                add: ui.input(|i| i.modifiers.shift),
+            });
+        }
+    }
+}
+
 fn paint_cursor(
     painter: &Painter,
     t: &Tokens,
-    state: &GridState,
+    state: &mut GridState,
     layout: &Layout,
     response: &Response,
     rows: usize,
 ) {
     if rows == 0 || state.widths.is_empty() {
+        state.cursor_rect = None;
         return;
     }
     let mut cell = layout.cell(state.cursor, state.scroll_y);
+    state.cursor_rect = Some(cell);
     cell.max -= vec2(1.0, 1.0);
     let focused = response.has_focus() || state.is_editing();
     let stroke = if focused {
@@ -674,7 +962,7 @@ fn resize_columns(
                 .vline(x, grip.y_range(), Stroke::new(2.0, t.accent));
         }
         if response.double_clicked() {
-            state.widths[c] = measure_column(ui, source, c, f32::INFINITY);
+            state.widths[c] = measure_column(ui, source, c, LONGEST_COLUMN);
         } else if response.dragged() {
             state.widths[c] = (state.widths[c] + response.drag_delta().x).max(MIN_COLUMN);
         }
@@ -701,6 +989,7 @@ fn measure_column(ui: &Ui, source: &dyn RowSource, c: usize, limit: f32) -> f32 
         + width(column.data_type.clone(), theme::small());
     for row in 0..source.row_count().min(MEASURED_ROWS) {
         if let Some(text) = source.cell(row, c) {
+            let text = one_line(&text, limit);
             widest = widest.max(width(text, theme::body()));
         }
     }
@@ -730,8 +1019,43 @@ fn edit_cell(
     }
     let cell = layout.cell(editing.at, state.scroll_y);
     let edit_id = id.with("edit");
+    // Tab goes to the cell beside. It is taken here, or it would also move
+    // the keyboard to the next part of the window.
+    if ui.memory(|memory| memory.has_focus(edit_id)) {
+        let pressed = |modifiers| ui.input_mut(|i| i.consume_key(modifiers, Key::Tab));
+        let motion = if pressed(egui::Modifiers::SHIFT) {
+            Some(Motion::Left)
+        } else if pressed(egui::Modifiers::NONE) {
+            Some(Motion::Right)
+        } else {
+            None
+        };
+        if let Some(motion) = motion {
+            let at = editing.at;
+            events.extend(state.take_edit());
+            state.move_to(at.moved(motion, rows, columns, 1));
+            ui.memory_mut(|memory| memory.request_focus(id));
+            return true;
+        }
+    }
+    let Some(editing) = &mut state.editing else {
+        return false;
+    };
     let fresh = std::mem::take(&mut editing.fresh);
-    let select_all = editing.select_all;
+    if fresh {
+        // Before the field is shown, so it takes what is typed in this frame.
+        let end = egui::text::CCursor::new(editing.text.chars().count());
+        let start = if editing.select_all {
+            egui::text::CCursor::new(0)
+        } else {
+            end
+        };
+        let mut field = egui::text_edit::TextEditState::default();
+        let range = egui::text::CCursorRange::two(start, end);
+        field.cursor.set_char_range(Some(range));
+        field.store(ui.ctx(), edit_id);
+        ui.memory_mut(|memory| memory.request_focus(edit_id));
+    }
 
     let mut child = ui.new_child(UiBuilder::new().max_rect(cell));
     child.set_clip_rect(layout.body);
@@ -740,13 +1064,19 @@ fn edit_cell(
     child
         .painter()
         .rect_filled(cell.shrink2(vec2(2.0, 2.0)), 0.0, t.surface);
-    let mut output = egui::TextEdit::singleline(&mut editing.text)
+    let output = egui::TextEdit::singleline(&mut editing.text)
         .id(edit_id)
         .font(theme::body())
         .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(CELL_PADDING as i8, 0)))
         .align(Align2::LEFT_CENTER)
         .min_size(cell.size())
         .desired_width(cell.width() - 2.0 * CELL_PADDING)
+        .event_filter(EventFilter {
+            tab: true,
+            horizontal_arrows: true,
+            vertical_arrows: true,
+            escape: false,
+        })
         .show(&mut child);
     let name = format!(
         "Editar {}, linha {}",
@@ -756,49 +1086,37 @@ fn edit_cell(
     output
         .response
         .widget_info(|| WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, &name));
-    if fresh {
-        output.response.request_focus();
-        let end = egui::text::CCursor::new(editing.text.chars().count());
-        let start = if select_all {
-            egui::text::CCursor::new(0)
-        } else {
-            end
-        };
-        let range = egui::text::CCursorRange::two(start, end);
-        output.state.cursor.set_char_range(Some(range));
-        output.state.store(ui.ctx(), edit_id);
-        return false;
-    }
-    if !output.response.lost_focus() {
+    let left = output.response.lost_focus();
+    // Enter or Esc can come in the very frame the field appears in, before it
+    // has had the focus to lose.
+    let left_at_once =
+        fresh && (!output.response.has_focus() || ui.input(|i| i.key_pressed(Key::Escape)));
+    if !left && !left_at_once {
         return false;
     }
 
-    let (escape, enter, tab) = ui.input(|i| {
-        (
-            i.key_pressed(Key::Escape),
-            i.key_pressed(Key::Enter),
-            i.key_pressed(Key::Tab),
-        )
-    });
-    let Some(Editing { at, text, .. }) = state.editing.take() else {
+    let (escape, enter) = ui.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
+    let Some(editing) = state.editing.take() else {
         return false;
     };
+    let at = editing.at;
     if !escape {
-        events.push(GridEvent::Edit { at, text });
+        events.extend(editing.into_event());
     }
-    let after = match (enter, tab) {
-        (true, _) => Some(Motion::Down),
-        (_, true) => Some(Motion::Right),
-        _ => None,
-    };
-    if let Some(motion) = after.filter(|_| !escape) {
-        let to = at.moved(motion, rows, columns, 1);
-        state.move_to(to);
+    if enter && !escape {
+        state.move_to(at.moved(Motion::Down, rows, columns, 1));
     }
-    if escape || after.is_some() {
+    if escape || enter {
         ui.memory_mut(|memory| memory.request_focus(id));
     }
     true
+}
+
+/// What a drag of the mouse selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dragging {
+    Cells,
+    Rows,
 }
 
 fn pointer(
@@ -807,34 +1125,116 @@ fn pointer(
     state: &mut GridState,
     layout: &Layout,
     source: &dyn RowSource,
+    events: &mut Vec<GridEvent>,
 ) {
+    let (rows, columns) = (source.row_count(), source.columns().len());
+    if !response.is_pointer_button_down_on() {
+        state.dragging = None;
+    }
+    if state.is_editing() || rows == 0 || columns == 0 {
+        if response.clicked() {
+            response.request_focus();
+        }
+        return;
+    }
+    if response.secondary_clicked() {
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            menu_at(response, state, layout, rows, pos, events);
+        }
+        return;
+    }
     let Some(pos) = response.interact_pointer_pos() else {
         return;
     };
-    if state.is_editing() || !response.is_pointer_button_down_on() && !response.double_clicked() {
+    if !ui.input(|i| i.pointer.primary_down()) && !response.double_clicked() {
         return;
     }
-    response.request_focus();
-    let in_rows = pos.y >= layout.body.top() && pos.y < layout.body.bottom();
-    let row = viewport::row_at(
-        pos.y - layout.body.top(),
-        state.scroll_y,
-        source.row_count(),
-    );
-    let (true, Some(row)) = (in_rows, row) else {
+    let body = layout.body;
+    let last = CellPos {
+        row: rows - 1,
+        column: columns - 1,
+    };
+    if ui.input(|i| i.pointer.primary_pressed()) || response.double_clicked() {
+        response.request_focus();
+        let in_rows = pos.y >= body.top() && pos.y < body.bottom();
+        let row = viewport::row_at(pos.y - body.top(), state.scroll_y, rows);
+        let (true, Some(row)) = (in_rows, row) else {
+            return;
+        };
+        let extend = ui.input(|i| i.modifiers.shift) && !response.double_clicked();
+        if pos.x < body.left() {
+            // The gutter picks whole rows.
+            let from = if extend { state.cursor.row } else { row };
+            state.select(
+                CellPos {
+                    row: from,
+                    column: 0,
+                },
+                CellPos { row, ..last },
+            );
+            state.reveal = false;
+            state.dragging = Some(Dragging::Rows);
+        } else if let Some(column) = layout.column_at(pos.x) {
+            let to = CellPos { row, column };
+            let from = if extend { state.cursor } else { to };
+            state.select(from, to);
+            state.reveal = false;
+            state.dragging = Some(Dragging::Cells);
+            if response.double_clicked() && source.is_editable() {
+                open_editor(state, source, events);
+            }
+        }
+        ui.ctx().request_repaint();
+        return;
+    }
+
+    let Some(dragging) = state.dragging else {
         return;
     };
-    if pos.x < layout.body.left() {
-        // The gutter picks the row and keeps the column.
-        state.cursor.row = row;
-    } else if let Some(column) = layout.column_at(pos.x) {
-        state.cursor = CellPos { row, column };
-        if response.double_clicked() {
-            let text = source.cell(row, column).unwrap_or_default();
-            state.start_edit(text, true);
-        }
+    // Past an edge, the selection goes on one row at a time.
+    let inside = pos.clamp(body.min, body.max - vec2(1.0, 1.0));
+    let Some(row) = viewport::row_at(inside.y - body.top(), state.scroll_y, rows) else {
+        return;
+    };
+    let row = if pos.y >= body.bottom() {
+        (row + 1).min(last.row)
+    } else if pos.y < body.top() {
+        row.saturating_sub(1)
+    } else {
+        row
+    };
+    let column = match dragging {
+        Dragging::Rows => last.column,
+        Dragging::Cells => layout.column_at(inside.x).unwrap_or(last.column),
+    };
+    let to = CellPos { row, column };
+    if to != state.front() {
+        state.select(state.cursor, to);
+        ui.ctx().request_repaint();
     }
-    ui.ctx().request_repaint();
+}
+
+/// Asks for the menu of the cell under the pointer, or of the selection when
+/// the cell is part of it.
+fn menu_at(
+    response: &Response,
+    state: &mut GridState,
+    layout: &Layout,
+    rows: usize,
+    pos: Pos2,
+    events: &mut Vec<GridEvent>,
+) {
+    let row = viewport::row_at(pos.y - layout.body.top(), state.scroll_y, rows);
+    let (true, Some(row)) = (pos.y >= layout.body.top(), row) else {
+        return;
+    };
+    let column = layout.column_at(pos.x).unwrap_or(state.cursor.column);
+    if !state.selection().contains(row, column) {
+        state.select(CellPos { row, column }, CellPos { row, column });
+        state.reveal = false;
+    }
+    response.request_focus();
+    events.push(GridEvent::Menu { at: pos });
 }
 
 fn keyboard(
@@ -843,9 +1243,17 @@ fn keyboard(
     state: &mut GridState,
     layout: &Layout,
     source: &dyn RowSource,
+    arrives: bool,
     events: &mut Vec<GridEvent>,
 ) {
-    if !response.has_focus() || state.is_editing() || source.row_count() == 0 {
+    if !response.has_focus() || state.is_editing() {
+        return;
+    }
+    let editable = source.is_editable();
+    if source.row_count() == 0 {
+        if editable && !arrives && pressed_once(ui, Key::Insert) {
+            events.push(GridEvent::InsertRow);
+        }
         return;
     }
     // Tab is not captured, so the keyboard can always leave the grid.
@@ -855,6 +1263,8 @@ fn keyboard(
             EventFilter {
                 horizontal_arrows: true,
                 vertical_arrows: true,
+                // Esc gives up the selection first, and the grid after.
+                escape: state.reach.is_some(),
                 ..Default::default()
             },
         );
@@ -864,55 +1274,181 @@ fn keyboard(
     let page = viewport::page(layout.body.height());
     let mut changed = false;
     for event in ui.input(|i| i.events.clone()) {
-        let at = state.cursor;
+        // The key that brought the keyboard here is not for the grid as well.
+        // A paste is: it is asked for from a menu.
+        if arrives && !matches!(event, Event::Paste(_)) {
+            continue;
+        }
+        changed |= !matches!(event, Event::PointerMoved(_) | Event::MouseMoved(_));
+        if state.is_editing() {
+            // Opened by an event of this frame. The field takes the keyboard
+            // in the next one, so what was typed until then goes in here.
+            typed_ahead(state, &event, rows, columns, events);
+            continue;
+        }
+        let area = state.selection();
+        let rows_deleted = GridEvent::ToggleDelete {
+            first: area.top,
+            last: area.bottom,
+        };
         match event {
             Event::Key {
                 key,
                 pressed: true,
+                repeat,
                 modifiers,
                 ..
             } => match key {
-                Key::Enter | Key::F2 => {
-                    let text = source.cell(at.row, at.column).unwrap_or_default();
-                    state.start_edit(text, true);
-                    changed = true;
-                    break;
-                }
-                Key::Delete if modifiers.shift => {
-                    events.push(GridEvent::ToggleDelete { row: at.row });
-                    changed = true;
-                }
-                Key::Delete => {
-                    events.push(GridEvent::SetNull { at });
-                    changed = true;
-                }
-                _ => {
-                    if let Some(motion) = Motion::from_key(key, modifiers) {
-                        state.move_to(at.moved(motion, rows, columns, page));
-                        changed = true;
-                    }
-                }
+                Key::Enter | Key::F2 if editable => open_editor(state, source, events),
+                Key::Enter => events.push(GridEvent::OpenText { at: state.cursor }),
+                Key::Escape => state.reach = None,
+                // Holding these keys must not go on adding or switching.
+                Key::Insert | Key::Delete if repeat => {}
+                Key::Insert if editable => events.push(GridEvent::InsertRow),
+                Key::Delete if !editable => {}
+                Key::Delete if modifiers.shift => events.push(rows_deleted),
+                Key::Delete => events.push(GridEvent::SetNull { area }),
+                _ => move_or_select(state, key, modifiers, rows, columns, page),
             },
-            Event::Text(text) if !text.trim().is_empty() => {
-                state.start_edit(text, false);
-                changed = true;
-                break;
-            }
-            Event::Paste(text) => {
-                events.push(GridEvent::Edit {
-                    at,
-                    text: text.trim_end_matches(['\r', '\n']).to_string(),
-                });
-                changed = true;
-            }
-            Event::Copy => {
-                let text = source.cell(at.row, at.column).unwrap_or_default();
-                ui.ctx().copy_text(text);
-            }
+            Event::Text(text) if editable && !text.trim().is_empty() => state.type_over(text),
+            Event::Paste(text) if editable => events.push(GridEvent::Paste { area, text }),
+            // Windows turns Shift+Delete into a cut.
+            Event::Cut if editable && ui.input(|i| i.modifiers.shift) => events.push(rows_deleted),
+            Event::Copy => events.push(GridEvent::Copy { area, cut: false }),
+            Event::Cut => events.push(GridEvent::Copy {
+                area,
+                cut: editable,
+            }),
             _ => {}
         }
     }
     if changed {
         ui.ctx().request_repaint();
+    }
+}
+
+fn move_or_select(
+    state: &mut GridState,
+    key: Key,
+    modifiers: egui::Modifiers,
+    rows: usize,
+    columns: usize,
+    page: usize,
+) {
+    let area = state.selection();
+    let (first, last) = (
+        CellPos::default(),
+        CellPos {
+            row: rows - 1,
+            column: columns - 1,
+        },
+    );
+    match key {
+        Key::A if modifiers.command => {
+            state.select(first, last);
+            // What was in view stays there.
+            state.reveal = false;
+        }
+        Key::Space if modifiers.shift => state.select(
+            CellPos {
+                row: area.top,
+                column: 0,
+            },
+            CellPos {
+                row: area.bottom,
+                ..last
+            },
+        ),
+        Key::Space if modifiers.command => {
+            let (left, right) = (area.left, area.right);
+            state.select(
+                CellPos {
+                    row: 0,
+                    column: left,
+                },
+                CellPos {
+                    column: right,
+                    ..last
+                },
+            );
+            state.reveal = false;
+        }
+        _ => {
+            let plain = egui::Modifiers {
+                shift: false,
+                ..modifiers
+            };
+            let Some(motion) = Motion::from_key(key, plain) else {
+                return;
+            };
+            if modifiers.shift {
+                let to = state.front().moved(motion, rows, columns, page);
+                state.select(state.cursor, to);
+            } else {
+                state.move_to(state.cursor.moved(motion, rows, columns, page));
+            }
+        }
+    }
+}
+
+/// Whether the key was pressed now, and not held since before.
+fn pressed_once(ui: &Ui, wanted: Key) -> bool {
+    ui.input(|i| {
+        let is_it = |event: &Event| {
+            matches!(event, Event::Key { key, pressed: true, repeat: false, .. } if *key == wanted)
+        };
+        i.events.iter().any(is_it)
+    })
+}
+
+/// Opens the editor on the current cell, unless its text does not fit a field
+/// of one line.
+fn open_editor(state: &mut GridState, source: &dyn RowSource, events: &mut Vec<GridEvent>) {
+    let at = state.cursor;
+    let text = source.cell(at.row, at.column).unwrap_or_default();
+    if text.contains(['\n', '\r']) || text.chars().nth(LONGEST_EDIT).is_some() {
+        events.push(GridEvent::OpenText { at });
+    } else {
+        state.edit_text(text);
+    }
+}
+
+/// Applies an event to an editor that is not on screen yet.
+fn typed_ahead(
+    state: &mut GridState,
+    event: &Event,
+    rows: usize,
+    columns: usize,
+    events: &mut Vec<GridEvent>,
+) {
+    let Some(editing) = &mut state.editing else {
+        return;
+    };
+    match event {
+        Event::Text(text) | Event::Paste(text) => {
+            if std::mem::take(&mut editing.select_all) {
+                editing.text.clear();
+            }
+            editing.text.push_str(text);
+        }
+        Event::Key {
+            key, pressed: true, ..
+        } => match key {
+            Key::Enter => {
+                let at = editing.at;
+                events.extend(state.take_edit());
+                state.move_to(at.moved(Motion::Down, rows, columns, 1));
+            }
+            Key::Escape => state.editing = None,
+            Key::Backspace => {
+                if std::mem::take(&mut editing.select_all) {
+                    editing.text.clear();
+                } else {
+                    editing.text.pop();
+                }
+            }
+            _ => {}
+        },
+        _ => {}
     }
 }

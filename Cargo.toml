@@ -1,6 +1,6 @@
 [package]
 name = "ferrous_db"
-version = "0.0.1"
+version = "0.1.0-rc.1"
 edition = "2021"
 # `File::try_lock`, which keeps two sessions off one database, needs 1.89. CI
 # tests the library and the REPL with it.
@@ -11,11 +11,13 @@ repository = "https://github.com/cleissonbarbosa/FerrousDB"
 readme = "README.md"
 keywords = ["database", "sql", "embedded", "repl"]
 categories = ["database-implementations"]
+# Only the files a user of the library needs.
+exclude = ["/.github", "/packaging"]
 
 [features]
-# On by default so `cargo run --bin gui` works as is. Users of the library turn
-# it off with `default-features = false` and need no GTK.
-default = ["gui"]
+# Off by default, so that neither the library nor `cargo install ferrous_db`
+# needs GTK.
+default = []
 gui = ["dep:druid"]
 
 [dependencies]
@@ -26,8 +28,10 @@ druid = { version = "0.8.3", optional = true }
 thiserror = "1.0"
 serde_json = "1.0"
 
+# The shell. Its name is the one people install, so it is not just `repl`.
 [[bin]]
-name = "repl"
+name = "ferrousdb"
+path = "src/bin/repl/main.rs"
 test = false
 
 [[bin]]

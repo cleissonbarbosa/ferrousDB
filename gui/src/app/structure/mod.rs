@@ -1,0 +1,362 @@
+//! A table's structure: its columns, its indexes and the SQL they stand for.
+
+mod cells;
+mod columns;
+mod indexes;
+
+use egui::{
+    accesskit::Role, pos2, vec2, Align, Align2, Button, Frame, Id, Layout, Margin, Panel, Rect,
+    RichText, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
+};
+use ferrous_db::FerrousDB;
+
+use self::cells::{written, Event, Field, PADDING, SIDE};
+use super::{
+    command::Command,
+    structure_tab::{Focus, StructureTab},
+    widgets::{focus_ring, message, primary, toolbar},
+};
+use crate::{
+    editor,
+    format::count,
+    schema::{sql, Draft},
+    theme::{self, Tokens},
+};
+
+/// What the person did that the tab cannot do by itself.
+#[derive(Default)]
+pub struct View {
+    pub command: Option<Command>,
+    /// What the keyboard can go to.
+    pub regions: Vec<Id>,
+    /// A table whose structure is to be shown.
+    pub open: Option<String>,
+}
+
+pub fn show(
+    ui: &mut Ui,
+    tab: &mut StructureTab,
+    db: &FerrousDB,
+    busy: bool,
+    editable: bool,
+) -> View {
+    let t = Tokens::of(ui);
+    let mut view = View::default();
+    tab.check(db);
+    tools(ui, t, tab, editable, &mut view);
+    script(ui, t, tab, busy, &mut view);
+
+    let before = tab.draft.clone();
+    let mut events = Vec::new();
+    // The track of the scroll bar.
+    ui.visuals_mut().extreme_bg_color = t.surface;
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let changes = tab.known().map(|known| known.changes.clone());
+            let changes = changes.unwrap_or_default();
+            let keys = columns::keys(db, tab);
+            let focus = tab.focus.take();
+            let is_new = tab.base.is_none();
+            name(ui, t, tab, focus, editable, &mut events, &mut view);
+            columns::show(
+                ui,
+                t,
+                tab,
+                &changes,
+                &keys,
+                focus,
+                editable,
+                &mut events,
+                &mut view,
+            );
+            indexes::show(ui, t, tab, focus, editable, &mut events, &mut view);
+            if !is_new {
+                uses(ui, t, tab, &mut view);
+            }
+            ui.add_space(16.0);
+        });
+    take(tab, &before, events);
+    view
+}
+
+/// Makes what was done in the frame. `before` is the draft it started with.
+fn take(tab: &mut StructureTab, before: &Draft, events: Vec<Event>) {
+    // The one that was left may have been shown before the other one took the
+    // keyboard.
+    let field = events.iter().rev().find_map(|event| match event {
+        Event::Writing(id) => Some(*id),
+        _ => None,
+    });
+    for event in &events {
+        match event {
+            Event::GiveUp => tab.give_up_field(),
+            Event::Accept => tab.leave_field(),
+            _ => {}
+        }
+    }
+    tab.write_in(field, before);
+    for event in events {
+        match event {
+            Event::Writing(_) | Event::Accept | Event::GiveUp => {}
+            Event::Select(id) => tab.selected = Some(id),
+            Event::Focus(focus) => tab.focus = Some(focus),
+            Event::Step(change) => tab.step(change),
+        }
+    }
+}
+
+fn tools(ui: &mut Ui, t: &Tokens, tab: &StructureTab, editable: bool, view: &mut View) {
+    toolbar(ui, t, |ui| {
+        let mut button = |ui: &mut Ui, label: &str, enabled: bool, command: Command| {
+            if ui
+                .add_enabled(editable && enabled, Button::new(label))
+                .clicked()
+            {
+                view.command = Some(command);
+            }
+        };
+        button(ui, "Nova coluna", true, Command::InsertRow);
+        let label = delete_label(tab.selected_is_dropped());
+        button(ui, label, tab.selected.is_some(), Command::DeleteRow);
+        let (up, down) = (tab.can_move(true), tab.can_move(false));
+        button(ui, "Subir", up, Command::MoveUp);
+        button(ui, "Descer", down, Command::MoveDown);
+        if tab.base.is_some() && ui.available_width() > 110.0 {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Ver linhas").clicked() {
+                    view.command = Some(Command::Structure);
+                }
+            });
+        }
+    });
+}
+
+pub fn delete_label(dropped: bool) -> &'static str {
+    if dropped {
+        "Manter coluna"
+    } else {
+        "Excluir coluna"
+    }
+}
+
+/// The SQL of the table, or of what is to change in it.
+fn script(ui: &mut Ui, t: &Tokens, tab: &StructureTab, busy: bool, view: &mut View) {
+    let Some(known) = tab.known() else {
+        return;
+    };
+    let changed = tab.is_changed();
+    let is_new = tab.base.is_none();
+    let (title, text) = match &tab.base {
+        Some(base) if !changed => (
+            "Definição em SQL".to_string(),
+            sql::definition(base).join("\n\n"),
+        ),
+        Some(_) => {
+            let title = if known.count == 1 {
+                "1 mudança ainda não aplicada".to_string()
+            } else {
+                format!("{} mudanças ainda não aplicadas", known.count)
+            };
+            (title, known.statements.join("\n\n"))
+        }
+        None => (
+            "SQL da tabela nova".to_string(),
+            known.statements.join("\n\n"),
+        ),
+    };
+    // What has no name yet is not wrong, only not done.
+    let undone = known.problem.as_ref().filter(|_| text.is_empty());
+    let undone = undone.filter(|_| tab.stale.is_none()).cloned();
+    let alert = match (&tab.stale, &tab.failed, &known.problem) {
+        (Some(stale), ..) => Some(stale.clone()),
+        (None, Some(failed), _) => Some(format!("Nada foi aplicado. {failed}")),
+        (None, None, Some(problem)) if changed && undone.is_none() => Some(problem.clone()),
+        _ => None,
+    };
+    let can_apply = !busy
+        && (changed || is_new)
+        && known.problem.is_none()
+        && tab.stale.is_none()
+        && !known.statements.is_empty();
+
+    let most = (ui.available_height() - 230.0).max(110.0);
+    Panel::bottom("sql")
+        .resizable(true)
+        .default_size(210.0)
+        .size_range(110.0..=most)
+        .frame(Frame::NONE.fill(t.chrome))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let head = vec2(ui.available_width(), 46.0);
+            ui.allocate_ui_with_layout(head, Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_size(head);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_space(SIDE);
+                ui.label(RichText::new(title).font(theme::strong()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(SIDE);
+                    if changed || is_new {
+                        let label = if is_new {
+                            "Criar tabela".to_string()
+                        } else {
+                            format!("Aplicar {}", count(known.count, "mudança", "mudanças"))
+                        };
+                        let apply = primary(ui, t, &label, can_apply);
+                        view.regions.push(apply.id);
+                        if apply.clicked() {
+                            view.command = Some(Command::Save);
+                        }
+                        let discard = Button::new("Descartar");
+                        if ui.add_enabled(!busy && changed, discard).clicked() {
+                            view.command = Some(Command::Discard);
+                        }
+                    }
+                    let copy = Button::new("Copiar SQL");
+                    if ui.add_enabled(!text.is_empty(), copy).clicked() {
+                        ui.ctx().copy_text(text.clone());
+                    }
+                });
+            });
+            if let Some(alert) = alert {
+                Frame::NONE
+                    .inner_margin(Margin {
+                        left: SIDE as i8,
+                        right: SIDE as i8,
+                        top: 0,
+                        bottom: 9,
+                    })
+                    .show(ui, |ui| {
+                        let label = egui::Label::new(RichText::new(&alert).color(t.danger));
+                        let label = ui.add(label.wrap());
+                        label.widget_info(|| WidgetInfo::labeled(Role::Alert, true, &alert));
+                    });
+            }
+            let area = ui.available_rect_before_wrap();
+            ui.painter().rect_filled(area, 0.0, t.surface);
+            let top = ui.painter().round_to_pixel_center(area.top());
+            let line = Stroke::new(1.0, t.line);
+            ui.painter().hline(area.x_range(), top, line);
+            if let Some(undone) = undone {
+                return message(ui, t, &undone);
+            }
+            ui.visuals_mut().extreme_bg_color = t.surface;
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
+                .show(ui, |ui| {
+                    Frame::NONE.inner_margin(Margin::same(14)).show(ui, |ui| {
+                        let job = editor::colored(&text, t);
+                        let label = egui::Label::new(job).extend().selectable(true);
+                        let response = ui.add(label);
+                        response.widget_info(|| WidgetInfo::labeled(Role::Code, true, &text));
+                    });
+                });
+        });
+}
+
+/// The name of the table.
+fn name(
+    ui: &mut Ui,
+    t: &Tokens,
+    tab: &mut StructureTab,
+    focus: Option<Focus>,
+    editable: bool,
+    events: &mut Vec<Event>,
+    view: &mut View,
+) {
+    let (line, _) = ui.allocate_exact_size(vec2(520.0, 56.0), Sense::hover());
+    ui.painter().text(
+        line.left_center() + vec2(SIDE, 0.0),
+        Align2::LEFT_CENTER,
+        "Nome da tabela",
+        theme::body(),
+        t.muted,
+    );
+    let field = Rect::from_min_size(
+        pos2(line.left() + 128.0, line.center().y - 15.0),
+        vec2(300.0, 30.0),
+    );
+    let is_renamed = (tab.base.as_ref()).is_some_and(|base| base.name != tab.draft.name);
+    let fill = if is_renamed { t.edited_fill } else { t.surface };
+    ui.painter().rect(
+        field,
+        3.0,
+        fill,
+        Stroke::new(1.0, t.line),
+        StrokeKind::Inside,
+    );
+    let id = ui.scope_id().with("table_name");
+    view.regions.insert(0, id);
+    let field = Field {
+        rect: field,
+        id,
+        label: "Nome da tabela".to_string(),
+        hint: "como clientes",
+        mono: false,
+        enabled: editable,
+        padding: PADDING,
+    };
+    let response = field.show(ui, t, &mut tab.draft.name);
+    if focus == Some(Focus::Name) {
+        response.request_focus();
+    }
+    written(&response, events);
+}
+
+/// A title inside the page.
+fn section(ui: &mut Ui, title: &str, note: &str, t: &Tokens) -> Rect {
+    ui.add_space(18.0);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let title = painter.text(
+        rect.left_center() + vec2(SIDE, 0.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::strong(),
+        t.ink,
+    );
+    painter.text(
+        title.right_center() + vec2(14.0, 0.0),
+        Align2::LEFT_CENTER,
+        note,
+        theme::body(),
+        t.muted,
+    );
+    rect
+}
+
+/// What points to the table.
+fn uses(ui: &mut Ui, t: &Tokens, tab: &StructureTab, view: &mut View) {
+    if tab.uses.is_empty() {
+        return;
+    }
+    section(ui, "Quem aponta para ela", "", t);
+    for (at, one) in tab.uses.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add_space(SIDE);
+            let text = format!("{}.{} aponta para {}", one.table, one.column, one.to);
+            let id = ui.scope_id().with(("use", at));
+            let galley = ui
+                .painter()
+                .layout_no_wrap(text.clone(), theme::body(), t.ink);
+            let size = vec2(galley.size().x, 26.0);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let response = ui.interact(rect, id, Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(Role::Link, true, &text));
+            let color = if response.hovered() { t.accent } else { t.ink };
+            let place = pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+            let y = place.y + galley.size().y;
+            ui.painter()
+                .galley_with_override_text_color(place, galley, color);
+            ui.painter()
+                .hline(rect.x_range(), y, Stroke::new(1.0, t.line));
+            focus_ring(ui, t, &response, rect.expand2(vec2(4.0, 0.0)));
+            if response.clicked() {
+                view.open = Some(one.table.clone());
+            }
+        });
+    }
+}

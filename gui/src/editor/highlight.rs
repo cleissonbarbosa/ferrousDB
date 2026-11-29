@@ -76,7 +76,10 @@ pub const KEYWORDS: [&str; 52] = [
     "TEXT",
     "TRUE",
 ];
-const MORE_KEYWORDS: [&str; 6] = ["UNIQUE", "UPDATE", "VALUES", "VIEW", "WHERE", "WITH"];
+const MORE_KEYWORDS: [&str; 14] = [
+    "AFTER", "EXISTS", "FIRST", "IF", "MODIFY", "RENAME", "TO", "UNIQUE", "UPDATE", "VALUES",
+    "USING", "VIEW", "WHERE", "WITH",
+];
 
 pub fn keywords() -> impl Iterator<Item = &'static str> {
     KEYWORDS.into_iter().chain(MORE_KEYWORDS)
@@ -112,17 +115,18 @@ fn first_piece(rest: &str) -> (usize, Kind) {
     if rest.starts_with("--") {
         return (rest.find('\n').unwrap_or(rest.len()), Kind::Comment);
     }
-    if let Some(comment) = rest.strip_prefix("/*") {
-        let end = comment.find("*/").map_or(rest.len(), |end| end + 4);
-        return (end, Kind::Comment);
+    if rest.starts_with("/*") {
+        return (comment(rest), Kind::Comment);
     }
     if first == '\'' {
-        return (quoted(rest), Kind::Text);
+        return (quoted(rest, first), Kind::Text);
     }
-    if first == '"' {
+    if let Some(length) = other_text(rest) {
+        return (length, Kind::Text);
+    }
+    if matches!(first, '"' | '`') {
         // A quoted name.
-        let end = rest[1..].find('"').map_or(rest.len(), |end| end + 2);
-        return (end, Kind::Plain);
+        return (quoted(rest, first), Kind::Plain);
     }
     if first.is_ascii_digit() {
         let end = rest
@@ -142,13 +146,75 @@ fn first_piece(rest: &str) -> (usize, Kind) {
     (first.len_utf8(), Kind::Plain)
 }
 
-/// Length of the text literal `rest` starts with, where `''` stands for one
-/// quote. A literal that is not closed runs to the end.
-fn quoted(rest: &str) -> usize {
+/// Length of the text `rest` starts with, when it is not in single quotes
+/// alone. The engine reads these and has no use for them.
+fn other_text(rest: &str) -> Option<usize> {
+    if let Some(after) = rest.strip_prefix('$') {
+        let tag = after.find(|c| !is_name(c))? + 2;
+        let tag = rest.get(..tag).filter(|tag| tag.ends_with('$'))?;
+        let end = rest[tag.len()..].find(tag);
+        return Some(end.map_or(rest.len(), |end| end + 2 * tag.len()));
+    }
+    let after = rest.get(1..)?;
+    if rest.starts_with(['e', 'E']) && after.starts_with('\'') {
+        return Some(1 + escaped(after));
+    }
+    if rest.starts_with(['r', 'R', 'b', 'B']) {
+        for quotes in ["'''", "\"\"\""] {
+            if let Some(text) = after.strip_prefix(quotes) {
+                let end = text.find(quotes);
+                return Some(end.map_or(rest.len(), |end| end + 1 + 2 * quotes.len()));
+            }
+        }
+    }
+    None
+}
+
+/// Length of the text in single quotes `rest` starts with, where a backslash
+/// takes the meaning from what follows it.
+fn escaped(rest: &str) -> usize {
+    let mut chars = rest.char_indices().skip(1).peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '\'' if chars.peek().is_some_and(|&(_, next)| next == '\'') => {
+                chars.next();
+            }
+            '\'' => return at + 1,
+            _ => {}
+        }
+    }
+    rest.len()
+}
+
+/// Length of the comment `rest` starts with. Comments can be inside others, as
+/// the engine reads them. One that is not closed runs to the end.
+fn comment(rest: &str) -> usize {
+    let mut open = 1;
+    let mut last = ' ';
+    for (at, c) in rest.char_indices().skip(2) {
+        match (last, c) {
+            ('/', '*') => open += 1,
+            ('*', '/') => open -= 1,
+            _ => {}
+        }
+        if open == 0 {
+            return at + 1;
+        }
+        last = c;
+    }
+    rest.len()
+}
+
+/// Length of the text or name in quotes `rest` starts with, where two quotes
+/// stand for one. What is not closed runs to the end.
+fn quoted(rest: &str, quote: char) -> usize {
     let mut at = 1;
-    while let Some(quote) = rest[at..].find('\'') {
-        at += quote + 1;
-        if !rest[at..].starts_with('\'') {
+    while let Some(next) = rest[at..].find(quote) {
+        at += next + 1;
+        if !rest[at..].starts_with(quote) {
             return at;
         }
         at += 1;
@@ -201,6 +267,29 @@ mod tests {
         assert_eq!(split("'D''Ávila' x"), [("'D''Ávila'", Text), (" x", Plain)]);
     }
 
+    #[test]
+    fn comments_can_be_inside_others() {
+        use Kind::*;
+        assert_eq!(
+            split("/* a /* b */ c */ x"),
+            [("/* a /* b */ c */", Comment), (" x", Plain)]
+        );
+        assert_eq!(split("/* /* */ x"), [("/* /* */ x", Comment)]);
+        assert_eq!(split("/*/ x"), [("/*/ x", Comment)]);
+    }
+
+    #[test]
+    fn texts_can_be_written_in_other_ways() {
+        use Kind::*;
+        assert_eq!(split("$$a;b$$ x"), [("$$a;b$$", Text), (" x", Plain)]);
+        assert_eq!(split("$t$a$$b$t$x"), [("$t$a$$b$t$", Text), ("x", Plain)]);
+        assert_eq!(split("$1;$ x")[0], ("$", Plain));
+        assert_eq!(split(r"E'a\';' x"), [(r"E'a\';'", Text), (" x", Plain)]);
+        assert_eq!(split(r"E'a\\' x"), [(r"E'a\\'", Text), (" x", Plain)]);
+        assert_eq!(split("R'''a'b''' x"), [("R'''a'b'''", Text), (" x", Plain)]);
+        assert_eq!(split("e x"), [("e x", Plain)], "a name");
+    }
+
     /// The editor runs this on every keystroke, so half-typed text of any
     /// kind must be covered exactly, without panicking inside a character.
     #[test]
@@ -216,6 +305,23 @@ mod tests {
             "/*",
             "/* a",
             "/**/",
+            "/*/",
+            "/* /* */",
+            "/* ç /* 😀 */ é */ x",
+            "`a``b",
+            "$",
+            "$$",
+            "$a",
+            "$ç$ x $ç$ y",
+            "$😀",
+            "E'a\\",
+            "e'ç\\'😀",
+            "e'a''b' c",
+            "R'''a",
+            "b\"\"\"ç\"\"\" d",
+            "E",
+            "$1",
+            "\"a\"\"b\" c",
             "-",
             "/",
             "ação ção",

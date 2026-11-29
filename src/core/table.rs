@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use super::{constraints::column_from_text, error_handling::FerrousDBError, row::Row};
+use super::{
+    constraints::column_from_text, error_handling::FerrousDBError, names::sql_name, row::Row,
+};
 
 /// The name stored for a column type, accepting the usual SQL spellings
 /// (`INT`, `varchar(50)`, `bool`, ...). `None` for a type there are no values
@@ -34,6 +36,20 @@ pub struct ColumnSchema {
     pub constraints: Vec<Constraint>,
 }
 
+impl Constraint {
+    /// The constraint as it has to be written in a statement, with its names
+    /// in quotes when they need them.
+    pub fn to_sql(&self) -> String {
+        match self {
+            Constraint::ForeignKey {
+                ref_table,
+                ref_column,
+            } => format!("REFERENCES {} ({})", sql_name(ref_table), sql_name(ref_column)),
+            other => other.to_string(),
+        }
+    }
+}
+
 /// Writes the constraint the way it is written in a `CREATE TABLE`.
 impl std::fmt::Display for Constraint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -65,6 +81,17 @@ impl ColumnSchema {
             data_type,
             constraints,
         }
+    }
+
+    /// The column as it has to be written in a statement, with its names in
+    /// quotes when they need them.
+    pub fn to_sql(&self) -> String {
+        let mut sql = format!("{} {}", sql_name(&self.name), self.data_type);
+        for constraint in &self.constraints {
+            sql.push(' ');
+            sql.push_str(&constraint.to_sql());
+        }
+        sql
     }
 }
 

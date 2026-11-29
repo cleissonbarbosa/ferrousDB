@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=FerrousDB
+Comment=View and edit FerrousDB databases
+Comment[pt_BR]=Ver e editar bancos FerrousDB
+Exec=ferrousdb-gui
+Icon=ferrousdb
+Terminal=false
+Categories=Development;Database;
+StartupWMClass=ferrousdb

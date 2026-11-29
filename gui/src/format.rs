@@ -2,8 +2,16 @@
 
 /// `n` with the thousands separated the Brazilian way, as in `100.000`.
 pub fn thousands(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    signed(n as i128)
+}
+
+/// A number that may be negative, with the thousands separated.
+pub fn signed(n: i128) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    if n < 0 {
+        out.push('-');
+    }
     for (i, digit) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push('.');
@@ -16,6 +24,28 @@ pub fn thousands(n: usize) -> String {
 /// `n` followed by the noun in the right number, as in `1 linha`.
 pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", thousands(n), if n == 1 { one } else { many })
+}
+
+/// How long something took, as in `3 ms` or `1,2 s`.
+pub fn duration(time: std::time::Duration) -> String {
+    let milliseconds = time.as_secs_f64() * 1e3;
+    if milliseconds < 1.0 {
+        "menos de 1 ms".to_string()
+    } else if milliseconds < 1e3 {
+        format!("{milliseconds:.0} ms")
+    } else {
+        format!("{:.1} s", milliseconds / 1e3).replace('.', ",")
+    }
+}
+
+/// How long ago something was, from its age in seconds.
+pub fn ago(seconds: u64) -> String {
+    match seconds {
+        0..60 => "agora há pouco".to_string(),
+        60..3_600 => format!("há {} min", seconds / 60),
+        3_600..86_400 => format!("há {} h", seconds / 3_600),
+        _ => format!("há {}", count((seconds / 86_400) as usize, "dia", "dias")),
+    }
 }
 
 #[cfg(test)]
@@ -33,6 +63,30 @@ mod tests {
         ] {
             assert_eq!(thousands(n), text);
         }
+    }
+
+    #[test]
+    fn durations_are_short() {
+        use std::time::Duration;
+        assert_eq!(duration(Duration::from_micros(300)), "menos de 1 ms");
+        assert_eq!(duration(Duration::from_micros(3_400)), "3 ms");
+        assert_eq!(duration(Duration::from_millis(1_240)), "1,2 s");
+    }
+
+    #[test]
+    fn negative_numbers_keep_their_sign() {
+        assert_eq!(signed(-1_234_567), "-1.234.567");
+        assert_eq!(signed(-12), "-12");
+        assert_eq!(signed(0), "0");
+    }
+
+    #[test]
+    fn ages_are_in_the_largest_unit() {
+        assert_eq!(ago(5), "agora há pouco");
+        assert_eq!(ago(60), "há 1 min");
+        assert_eq!(ago(7_300), "há 2 h");
+        assert_eq!(ago(86_400), "há 1 dia");
+        assert_eq!(ago(864_000), "há 10 dias");
     }
 
     #[test]

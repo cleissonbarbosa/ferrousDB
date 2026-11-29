@@ -1,12 +1,17 @@
 [package]
 name = "ferrous_gui"
-version = "0.0.1"
+version = "0.1.0-rc.1"
 edition = "2021"
 publish = false
 description = "Desktop client for FerrousDB"
+license = "MIT"
 
 # Its own workspace, so building the GUI never touches the engine's lock file.
 [workspace]
+
+[[bin]]
+name = "ferrousdb-gui"
+path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.37.0", default-features = false, features = [
@@ -17,6 +22,13 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "x11",
 ] }
 egui = { version = "0.37.0", default-features = false }
+ferrous_db = { path = "..", default-features = false }
+rfd = { version = "0.18", default-features = false, features = [
+    "wayland",
+    "xdg-portal",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [dev-dependencies]
 egui_kittest = { version = "0.37.0", features = ["snapshot", "wgpu"] }

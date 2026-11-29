@@ -1,0 +1,1743 @@
+//! The window: what is open, what is being done and where everything goes.
+
+mod command;
+mod diagram;
+mod dialogs;
+mod find;
+mod history;
+mod menu;
+mod query;
+mod review;
+mod session;
+mod sidebar;
+mod start;
+mod structure;
+mod structure_tab;
+mod table;
+mod table_tab;
+mod tabs;
+mod view;
+mod widgets;
+mod work;
+
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use egui::{Context, Frame, Id, Margin, Panel, Ui};
+use ferrous_db::FerrousDB;
+
+pub use self::{
+    command::Command,
+    diagram::DiagramTab,
+    session::{Content, QueryTab, Session},
+    structure_tab::StructureTab,
+    table_tab::TableTab,
+};
+use self::{
+    dialogs::{CellText, TextChoice},
+    history::HistoryState,
+    menu::{ContextMenu, MenuState},
+    sidebar::SidebarState,
+    start::StartState,
+    structure_tab::Focus,
+    table_tab::Copied,
+    tabs::TabsState,
+    work::{Queued, Work},
+};
+use crate::{
+    engine,
+    files::{self, Pick, Picker},
+    grid::{CellPos, RowSource as _},
+    job::Job,
+    library::{self, Library},
+    pending::RowId,
+    schema::{sql, Definition},
+    settings::{self, Settings, ThemeChoice, WindowSize},
+    theme::Tokens,
+};
+
+/// How often the open tabs are written down, in case the program is killed.
+const KEEP_TABS: Duration = Duration::from_secs(10);
+
+/// Recent databases listed in the menu. The start screen lists all of them.
+const RECENT_IN_MENU: usize = 6;
+
+/// What was asked for and waits for the changes to be written or given up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Then {
+    CloseTab(u64),
+    CloseDatabase,
+    Open(PathBuf, Pick),
+    Quit,
+    /// Makes the changes of these structures, and then something else.
+    Define(Vec<u64>, Option<Box<Then>>),
+}
+
+enum Dialog {
+    Unsaved {
+        tabs: Vec<u64>,
+        then: Then,
+    },
+    Shortcuts,
+    /// A saved query that changed is being closed.
+    UnsavedQuery {
+        tab: u64,
+        name: String,
+    },
+    /// A name for the query of a tab, in the place of the one it has when it
+    /// is being renamed.
+    Name {
+        tab: u64,
+        renaming: Option<String>,
+        name: String,
+        error: Option<String>,
+    },
+    DeleteQuery {
+        name: String,
+    },
+    DropTable {
+        name: String,
+    },
+    History(HistoryState),
+    ClearHistory(HistoryState),
+    /// The text of a cell of a tab. Without a row, it is of a result, which
+    /// does not change.
+    Text {
+        tab: u64,
+        cell: Option<(RowId, usize)>,
+        /// Of the rows of the tab.
+        generation: u64,
+        text: CellText,
+    },
+}
+
+struct Notice {
+    text: String,
+    error: bool,
+    since: Instant,
+}
+
+/// What is told and is not a problem goes away after this long.
+const NOTICE: Duration = Duration::from_secs(7);
+
+pub struct App {
+    session: Option<Session>,
+    settings: Settings,
+    settings_path: Option<PathBuf>,
+    /// The settings as they were last written, or tried to be.
+    saved: Settings,
+    /// The settings as the file had them when it was last seen.
+    base: Settings,
+    library: Library,
+    home: Option<PathBuf>,
+    picker: Picker,
+    picking: Option<(Pick, Job<Option<PathBuf>>)>,
+    work: Option<Work>,
+    /// What waits for the work to end.
+    queued: VecDeque<Queued>,
+    /// What was copied from a grid.
+    copied: Option<Copied>,
+    context: ContextMenu,
+    /// The menu of a table in the list of objects, and which table.
+    table_menu: ContextMenu,
+    table_menu_of: String,
+    notice: Option<Notice>,
+    dialog: Option<Dialog>,
+    /// Whether the dialog appears in this frame.
+    dialog_fresh: bool,
+    /// What had the keyboard before the dialog.
+    dialog_before: Option<Id>,
+    /// What gets the keyboard back, and how many frames from now: nothing
+    /// behind a dialog can take it until the dialog is really gone.
+    restore: Option<(Id, u8)>,
+    menu: MenuState,
+    sidebar: SidebarState,
+    tabs: TabsState,
+    start: StartState,
+    /// What the keyboard can go to below the grid.
+    below: Vec<Id>,
+    ready: bool,
+    kept: Instant,
+    /// Whether something may have changed in the tabs since then.
+    unkept: bool,
+    quit_when_done: bool,
+    leaving: bool,
+    title: String,
+}
+
+impl App {
+    /// A window that keeps its settings in `settings_path`, or nowhere.
+    pub fn new(settings_path: Option<PathBuf>) -> Self {
+        let settings = settings_path
+            .as_deref()
+            .map_or_else(Settings::default, Settings::load);
+        let library = settings_path
+            .as_deref()
+            .map_or_else(Library::default, |path| {
+                Library::load(&library::beside(path))
+            });
+        App {
+            session: None,
+            library,
+            saved: settings.clone(),
+            base: settings.clone(),
+            settings,
+            settings_path,
+            home: settings::home(),
+            picker: files::system_picker(),
+            picking: None,
+            work: None,
+            queued: VecDeque::new(),
+            copied: None,
+            context: ContextMenu::default(),
+            table_menu: ContextMenu::default(),
+            table_menu_of: String::new(),
+            notice: None,
+            dialog: None,
+            dialog_fresh: false,
+            dialog_before: None,
+            restore: None,
+            menu: MenuState::default(),
+            sidebar: SidebarState::default(),
+            tabs: TabsState::default(),
+            start: StartState::default(),
+            below: Vec::new(),
+            ready: false,
+            kept: Instant::now(),
+            unkept: true,
+            quit_when_done: false,
+            leaving: false,
+            title: String::new(),
+        }
+    }
+
+    /// Asks for files in another way than the system's dialog.
+    pub fn with_picker(mut self, picker: Picker) -> Self {
+        self.picker = picker;
+        self
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn library(&self) -> &Library {
+        &self.library
+    }
+
+    pub fn library_mut(&mut self) -> &mut Library {
+        &mut self.library
+    }
+
+    pub fn session(&self) -> Option<&Session> {
+        self.session.as_ref()
+    }
+
+    pub fn session_mut(&mut self) -> Option<&mut Session> {
+        self.session.as_mut()
+    }
+
+    /// Whether something is being done away from the screen.
+    pub fn is_working(&self) -> bool {
+        self.work.is_some() || self.picking.is_some()
+    }
+
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_ref().map(|notice| notice.text.as_str())
+    }
+
+    /// Whether the window may close now.
+    pub fn is_leaving(&self) -> bool {
+        self.leaving
+    }
+
+    /// Shows a database that is already in memory.
+    pub fn show_database(&mut self, path: &Path, db: FerrousDB) {
+        self.start_session(path.to_path_buf(), db);
+    }
+
+    /// Opens the database at `path`.
+    pub fn open(&mut self, ctx: &Context, path: &Path) {
+        self.leave(ctx, Then::Open(path.to_path_buf(), Pick::Open));
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.prepare(&ctx);
+        self.restore_focus(&ctx);
+        self.poll(&ctx);
+        self.dropped(&ctx);
+        self.closing(&ctx);
+        self.read_rows(&ctx);
+        if self.dialog.is_none() {
+            if let Some(command) = Command::pressed(&ctx, self.active_is_query()) {
+                self.run(&ctx, command);
+            }
+        }
+
+        let t = Tokens::of(ui);
+        let chrome = Frame::NONE.fill(t.chrome);
+        Panel::top("menu")
+            .exact_size(34.0)
+            .frame(chrome.inner_margin(Margin::symmetric(8, 2)))
+            .show(ui, |ui| self.show_menu(ui));
+        if self.notice.is_some() {
+            self.show_notice(ui);
+        }
+        Panel::bottom("status")
+            .exact_size(30.0)
+            .frame(chrome.inner_margin(Margin::symmetric(12, 0)))
+            .show(ui, |ui| self.show_status(ui));
+        if self.session.is_some() && self.settings.sidebar {
+            Panel::left("objects")
+                .default_size(236.0)
+                .size_range(160.0..=420.0)
+                .frame(chrome)
+                .show(ui, |ui| self.show_sidebar(ui));
+        } else {
+            self.sidebar.hide();
+        }
+        egui::CentralPanel::no_frame()
+            .frame(Frame::NONE.fill(t.surface))
+            .show(ui, |ui| {
+                if self.session.is_some() {
+                    self.show_tabs(ui);
+                } else {
+                    self.show_start(ui);
+                }
+            });
+        self.show_context(ui);
+        self.show_dialog(ui);
+        self.update_title(&ctx);
+        self.keep_tabs_now_and_then(&ctx);
+        self.save_settings();
+    }
+
+    /// Applies the settings to the window, once.
+    fn prepare(&mut self, ctx: &Context) {
+        if std::mem::replace(&mut self.ready, true) {
+            return;
+        }
+        if self.settings.theme != ThemeChoice::System {
+            ctx.set_theme(self.settings.theme.preference());
+        }
+        if self.settings.zoom != 1.0 {
+            ctx.set_zoom_factor(self.settings.zoom);
+        }
+        ctx.options_mut(|options| {
+            // These are commands of the window, so they are in the menus too.
+            options.zoom_with_keyboard = false;
+            options.quit_shortcuts.clear();
+        });
+    }
+
+    /// Whether something that cannot wait is being done. Reading the rows can.
+    fn busy(&self) -> bool {
+        let works = self.work.as_ref().is_some_and(|work| !work.only_reads());
+        works || self.picking.is_some() || self.is_opening()
+    }
+
+    /// Whether this database is about to go, so that a change made now would
+    /// be lost.
+    fn is_opening(&self) -> bool {
+        let goes = |queued: &Queued| matches!(queued, Queued::Then(_));
+        matches!(self.work, Some(Work::Open { .. })) || self.queued.iter().any(goes)
+    }
+
+    // ------------------------------------------------------------ commands
+
+    /// Whether a command does something now.
+    pub fn can(&self, command: Command) -> bool {
+        let busy = self.busy();
+        let session = self.session.as_ref();
+        let has_db = session.is_some_and(|session| session.db.is_some());
+        let tab = session.and_then(Session::active_tab);
+        let table = match tab.map(|tab| &tab.content) {
+            Some(Content::Table(table)) => Some(table),
+            _ => None,
+        };
+        let query = match tab.map(|tab| &tab.content) {
+            Some(Content::Query(query)) => Some(query),
+            _ => None,
+        };
+        let structure = match tab.map(|tab| &tab.content) {
+            Some(Content::Structure(structure)) => Some(structure),
+            _ => None,
+        };
+        let current = session.and_then(Session::current_table);
+        // Whether there is something in the query.
+        let written = query.is_some_and(|query| !query.editor.text.trim().is_empty());
+        let db = session.and_then(|session| session.db.as_ref());
+        let editable = has_db && !self.is_opening();
+        let some_row = match (table, db) {
+            (Some(table), Some(db)) => table.overlay(db).row_count() > 0,
+            _ => false,
+        };
+        match command {
+            Command::NewDatabase | Command::OpenDatabase => !busy,
+            Command::CloseDatabase => session.is_some() && !busy,
+            Command::Save => match (table, structure) {
+                (Some(table), _) => !busy && (table.change_count() > 0 || table.grid.is_editing()),
+                (None, Some(structure)) => !busy && has_db && structure.is_changed(),
+                (None, None) => written,
+            },
+            Command::SaveQuery | Command::SaveQueryAs => written,
+            Command::RenameQuery | Command::DeleteQuery => {
+                query.is_some_and(|query| query.saved.is_some())
+            }
+            Command::GoToError => query.is_some_and(|query| query.editor.error().is_some()),
+            Command::Complete | Command::ToggleComment => query.is_some(),
+            Command::History => session.is_some(),
+            Command::Discard => {
+                let structure = structure.is_some_and(|structure| structure.is_changed());
+                !busy && (structure || table.is_some_and(|table| !table.pending.is_empty()))
+            }
+            Command::InsertRow => editable && (table.is_some() || structure.is_some()),
+            Command::DeleteRow => {
+                let column = structure.is_some_and(|structure| structure.selected.is_some());
+                editable && (some_row || column)
+            }
+            Command::Undo => {
+                let structure = structure.is_some_and(|structure| structure.can_undo());
+                editable && (structure || table.is_some_and(|table| table.pending.can_undo()))
+            }
+            Command::Redo => {
+                let structure = structure.is_some_and(|structure| structure.can_redo());
+                editable && (structure || table.is_some_and(|table| table.pending.can_redo()))
+            }
+            Command::NewTable => editable,
+            Command::Diagram => has_db,
+            Command::Structure | Command::CopyDefinition => has_db && current.is_some(),
+            Command::RenameTable => editable && current.is_some(),
+            Command::DropTable => !busy && has_db && current.is_some(),
+            Command::NewIndex => {
+                let free = |structure: &StructureTab| structure.draft.unindexed().next().is_some();
+                editable && structure.map_or(current.is_some(), |structure| free(structure))
+            }
+            Command::MoveUp | Command::MoveDown => {
+                let up = command == Command::MoveUp;
+                editable && structure.is_some_and(|structure| structure.can_move(up))
+            }
+            Command::ContextMenu => some_row || self.sidebar.marked_table().is_some(),
+            Command::Copy | Command::OpenText | Command::SelectAll | Command::FilterByValue => {
+                some_row
+            }
+            Command::Paste => editable && table.is_some(),
+            Command::SetNull => editable && some_row,
+            Command::Find
+            | Command::Replace
+            | Command::SortAscending
+            | Command::SortDescending
+            | Command::Filter => has_db && table.is_some(),
+            Command::FindNext | Command::FindPrevious => {
+                has_db && table.is_some_and(|table| table.find.open)
+            }
+            Command::ClearSort => table.is_some_and(|table| !table.applied().sort.is_empty()),
+            Command::ClearFilter => table.is_some_and(|table| !table.applied().filter.is_empty()),
+            Command::NewQuery => session.is_some(),
+            Command::Run | Command::RunAll => !busy && has_db && written,
+            Command::CloseTab => tab.is_some() && has_db,
+            Command::ReopenTab => has_db && session.is_some_and(Session::can_reopen),
+            Command::NextTab | Command::PreviousTab => {
+                session.is_some_and(|session| session.tabs.len() > 1)
+            }
+            Command::Sidebar => session.is_some(),
+            Command::Quit
+            | Command::ThemeSystem
+            | Command::ThemeLight
+            | Command::ThemeDark
+            | Command::ZoomIn
+            | Command::ZoomOut
+            | Command::ZoomReset
+            | Command::NextRegion
+            | Command::PreviousRegion
+            | Command::Menu
+            | Command::Shortcuts => true,
+        }
+    }
+
+    pub fn run(&mut self, ctx: &Context, command: Command) {
+        if !self.can(command) {
+            return;
+        }
+        match command {
+            Command::NewDatabase => self.pick(ctx, Pick::Create),
+            Command::OpenDatabase => self.pick(ctx, Pick::Open),
+            Command::CloseDatabase => self.leave(ctx, Then::CloseDatabase),
+            Command::Quit => self.leave(ctx, Then::Quit),
+            Command::Save if self.active_is_query() => self.save_query(ctx),
+            Command::SaveQuery => self.save_query(ctx),
+            Command::SaveQueryAs => self.ask_name(ctx, None),
+            Command::RenameQuery => {
+                let query = self.session.as_mut().and_then(Session::active_query);
+                let renaming = query.and_then(|query| query.saved.clone());
+                self.ask_name(ctx, renaming);
+            }
+            Command::DeleteQuery => {
+                let query = self.session.as_mut().and_then(Session::active_query);
+                if let Some(name) = query.and_then(|query| query.saved.clone()) {
+                    self.ask(ctx, Dialog::DeleteQuery { name });
+                }
+            }
+            Command::GoToError => self.in_query(|query| {
+                if let Some(error) = query.editor.error() {
+                    query.editor.select(error);
+                }
+            }),
+            Command::Complete => self.in_query(|query| query.editor.ask_completions()),
+            Command::ToggleComment => self.in_query(|query| query.editor.toggle_comment()),
+            Command::History => self.ask(ctx, Dialog::History(HistoryState::default())),
+            Command::Save if self.in_structure(|_, _| {}) => {
+                let tab = self.session.as_ref().and_then(Session::active_tab);
+                if let Some(tab) = tab.map(|tab| tab.id) {
+                    self.apply_structure(ctx, tab, None);
+                }
+            }
+            Command::Discard if self.in_structure(|_, _| {}) => {
+                let mut gone = false;
+                self.in_structure(|structure, db| gone = !structure.discard(db));
+                let tab = self.session.as_ref().and_then(Session::active_tab);
+                if let Some(tab) = tab.map(|tab| tab.id).filter(|_| gone) {
+                    self.proceed(ctx, Then::CloseTab(tab));
+                }
+                // The button that was pressed is gone.
+                if let Some(session) = &mut self.session {
+                    session.focus_content();
+                }
+            }
+            Command::Undo if self.in_structure(|structure, _| structure.undo()) => {}
+            Command::Redo if self.in_structure(|structure, _| structure.redo()) => {}
+            Command::InsertRow if self.in_structure(|structure, _| structure.add_column()) => {}
+            Command::DeleteRow if self.in_structure(|structure, _| structure.toggle_drop()) => {}
+            Command::MoveUp | Command::MoveDown => {
+                let up = command == Command::MoveUp;
+                self.in_structure(|structure, _| structure.move_selected(up));
+            }
+            Command::NewTable => {
+                if let Some(session) = &mut self.session {
+                    session.open_new_table();
+                }
+            }
+            Command::Diagram => {
+                if let Some(session) = &mut self.session {
+                    session.open_diagram();
+                }
+            }
+            Command::Structure
+            | Command::RenameTable
+            | Command::CopyDefinition
+            | Command::NewIndex
+            | Command::DropTable => {
+                let table = self.session.as_ref().and_then(Session::current_table);
+                match table.map(String::from) {
+                    Some(table) => self.run_on_table(ctx, command, &table),
+                    // A table that is not there yet.
+                    None => {
+                        let add = command == Command::NewIndex;
+                        self.in_structure(|structure, _| {
+                            if add {
+                                structure.add_index();
+                            }
+                        });
+                    }
+                }
+            }
+            Command::Save => {
+                if let Some(session) = &mut self.session {
+                    if session.finish_edit() {
+                        let tab = session.active_tab().map(|tab| tab.id);
+                        self.save(ctx, tab.into_iter().collect(), None);
+                    }
+                }
+            }
+            Command::Discard => self.in_grid(|table, _| {
+                table.failed = None;
+                table.pending.discard();
+            }),
+            Command::Undo => self.in_grid(|table, db| table.undo(db)),
+            Command::Redo => self.in_grid(|table, db| table.redo(db)),
+            Command::Copy => self.copy(ctx),
+            Command::Paste => {
+                self.in_grid(|_, _| {});
+                // The text comes as if it was pasted with the keyboard.
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            Command::SetNull => {
+                self.in_grid(|table, db| table.set_null(db, table.grid.selection()));
+            }
+            Command::OpenText => {
+                let cursor = self.active_table().and_then(|(table, db)| {
+                    // What is being typed comes first.
+                    (table.finish_edit(&db)).then(|| table.grid.cursor())
+                });
+                if let Some(cursor) = cursor {
+                    self.open_text(ctx, cursor);
+                }
+            }
+            Command::SelectAll => self.in_grid(|table, db| {
+                let last = CellPos {
+                    row: table.overlay(db).row_count().saturating_sub(1),
+                    column: table.columns.len().saturating_sub(1),
+                };
+                table.grid.select(CellPos::default(), last);
+            }),
+            Command::InsertRow => self.in_grid(|table, db| table.insert_row(db)),
+            Command::DeleteRow => self.in_grid(|table, db| {
+                let area = table.grid.selection();
+                table.toggle_delete(db, area.top, area.bottom);
+            }),
+            Command::Find => self.in_table(|table| table.find.show(false)),
+            Command::Replace => self.in_table(|table| table.find.show(true)),
+            Command::FindNext | Command::FindPrevious => {
+                let action = match command {
+                    Command::FindNext => find::Action::Next,
+                    _ => find::Action::Previous,
+                };
+                if let Some((table, db)) = self.active_table() {
+                    table::found(table, &db, action);
+                }
+            }
+            Command::SortAscending => self.in_grid(|table, _| table.sort(false)),
+            Command::SortDescending => self.in_grid(|table, _| table.sort(true)),
+            Command::ClearSort => self.in_grid(|table, _| table.wanted.sort.clear()),
+            Command::Filter => self.in_table(|table| table.focus_filter = true),
+            Command::FilterByValue => self.in_grid(|table, db| table.filter_by_value(db)),
+            Command::ClearFilter => self.in_grid(|table, _| table.set_filter("")),
+            Command::ContextMenu if self.sidebar.marked_table().is_some() => {
+                if let Some((table, at)) = self.sidebar.marked_table() {
+                    self.table_menu_of = table;
+                    self.table_menu.open(ctx, at);
+                }
+            }
+            Command::ContextMenu => {
+                let rect = self
+                    .active_table()
+                    .and_then(|(table, _)| table.grid.cursor_rect());
+                if let Some(rect) = rect {
+                    self.context.open(ctx, rect.left_bottom());
+                }
+            }
+            Command::NewQuery => {
+                if let Some(session) = &mut self.session {
+                    session.open_query("");
+                }
+            }
+            Command::Run => self.run_query(ctx, false),
+            Command::RunAll => self.run_query(ctx, true),
+            Command::CloseTab => {
+                let tab = self.session.as_ref().and_then(Session::active_tab);
+                if let Some(id) = tab.map(|tab| tab.id) {
+                    self.leave(ctx, Then::CloseTab(id));
+                }
+            }
+            Command::ReopenTab => {
+                if let Some(session) = &mut self.session {
+                    session.reopen();
+                }
+            }
+            Command::NextTab | Command::PreviousTab => {
+                if let Some(session) = &mut self.session {
+                    let count = session.tabs.len();
+                    let step = if command == Command::NextTab {
+                        1
+                    } else {
+                        count - 1
+                    };
+                    session.activate((session.active() + step) % count);
+                }
+            }
+            Command::Sidebar => self.settings.sidebar = !self.settings.sidebar,
+            Command::ThemeSystem => self.set_theme(ctx, ThemeChoice::System),
+            Command::ThemeLight => self.set_theme(ctx, ThemeChoice::Light),
+            Command::ThemeDark => self.set_theme(ctx, ThemeChoice::Dark),
+            Command::ZoomIn => self.set_zoom(ctx, self.settings.zoom + 0.1),
+            Command::ZoomOut => self.set_zoom(ctx, self.settings.zoom - 0.1),
+            Command::ZoomReset => self.set_zoom(ctx, 1.0),
+            Command::NextRegion => self.change_region(ctx, 1),
+            Command::PreviousRegion => self.change_region(ctx, -1),
+            Command::Menu => self.menu.focus(),
+            Command::Shortcuts => self.ask(ctx, Dialog::Shortcuts),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Does something with a table, whichever tab is active.
+    fn run_on_table(&mut self, ctx: &Context, command: Command, table: &str) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let in_structure =
+            (session.active_structure()).is_some_and(|structure| structure.table() == Some(table));
+        match command {
+            // The same key goes there and back.
+            Command::Structure if in_structure => session.open_table(table),
+            Command::Structure => session.open_structure(table),
+            Command::RenameTable => {
+                session.open_structure(table);
+                if let Some(structure) = session.active_structure() {
+                    structure.focus = Some(Focus::Name);
+                }
+            }
+            Command::NewIndex => {
+                session.open_structure(table);
+                if let Some(structure) = session.active_structure() {
+                    structure.add_index();
+                }
+            }
+            Command::CopyDefinition => {
+                let definition = (session.db.as_ref()).and_then(|db| Definition::of(db, table));
+                if let Some(definition) = definition {
+                    ctx.copy_text(sql::definition(&definition).join("\n\n"));
+                    self.tell(&format!("A definição de {table} foi copiada."), false);
+                }
+            }
+            Command::DropTable => {
+                let name = table.to_string();
+                self.ask(ctx, Dialog::DropTable { name });
+            }
+            _ => {}
+        }
+    }
+
+    /// Does `work` in the active structure. Returns whether there is one.
+    fn in_structure(&mut self, work: impl FnOnce(&mut StructureTab, &FerrousDB)) -> bool {
+        let Some(session) = &mut self.session else {
+            return false;
+        };
+        let Some(db) = session.db.clone() else {
+            return false;
+        };
+        match session.active_structure() {
+            Some(structure) => {
+                work(structure, &db);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn active_table(&mut self) -> Option<(&mut TableTab, Arc<FerrousDB>)> {
+        self.session.as_mut()?.active_table()
+    }
+
+    fn active_is_query(&self) -> bool {
+        let tab = self.session.as_ref().and_then(Session::active_tab);
+        matches!(tab.map(|tab| &tab.content), Some(Content::Query(_)))
+    }
+
+    fn in_query(&mut self, work: impl FnOnce(&mut QueryTab)) {
+        if let Some(query) = self.session.as_mut().and_then(Session::active_query) {
+            work(query);
+        }
+    }
+
+    /// Keeps the query of the active tab, asking for a name the first time.
+    fn save_query(&mut self, ctx: &Context) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let tab = session.active_tab().map(|tab| tab.id);
+        let saved = session.active_query().and_then(|query| query.saved.clone());
+        match (tab, saved) {
+            (Some(tab), Some(name)) => self.keep_query(tab, &name),
+            _ => self.ask_name(ctx, None),
+        }
+    }
+
+    /// Asks for a name for the query of the active tab.
+    fn ask_name(&mut self, ctx: &Context, renaming: Option<String>) {
+        let tab = self.session.as_ref().and_then(Session::active_tab);
+        if let Some(tab) = tab {
+            let (tab, name) = (tab.id, tab.name().to_string());
+            self.ask(
+                ctx,
+                Dialog::Name {
+                    tab,
+                    renaming,
+                    name,
+                    error: None,
+                },
+            );
+        }
+    }
+
+    /// Takes the name given to a query, or says why it cannot have it.
+    fn named(&mut self, tab: u64, renaming: Option<&str>, name: &str) -> Result<(), String> {
+        let Some(session) = &self.session else {
+            return Ok(());
+        };
+        if name.chars().count() > 80 {
+            return Err("Use um nome de até 80 caracteres.".to_string());
+        }
+        let taken = self.library.find(&session.path, name).is_some();
+        if taken && renaming != Some(name) {
+            return Err("Já há uma consulta salva com este nome.".to_string());
+        }
+        match renaming {
+            Some(old) => {
+                let path = session.path.clone();
+                self.library.rename(&path, old, name);
+                self.each_query(|query| {
+                    if query.saved.as_deref() == Some(old) {
+                        query.saved = Some(name.to_string());
+                        query.name = name.to_string();
+                    }
+                });
+            }
+            None => self.keep_query(tab, name),
+        }
+        Ok(())
+    }
+
+    /// Keeps the query of a tab under a name, which the tab takes.
+    fn keep_query(&mut self, tab: u64, name: &str) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let path = session.path.clone();
+        if let Some(query) = session.query_mut(tab) {
+            query.saved = Some(name.to_string());
+            query.name = name.to_string();
+            let sql = query.editor.text.clone();
+            self.library.keep(&path, name, &sql);
+            self.tell(&format!("Consulta {name} salva."), false);
+        }
+    }
+
+    /// Takes a saved query from the list. A tab that has it goes on with its
+    /// text.
+    fn forget_query(&mut self, name: &str) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let path = session.path.clone();
+        self.library.forget(&path, name);
+        self.each_query(|query| {
+            if query.saved.as_deref() == Some(name) {
+                query.saved = None;
+            }
+        });
+    }
+
+    fn each_query(&mut self, mut work: impl FnMut(&mut QueryTab)) {
+        for tab in self
+            .session
+            .iter_mut()
+            .flat_map(|session| &mut session.tabs)
+        {
+            if let Content::Query(query) = &mut tab.content {
+                work(query);
+            }
+        }
+    }
+
+    /// Puts something that was run before in an editor: the active one if it
+    /// is empty, or else a new one.
+    fn use_again(&mut self, sql: &str) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        match session.active_query() {
+            Some(query) if query.editor.text.trim().is_empty() => {
+                query.editor.text = sql.to_string();
+                query.editor.select(sql.len()..sql.len());
+            }
+            _ => session.open_query(sql),
+        }
+    }
+
+    /// Does `work` in the active table, with what is being typed in it kept
+    /// first, and puts the keyboard in its grid.
+    fn in_grid(&mut self, work: impl FnOnce(&mut TableTab, &FerrousDB)) {
+        if let Some((table, db)) = self.active_table() {
+            if table.finish_edit(&db) {
+                table.grid.focus();
+                work(table, &db);
+            }
+        }
+    }
+
+    /// Does `work` in the active table, with what is being typed in it kept
+    /// first.
+    fn in_table(&mut self, work: impl FnOnce(&mut TableTab)) {
+        if let Some((table, db)) = self.active_table() {
+            if table.finish_edit(&db) {
+                work(table);
+            }
+        }
+    }
+
+    fn copy(&mut self, ctx: &Context) {
+        let Some((table, db)) = self.active_table() else {
+            return;
+        };
+        let area = table.grid.selection();
+        table.grid.focus();
+        if let Some(block) = table.copy(&db, area) {
+            ctx.copy_text(block.text.clone());
+            self.copied = Some(block);
+        }
+    }
+
+    /// Shows the text of a cell of the active tab in a window of its own.
+    fn open_text(&mut self, ctx: &Context, at: CellPos) {
+        let editable = !self.is_opening();
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let Some(tab) = session.active_tab().map(|tab| tab.id) else {
+            return;
+        };
+        let Some((cell, text)) = session.cell_text(at) else {
+            return;
+        };
+        let generation = session.generation(tab);
+        let long = text.text.chars().nth(table_tab::LONGEST_TEXT).is_some();
+        let text = CellText {
+            editable: text.editable && editable && !long,
+            error: long.then(|| {
+                format!(
+                    "Só dá para ver: textos com mais de {} caracteres são mudados com UPDATE em uma consulta.",
+                    crate::format::thousands(table_tab::LONGEST_TEXT)
+                )
+            }),
+            ..text
+        };
+        self.ask(
+            ctx,
+            Dialog::Text {
+                tab,
+                cell,
+                generation,
+                text,
+            },
+        );
+    }
+
+    /// Takes the answer about the text of a cell. Returns whether the window
+    /// can close.
+    fn text_chosen(
+        &mut self,
+        tab: u64,
+        cell: Option<(RowId, usize)>,
+        generation: u64,
+        text: &mut CellText,
+        choice: TextChoice,
+    ) -> bool {
+        let value = match choice {
+            TextChoice::Cancel => return true,
+            TextChoice::Apply => Some(text.text.clone()),
+            TextChoice::SetNull => None,
+        };
+        let Some(session) = &mut self.session else {
+            return true;
+        };
+        let Some((row, column)) = cell else {
+            return true;
+        };
+        let Some(db) = session.db.clone() else {
+            text.error = Some("O banco está ocupado. Tente de novo em instantes.".to_string());
+            return false;
+        };
+        if session.generation(tab) != generation {
+            text.error = Some(
+                "As linhas mudaram enquanto esta janela estava aberta. Copie o texto, feche e abra a célula de novo."
+                    .to_string(),
+            );
+            return false;
+        }
+        let Some(Content::Table(table)) = session.tab_mut(tab).map(|tab| &mut tab.content) else {
+            return true;
+        };
+        match table.set(&db, row, column, value) {
+            Ok(()) => true,
+            Err(error) => {
+                text.error = Some(error);
+                false
+            }
+        }
+    }
+
+    fn set_theme(&mut self, ctx: &Context, theme: ThemeChoice) {
+        self.settings.theme = theme;
+        ctx.set_theme(theme.preference());
+    }
+
+    fn set_zoom(&mut self, ctx: &Context, zoom: f32) {
+        // Tenths, so going up and down comes back to the same place.
+        self.settings.zoom = ((zoom * 10.0).round() / 10.0).clamp(0.5, 3.0);
+        ctx.set_zoom_factor(self.settings.zoom);
+    }
+
+    /// Moves the keyboard to another part of the window.
+    fn change_region(&mut self, ctx: &Context, step: isize) {
+        let mut regions: Vec<Id> = Vec::new();
+        regions.extend(self.sidebar.id);
+        regions.extend(self.tabs.id);
+        match self
+            .session
+            .as_ref()
+            .and_then(Session::active_tab)
+            .map(|tab| &tab.content)
+        {
+            Some(Content::Table(table)) => {
+                regions.extend(table.grid.id());
+                regions.extend(&self.below);
+            }
+            Some(Content::Query(query)) => {
+                regions.extend(query.editor.id());
+                regions.extend(&self.below);
+            }
+            Some(Content::Structure(_)) => regions.extend(&self.below),
+            Some(Content::Diagram(diagram)) => regions.extend(diagram.id),
+            None => {}
+        }
+        if self.session.is_none() {
+            regions.extend(self.start.id);
+        }
+        if regions.is_empty() {
+            return;
+        }
+        let focused = ctx.memory(|memory| memory.focused());
+        let count = regions.len() as isize;
+        let at = focused.and_then(|id| regions.iter().position(|&region| region == id));
+        let next = match (at, step > 0) {
+            (Some(at), _) => (at as isize + step).rem_euclid(count),
+            (None, true) => 0,
+            (None, false) => count - 1,
+        };
+        ctx.memory_mut(|memory| memory.request_focus(regions[next as usize]));
+    }
+
+    // --------------------------------------------------- opening and closing
+
+    fn pick(&mut self, ctx: &Context, pick: Pick) {
+        let picker = Arc::clone(&self.picker);
+        let folder = (self.session.as_ref().map(|session| &session.path))
+            .or_else(|| self.settings.recent.first().map(|recent| &recent.path))
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf);
+        let job = Job::start(ctx, move || picker(pick, folder.as_deref()));
+        self.picking = Some((pick, job));
+    }
+
+    /// Does `then`, after asking about changes that would be lost.
+    fn leave(&mut self, ctx: &Context, then: Then) {
+        let Some(session) = &mut self.session else {
+            return self.proceed(ctx, then);
+        };
+        if session.db.is_none() {
+            // The changes are being written. What was asked for waits, and
+            // the other tabs are asked about then.
+            self.quit_when_done |= then == Then::Quit;
+            return;
+        }
+        if let Then::Open(path, _) = &then {
+            if session::same_file(path, &session.path) {
+                return self.tell("Este banco já está aberto nesta janela.", false);
+            }
+        }
+        if !session.finish_edit() {
+            return;
+        }
+        let mut tabs = session.changed_tabs();
+        if let Then::CloseTab(id) = then {
+            tabs.retain(|&tab| tab == id);
+            // A saved query that is open only here, and not as it was saved.
+            let path = session.path.clone();
+            if let Some(query) = session.query_mut(id) {
+                let kept = (query.saved.as_ref()).and_then(|name| self.library.find(&path, name));
+                if let Some(kept) = kept.filter(|kept| kept.sql != query.editor.text) {
+                    let name = kept.name.clone();
+                    return self.ask(ctx, Dialog::UnsavedQuery { tab: id, name });
+                }
+            }
+        }
+        if tabs.is_empty() {
+            self.proceed(ctx, then);
+        } else {
+            self.ask(ctx, Dialog::Unsaved { tabs, then });
+        }
+    }
+
+    fn proceed(&mut self, ctx: &Context, then: Then) {
+        match then {
+            Then::CloseTab(id) => {
+                if let Some(session) = &mut self.session {
+                    session.close(id);
+                }
+            }
+            Then::Define(mut tabs, then) => {
+                if tabs.is_empty() {
+                    if let Some(then) = then {
+                        self.proceed(ctx, *then);
+                    }
+                } else {
+                    let first = tabs.remove(0);
+                    self.apply_structure(ctx, first, Some(Then::Define(tabs, then)));
+                }
+            }
+            Then::CloseDatabase if self.work.is_some() => {
+                self.queued.push_back(Queued::Then(Then::CloseDatabase));
+            }
+            Then::CloseDatabase => {
+                self.keep_tabs();
+                self.session = None;
+                self.start.look_again();
+                self.notice = None;
+            }
+            Then::Open(path, pick) if self.work.is_some() => {
+                self.queued.push_back(Queued::Then(Then::Open(path, pick)));
+            }
+            Then::Open(path, pick) => self.begin_open(ctx, path, pick),
+            Then::Quit => {
+                self.leaving = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn begin_open(&mut self, ctx: &Context, path: PathBuf, pick: Pick) {
+        if self.busy() {
+            return;
+        }
+        self.notice = None;
+        let file = path.clone();
+        let job = Job::start(ctx, move || match pick {
+            Pick::Open => engine::open(&file),
+            Pick::Create => engine::create(&file),
+        });
+        self.work = Some(Work::Open { path, job });
+        self.poll(ctx);
+    }
+
+    fn start_session(&mut self, path: PathBuf, db: FerrousDB) {
+        self.keep_tabs();
+        let path = std::path::absolute(&path).unwrap_or(path);
+        let path = path.canonicalize().unwrap_or(path);
+        if let Some(file) = &self.settings_path {
+            // Another window may have had it until now.
+            self.settings.refresh(&mut self.base, file);
+            self.library.refresh(&library::beside(file));
+        }
+        let recent = self.settings.opened(&path);
+        let mut session = Session::new(path, db);
+        session.places.clone_from(&recent.diagram);
+        for tab in &recent.tabs {
+            session.open_saved(tab);
+        }
+        if session.tabs.is_empty() {
+            if let Some(table) = session.tables.first().map(|table| table.name.clone()) {
+                session.open_table(&table);
+            }
+        }
+        session.activate(recent.active);
+        self.session = Some(session);
+        self.sidebar = SidebarState::default();
+        self.tabs = TabsState::default();
+    }
+
+    /// Remembers the tabs of the open database.
+    fn keep_tabs(&mut self) {
+        if let Some(session) = &self.session {
+            let (tabs, active) = session.saved_tabs();
+            self.settings.keep_tabs(&session.path, tabs, active);
+            (self.settings).keep_diagram(&session.path, &session.places);
+        }
+    }
+
+    fn keep_tabs_now_and_then(&mut self, ctx: &Context) {
+        self.unkept |= ctx.input(|i| !i.events.is_empty());
+        if !self.unkept {
+            return;
+        }
+        match KEEP_TABS.checked_sub(self.kept.elapsed()) {
+            // There may be no other frame by itself until then.
+            Some(left) => ctx.request_repaint_after(left),
+            None => {
+                self.kept = Instant::now();
+                self.unkept = false;
+                self.keep_tabs();
+            }
+        }
+    }
+
+    fn dropped(&mut self, ctx: &Context) {
+        let dropped = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .first()
+                .map(|file| file.path().to_path_buf())
+        });
+        if let Some(path) = dropped.filter(|_| !self.busy() && self.dialog.is_none()) {
+            self.open(ctx, &path);
+        }
+    }
+
+    /// Handles a request to close the window.
+    fn closing(&mut self, ctx: &Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) || self.leaving {
+            return;
+        }
+        if let Some(Dialog::Text { text, .. }) = &mut self.dialog {
+            if text.is_changed() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                let error = "Aplique ou cancele este texto antes de fechar a janela.";
+                text.error = Some(error.to_string());
+                return;
+            }
+        }
+        let unsaved = match &mut self.session {
+            // Closing now could cut the writing short.
+            Some(session) if session.db.is_none() => true,
+            Some(session) => !session.finish_edit() || !session.changed_tabs().is_empty(),
+            None => false,
+        };
+        if unsaved {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.dialog.is_none() {
+                self.leave(ctx, Then::Quit);
+            }
+        }
+    }
+
+    /// Keeps what the next use needs. Called when the window closes.
+    pub fn remember(&mut self, window: Option<WindowSize>) {
+        self.keep_tabs();
+        if window.is_some() {
+            self.settings.window = window;
+        }
+        self.save_settings();
+    }
+
+    fn save_library(&mut self) {
+        // Tried once for each change, even if it fails.
+        if !self.library.take_changed() {
+            return;
+        }
+        let Some(path) = self.settings_path.as_deref().map(library::beside) else {
+            return;
+        };
+        if let Err(err) = self.library.save(&path) {
+            let text = format!(
+                "As consultas não foram guardadas em {}: {err}",
+                path.display()
+            );
+            self.tell(&text, true);
+        }
+    }
+
+    fn save_settings(&mut self) {
+        self.save_library();
+        if self.settings == self.saved {
+            return;
+        }
+        let Some(path) = &self.settings_path else {
+            return;
+        };
+        let written = self.settings.save(&self.base, path);
+        // Tried once for each change, even if it fails.
+        self.saved = self.settings.clone();
+        match written {
+            Ok(()) => self.base = self.settings.clone(),
+            Err(err) => {
+                let text = format!(
+                    "As preferências não foram guardadas em {}: {err}",
+                    path.display()
+                );
+                self.tell(&text, true);
+            }
+        }
+    }
+
+    fn tell(&mut self, text: &str, error: bool) {
+        self.notice = Some(Notice {
+            text: text.to_string(),
+            error,
+            since: Instant::now(),
+        });
+    }
+
+    fn ask(&mut self, ctx: &Context, dialog: Dialog) {
+        self.dialog = Some(dialog);
+        self.dialog_fresh = true;
+        self.dialog_before = ctx.memory(|memory| memory.focused());
+    }
+
+    fn discard(&mut self, tabs: &[u64]) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let db = session.db.clone();
+        for &id in tabs {
+            match session.tab_mut(id).map(|tab| &mut tab.content) {
+                Some(Content::Table(table)) => table.pending.discard(),
+                Some(Content::Structure(structure)) => {
+                    if let Some(db) = &db {
+                        structure.discard(db);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn close_dialog(&mut self, ctx: &Context) {
+        self.restore = self.dialog_before.take().map(|before| (before, 2));
+        ctx.request_repaint();
+    }
+
+    fn restore_focus(&mut self, ctx: &Context) {
+        match &mut self.restore {
+            Some((id, 1)) => {
+                ctx.memory_mut(|memory| memory.request_focus(*id));
+                self.restore = None;
+            }
+            Some((_, frames)) => {
+                *frames -= 1;
+                ctx.request_repaint();
+            }
+            None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    fn app_with_changes() -> App {
+        let mut db = FerrousDB::in_memory();
+        for statement in [
+            "CREATE TABLE a (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE b (id INTEGER PRIMARY KEY)",
+            "INSERT INTO a VALUES (1), (2)",
+            "INSERT INTO b VALUES (1), (2)",
+        ] {
+            db.execute(statement).unwrap();
+        }
+        let mut app = App::new(None);
+        app.show_database(Path::new("/dados/teste.ferrous"), db);
+        let session = app.session.as_mut().unwrap();
+        session.open_table("b");
+        let (table, db) = session.active_table().unwrap();
+        table.toggle_delete(&db, 0, 0);
+        table.changes(&db);
+        session.open_table("a");
+        app
+    }
+
+    fn frame(ctx: &Context, app: &mut App) -> Vec<egui::ViewportCommand> {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui));
+        output.textures_delta.clear();
+        let root = &output.viewport_output[&egui::ViewportId::ROOT];
+        root.commands.clone()
+    }
+
+    fn context() -> Context {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        ctx
+    }
+
+    /// A job that ends when it is told to.
+    fn blocked<T: Send + 'static>(ctx: &Context, answer: T) -> (mpsc::Sender<()>, Job<T>) {
+        let (finish, wait) = mpsc::channel::<()>();
+        let job = Job::start(ctx, move || {
+            let _ = wait.recv();
+            answer
+        });
+        (finish, job)
+    }
+
+    /// Frames until nothing is being done.
+    fn settle(ctx: &Context, app: &mut App) {
+        for _ in 0..500 {
+            frame(ctx, app);
+            if !app.is_working() && app.queued.is_empty() {
+                frame(ctx, app);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("the work did not end");
+    }
+
+    fn events(ctx: &Context, app: &mut App, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.ui(ui));
+        output.textures_delta.clear();
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn values(app: &App, table: &str) -> Vec<String> {
+        let db = app.session.as_ref().unwrap().db.as_ref().unwrap();
+        let rows = db.query(&format!("SELECT id FROM {table}")).unwrap().rows;
+        let text = |row: Vec<Option<ferrous_db::DataType>>| row[0].as_ref().unwrap().get_value();
+        rows.into_iter().map(text).collect()
+    }
+
+    fn shown(app: &mut App) -> Vec<String> {
+        let (table, db) = app.active_table().unwrap();
+        let overlay = table.overlay(&db);
+        (0..overlay.row_count())
+            .map(|row| overlay.cell(row, 0).unwrap_or_default())
+            .collect()
+    }
+
+    /// Looking for a text in the active tab, for as long as it is told to.
+    fn read(ctx: &Context, app: &mut App) -> mpsc::Sender<()> {
+        let tab = app.session.as_ref().unwrap().active_tab().unwrap().id;
+        let (finish, job) = blocked(ctx, Vec::new());
+        app.work = Some(Work::Find {
+            tab,
+            wanted: find::Wanted::default(),
+            moment: find::Moment::default(),
+            job,
+        });
+        finish
+    }
+
+    /// The rows are not moved from under the cell that is being edited: what
+    /// was typed would go to another one.
+    #[test]
+    fn an_arrangement_waits_for_the_cell_being_edited() {
+        let ctx = context();
+        let mut app = app_with_changes();
+        frame(&ctx, &mut app);
+        let session = app.session.as_mut().unwrap();
+        session.focus_content();
+        let tab = session.active_tab().unwrap().id;
+        let (table, _) = app.active_table().unwrap();
+        table.set_filter("id > 1");
+        let arrangement = table.wanted.clone();
+        let (finish, job) = blocked(&ctx, Ok(vec![1]));
+        app.work = Some(Work::Arrange {
+            tab,
+            arrangement,
+            job,
+        });
+        frame(&ctx, &mut app);
+        events(&ctx, &mut app, vec![egui::Event::Text("7".to_string())]);
+        frame(&ctx, &mut app);
+        finish.send(()).unwrap();
+        settle(&ctx, &mut app);
+        assert!(app.active_table().unwrap().0.grid.is_editing());
+        assert_eq!(shown(&mut app), ["1", "2"], "not yet");
+
+        events(&ctx, &mut app, vec![key(egui::Key::Enter)]);
+        settle(&ctx, &mut app);
+        assert_eq!(shown(&mut app), ["2"]);
+        let (table, db) = app.active_table().unwrap();
+        assert_eq!(
+            table.changes(&db)[0].sql,
+            "UPDATE a SET id = 7 WHERE id = 1;"
+        );
+    }
+
+    #[test]
+    fn a_statement_that_waits_is_the_one_that_was_asked_for() {
+        let ctx = context();
+        let mut app = app_with_changes();
+        let session = app.session.as_mut().unwrap();
+        session.open_table("b");
+        session.active_table().unwrap().0.pending.clear();
+        session.open_query("INSERT INTO b VALUES (9)");
+        frame(&ctx, &mut app);
+        let finish = read(&ctx, &mut app);
+        app.run(&ctx, Command::RunAll);
+        let session = app.session.as_mut().unwrap();
+        if let Content::Query(query) = &mut session.active_tab_mut().unwrap().content {
+            query.editor.text = "INSERT INTO b VALUES (10)".to_string();
+        }
+        session.open_table("a");
+        frame(&ctx, &mut app);
+        assert_eq!(values(&app, "b"), ["1", "2"]);
+        finish.send(()).unwrap();
+        settle(&ctx, &mut app);
+        assert_eq!(values(&app, "b"), ["1", "2", "9"]);
+    }
+
+    #[test]
+    fn saving_waits_for_the_rows_to_be_read() {
+        let ctx = context();
+        let mut app = app_with_changes();
+        app.session.as_mut().unwrap().open_table("b");
+        frame(&ctx, &mut app);
+        let finish = read(&ctx, &mut app);
+        app.run(&ctx, Command::Save);
+        app.run(&ctx, Command::Save);
+        frame(&ctx, &mut app);
+        assert_eq!(values(&app, "b"), ["1", "2"]);
+        finish.send(()).unwrap();
+        settle(&ctx, &mut app);
+        assert_eq!(values(&app, "b"), ["2"]);
+        assert_eq!(app.notice(), Some("1 alteração gravada."));
+    }
+
+    /// A window whose rows are being read, with changes to the structure of a
+    /// table that were asked to be made.
+    fn asked_to_define() -> (Context, App, mpsc::Sender<()>, u64) {
+        let ctx = context();
+        let mut db = FerrousDB::in_memory();
+        for statement in [
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, nome TEXT, outra TEXT)",
+            "INSERT INTO a VALUES (1, 'x', 'y')",
+        ] {
+            db.execute(statement).unwrap();
+        }
+        let mut app = App::new(None);
+        app.show_database(Path::new("/dados/teste.ferrous"), db);
+        let session = app.session.as_mut().unwrap();
+        session.open_structure("a");
+        let tab = session.active_tab().unwrap().id;
+        frame(&ctx, &mut app);
+        let finish = read(&ctx, &mut app);
+        app.run(&ctx, Command::MoveDown);
+        app.in_structure(|structure, _| {
+            structure.selected = Some(3);
+            structure.toggle_drop();
+        });
+        app.run(&ctx, Command::Save);
+        assert_eq!(app.queued.len(), 1);
+        frame(&ctx, &mut app);
+        (ctx, app, finish, tab)
+    }
+
+    fn schema(app: &App) -> Vec<String> {
+        let db = app.session.as_ref().unwrap().db.as_ref().unwrap();
+        let columns = db.tables["a"].schema.iter();
+        columns.map(|column| column.name.clone()).collect()
+    }
+
+    #[test]
+    fn a_structure_waits_for_the_rows_to_be_read() {
+        let (ctx, mut app, finish, _) = asked_to_define();
+        assert_eq!(schema(&app), ["id", "nome", "outra"]);
+        // Asking again is not another change.
+        app.run(&ctx, Command::Save);
+        assert_eq!(app.queued.len(), 1);
+        finish.send(()).unwrap();
+        settle(&ctx, &mut app);
+        assert_eq!(schema(&app), ["nome", "id"]);
+        assert_eq!(app.notice(), Some("2 mudanças aplicadas."));
+        let mut failed = None;
+        app.in_structure(|structure, _| failed = structure.failed.clone());
+        assert_eq!(failed, None);
+    }
+
+    #[test]
+    fn what_is_discarded_while_it_waits_is_not_made() {
+        let (ctx, mut app, finish, _) = asked_to_define();
+        app.run(&ctx, Command::Discard);
+        finish.send(()).unwrap();
+        settle(&ctx, &mut app);
+        assert_eq!(schema(&app), ["id", "nome", "outra"]);
+
+        // The same, discarded when the tab is closed.
+        let (ctx, mut app, finish, tab) = asked_to_define();
+        app.discard(&[tab]);
+        app.proceed(&ctx, Then::CloseTab(tab));
+        finish.send(()).unwrap();
+        settle(&ctx, &mut app);
+        assert_eq!(schema(&app), ["id", "nome", "outra"]);
+        assert!(app.notice().is_none());
+    }
+
+    /// Nothing that was not asked for is made, and nothing is lost.
+    #[test]
+    fn what_changes_while_it_waits_is_asked_for_again() {
+        let (ctx, mut app, finish, _) = asked_to_define();
+        app.in_structure(|structure, _| {
+            structure.step(|draft| draft.name = "outro".to_string());
+        });
+        finish.send(()).unwrap();
+        settle(&ctx, &mut app);
+        assert_eq!(schema(&app), ["id", "nome", "outra"]);
+        let mut now = (String::new(), None);
+        app.in_structure(|structure, _| {
+            now = (structure.draft.name.clone(), structure.failed.clone());
+        });
+        assert_eq!(now.0, "outro");
+        assert!(now.1.unwrap().contains("mudou depois do pedido"));
+    }
+
+    #[test]
+    fn quitting_goes_on_after_the_structure_that_waited() {
+        let (ctx, mut app, finish, tab) = asked_to_define();
+        app.save(&ctx, vec![tab], Some(Then::Quit));
+        assert!(!app.is_leaving());
+        finish.send(()).unwrap();
+        for _ in 0..500 {
+            frame(&ctx, &mut app);
+            if app.is_leaving() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.is_leaving());
+        assert_eq!(schema(&app), ["nome", "id"]);
+    }
+
+    /// Nothing can be changed in a database that is about to be closed.
+    #[test]
+    fn closing_waits_and_takes_no_more_changes() {
+        let ctx = context();
+        let mut app = app_with_changes();
+        let session = app.session.as_mut().unwrap();
+        session.open_table("b");
+        session.active_table().unwrap().0.pending.clear();
+        frame(&ctx, &mut app);
+        let finish = read(&ctx, &mut app);
+        assert!(app.can(Command::InsertRow));
+        app.run(&ctx, Command::CloseDatabase);
+        assert!(app.session.is_some());
+        for command in [
+            Command::InsertRow,
+            Command::SetNull,
+            Command::Save,
+            Command::Paste,
+        ] {
+            assert!(!app.can(command), "{command:?}");
+        }
+        app.session.as_mut().unwrap().focus_content();
+        frame(&ctx, &mut app);
+        events(&ctx, &mut app, vec![egui::Event::Text("7".to_string())]);
+        assert!(!app.active_table().unwrap().0.grid.is_editing());
+        finish.send(()).unwrap();
+        for _ in 0..500 {
+            frame(&ctx, &mut app);
+            if app.session.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("it was not closed");
+    }
+
+    /// A row may be somewhere else when the text of one of its cells is
+    /// applied.
+    #[test]
+    fn a_text_is_not_applied_to_rows_that_moved() {
+        let ctx = context();
+        let mut app = app_with_changes();
+        frame(&ctx, &mut app);
+        app.run(&ctx, Command::OpenText);
+        let Some(Dialog::Text {
+            tab,
+            cell,
+            generation,
+            mut text,
+        }) = app.dialog.take()
+        else {
+            panic!("the window did not open");
+        };
+        text.text = "5".to_string();
+        let apply = TextChoice::Apply;
+        app.active_table().unwrap().0.rows_changed();
+        assert!(!app.text_chosen(tab, cell, generation, &mut text, apply));
+        assert!(text.error.as_ref().unwrap().contains("mudaram"));
+        assert!(app.active_table().unwrap().0.pending.is_empty());
+        let now = app.session.as_ref().unwrap().generation(tab);
+        assert!(app.text_chosen(tab, cell, now, &mut text, apply));
+        assert!(!app.active_table().unwrap().0.pending.is_empty());
+    }
+
+    /// Quitting while changes are written waits for them, and then asks about
+    /// the changes of the other tabs.
+    #[test]
+    fn quitting_waits_for_what_is_being_written() {
+        let ctx = context();
+        let mut app = app_with_changes();
+        frame(&ctx, &mut app);
+        let (finish, wait) = mpsc::channel::<()>();
+        let db = app.session.as_mut().unwrap().take_db().unwrap();
+        app.work = Some(Work::Save {
+            tabs: Vec::new(),
+            then: None,
+            job: Job::start(&ctx, move || {
+                let _ = wait.recv();
+                (db, Ok(()))
+            }),
+        });
+        app.run(&ctx, Command::Quit);
+        let commands = frame(&ctx, &mut app);
+        assert!(!app.is_leaving());
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+
+        finish.send(()).unwrap();
+        for _ in 0..500 {
+            frame(&ctx, &mut app);
+            if app.work.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.work.is_none());
+        assert!(!app.is_leaving());
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Unsaved { tabs, then: Then::Quit }) if tabs.len() == 1)
+        );
+    }
+
+    /// A change made while another database opens would go away with this
+    /// one, so none can be made.
+    #[test]
+    fn nothing_can_be_changed_while_another_database_opens() {
+        let ctx = context();
+        let mut app = app_with_changes();
+        frame(&ctx, &mut app);
+        assert!(app.can(Command::InsertRow) && app.can(Command::DeleteRow));
+        let (_finish, wait) = mpsc::channel::<()>();
+        app.work = Some(Work::Open {
+            path: PathBuf::from("/dados/outro.ferrous"),
+            job: Job::start(&ctx, move || {
+                let _ = wait.recv();
+                Err(String::new())
+            }),
+        });
+        for command in [
+            Command::InsertRow,
+            Command::DeleteRow,
+            Command::Save,
+            Command::Run,
+        ] {
+            assert!(!app.can(command), "{command:?}");
+        }
+        app.session.as_mut().unwrap().focus_content();
+        frame(&ctx, &mut app);
+        let mut type_in = |event: egui::Event| {
+            let input = egui::RawInput {
+                events: vec![event],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.ui(ui));
+            output.textures_delta.clear();
+        };
+        type_in(egui::Event::Text("7".to_string()));
+        type_in(egui::Event::Paste("7".to_string()));
+        type_in(egui::Event::Cut);
+        let (table, _) = app.active_table().unwrap();
+        assert!(!table.grid.is_editing());
+        assert!(table.pending.is_empty());
+    }
+}

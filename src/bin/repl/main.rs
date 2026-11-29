@@ -21,13 +21,13 @@ fn main() -> ExitCode {
     let invocation = match args::parse(env::args_os().skip(1)) {
         Ok(invocation) => invocation,
         Err(message) => {
-            error_line(&format!("Error: {}\nTry 'repl --help'.", message));
+            error_line(&format!("Error: {}\nTry 'ferrousdb --help'.", message));
             return ExitCode::from(2);
         }
     };
     match invocation {
         Invocation::Help => print(args::USAGE),
-        Invocation::Version => print(&format!("ferrous_db repl {}\n", env!("CARGO_PKG_VERSION"))),
+        Invocation::Version => print(&format!("ferrousdb {}\n", env!("CARGO_PKG_VERSION"))),
         Invocation::Run { database, commands } => thread::scope(|scope| {
             let run = || run(&database, &commands);
             let thread = thread::Builder::new()

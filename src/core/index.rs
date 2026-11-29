@@ -90,6 +90,17 @@ impl Index {
         &self.column_name
     }
 
+    /// Whether it answers about order or only about equality.
+    pub fn index_type(&self) -> &IndexType {
+        &self.index_type
+    }
+
+    /// Follows the column it is on to other names. The rows do not change.
+    pub(crate) fn rename(&mut self, table_name: &str, column_name: &str) {
+        self.table_name = table_name.to_string();
+        self.column_name = column_name.to_string();
+    }
+
     /// Builds the entries again from `rows`, for when rows changed position.
     pub fn rebuild(&mut self, rows: &[Row]) {
         self.entries.clear();

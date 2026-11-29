@@ -1,4 +1,4 @@
-//! The command line of the `repl` binary.
+//! The command line of the `ferrousdb` binary.
 
 use std::{ffi::OsString, path::PathBuf};
 
@@ -7,7 +7,7 @@ use std::{ffi::OsString, path::PathBuf};
 pub const DEFAULT_DATABASE: &str = "data.ferrous";
 
 pub const USAGE: &str = "\
-Usage: repl [OPTIONS] [DATABASE]
+Usage: ferrousdb [OPTIONS] [DATABASE]
 
 Runs SQL statements on a FerrousDB database. Without --command, they are read
 from the standard input.

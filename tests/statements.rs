@@ -698,8 +698,8 @@ fn a_view_is_a_clear_error_and_is_not_logged() {
             ),
             ("DROP VIEW v", "DROP VIEW"),
             (
-                "ALTER TABLE t ADD COLUMN b INT",
-                "Unsupported SQL command: ALTER TABLE",
+                "ALTER VIEW v AS SELECT * FROM t",
+                "Unsupported SQL command: ALTER VIEW",
             ),
         ],
     );
@@ -1332,7 +1332,7 @@ struct Repl {
 
 impl Repl {
     fn start(dir: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_repl"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

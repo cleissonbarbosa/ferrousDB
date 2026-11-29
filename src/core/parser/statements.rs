@@ -12,9 +12,9 @@ use std::collections::{HashMap, HashSet};
 
 use sqlparser::{
     ast::{
-        Assignment, AssignmentTarget, CreateIndex, Delete, Expr, FromTable, Ident, Insert,
-        ObjectName, ObjectType, OrderByExpr, Query, SetExpr, Statement, TableFactor,
-        TableWithJoins, Value, Values,
+        AlterTableOperation, Assignment, AssignmentTarget, ColumnDef, ColumnOptionDef, CreateIndex,
+        Delete, Expr, FromTable, Ident, Insert, MySQLColumnPosition, ObjectName, ObjectType,
+        OrderByExpr, Query, SetExpr, Statement, TableFactor, TableWithJoins, Value, Values,
     },
     keywords::Keyword,
     parser::Parser,
@@ -23,7 +23,13 @@ use sqlparser::{
 
 use super::{command::SQLCommand, sql_parser::literal};
 use crate::{
-    core::{error_handling::FerrousDBError, index::IndexType, names},
+    core::{
+        alter::{Alteration, Place},
+        constraints::{column_from_definition, refuse_forgotten_words},
+        error_handling::FerrousDBError,
+        index::IndexType,
+        names,
+    },
     DataType,
 };
 
@@ -401,6 +407,109 @@ pub(super) fn drop(statement: &Statement) -> Result<SQLCommand, FerrousDBError> 
         ObjectType::Table => Ok(SQLCommand::DropTable { name, if_exists }),
         ObjectType::Index => Ok(SQLCommand::DropIndex { name, if_exists }),
         other => Err(unsupported(format!("DROP {}", other))),
+    }
+}
+
+/// Reads a [`Statement::AlterTable`], whose text is `sql`.
+pub(super) fn alter_table(statement: &Statement, sql: &str) -> Result<SQLCommand, FerrousDBError> {
+    let Statement::AlterTable {
+        name,
+        if_exists,
+        only,
+        operations,
+        location,
+        on_cluster,
+    } = statement
+    else {
+        return Err(error("ALTER needs a table"));
+    };
+    refuse(
+        "ALTER TABLE",
+        &[
+            (*if_exists, "IF EXISTS"),
+            (*only, "ONLY"),
+            (location.is_some(), "LOCATION"),
+            (on_cluster.is_some(), "ON CLUSTER"),
+        ],
+    )?;
+    let changes = operations
+        .iter()
+        .map(alteration)
+        .collect::<Result<_, _>>()?;
+    refuse_forgotten_words(sql, |parser| {
+        let statements = parser.parse_statements()?;
+        Ok(statements.iter().map(Statement::to_string).collect())
+    })?;
+    Ok(SQLCommand::AlterTable {
+        table: names::plain(name),
+        changes,
+    })
+}
+
+fn alteration(operation: &AlterTableOperation) -> Result<Alteration, FerrousDBError> {
+    match operation {
+        AlterTableOperation::RenameTable { table_name } => {
+            Ok(Alteration::RenameTable(names::plain(table_name)))
+        }
+        AlterTableOperation::RenameColumn {
+            old_column_name,
+            new_column_name,
+        } => Ok(Alteration::RenameColumn {
+            from: old_column_name.value.clone(),
+            to: new_column_name.value.clone(),
+        }),
+        AlterTableOperation::AddColumn {
+            column_keyword: _,
+            if_not_exists,
+            column_def,
+            column_position,
+        } => {
+            refuse("ALTER TABLE", &[(*if_not_exists, "IF NOT EXISTS")])?;
+            Ok(Alteration::AddColumn {
+                column: column_from_definition(column_def)?,
+                place: column_position.as_ref().map(place),
+            })
+        }
+        AlterTableOperation::DropColumn {
+            column_name,
+            if_exists,
+            cascade,
+        } => {
+            refuse(
+                "ALTER TABLE",
+                &[(*if_exists, "IF EXISTS"), (*cascade, "CASCADE")],
+            )?;
+            Ok(Alteration::DropColumn(column_name.value.clone()))
+        }
+        AlterTableOperation::ModifyColumn {
+            col_name,
+            data_type,
+            options,
+            column_position,
+        } => {
+            let options = options.iter().map(|option| ColumnOptionDef {
+                name: None,
+                option: option.clone(),
+            });
+            let definition = ColumnDef {
+                name: col_name.clone(),
+                data_type: data_type.clone(),
+                collation: None,
+                options: options.collect(),
+            };
+            Ok(Alteration::ModifyColumn {
+                column: column_from_definition(&definition)?,
+                place: column_position.as_ref().map(place),
+            })
+        }
+        other => Err(unsupported(format!("{} in ALTER TABLE", other))),
+    }
+}
+
+fn place(position: &MySQLColumnPosition) -> Place {
+    match position {
+        MySQLColumnPosition::First => Place::First,
+        MySQLColumnPosition::After(column) => Place::After(column.value.clone()),
     }
 }
 

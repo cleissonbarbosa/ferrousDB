@@ -617,6 +617,10 @@ impl FerrousDB {
                 self.drop_table(&name)?;
                 Ok(Output::Done(format!("Table '{}' dropped", name)))
             }
+            SQLCommand::AlterTable { table, changes } => {
+                self.alter_table(&table, &changes)?;
+                Ok(Output::Done(format!("Table '{}' altered", table)))
+            }
             SQLCommand::CreateIndex {
                 name,
                 table,
@@ -885,7 +889,7 @@ fn check_column<'a>(
 
 /// Checks that every column in `values` exists in `table` and is given a
 /// value of the column's type.
-fn check_types(table: &Table, values: &HashMap<String, DataType>) -> Result<(), FerrousDBError> {
+pub(super) fn check_types(table: &Table, values: &HashMap<String, DataType>) -> Result<(), FerrousDBError> {
     for (column_name, value) in values {
         let column = check_column(table, column_name)?;
         if canonical_type(&column.data_type) != Some(value.get_type()) {

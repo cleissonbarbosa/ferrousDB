@@ -7,7 +7,12 @@
 
 use std::{collections::HashMap, mem};
 
-use super::{db::FerrousDB, index::Index, row::Row, table::Table};
+use super::{
+    db::FerrousDB,
+    index::Index,
+    row::Row,
+    table::{ColumnSchema, Table},
+};
 
 /// What a statement can change. It must not change anything else.
 pub(super) enum Scope<'a> {
@@ -18,6 +23,12 @@ pub(super) enum Scope<'a> {
     Rows(&'a str, &'a [usize]),
     /// The table and its indexes, including whether they exist.
     Table(&'a str),
+    /// The same, with the table maybe under another name, and the columns of
+    /// all the other tables.
+    Definition {
+        table: &'a str,
+        renamed: Option<&'a str>,
+    },
 }
 
 /// A statement being run. Unless it is kept, everything it did is undone when
@@ -41,6 +52,10 @@ enum Before {
         name: String,
         table: Option<Table>,
         indexes: HashMap<String, Index>,
+        /// Another name the table can be under, which none was.
+        renamed: Option<String>,
+        /// The columns of the other tables, if they can change.
+        columns: HashMap<String, Vec<ColumnSchema>>,
     },
 }
 
@@ -49,13 +64,15 @@ impl<'a> Attempt<'a> {
         let before = match scope {
             Scope::NewRows(table) => Before::rows(db, table, &[]),
             Scope::Rows(table, positions) => Before::rows(db, table, positions),
-            Scope::Table(name) => Before::Table {
-                name: name.to_string(),
-                table: db.tables.get(name).cloned(),
-                indexes: indexes_of(db, name)
-                    .map(|(key, index)| (key.clone(), index.clone()))
-                    .collect(),
-            },
+            Scope::Table(name) => Before::table(db, name, None, HashMap::new()),
+            Scope::Definition { table, renamed } => {
+                let renamed = renamed.filter(|renamed| !db.tables.contains_key(*renamed));
+                let others = db.tables.iter().filter(|(name, _)| *name != table);
+                let columns = others
+                    .map(|(name, other)| (name.clone(), other.schema.clone()))
+                    .collect();
+                Before::table(db, table, renamed, columns)
+            }
         };
         Attempt {
             db,
@@ -78,10 +95,19 @@ impl<'a> Attempt<'a> {
                 name,
                 table,
                 indexes,
+                renamed,
+                columns,
             }) => {
-                indexes_of(self.db, name).count() != indexes.len()
-                    || indexes_of(self.db, name).any(|(key, index)| indexes.get(key) != Some(index))
+                let is_there = |name: &String| self.db.tables.contains_key(name);
+                let now = || indexes_of_either(self.db, name, renamed.as_deref());
+                now().count() != indexes.len()
+                    || now().any(|(key, index)| indexes.get(key) != Some(index))
                     || self.db.tables.get(name) != table.as_ref()
+                    || renamed.as_ref().is_some_and(is_there)
+                    || columns.iter().any(|(name, before)| {
+                        let other = self.db.tables.get(name);
+                        other.map(|other| &other.schema) != Some(before)
+                    })
             }
         }
     }
@@ -103,21 +129,48 @@ impl Drop for Attempt<'_> {
                 name,
                 table,
                 indexes,
+                renamed,
+                columns,
             }) => {
                 self.db
                     .indexes
-                    .retain(|_, index| index.table_name() != name);
+                    .retain(|_, index| !is_on_either(index, &name, renamed.as_deref()));
                 self.db.indexes.extend(indexes);
+                if let Some(renamed) = renamed {
+                    self.db.tables.remove(&renamed);
+                }
                 match table {
                     Some(table) => self.db.tables.insert(name, table),
                     None => self.db.tables.remove(&name),
                 };
+                for (name, columns) in columns {
+                    if let Some(other) = self.db.tables.get_mut(&name) {
+                        other.schema = columns;
+                    }
+                }
             }
         }
     }
 }
 
 impl Before {
+    fn table(
+        db: &FerrousDB,
+        name: &str,
+        renamed: Option<&str>,
+        columns: HashMap<String, Vec<ColumnSchema>>,
+    ) -> Self {
+        Before::Table {
+            name: name.to_string(),
+            table: db.tables.get(name).cloned(),
+            indexes: indexes_of_either(db, name, renamed)
+                .map(|(key, index)| (key.clone(), index.clone()))
+                .collect(),
+            renamed: renamed.map(String::from),
+            columns,
+        }
+    }
+
     fn rows(db: &FerrousDB, table: &str, positions: &[usize]) -> Self {
         let now = rows_of(db, table);
         Before::Rows {
@@ -187,6 +240,21 @@ pub(super) fn indexes_of<'a>(
     db.indexes
         .iter()
         .filter(move |(_, index)| index.table_name() == table)
+}
+
+fn is_on_either(index: &Index, table: &str, renamed: Option<&str>) -> bool {
+    index.table_name() == table || Some(index.table_name()) == renamed
+}
+
+/// The indexes of `table`, under any of its names.
+fn indexes_of_either<'a>(
+    db: &'a FerrousDB,
+    table: &'a str,
+    renamed: Option<&'a str>,
+) -> impl Iterator<Item = (&'a String, &'a Index)> {
+    db.indexes
+        .iter()
+        .filter(move |(_, index)| is_on_either(index, table, renamed))
 }
 
 #[cfg(test)]
@@ -327,6 +395,39 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_table_gets_its_name_back() {
+        let scope = || Scope::Definition {
+            table: "t",
+            renamed: Some("new"),
+        };
+        let rename = |db: &mut FerrousDB| {
+            let mut table = db.tables.remove("t").unwrap();
+            table.name = "new".to_string();
+            table.schema.pop();
+            db.tables.insert("new".to_string(), table);
+            let mut index = db.indexes.remove("t_n").unwrap();
+            index.rename("new", "m");
+            db.indexes.insert("t_n".to_string(), index);
+            db.tables.get_mut("other").unwrap().schema.clear();
+        };
+        undone(scope, rename);
+        // The name of another table is not its to take back.
+        undone(
+            || Scope::Definition {
+                table: "t",
+                renamed: Some("other"),
+            },
+            |db| {
+                db.tables.get_mut("t").unwrap().schema.pop();
+                db.tables.get_mut("other").unwrap().schema.pop();
+            },
+        );
+        undone(scope, |db| {
+            db.tables.get_mut("other").unwrap().schema.clear();
+        });
+    }
+
+    #[test]
     fn a_change_is_told_from_none() {
         let mut db = db();
         for scope in [
@@ -335,6 +436,14 @@ mod tests {
             Scope::Table("t"),
             Scope::Table("missing"),
             Scope::NewRows("missing"),
+            Scope::Definition {
+                table: "t",
+                renamed: Some("new"),
+            },
+            Scope::Definition {
+                table: "t",
+                renamed: Some("other"),
+            },
         ] {
             assert!(!Attempt::new(&mut db, scope).changed());
         }
@@ -358,6 +467,20 @@ mod tests {
         }));
         assert!(changed(Scope::Table("t"), |db| {
             db.tables.remove("t");
+        }));
+        let definition = || Scope::Definition {
+            table: "t",
+            renamed: Some("new"),
+        };
+        assert!(changed(definition(), |db| {
+            let other = db.tables["other"].clone();
+            db.tables.insert("new".to_string(), other);
+        }));
+        assert!(changed(definition(), |db| {
+            db.tables.get_mut("other").unwrap().schema.clear();
+        }));
+        assert!(changed(definition(), |db| {
+            db.indexes.get_mut("t_n").unwrap().rename("new", "n");
         }));
     }
 }

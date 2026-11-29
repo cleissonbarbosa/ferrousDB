@@ -1,0 +1,495 @@
+# Builds everything that people install. A tag such as `v1.2.3` publishes it; a
+# manual run or a pull request only builds and tests it. packaging/README.md
+# says how to make a release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - packaging/**
+
+permissions:
+  contents: read
+
+concurrency:
+  # Not named after the workflow: ci.yml, when called from here, has a group with
+  # that name, and would wait for this run to end.
+  group: packages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+  CARGO_ABOUT_VERSION: 0.9.3
+
+defaults:
+  run:
+    # Windows runners default to PowerShell; every step below is written for bash.
+    shell: bash
+
+# The jobs that publish hold tokens that can write, so actions are named by commit.
+# None of the jobs uses a cache, which another run could have filled.
+jobs:
+  info:
+    name: Version and notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.info.outputs.version }}
+      prerelease: ${{ steps.info.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: info
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: packaging/release-info.sh notes.md "$TAG" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  ci:
+    name: CI
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
+
+  crate:
+    name: Crate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - run: cargo publish --dry-run --locked
+
+  licenses:
+    name: Third-party licenses
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - run: cargo install cargo-about --locked --features cli --version "$CARGO_ABOUT_VERSION"
+      - run: |
+          mkdir licenses
+          generate() {
+            cargo about generate --locked --fail --manifest-path "$1" \
+              --config packaging/licenses/about.toml --output-file "licenses/$2" \
+              packaging/licenses/about.hbs
+          }
+          generate Cargo.toml ferrousdb-third-party-licenses.html
+          generate gui/Cargo.toml ferrousdb-gui-third-party-licenses.html
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: licenses
+          path: licenses/
+          if-no-files-found: error
+          retention-days: 7
+
+  shell:
+    name: Shell (${{ matrix.target }})
+    needs: [info, licenses]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linked to musl, so it runs on any Linux.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          # With the C runtime inside, so nothing has to be installed first.
+          - { target: x86_64-pc-windows-msvc, os: windows-2025, rustflags: -C target-feature=+crt-static, exe: .exe }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm, rustflags: -C target-feature=+crt-static, exe: .exe }
+    env:
+      VERSION: ${{ needs.info.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      EXE: ${{ matrix.exe }}
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update --target "$TARGET"
+          rustup default stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licenses
+          path: licenses
+      - run: cargo build --locked --release --bin ferrousdb --target "$TARGET"
+      - run: packaging/smoke-test.sh "$VERSION" "$PWD/target/$TARGET/release/ferrousdb$EXE"
+      - run: |
+          packaging/archive.sh "ferrousdb-$VERSION-$TARGET" \
+            "target/$TARGET/release/ferrousdb$EXE" README.md CHANGELOG.md LICENSE docs/sql.md \
+            licenses/ferrousdb-third-party-licenses.html
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-shell-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  gui-linux:
+    name: GUI (${{ matrix.target }})
+    needs: [info, licenses]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+    env:
+      VERSION: ${{ needs.info.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licenses
+          path: licenses
+      - run: packaging/linux/build-gui.sh
+      - run: |
+          packaging/archive.sh "ferrousdb-gui-$VERSION-$TARGET" \
+            gui/target/release/ferrousdb-gui packaging/linux/ferrousdb.desktop \
+            gui/assets/icon/ferrousdb-256.png LICENSE gui/assets/fonts/OFL-*.txt \
+            licenses/ferrousdb-gui-third-party-licenses.html
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-gui-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  gui-macos:
+    name: GUI (macOS)
+    needs: [info, licenses]
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.info.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          rustup default stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licenses
+          path: licenses
+      - working-directory: gui
+        run: |
+          cargo build --locked --release --bin ferrousdb-gui \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - run: |
+          mkdir dist
+          packaging/macos/bundle.sh "$VERSION" \
+            gui/target/aarch64-apple-darwin/release/ferrousdb-gui \
+            gui/target/x86_64-apple-darwin/release/ferrousdb-gui \
+            licenses/ferrousdb-gui-third-party-licenses.html \
+            "dist/ferrousdb-gui-$VERSION-universal-apple-darwin.dmg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-gui-macos
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  gui-windows:
+    name: GUI (${{ matrix.target }})
+    needs: [info, licenses]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, os: windows-2025 }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+    env:
+      VERSION: ${{ needs.info.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update --target "$TARGET"
+          rustup default stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licenses
+          path: licenses
+      - working-directory: gui
+        run: cargo build --locked --release --bin ferrousdb-gui --target "$TARGET"
+      - run: |
+          packaging/archive.sh "ferrousdb-gui-$VERSION-$TARGET" \
+            "gui/target/$TARGET/release/ferrousdb-gui.exe" LICENSE gui/assets/fonts/OFL-*.txt \
+            licenses/ferrousdb-gui-third-party-licenses.html
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-gui-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  linux-packages:
+    name: Linux packages (${{ matrix.arch }})
+    needs: [info, licenses, shell, gui-linux]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, cpu: x86_64, os: ubuntu-24.04 }
+          - { arch: arm64, cpu: aarch64, os: ubuntu-24.04-arm }
+    env:
+      VERSION: ${{ needs.info.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+      CPU: ${{ matrix.cpu }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licenses
+          path: stage
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*-${{ matrix.cpu }}-unknown-linux-*
+          path: built
+          merge-multiple: true
+      - name: Unpack the binaries
+        run: |
+          tar -xzf "built/ferrousdb-$VERSION-$CPU-unknown-linux-musl.tar.gz" \
+            -C stage --strip-components 1 --wildcards '*/ferrousdb'
+          tar -xzf "built/ferrousdb-gui-$VERSION-$CPU-unknown-linux-gnu.tar.gz" \
+            -C stage --strip-components 1 --wildcards '*/ferrousdb-gui'
+      - run: packaging/linux/build-packages.sh "$VERSION" "$ARCH" dist
+      - run: packaging/linux/test-packages.sh "$VERSION" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-packages-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  image:
+    name: Container image
+    needs: [info, licenses, shell]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.info.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licenses
+          path: licenses
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-shell-*-unknown-linux-musl
+          path: built
+          merge-multiple: true
+      - name: Put the files of the image together
+        run: |
+          unpack() {
+            mkdir -p "context/$2"
+            tar -xzf "built/ferrousdb-$VERSION-$1-unknown-linux-musl.tar.gz" \
+              -C "context/$2" --strip-components 1 --wildcards '*/ferrousdb'
+          }
+          unpack x86_64 amd64
+          unpack aarch64 arm64
+          cp packaging/container/Dockerfile LICENSE context/
+          cp licenses/ferrousdb-third-party-licenses.html context/third-party-licenses.html
+      - run: docker build --tag ferrousdb context
+      - run: packaging/smoke-test.sh "$VERSION" docker run --rm --volume smoke:/data ferrousdb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-context
+          path: context/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    name: Draft of the release
+    if: github.event_name == 'push'
+    needs: [info, ci, crate, shell, gui-linux, gui-macos, gui-windows, linux-packages, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ github.ref_name }}
+      PRERELEASE: ${{ needs.info.outputs.prerelease }}
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notes
+      - run: |
+          cd dist
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Create the draft
+        run: |
+          # What an earlier run of this tag left, unless people can see it already.
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ $draft != true ]]; then
+              echo "::error::$TAG is already published"
+              exit 1
+            fi
+            gh release delete "$TAG" --yes
+          fi
+          gh release create "$TAG" --draft --verify-tag --prerelease="$PRERELEASE" \
+            --title "FerrousDB ${TAG#v}" --notes-file notes.md dist/*
+
+  publish-image:
+    name: Publish the container image
+    needs: [info, draft]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.info.outputs.version }}
+      PRERELEASE: ${{ needs.info.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-context
+          path: context
+      - name: Sign in
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push
+        id: push
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          description="Shell for FerrousDB, an embedded SQL database written in Rust"
+          tags=(--tag "$image:$VERSION")
+          [[ $PRERELEASE == true ]] || tags+=(--tag "$image:latest")
+          # The usual builder makes images for one platform only.
+          docker buildx create --use
+          docker buildx build --platform linux/amd64,linux/arm64 --push --provenance=false \
+            "${tags[@]}" --metadata-file metadata.json \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.licenses=MIT" \
+            --label "org.opencontainers.image.description=$description" \
+            --annotation "index:org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --annotation "index:org.opencontainers.image.description=$description" \
+            context
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$(jq --raw-output '."containerimage.digest"' metadata.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+  publish:
+    name: Publish the release
+    needs: [draft, publish-image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$TAG" --draft=false
+
+  # Last, as a version on crates.io cannot be taken back. Off until the variable
+  # PUBLISH_CRATE of the repository is `true`.
+  publish-crate:
+    name: Publish the crate
+    if: vars.PUBLISH_CRATE == 'true' && needs.info.outputs.prerelease == 'false'
+    needs: [info, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

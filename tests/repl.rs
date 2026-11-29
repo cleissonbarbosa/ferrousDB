@@ -1,4 +1,4 @@
-//! End-to-end checks of the `repl` binary. Each test runs it in a directory
+//! End-to-end checks of the `ferrousdb` binary. Each test runs it in a directory
 //! of its own, so no test touches another's `data.ferrous`.
 
 use std::{
@@ -48,7 +48,7 @@ struct Session {
 fn run_repl(dir: &Path, input: &str) -> Session {
     let stdout_path = dir.join("stdout.txt");
     let stderr_path = dir.join("stderr.txt");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_repl"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
         .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(File::create(&stdout_path).unwrap())

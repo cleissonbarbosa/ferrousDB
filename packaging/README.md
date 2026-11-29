@@ -1,0 +1,61 @@
+# Making a release
+
+[release.yml](../.github/workflows/release.yml) builds everything that people
+install. The scripts in this folder are what it runs.
+
+## Steps
+
+1. Set the same `version` in `Cargo.toml` and `gui/Cargo.toml`, and build both, so
+   that `Cargo.lock` and `gui/Cargo.lock` have it too.
+2. In `CHANGELOG.md`, rename `Unreleased` to the version. A pre-release, such as
+   `0.1.0-rc.1`, may leave it as it is.
+3. Rehearse it: run **Release** by hand from the Actions tab of GitHub. Everything is
+   built and tested and nothing is published.
+4. Push the commit, then the tag, which has to be `v` and the version:
+
+   ```sh
+   git tag v0.1.0-rc.1
+   git push origin v0.1.0-rc.1
+   ```
+
+The tag runs the tests, builds, and publishes only if all of it worked. The release
+stays a draft until every file is in it. A version with a `-` is marked as a
+pre-release, does not become `latest`, and is not sent to crates.io.
+
+If a run fails before the release is published, run it again from the Actions tab.
+To change the code, delete the tag and push it again, or use a new version.
+
+## What comes out
+
+| What | Linux | macOS | Windows |
+|------|-------|-------|---------|
+| Shell | `.tar.gz` (static), `.deb`, `.rpm` | `.tar.gz` | `.zip` |
+| GUI | `.tar.gz` (glibc 2.34 or newer), `.deb`, `.rpm` | `.dmg` for both processors | `.zip` |
+
+All for x86-64 and ARM64. Also `SHA256SUMS`, the container image
+`ghcr.io/cleissonbarbosa/ferrousdb` and, when it is turned on, the crate `ferrous_db`.
+The old GUI (`cargo run --features gui --bin gui`) is not released.
+
+## Once, by hand
+
+- **Container image**: if GitHub makes it private on the first release, make it public
+  in the settings of the package.
+- **crates.io**: publish the first version with `cargo publish`. Then, in the settings
+  of the crate, add a trusted publisher: this repository, the workflow `release.yml`
+  and the environment `crates-io`. Last, set the variable `PUBLISH_CRATE` of the
+  repository to `true`. A version that was published cannot be removed, only yanked.
+- **Signatures**: no file is signed with a certificate, so macOS and Windows warn
+  about the GUI when it is first opened.
+
+## Here, on Linux
+
+With Docker, without publishing anything:
+
+```sh
+packaging/linux/build-gui.sh                                   # gui/target/release/ferrousdb-gui
+packaging/linux/build-packages.sh 0.1.0-rc.1 amd64 dist        # from the files in stage/
+packaging/linux/test-packages.sh 0.1.0-rc.1 dist               # installs them on clean systems
+```
+
+`stage/` holds `ferrousdb`, `ferrousdb-gui` and the pages that `cargo about` makes of
+the licenses, as in the workflow.

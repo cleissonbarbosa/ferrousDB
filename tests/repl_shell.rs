@@ -1,4 +1,4 @@
-//! End-to-end checks of the `repl` binary as a shell: its arguments,
+//! End-to-end checks of the `ferrousdb` binary as a shell: its arguments,
 //! statements over several lines, commands, and input it cannot make sense of.
 //!
 //! What a session changed is checked in the database file. How the rows of a
@@ -101,7 +101,7 @@ impl Session {
 fn run_with(dir: &Path, args: &[&str], input: impl AsRef<[u8]>) -> Session {
     let stdout_path = dir.join("stdout.txt");
     let stderr_path = dir.join("stderr.txt");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_repl"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::piped())
@@ -171,7 +171,7 @@ fn help_and_version_are_printed_without_opening_a_database() {
         let dir = TempDir::new();
         let session = run_with(dir.path(), &[option], "");
         session.assert_ok();
-        session.assert_contains("Usage: repl");
+        session.assert_contains("Usage: ferrousdb");
         session.assert_contains("--command");
     }
     for option in ["--version", "-V"] {
@@ -1026,7 +1026,7 @@ fn an_endless_statement_ends_the_session_with_an_error() {
 #[test]
 fn a_closed_output_neither_panics_nor_cuts_the_work_short() {
     let start = |dir: &TempDir, args: &[&str]| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_repl"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
             .args(args)
             .current_dir(dir.path())
             .stdin(Stdio::piped())
@@ -1034,7 +1034,7 @@ fn a_closed_output_neither_panics_nor_cuts_the_work_short() {
             .stderr(File::create(dir.file("stderr.txt")).unwrap())
             .spawn()
             .unwrap();
-        // Closed before anything is written, as by `repl | true`.
+        // Closed before anything is written, as by `ferrousdb | true`.
         drop(child.stdout.take());
         child
     };
@@ -1063,7 +1063,7 @@ fn arguments_that_are_not_utf8_do_not_panic() {
 
     let dir = TempDir::new();
     let run_os = |args: &[&OsStr]| {
-        Command::new(env!("CARGO_BIN_EXE_repl"))
+        Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
             .args(args)
             .current_dir(dir.path())
             .stdin(Stdio::null())

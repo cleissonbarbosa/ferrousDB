@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json;
 
 use super::{
+    alter::Alteration,
     log_rotation::{rotate_if_full, MAX_LOG_BYTES},
     permissions::keep_as_private,
 };
@@ -70,6 +71,10 @@ impl WriteAheadLog {
                 index_type,
                 column
             )),
+            SQLCommand::AlterTable { table, changes } => {
+                let changes: Vec<String> = changes.iter().map(Alteration::to_string).collect();
+                LogEntry::Command(format!("ALTER TABLE {} {}", table, changes.join(", ")))
+            }
             SQLCommand::DropIndex { name, .. } => LogEntry::Command(format!("DROP INDEX {}", name)),
             SQLCommand::InsertInto {
                 table,

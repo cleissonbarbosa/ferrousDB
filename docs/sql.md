@@ -1,12 +1,12 @@
 # SQL reference
 
-This page describes the SQL that FerrousDB runs today, as the `repl` binary and
+This page describes the SQL that FerrousDB runs today, as the `ferrousdb` binary and
 `FerrousDB::execute_sql` / `FerrousDB::execute` accept it. Anything that is not
 described here is refused with an error such as `Parse error: ...` or
 `Unsupported ...`. Nothing is silently ignored: a statement either does what it
 says or does not change the database.
 
-The output blocks below are copied from a run of the `repl` binary. Lines are
+The output blocks below are copied from a run of the `ferrousdb` binary. Lines are
 the messages it prints; `Error:` lines are errors and the statement changed
 nothing.
 
@@ -17,6 +17,7 @@ nothing.
 - [Conditions (WHERE, CHECK)](#conditions-where-check)
 - [SELECT](#select)
 - [Constraints](#constraints)
+- [Changing a table](#changing-a-table)
 - [Indexes](#indexes)
 - [Transactions](#transactions)
 - [Parser limits](#parser-limits)
@@ -29,6 +30,7 @@ nothing.
 |-----------|---------------|
 | Create a table | `CREATE TABLE [IF NOT EXISTS] name (column definition, ... [, table constraint, ...])` |
 | Drop a table | `DROP TABLE [IF EXISTS] name` (`RESTRICT` is accepted; `CASCADE` is not) |
+| Change a table | `ALTER TABLE name change, ...` (see [Changing a table](#changing-a-table)) |
 | Create an index | `CREATE INDEX [IF NOT EXISTS] [name] ON table [USING BTREE \| HASH] (column)` |
 | Drop an index | `DROP INDEX [IF EXISTS] name` |
 | Insert | `INSERT INTO table [(column, ...)] VALUES (value, ...), (value, ...), ...` |
@@ -43,7 +45,7 @@ Keywords are not case sensitive. Names are (see below). A statement may end with
 
 Refused, with the message in brackets:
 
-- `ALTER TABLE`, `TRUNCATE`, `EXPLAIN`, `SET`, `PRAGMA` (`Unsupported SQL command`).
+- `ALTER INDEX`, `ALTER VIEW`, `TRUNCATE`, `EXPLAIN`, `SET`, `PRAGMA` (`Unsupported SQL command`).
 - `CREATE VIEW` (`Views are not implemented yet`).
 - `INSERT ... SELECT` (`INSERT without VALUES, as in INSERT ... SELECT, is not supported`),
   `INSERT ... DEFAULT VALUES`, `INSERT OR IGNORE`, `INSERT OR REPLACE`.
@@ -374,6 +376,63 @@ Constraints are printed by `.schema` in the form that `CREATE TABLE` accepts:
 CREATE TABLE c6 (x INTEGER REFERENCES parent (id) CHECK (x > 0));
 ```
 
+## Changing a table
+
+```text
+ALTER TABLE name change, ...
+```
+
+| Change | What it does |
+|--------|--------------|
+| `RENAME TO name` | Gives the table another name. |
+| `RENAME [COLUMN] name TO name` | Gives a column another name. |
+| `ADD [COLUMN] definition [FIRST \| AFTER column]` | Adds a column, at the end unless a place is given. The rows have `NULL` in it. |
+| `DROP [COLUMN] name` | Removes a column, with its values, its index and the conditions that name it alone. |
+| `MODIFY [COLUMN] definition [FIRST \| AFTER column]` | Gives the column of that name the type and the constraints written, in place of those it has. |
+
+- The changes are made one after the other, each seeing the names the ones before
+  it gave, and all of them or none. What they leave is checked at the end.
+- `MODIFY` takes the whole definition. A constraint that is not written is gone,
+  which is how one is removed: `MODIFY COLUMN age INT` leaves `age` with no constraint.
+- Foreign keys, conditions and indexes follow the new name of a table or a column.
+- `MODIFY` to another type converts the values: any value to `TEXT`, a text that is a
+  whole number to `INTEGER`, and `true` or `false` to `BOOLEAN`. If one value cannot be
+  converted, nothing changes (`Type mismatch for column 'n'`).
+- What is new is tested on the rows there are. So `ADD COLUMN x INT NOT NULL` fails
+  if the table has rows: add it without `NOT NULL`, fill it, then use `MODIFY`.
+- A column cannot be dropped while a foreign key points to it, or while a condition
+  names it together with another column. Nor can it lose its `UNIQUE` or
+  `PRIMARY KEY`, or change type, while the foreign key of another table points to it.
+- Refused: any other change, such as `ADD CONSTRAINT`, `DROP CONSTRAINT`,
+  `ALTER COLUMN` and `CHANGE COLUMN`, and `IF EXISTS`, `IF NOT EXISTS`, `ONLY` and
+  `CASCADE`. `MODIFY COLUMN` adds and removes constraints.
+
+```sql
+CREATE TABLE t (id INT PRIMARY KEY, n TEXT, CHECK (n <> 'x'));
+INSERT INTO t VALUES (1, '10'), (2, NULL);
+ALTER TABLE t RENAME COLUMN n TO size, ADD COLUMN note TEXT AFTER id;
+ALTER TABLE t MODIFY COLUMN size INT CHECK (size > 0);
+SELECT * FROM t;
+ALTER TABLE t ADD COLUMN x INT NOT NULL;
+ALTER TABLE t DROP COLUMN note, RENAME TO u;
+.schema
+```
+
+```text
+Table 't' created successfully
+2 row(s) inserted into table 't'
+Table 't' altered
+Table 't' altered
+id | note | size
+---+------+-----
+ 1 | NULL |   10
+ 2 | NULL | NULL
+(2 rows)
+Error: Constraint violation: NOT NULL constraint failed: x
+Table 't' altered
+CREATE TABLE u (id INTEGER PRIMARY KEY, size INTEGER CHECK (size > 0));
+```
+
 ## Indexes
 
 ```sql
@@ -449,7 +508,7 @@ Warning: the transaction was not committed, so it was rolled back
 
 - Between `BEGIN` and `COMMIT` the changes are seen by the session but not written to the file. `COMMIT` writes them all at once; `ROLLBACK` drops them.
 - A statement that fails inside a transaction undoes only itself. The transaction goes on (the second `INSERT` above).
-- Create and drop statements are part of the transaction too: `CREATE TABLE`, `DROP TABLE` and `CREATE INDEX` are rolled back by `ROLLBACK`.
+- Create, alter and drop statements are part of the transaction too: `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE` and `CREATE INDEX` are rolled back by `ROLLBACK`.
 - One transaction at a time: `BEGIN` inside a transaction fails with `Parse error: A transaction is already open`.
 - `COMMIT` or `ROLLBACK` without an open transaction fails with `There is no transaction to COMMIT` (or `ROLLBACK`).
 - If `COMMIT` cannot write the file, it fails (for example `IO error: Permission denied (os error 13)`), and the transaction stays open with its changes. It can be committed again or rolled back.
@@ -478,6 +537,7 @@ Warning: the transaction was not committed, so it was rolled back
 | `Column 'x' not found` | Unknown column, or a `"name"` in a condition that is not a column. |
 | `Type mismatch for column 'x'` | A value does not fit the column's type. |
 | `Constraint violation: PRIMARY KEY / UNIQUE / CHECK / NOT NULL / FOREIGN KEY constraint failed: ...` | A constraint rejected the statement. |
+| `Constraint violation: Column 't.c' cannot be dropped: ...` / `... cannot be changed: ...` | Something else of the database needs the column as it is. |
 | `Constraint violation: Table 'x' cannot be dropped: t.c references it` | A foreign key of another table still points at the table. |
 | `Unsupported column type 'T'` | The type is not INTEGER, TEXT or BOOLEAN (or a synonym). |
 | `Parse error: ...` | The SQL is not accepted. The rest of the message says why, or quotes the SQL parser. |

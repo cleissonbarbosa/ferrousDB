@@ -1,0 +1,76 @@
+# Package of the GUI, for nfpm. See ferrousdb.yaml.
+name: ferrousdb-gui
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: database
+priority: optional
+maintainer: Cleisson Barbosa <cleissonbarbosa@users.noreply.github.com>
+description: |
+  Desktop client for FerrousDB databases
+  FerrousDB is an embedded SQL database written in Rust, inspired by SQLite,
+  for educational purposes. This package has its desktop client.
+homepage: https://github.com/cleissonbarbosa/FerrousDB
+license: MIT
+
+contents:
+  - src: stage/ferrousdb-gui
+    dst: /usr/bin/ferrousdb-gui
+    file_info:
+      mode: 0755
+  - src: packaging/linux/ferrousdb.desktop
+    dst: /usr/share/applications/ferrousdb.desktop
+    file_info:
+      mode: 0644
+  - src: gui/assets/icon/ferrousdb-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/ferrousdb.png
+    file_info:
+      mode: 0644
+  - src: LICENSE
+    dst: /usr/share/doc/ferrousdb-gui/copyright
+    file_info:
+      mode: 0644
+  - src: stage/ferrousdb-gui-third-party-licenses.html
+    dst: /usr/share/doc/ferrousdb-gui/third-party-licenses.html
+    file_info:
+      mode: 0644
+  - src: gui/assets/fonts/OFL-*.txt
+    dst: /usr/share/doc/ferrousdb-gui/
+    file_info:
+      mode: 0644
+
+# The libraries below are opened when the program runs, so no tool finds them in
+# the binary. The Wayland ones are not needed on X11, and the other way around.
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.34)
+      - libgcc-s1
+      - libgl1
+      - libx11-6
+      - libx11-xcb1
+      - libxcursor1
+      - libxi6
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libegl1
+      - libwayland-client0
+      - libwayland-egl1
+    recommends:
+      - xdg-desktop-portal
+  rpm:
+    depends:
+      - libc.so.6(GLIBC_2.34)(64bit)
+      - libgcc_s.so.1()(64bit)
+      - libGL.so.1()(64bit)
+      - libX11.so.6()(64bit)
+      - libX11-xcb.so.1()(64bit)
+      - libXcursor.so.1()(64bit)
+      - libXi.so.6()(64bit)
+      - libxkbcommon.so.0()(64bit)
+      - libxkbcommon-x11.so.0()(64bit)
+      - libEGL.so.1()(64bit)
+      - libwayland-client.so.0()(64bit)
+      - libwayland-egl.so.1()(64bit)
+    recommends:
+      - xdg-desktop-portal

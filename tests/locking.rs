@@ -1,4 +1,4 @@
-//! A database file is open in one session at a time. Checked with the `repl`
+//! A database file is open in one session at a time. Checked with the `ferrousdb`
 //! binary, so with real processes, and with the library.
 
 use std::{
@@ -50,7 +50,7 @@ struct Repl(Child);
 impl Repl {
     /// Starts a REPL on the `data.ferrous` of `dir`.
     fn spawn(dir: &Path) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_repl"))
+        let child = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

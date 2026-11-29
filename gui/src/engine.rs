@@ -1,0 +1,1114 @@
+//! What the window needs from the engine: rows for the grid, the work that
+//! runs away from the screen, and errors in words the person can act on.
+
+use std::{
+    fs::File,
+    io::{self, Read as _},
+    ops::Range,
+    panic::{catch_unwind, AssertUnwindSafe},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use ferrous_db::{
+    sql_name, ColumnSchema, Constraint, DataType, EditError, FerrousDB, FerrousDBError, Output,
+    PageResult, ResultSet, Row, RowEdits, Table,
+};
+
+use crate::{
+    editor::statements::verb,
+    explain::{self, filter_message, io_message, message, rows_message},
+    format::count,
+    grid::{Align, Column, RowSource},
+    pending::{change_of, SortKey, TableSql, ValueKind},
+};
+
+/// What the list of objects shows about a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableInfo {
+    pub name: String,
+    pub rows: usize,
+    /// Name and type of each column.
+    pub columns: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexInfo {
+    pub name: String,
+    pub table: String,
+    pub column: String,
+}
+
+pub fn tables(db: &FerrousDB) -> Vec<TableInfo> {
+    let mut tables: Vec<TableInfo> = (db.tables.iter())
+        .map(|(name, table)| TableInfo {
+            name: name.clone(),
+            rows: table.rows.len(),
+            columns: (table.schema.iter())
+                .map(|column| (column.name.clone(), column.data_type.clone()))
+                .collect(),
+        })
+        .collect();
+    tables.sort_by_key(|table| (table.name.to_lowercase(), table.name.clone()));
+    tables
+}
+
+pub fn indexes(db: &FerrousDB) -> Vec<IndexInfo> {
+    let mut indexes: Vec<IndexInfo> = (db.indexes.iter())
+        .map(|(name, index)| IndexInfo {
+            name: name.clone(),
+            table: index.table_name().to_string(),
+            column: index.column_name().to_string(),
+        })
+        .collect();
+    indexes.sort_by_key(|index| (index.name.to_lowercase(), index.name.clone()));
+    indexes
+}
+
+/// The columns of a table, as the grid shows them.
+pub fn columns(schema: &[ColumnSchema]) -> Vec<Column> {
+    (schema.iter())
+        .map(|column| {
+            let align = match ValueKind::of(&column.data_type) {
+                ValueKind::Integer => Align::Right,
+                ValueKind::Text | ValueKind::Boolean => Align::Left,
+            };
+            Column::new(&column.name, &column.data_type, align)
+        })
+        .collect()
+}
+
+/// How the table is written in SQL, and what tells one of its rows from the
+/// others: a column that is never NULL and never repeats, or else all columns
+/// together.
+pub fn table_sql(table: &Table) -> TableSql {
+    let is_key = |column: &ColumnSchema| {
+        let has = |wanted: &Constraint| column.constraints.contains(wanted);
+        has(&Constraint::PrimaryKey) || has(&Constraint::Unique) && has(&Constraint::NotNull)
+    };
+    let primary = |column: &ColumnSchema| column.constraints.contains(&Constraint::PrimaryKey);
+    let key =
+        (table.schema.iter().position(primary)).or_else(|| table.schema.iter().position(is_key));
+    TableSql {
+        table: sql_name(&table.name),
+        columns: (table.schema.iter())
+            .map(|column| sql_name(&column.name))
+            .collect(),
+        identity: match key {
+            Some(key) => vec![key],
+            None => (0..table.schema.len()).collect(),
+        },
+        has_key: key.is_some(),
+    }
+}
+
+/// The rows of a table, read where they are.
+pub struct StoredRows<'a> {
+    pub columns: &'a [Column],
+    pub rows: &'a [Row],
+}
+
+impl RowSource for StoredRows<'_> {
+    fn columns(&self) -> &[Column] {
+        self.columns
+    }
+
+    fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn cell(&self, row: usize, column: usize) -> Option<String> {
+        let column = self.columns.get(column)?;
+        let value = self.rows.get(row)?.data.get(&column.name)?;
+        Some(value.get_value())
+    }
+}
+
+/// The rows a query returned.
+#[derive(Debug)]
+pub struct ResultRows {
+    columns: Vec<Column>,
+    rows: Vec<Vec<Option<DataType>>>,
+}
+
+impl ResultRows {
+    pub fn new(result: ResultSet) -> Self {
+        let columns = (result.columns.iter().enumerate())
+            .map(|(c, name)| {
+                // A result does not say its types, but its values do.
+                let value = result.rows.iter().find_map(|row| row[c].as_ref());
+                let data_type = value.map_or("", DataType::get_type);
+                let align = match value {
+                    Some(DataType::Integer(_)) => Align::Right,
+                    _ => Align::Left,
+                };
+                Column::new(name, data_type, align)
+            })
+            .collect();
+        ResultRows {
+            columns,
+            rows: result.rows,
+        }
+    }
+}
+
+impl RowSource for ResultRows {
+    fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn cell(&self, row: usize, column: usize) -> Option<String> {
+        self.rows[row][column].as_ref().map(DataType::get_value)
+    }
+}
+
+/// Opens an existing database.
+pub fn open(path: &Path) -> Result<FerrousDB, String> {
+    // The engine takes a missing file for a new database, and locks a file
+    // before it looks inside.
+    let explain = |err: io::Error| match err.kind() {
+        io::ErrorKind::NotFound => {
+            "O arquivo não existe. Ele pode ter sido movido, renomeado ou apagado.".to_string()
+        }
+        _ => io_message(&err),
+    };
+    let kind = path.metadata().map_err(explain)?;
+    if kind.is_dir() {
+        return Err(io_message(&io::ErrorKind::IsADirectory.into()));
+    }
+    if !kind.is_file() {
+        // Reading a pipe or a device could wait forever.
+        return Err("Isto não é um arquivo comum.".to_string());
+    }
+    let mut file = File::open(path).map_err(explain)?;
+    let mut start = [0; 16];
+    if file.read_exact(&mut start).is_ok() && &start == b"SQLite format 3\0" {
+        return Err(
+            "Este arquivo é um banco SQLite. Aqui só abrem bancos criados pelo FerrousDB."
+                .to_string(),
+        );
+    }
+    drop(file);
+    open_with_engine(path)
+}
+
+/// Starts a new database. Its file is written by the first change.
+pub fn create(path: &Path) -> Result<FerrousDB, String> {
+    if path.exists() {
+        return Err(
+            "Já existe um arquivo com esse nome. Abra-o, ou escolha outro nome para o banco novo."
+                .to_string(),
+        );
+    }
+    open_with_engine(path)
+}
+
+fn open_with_engine(path: &Path) -> Result<FerrousDB, String> {
+    guard(|| FerrousDB::open(path)).and_then(|db| db.map_err(|err| message(&err)))
+}
+
+/// Runs engine code, turning a panic into an error.
+fn guard<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(work)).map_err(|_| {
+        "O motor falhou de forma inesperada. Nada do que foi pedido foi gravado.".to_string()
+    })
+}
+
+/// Which rows of a table are shown, and in which order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Arrangement {
+    /// The columns the rows are sorted by, the most important first.
+    pub sort: Vec<SortKey>,
+    /// What a row has to satisfy, as in a `WHERE`. Empty for all rows.
+    pub filter: String,
+}
+
+impl Arrangement {
+    /// Whether it leaves the rows as they are.
+    pub fn is_natural(&self) -> bool {
+        self.sort.is_empty() && self.filter.trim().is_empty()
+    }
+}
+
+/// The positions of the rows of a table, as they are arranged.
+pub fn arrange(
+    db: &FerrousDB,
+    table: &str,
+    arrangement: &Arrangement,
+) -> Result<Vec<usize>, String> {
+    guard(|| arranged(db, table, arrangement))?
+}
+
+fn arranged(db: &FerrousDB, name: &str, arrangement: &Arrangement) -> Result<Vec<usize>, String> {
+    let gone = || message(&FerrousDBError::TableNotFound(name.to_string()));
+    let table = db.tables.get(name).ok_or_else(gone)?;
+    let filter = arrangement.filter.trim();
+    let mut positions: Vec<usize> = if filter.is_empty() {
+        (0..table.rows.len()).collect()
+    } else {
+        let all = table.rows.len().max(1);
+        match db.get_page_where(name, Some(filter), 1, all, None, None) {
+            // The rows are references into the table, so where each one is in
+            // memory says its position.
+            Ok(PageResult::Page(rows)) => {
+                let first = table.rows.as_ptr() as usize;
+                (rows.into_iter())
+                    .map(|row| (std::ptr::from_ref(row) as usize - first) / size_of::<Row>())
+                    .collect()
+            }
+            Ok(_) => return Err(gone()),
+            Err(err) => return Err(filter_message(&err)),
+        }
+    };
+
+    // As the engine sorts: NULL before any value, or after in descending
+    // order, and equal rows in the order they were in.
+    for key in arrangement.sort.iter().rev() {
+        let Some(column) = table.schema.get(key.column) else {
+            return Err("A coluna da ordenação não existe mais.".to_string());
+        };
+        // Each value is looked up once, and not in every comparison.
+        let mut keyed: Vec<(Option<&DataType>, usize)> = (positions.into_iter())
+            .map(|at| (table.rows[at].data.get(&column.name), at))
+            .collect();
+        if key.descending {
+            keyed.sort_by(|a, b| b.0.cmp(&a.0));
+        } else {
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        positions = keyed.into_iter().map(|(_, at)| at).collect();
+    }
+    Ok(positions)
+}
+
+/// The changes to one table.
+pub struct TableEdits {
+    pub table: String,
+    pub edits: RowEdits,
+}
+
+/// Why changes were not written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveError {
+    /// The table the problem is in, when it is in one.
+    pub table: Option<String>,
+    /// Position of the change that failed, when it was one of them.
+    pub change: Option<usize>,
+    pub message: String,
+}
+
+/// Writes all the changes, or none of them.
+pub fn save(db: &mut FerrousDB, tables: &[TableEdits]) -> Result<(), SaveError> {
+    let edits: Vec<(&str, &RowEdits)> = (tables.iter())
+        .map(|one| (one.table.as_str(), &one.edits))
+        .collect();
+    let result = guard(|| db.edit_rows(&edits));
+    if db.in_transaction() {
+        // Left open by a panic.
+        let _ = db.rollback();
+    }
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(EditError { table, row, error })) => {
+            let edits = (tables.iter()).find(|one| Some(&one.table) == table.as_ref());
+            let change = match (edits, row) {
+                (Some(one), Some(row)) => Some(change_of(&one.edits, row)),
+                _ => None,
+            };
+            Err(SaveError {
+                table,
+                change,
+                message: message(&error),
+            })
+        }
+        Err(message) => Err(SaveError {
+            table: None,
+            change: None,
+            message,
+        }),
+    }
+}
+
+/// Runs statements that change definitions, all of them or none.
+pub fn define(db: &mut FerrousDB, statements: &[String]) -> Result<(), String> {
+    let result = guard(|| match statements {
+        [one] => db.execute(one).map(|_| ()),
+        many => db.transaction(|db| {
+            for statement in many {
+                db.execute(statement)?;
+            }
+            Ok(())
+        }),
+    });
+    if db.in_transaction() {
+        // Left open by a panic.
+        let _ = db.rollback();
+    }
+    result?.map_err(|err| rows_message(&err))
+}
+
+/// What a statement gave back.
+#[derive(Debug)]
+pub enum Answer {
+    Rows(ResultRows),
+    Message(String),
+}
+
+/// A statement of a text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Statement {
+    pub sql: String,
+    /// Where it starts in the text, in bytes.
+    pub start: usize,
+}
+
+impl Statement {
+    /// Whether it can only read.
+    pub fn only_reads(&self) -> bool {
+        verb(&self.sql) == "SELECT"
+    }
+
+    fn is_of_transaction(&self) -> bool {
+        matches!(
+            verb(&self.sql).as_str(),
+            "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK"
+        )
+    }
+}
+
+/// Why a statement failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub message: String,
+    /// Where in the text it is, in bytes, when it can be told.
+    pub at: Option<Range<usize>>,
+}
+
+impl Failure {
+    pub fn new(message: impl Into<String>) -> Self {
+        Failure {
+            message: message.into(),
+            at: None,
+        }
+    }
+
+    fn of(statement: &Statement, err: &FerrousDBError) -> Self {
+        let at = explain::place(&statement.sql, err);
+        Failure {
+            message: message(err),
+            at: at.map(|at| statement.start + at.start..statement.start + at.end),
+        }
+    }
+}
+
+/// A statement that was run.
+#[derive(Debug)]
+pub struct Step {
+    pub statement: Statement,
+    pub result: Result<Answer, Failure>,
+    pub took: Duration,
+    /// Whether what it changed was taken back because of another statement.
+    pub undone: bool,
+}
+
+impl Step {
+    /// Whether it changed the database, until it is taken back.
+    fn changed(&self) -> bool {
+        self.result.is_ok() && !self.statement.only_reads() && !self.statement.is_of_transaction()
+    }
+}
+
+/// What running statements gave. They stop at the first one that fails.
+#[derive(Debug, Default)]
+pub struct Script {
+    pub steps: Vec<Step>,
+    /// What to know about them all.
+    pub note: Option<String>,
+}
+
+impl Script {
+    pub fn failed(&self) -> bool {
+        self.steps.iter().any(|step| step.result.is_err())
+    }
+
+    /// Whether everything that was asked for was done and kept. What the text
+    /// itself takes back was asked for.
+    pub fn is_fine(&self) -> bool {
+        !self.failed() && self.note.is_none()
+    }
+}
+
+/// Runs statements that only read.
+pub fn query_script(db: &FerrousDB, statements: Vec<Statement>) -> Script {
+    let mut script = Script::default();
+    for statement in statements {
+        let start = Instant::now();
+        let result = match guard(|| db.query(&statement.sql)) {
+            Ok(Ok(result)) => Ok(Answer::Rows(ResultRows::new(result))),
+            Ok(Err(err)) => Err(Failure::of(&statement, &err)),
+            Err(message) => Err(Failure::new(message)),
+        };
+        let failed = result.is_err();
+        script.steps.push(Step {
+            statement,
+            result,
+            took: start.elapsed(),
+            undone: false,
+        });
+        if failed {
+            break;
+        }
+    }
+    script
+}
+
+/// Runs statements that may change the database. With `together`, either all
+/// of them are kept or none is. No transaction is left open.
+pub fn run_script(db: &mut FerrousDB, statements: Vec<Statement>, together: bool) -> Script {
+    let mut script = Script::default();
+    let own = statements.iter().any(Statement::is_of_transaction);
+    let together = together && !own && statements.len() > 1;
+    if together {
+        if let Err(err) = db.begin() {
+            let failure = Failure::new(message(&err));
+            script
+                .steps
+                .extend(statements.into_iter().next().map(|one| Step {
+                    statement: one,
+                    result: Err(failure),
+                    took: Duration::ZERO,
+                    undone: false,
+                }));
+            return script;
+        }
+    }
+    // The first step of the transaction that is open.
+    let mut open_at = together.then_some(0);
+    for statement in statements {
+        let start = Instant::now();
+        let result = execute(db, &statement);
+        let failed = result.is_err();
+        match (open_at, db.in_transaction()) {
+            (None, true) => open_at = Some(script.steps.len()),
+            (Some(first), false) => {
+                if verb(&statement.sql) == "ROLLBACK" {
+                    undo(&mut script, first);
+                }
+                open_at = None;
+            }
+            _ => {}
+        }
+        script.steps.push(Step {
+            statement,
+            result,
+            took: start.elapsed(),
+            undone: false,
+        });
+        if failed {
+            break;
+        }
+    }
+
+    let failed = script.failed();
+    if together && !failed {
+        if let Err(err) = db.commit() {
+            script.note = Some(format!("Nada foi gravado. {}", message(&err)));
+            undo(&mut script, 0);
+        }
+    } else if failed {
+        // What the text itself took back before is another matter.
+        let undone = open_at.is_some_and(|first| undo(&mut script, first));
+        // What was changed before the error.
+        let kept = script.steps.iter().filter(|step| step.changed());
+        let kept = kept.filter(|step| !step.undone).count();
+        let mut notes = Vec::new();
+        match kept {
+            0 => {}
+            1 => notes.push("Um comando antes do erro já foi gravado.".to_string()),
+            n => notes.push(format!("{n} comandos antes do erro já foram gravados.")),
+        }
+        if undone {
+            notes.push(if together {
+                "Nada foi gravado: o que veio antes do erro foi desfeito.".to_string()
+            } else {
+                "A transação foi desfeita por causa do erro.".to_string()
+            });
+        }
+        script.note = (!notes.is_empty()).then(|| notes.join(" "));
+    } else if let Some(first) = open_at {
+        undo(&mut script, first);
+        script.note = Some("A transação não teve COMMIT, e por isso foi desfeita.".to_string());
+    }
+    if db.in_transaction() {
+        // Nothing here could end it.
+        let _ = db.rollback();
+    }
+    script
+}
+
+/// Marks what the steps from one on changed as taken back. Returns whether
+/// there was anything.
+fn undo(script: &mut Script, first: usize) -> bool {
+    let mut any = false;
+    for step in script.steps.iter_mut().skip(first) {
+        step.undone = step.changed();
+        any |= step.undone;
+    }
+    any
+}
+
+/// Runs one statement.
+fn execute(db: &mut FerrousDB, statement: &Statement) -> Result<Answer, Failure> {
+    let verb = verb(&statement.sql);
+    let output = guard(|| db.execute(&statement.sql)).map_err(Failure::new)?;
+    let output = output.map_err(|err| Failure::of(statement, &err))?;
+    Ok(match output {
+        Output::Rows(result) => Answer::Rows(ResultRows::new(result)),
+        Output::Affected { rows, .. } => Answer::Message(affected(&verb, rows)),
+        Output::Done(_) => Answer::Message(done(&verb)),
+    })
+}
+
+fn affected(verb: &str, rows: usize) -> String {
+    let (one, many) = match verb {
+        "INSERT" => ("linha inserida", "linhas inseridas"),
+        "DELETE" => ("linha excluída", "linhas excluídas"),
+        _ => ("linha alterada", "linhas alteradas"),
+    };
+    format!("{}.", count(rows, one, many))
+}
+
+fn done(verb: &str) -> String {
+    match verb {
+        "BEGIN" | "START" => "Transação aberta.",
+        "COMMIT" | "END" => "Transação gravada.",
+        "ROLLBACK" => "Transação desfeita.",
+        _ => "Comando executado.",
+    }
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pending::{Pending, RowId};
+
+    fn db(statements: &[&str]) -> FerrousDB {
+        let mut db = FerrousDB::in_memory();
+        for statement in statements {
+            db.execute(statement).unwrap();
+        }
+        db
+    }
+
+    fn people() -> FerrousDB {
+        db(&[
+            "CREATE TABLE pessoas (id INTEGER PRIMARY KEY, nome TEXT, ativa BOOLEAN)",
+            "INSERT INTO pessoas VALUES (1, 'Ana', true), (2, 'Ivo', NULL), (3, NULL, false)",
+        ])
+    }
+
+    /// Changes made to a table, as they are written and as SQL.
+    struct Changed {
+        edits: Vec<TableEdits>,
+        sql: Vec<String>,
+    }
+
+    fn changes(
+        db: &FerrousDB,
+        name: &str,
+        edit: impl FnOnce(&mut Pending, &StoredRows),
+    ) -> Changed {
+        let table = &db.tables[name];
+        let columns = columns(&table.schema);
+        let stored = StoredRows {
+            columns: &columns,
+            rows: &table.rows,
+        };
+        let mut pending = Pending::default();
+        edit(&mut pending, &stored);
+        let changes = pending.changes(&table_sql(table), &stored);
+        Changed {
+            edits: vec![TableEdits {
+                table: name.to_string(),
+                edits: pending.row_edits(&columns),
+            }],
+            sql: changes.into_iter().map(|change| change.sql).collect(),
+        }
+    }
+
+    fn all(db: &FerrousDB, table: &str) -> Vec<Vec<Option<String>>> {
+        let result = db.query(&format!("SELECT * FROM {table}")).unwrap();
+        let text = |value: &Option<DataType>| value.as_ref().map(DataType::get_value);
+        (result.rows.iter())
+            .map(|row| row.iter().map(text).collect())
+            .collect()
+    }
+
+    fn some(text: &str) -> Option<String> {
+        Some(text.to_string())
+    }
+
+    #[test]
+    fn stored_rows_are_read_by_column_with_null_as_none() {
+        let db = people();
+        let columns = columns(&db.tables["pessoas"].schema);
+        let rows = StoredRows {
+            columns: &columns,
+            rows: &db.tables["pessoas"].rows,
+        };
+        assert_eq!(rows.row_count(), 3);
+        assert_eq!(rows.cell(0, 1), some("Ana"));
+        assert_eq!(rows.cell(1, 2), None);
+        assert_eq!(rows.cell(2, 2), some("false"));
+        assert_eq!(columns[0].align, Align::Right);
+        assert_eq!(columns[1].align, Align::Left);
+    }
+
+    #[test]
+    fn saving_writes_edits_deletions_and_new_rows() {
+        let mut db = people();
+        let changes = changes(&db, "pessoas", |pending, stored| {
+            pending
+                .set(stored, RowId::Stored(0), 1, some("Ana 'A' \\ -- ; \n fim"))
+                .unwrap();
+            pending.set(stored, RowId::Stored(1), 1, None).unwrap();
+            pending.toggle_delete(&[RowId::Stored(2)]);
+            let row = pending.insert(stored.columns().len());
+            pending.set(stored, row, 0, some("3")).unwrap();
+        });
+        assert_eq!(save(&mut db, &changes.edits), Ok(()));
+        assert_eq!(
+            all(&db, "pessoas"),
+            [
+                vec![some("1"), some("Ana 'A' \\ -- ; \n fim"), some("true")],
+                vec![some("2"), None, None],
+                vec![some("3"), None, None],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_change_that_fails_leaves_everything_as_it_was() {
+        let mut db = people();
+        let before = all(&db, "pessoas");
+        let changes = changes(&db, "pessoas", |pending, stored| {
+            pending
+                .set(stored, RowId::Stored(0), 1, some("Outra"))
+                .unwrap();
+            let row = pending.insert(stored.columns().len());
+            pending.set(stored, row, 0, some("2")).unwrap();
+        });
+        let error = save(&mut db, &changes.edits).unwrap_err();
+        assert_eq!(error.change, Some(1));
+        assert!(
+            error.message.contains("chave primária"),
+            "{}",
+            error.message
+        );
+        assert_eq!(all(&db, "pessoas"), before);
+        assert!(!db.in_transaction());
+    }
+
+    #[test]
+    fn rows_without_a_key_are_found_by_all_their_values() {
+        let mut db = db(&[
+            "CREATE TABLE notas (aluno TEXT, nota INTEGER)",
+            "INSERT INTO notas VALUES ('Ana', 7), ('Ana', NULL), ('Ivo', 7), ('Ivo', 7)",
+        ]);
+        let unique = changes(&db, "notas", |pending, stored| {
+            pending.set(stored, RowId::Stored(1), 1, some("9")).unwrap();
+        });
+        assert_eq!(
+            unique.sql[0],
+            "UPDATE notas SET nota = 9 WHERE aluno = 'Ana' AND nota IS NULL; -- só a linha 2"
+        );
+        assert_eq!(save(&mut db, &unique.edits), Ok(()));
+        assert_eq!(all(&db, "notas")[1], [some("Ana"), some("9")]);
+
+        let repeated = changes(&db, "notas", |pending, _| {
+            pending.toggle_delete(&[RowId::Stored(3)]);
+        });
+        // Only the row that was marked goes, and the SQL says so.
+        assert!(repeated.sql[0].ends_with("; -- só a linha 4"));
+        assert_eq!(save(&mut db, &repeated.edits), Ok(()));
+        assert_eq!(all(&db, "notas").len(), 3);
+        assert_eq!(all(&db, "notas")[2], [some("Ivo"), some("7")]);
+    }
+
+    /// What is written is what the SQL that was reviewed does.
+    #[test]
+    fn the_reviewed_sql_does_the_same_as_what_is_written() {
+        let mut db = people();
+        let changes = changes(&db, "pessoas", |pending, stored| {
+            let set = |pending: &mut Pending, row, column, value| {
+                pending.set(stored, row, column, value).unwrap();
+            };
+            set(pending, RowId::Stored(0), 1, some("D'Ávila -- ;"));
+            set(pending, RowId::Stored(1), 2, some("true"));
+            set(pending, RowId::Stored(1), 1, None);
+            pending.toggle_delete(&[RowId::Stored(2)]);
+            let new = pending.insert(3);
+            set(pending, new, 0, some("3"));
+            set(pending, new, 1, some(""));
+        });
+        let mut by_sql = people();
+        for sql in &changes.sql {
+            by_sql.execute(sql).unwrap();
+        }
+        assert_eq!(save(&mut db, &changes.edits), Ok(()));
+        assert!(db == by_sql);
+    }
+
+    #[test]
+    fn names_that_need_quotes_are_quoted() {
+        let mut db = db(&[
+            "CREATE TABLE \"minha tabela\" (\"select\" INTEGER PRIMARY KEY, \"a b\" TEXT)",
+            "INSERT INTO \"minha tabela\" VALUES (1, 'x')",
+        ]);
+        let changes = changes(&db, "minha tabela", |pending, stored| {
+            pending.set(stored, RowId::Stored(0), 1, some("y")).unwrap();
+        });
+        assert_eq!(save(&mut db, &changes.edits), Ok(()));
+        assert_eq!(all(&db, "\"minha tabela\"")[0][1], some("y"));
+    }
+
+    #[test]
+    fn a_table_at_fault_is_named() {
+        let mut db = people();
+        db.execute("CREATE TABLE t (a INTEGER)").unwrap();
+        let good = changes(&db, "t", |pending, stored| {
+            let row = pending.insert(1);
+            pending.set(stored, row, 0, some("1")).unwrap();
+        });
+        let bad = changes(&db, "pessoas", |pending, stored| {
+            pending.set(stored, RowId::Stored(1), 0, some("1")).unwrap();
+        });
+        let both: Vec<TableEdits> = good.edits.into_iter().chain(bad.edits).collect();
+        let error = save(&mut db, &both).unwrap_err();
+        assert_eq!(error.table.as_deref(), Some("pessoas"));
+        assert_eq!(error.change, Some(0));
+        assert!(all(&db, "t").is_empty());
+    }
+
+    fn key(column: usize, descending: bool) -> SortKey {
+        SortKey { column, descending }
+    }
+
+    #[test]
+    fn rows_are_arranged_as_the_engine_would() {
+        let db = db(&[
+            "CREATE TABLE t (a INTEGER, b TEXT)",
+            "INSERT INTO t VALUES (3, 'x'), (NULL, 'y'), (1, 'x'), (3, 'a'), (2, NULL)",
+        ]);
+        let arrange = |filter: &str, sort: &[SortKey]| {
+            let arrangement = Arrangement {
+                sort: sort.to_vec(),
+                filter: filter.to_string(),
+            };
+            super::arrange(&db, "t", &arrangement)
+        };
+        let rows = |sql: &str| db.query(sql).unwrap().rows;
+        let same = |positions: Vec<usize>, sql: &str| {
+            let table = &db.tables["t"].rows;
+            let shown: Vec<Vec<Option<DataType>>> = positions
+                .iter()
+                .map(|&at| ["a", "b"].map(|c| table[at].data.get(c).cloned()).to_vec())
+                .collect();
+            assert_eq!(shown, rows(sql), "{sql}");
+        };
+        same(arrange("", &[]).unwrap(), "SELECT * FROM t");
+        same(
+            arrange("", &[key(0, false)]).unwrap(),
+            "SELECT * FROM t ORDER BY a",
+        );
+        same(
+            arrange("", &[key(0, true)]).unwrap(),
+            "SELECT * FROM t ORDER BY a DESC",
+        );
+        same(
+            arrange("", &[key(1, true), key(0, false)]).unwrap(),
+            "SELECT * FROM t ORDER BY b DESC, a",
+        );
+        same(
+            arrange(" a >= 2 ", &[key(1, false)]).unwrap(),
+            "SELECT * FROM t WHERE a >= 2 ORDER BY b",
+        );
+        assert_eq!(arrange("a = 99", &[]), Ok(vec![]));
+        assert_eq!(arrange("b IS NULL", &[]), Ok(vec![4]));
+    }
+
+    #[test]
+    fn a_filter_that_is_not_understood_is_explained() {
+        let db = people();
+        let say = |filter: &str| {
+            let arrangement = Arrangement {
+                filter: filter.to_string(),
+                ..Default::default()
+            };
+            super::arrange(&db, "pessoas", &arrangement).unwrap_err()
+        };
+        assert!(say("id >").contains("O filtro está incompleto"));
+        assert!(say("id = 1 ORDER BY id").contains("O filtro não foi entendido"));
+        assert!(say("id = 1; SELECT 2").contains("O filtro não foi entendido"));
+        assert_eq!(say("nada = 1"), "A coluna nada não existe.");
+        assert!(say("id = 'abc'").contains("tipo"));
+        let none = super::arrange(&db, "sumiu", &Arrangement::default());
+        assert!(none.is_err());
+        let gone = Arrangement {
+            sort: vec![key(9, false)],
+            ..Default::default()
+        };
+        assert!(super::arrange(&db, "pessoas", &gone).is_err());
+    }
+
+    #[test]
+    fn an_empty_table_can_be_arranged() {
+        let db = db(&["CREATE TABLE t (a INTEGER)"]);
+        let arrangement = Arrangement {
+            sort: vec![key(0, true)],
+            filter: "a > 1".to_string(),
+        };
+        assert_eq!(super::arrange(&db, "t", &arrangement), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_unique_column_that_is_never_null_identifies_the_row() {
+        let db = db(&["CREATE TABLE t (a TEXT UNIQUE, b TEXT UNIQUE NOT NULL, c TEXT)"]);
+        assert_eq!(table_sql(&db.tables["t"]).identity, [1]);
+        let db = self::db(&["CREATE TABLE t (a TEXT UNIQUE NOT NULL, b INTEGER PRIMARY KEY)"]);
+        assert_eq!(table_sql(&db.tables["t"]).identity, [1]);
+        let db = self::db(&["CREATE TABLE t (a TEXT UNIQUE, b TEXT NOT NULL)"]);
+        assert_eq!(table_sql(&db.tables["t"]).identity, [0, 1]);
+    }
+
+    fn script(sql: &str) -> Vec<Statement> {
+        let found = crate::editor::statements::statements(sql);
+        (found.into_iter())
+            .map(|range| Statement {
+                start: range.start,
+                sql: sql[range].to_string(),
+            })
+            .collect()
+    }
+
+    fn run(db: &mut FerrousDB, sql: &str, together: bool) -> Script {
+        let script = run_script(db, script(sql), together);
+        assert!(!db.in_transaction(), "{sql}");
+        script
+    }
+
+    /// What each step gave, in few words.
+    fn told(script: &Script) -> Vec<String> {
+        let one = |step: &Step| {
+            let text = match &step.result {
+                Ok(Answer::Rows(rows)) => format!("{} linhas", rows.row_count()),
+                Ok(Answer::Message(text)) => text.clone(),
+                Err(failure) => format!("erro: {}", failure.message),
+            };
+            match step.undone {
+                true => format!("{text} (desfeito)"),
+                false => text,
+            }
+        };
+        script.steps.iter().map(one).collect()
+    }
+
+    #[test]
+    fn a_statement_that_only_reads_is_told_from_one_that_writes() {
+        let reads = |sql: &str| {
+            let one = Statement {
+                sql: sql.to_string(),
+                start: 0,
+            };
+            one.only_reads()
+        };
+        for sql in [
+            "SELECT 1",
+            "  -- nota\n select * from t",
+            "/* a */SELECT a FROM t",
+        ] {
+            assert!(reads(sql), "{sql}");
+        }
+        for sql in [
+            "",
+            "INSERT INTO t VALUES (1)",
+            "-- SELECT\nUPDATE t SET a = 1",
+            "selected",
+        ] {
+            assert!(!reads(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn statements_are_run_in_order_until_one_fails() {
+        let mut db = people();
+        let sql = "SELECT id FROM pessoas;\nINSERT INTO pessoas (id) VALUES (8), (9);\nSELECT nada FROM pessoas;\nCREATE TABLE t (a INTEGER)";
+        let script = run(&mut db, sql, false);
+        assert_eq!(
+            told(&script),
+            [
+                "3 linhas",
+                "2 linhas inseridas.",
+                "erro: A coluna nada não existe."
+            ]
+        );
+        assert_eq!(
+            script.note.as_deref(),
+            Some("Um comando antes do erro já foi gravado.")
+        );
+        assert_eq!(all(&db, "pessoas").len(), 5);
+        assert!(!db.tables.contains_key("t"));
+        let Err(failure) = &script.steps[2].result else {
+            panic!("it fails");
+        };
+        assert_eq!(&sql[failure.at.clone().unwrap()], "nada");
+    }
+
+    #[test]
+    fn together_either_all_is_kept_or_nothing_is() {
+        let mut db = people();
+        let before = all(&db, "pessoas");
+        let script = run(
+            &mut db,
+            "INSERT INTO pessoas (id) VALUES (8); SELECT id FROM pessoas; INSERT INTO pessoas (id) VALUES (1)",
+            true,
+        );
+        let told = told(&script);
+        assert_eq!(told[0], "1 linha inserida. (desfeito)");
+        assert_eq!(told[1], "4 linhas", "it saw what came before");
+        assert!(told[2].contains("chave primária"));
+        assert!(script.note.unwrap().contains("Nada foi gravado"));
+        assert_eq!(all(&db, "pessoas"), before);
+
+        let script = run(
+            &mut db,
+            "INSERT INTO pessoas (id) VALUES (8); UPDATE pessoas SET nome = 'x' WHERE id = 8",
+            true,
+        );
+        assert!(!script.failed() && script.note.is_none());
+        assert_eq!(all(&db, "pessoas").len(), 4);
+    }
+
+    #[test]
+    fn transactions_written_in_the_text_work_and_none_is_left_open() {
+        let mut db = people();
+        let script = run(
+            &mut db,
+            "BEGIN; INSERT INTO pessoas (id) VALUES (8); COMMIT; INSERT INTO pessoas (id) VALUES (9)",
+            true,
+        );
+        assert_eq!(
+            told(&script),
+            [
+                "Transação aberta.",
+                "1 linha inserida.",
+                "Transação gravada.",
+                "1 linha inserida."
+            ]
+        );
+        assert_eq!(all(&db, "pessoas").len(), 5);
+
+        let script = run(
+            &mut db,
+            "BEGIN; INSERT INTO pessoas (id) VALUES (10)",
+            false,
+        );
+        assert!(told(&script)[1].ends_with("(desfeito)"));
+        assert!(!script.is_fine(), "it was not kept");
+        assert!(script.note.unwrap().contains("não teve COMMIT"));
+        assert_eq!(all(&db, "pessoas").len(), 5);
+
+        let script = run(
+            &mut db,
+            "INSERT INTO pessoas (id) VALUES (11); BEGIN; INSERT INTO pessoas (id) VALUES (12); SELECT x FROM pessoas",
+            false,
+        );
+        assert_eq!(told(&script)[0], "1 linha inserida.");
+        assert!(told(&script)[2].ends_with("(desfeito)"));
+        let note = script.note.unwrap();
+        assert!(note.contains("já foi gravado") && note.contains("desfeita por causa do erro"));
+        assert_eq!(all(&db, "pessoas").len(), 6);
+
+        let script = run(&mut db, "COMMIT", false);
+        assert!(told(&script)[0].contains("Não há transação aberta"));
+        let script = run(
+            &mut db,
+            "BEGIN; INSERT INTO pessoas (id) VALUES (20); ROLLBACK",
+            false,
+        );
+        assert_eq!(told(&script)[2], "Transação desfeita.");
+        assert_eq!(told(&script)[1], "1 linha inserida. (desfeito)");
+        assert!(script.is_fine(), "it was asked for");
+        assert_eq!(all(&db, "pessoas").len(), 6);
+
+        let script = run(
+            &mut db,
+            "BEGIN; INSERT INTO pessoas (id) VALUES (20); ROLLBACK; SELECT x FROM pessoas",
+            false,
+        );
+        assert_eq!(script.note, None, "the error took nothing back");
+    }
+
+    #[test]
+    fn reading_never_writes() {
+        let db = people();
+        let script = query_script(
+            &db,
+            script("SELECT nome, id FROM pessoas ORDER BY id; SELECT id FROM pessoas WHERE id = 1"),
+        );
+        let Ok(Answer::Rows(rows)) = &script.steps[0].result else {
+            panic!("rows were expected");
+        };
+        assert_eq!(rows.row_count(), 3);
+        assert_eq!(rows.columns()[1].align, Align::Right);
+        assert_eq!(rows.cell(2, 0), None);
+        assert_eq!(told(&script)[1], "1 linhas");
+        let script = query_script(&db, self::script("INSERT INTO pessoas (id) VALUES (9)"));
+        assert!(script.failed());
+        assert_eq!(all(&db, "pessoas").len(), 3);
+    }
+
+    #[test]
+    fn files_that_are_not_databases_are_refused_and_left_alone() {
+        let dir = std::env::temp_dir().join(format!("ferrous-gui-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let say = |path: &Path| open(path).err().unwrap_or_default();
+
+        let missing = dir.join("sumiu.ferrous");
+        assert!(say(&missing).contains("não existe"));
+        assert!(!missing.exists());
+
+        let sqlite = dir.join("outro.db");
+        std::fs::write(&sqlite, b"SQLite format 3\0resto do arquivo").unwrap();
+        assert!(say(&sqlite).contains("SQLite"));
+
+        let junk = dir.join("lixo.ferrous");
+        std::fs::write(&junk, b"isto nao e um banco").unwrap();
+        assert!(say(&junk).contains("não é um banco do FerrousDB"));
+        assert_eq!(std::fs::read(&junk).unwrap(), b"isto nao e um banco");
+        assert!(create(&junk).err().unwrap().contains("Já existe"));
+        assert!(!dir.join("outro.db.lock").exists());
+
+        assert!(say(&dir).contains("pasta"));
+        assert!(say(Path::new("/dev/null")).contains("não é um arquivo comum"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_database_open_elsewhere_is_explained() {
+        let dir = std::env::temp_dir().join(format!("ferrous-gui-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.ferrous");
+        let mut first = create(&path).unwrap();
+        first.execute("CREATE TABLE t (a INTEGER)").unwrap();
+        assert!(open(&path).err().unwrap().contains("já está aberto"));
+        drop(first);
+        assert!(open(&path).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
