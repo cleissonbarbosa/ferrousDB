@@ -349,6 +349,11 @@ fn what_does_not_match_is_refused() {
             params![None],
             "of rows, not NULL",
         ),
+        (
+            "SELECT id FROM notes ORDER BY ?",
+            params!["id"],
+            "ORDER BY 'id' is the same for every row",
+        ),
         // What a definition says is kept as it is written.
         (
             "CREATE TABLE t (a INT CHECK (a > ?))",

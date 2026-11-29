@@ -22,8 +22,9 @@ use super::{
     names, params,
     parser::{
         limits::{parse_within_limits, parser_error},
-        sql_parser::literal,
+        sql_parser::{literal, literal_error},
     },
+    query::refuse,
     row::{Real, Row, Slot},
     table::{canonical_type, Table},
 };
@@ -47,6 +48,7 @@ pub(crate) enum Scalar {
     /// A value read as one of another stored type.
     Cast(Box<Scalar>, &'static str),
     Call(Function, Vec<Scalar>),
+    Case(Case),
     /// Whether a condition is true.
     Condition(Box<Condition>),
     /// One that is for a group of rows.
@@ -115,6 +117,16 @@ impl<'a> Record<'a> for &'a Row {
     fn at(self, slot: Slot) -> Option<Cow<'a, DataType>> {
         Row::at(self, slot)
     }
+}
+
+/// The first of some values for which something holds.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Case {
+    /// What the `WHEN`s are compared with, if they are not conditions.
+    operand: Option<Box<Scalar>>,
+    /// The `WHEN`s and what each gives.
+    branches: Vec<(Scalar, Scalar)>,
+    otherwise: Option<Box<Scalar>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -195,11 +207,39 @@ pub(crate) fn joined(parts: &[Ident]) -> String {
     parts.join(".")
 }
 
+/// None: what is read has no rows to have columns.
+pub(crate) struct NoNames;
+
+impl Names for NoNames {
+    fn column(&self, parts: &[Ident]) -> Result<Column, FerrousDBError> {
+        Err(match parts {
+            [name] if name.quote_style == Some('"') => parse_error(format!(
+                "Unsupported value {name}: it is the name of a column, and text goes in single \
+                 quotes"
+            )),
+            [name] => literal_error(&Expr::Identifier(name.clone())),
+            _ => literal_error(&Expr::CompoundIdentifier(parts.to_vec())),
+        })
+    }
+}
+
 /// Where the values of columns are.
 pub(crate) trait Columns {
     fn find(&self, column: &Column) -> Result<Slot, FerrousDBError>;
 
     fn kind(&self, slot: Slot) -> Kind;
+}
+
+struct NoColumns;
+
+impl Columns for NoColumns {
+    fn find(&self, column: &Column) -> Result<Slot, FerrousDBError> {
+        Err(column.not_found())
+    }
+
+    fn kind(&self, _: Slot) -> Kind {
+        None
+    }
 }
 
 impl Columns for Table {
@@ -670,6 +710,25 @@ impl Scalar {
                 Function::Substr.call(arguments.collect::<Result<_, _>>()?)
             }
             Expr::Function(function) => Scalar::call(function, names),
+            Expr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+            } if !conditions.is_empty() && conditions.len() == results.len() => {
+                let read = |expr: &Expr| Scalar::from_expr(expr, names);
+                let boxed = |expr: &Option<Box<Expr>>| -> Result<_, FerrousDBError> {
+                    let read = expr.as_deref().map(read).transpose()?;
+                    Ok(read.map(Box::new))
+                };
+                let branches = conditions.iter().zip(results);
+                let branches = branches.map(|(when, then)| Ok((read(when)?, read(then)?)));
+                Ok(Scalar::Case(Case {
+                    operand: boxed(operand)?,
+                    branches: branches.collect::<Result<_, FerrousDBError>>()?,
+                    otherwise: boxed(else_result)?,
+                }))
+            }
             Expr::Value(_) => literal(expr).map(Scalar::Value),
             _ => Err(unsupported(expr)),
         }
@@ -708,6 +767,7 @@ impl Scalar {
                 ))),
             };
         }
+        refuse(function.over.is_some(), "window functions (OVER)")?;
         let Some(known) = Function::named(&name) else {
             return Err(parse_error(format!("Unknown function {name}")));
         };
@@ -795,6 +855,7 @@ impl Scalar {
                 Ok(Some(to))
             }
             Scalar::Call(function, arguments) => function.bind(arguments, columns),
+            Scalar::Case(case) => case.bind(columns),
             Scalar::Condition(condition) => {
                 condition.bind(columns)?;
                 Ok(Some("BOOLEAN"))
@@ -842,6 +903,10 @@ impl Scalar {
                 None => None,
             },
             Scalar::Call(function, arguments) => function.value(arguments, row)?,
+            Scalar::Case(case) => match case.chosen(row)? {
+                Some(chosen) => chosen.eval(row)?,
+                None => None,
+            },
             Scalar::Condition(condition) => {
                 let holds = condition.test(row)?;
                 holds.map(|holds| Cow::Owned(DataType::Boolean(holds)))
@@ -914,6 +979,7 @@ impl Scalar {
                 }
                 text.push(')');
             }
+            Scalar::Case(case) => case.write(text, sql_name),
             Scalar::Condition(condition) => {
                 text.push('(');
                 condition.write(text, sql_name);
@@ -948,7 +1014,10 @@ impl Scalar {
     /// It as it is called in the result and in messages.
     pub(crate) fn plain(&self) -> String {
         let mut text = String::new();
-        self.write(&mut text, &Column::plain);
+        match self {
+            Scalar::Condition(condition) => condition.write(&mut text, &Column::plain),
+            scalar => scalar.write(&mut text, &Column::plain),
+        }
         text
     }
 
@@ -968,6 +1037,11 @@ impl Scalar {
             Scalar::Call(_, arguments) => {
                 for argument in arguments {
                     argument.visit(visit);
+                }
+            }
+            Scalar::Case(case) => {
+                for scalar in case.parts() {
+                    scalar.visit(visit);
                 }
             }
             Scalar::Condition(condition) => condition.visit(visit),
@@ -1000,12 +1074,36 @@ impl Scalar {
                 let mut arguments = arguments.iter_mut();
                 arguments.try_for_each(|argument| argument.change(change))
             }
+            Scalar::Case(case) => {
+                let mut parts = case.parts_mut();
+                parts.try_for_each(|scalar| scalar.change(change))
+            }
             Scalar::Condition(condition) => condition.change(change),
             Scalar::Aggregate(aggregate) => match aggregate.on_mut() {
                 Some(on) => on.change(change),
                 None => Ok(()),
             },
         }
+    }
+
+    /// Its value, which needs no row.
+    pub(crate) fn constant(mut self) -> Result<Option<DataType>, FerrousDBError> {
+        self.bind(&NoColumns)?;
+        let row = Row {
+            id: 0,
+            values: Vec::new(),
+        };
+        let value = self.eval(&row)?;
+        Ok(value.map(Cow::into_owned))
+    }
+
+    /// Whether it has one value, whatever the row.
+    pub(crate) fn is_constant(&self) -> bool {
+        let mut is_one = true;
+        self.visit(&mut |scalar| {
+            is_one &= !matches!(scalar, Scalar::Column(_) | Scalar::Aggregate(_))
+        });
+        is_one
     }
 
     /// Whether it needs a group of rows.
@@ -1047,6 +1145,93 @@ impl Scalar {
             }
             Scalar::from_expr(&expr, &AsWritten { groups: true })
         })
+    }
+}
+
+impl Case {
+    fn parts(&self) -> impl Iterator<Item = &Scalar> {
+        let branches = self.branches.iter().flat_map(|(when, then)| [when, then]);
+        let operand = self.operand.as_deref().into_iter();
+        operand.chain(branches).chain(self.otherwise.as_deref())
+    }
+
+    fn parts_mut(&mut self) -> impl Iterator<Item = &mut Scalar> {
+        let branches = self.branches.iter_mut();
+        let branches = branches.flat_map(|(when, then)| [when, then]);
+        let operand = self.operand.as_deref_mut().into_iter();
+        operand.chain(branches).chain(self.otherwise.as_deref_mut())
+    }
+
+    fn bind(&mut self, columns: &dyn Columns) -> Result<Kind, FerrousDBError> {
+        let operand_kind = match &mut self.operand {
+            Some(operand) => operand.bind(columns)?,
+            None => None,
+        };
+        for (when, _) in &mut self.branches {
+            match &self.operand {
+                Some(operand) => condition::bind_with(when, operand, operand_kind, columns)?,
+                None => {
+                    let kind = when.bind(columns)?;
+                    needs("WHEN", when, kind, &["BOOLEAN"])?;
+                }
+            }
+        }
+        let mut results = Vec::with_capacity(self.branches.len() + 1);
+        let thens = self.branches.iter_mut().map(|(_, then)| then);
+        for result in thens.chain(self.otherwise.as_deref_mut()) {
+            let kind = result.bind(columns)?;
+            results.push((result, kind));
+        }
+        same_kind(results.into_iter())
+    }
+
+    /// What it gives for a row, if that is not NULL.
+    fn chosen<'a, 'r: 'a, R: Record<'r>>(
+        &'a self,
+        row: R,
+    ) -> Result<Option<&'a Scalar>, FerrousDBError> {
+        let operand = match &self.operand {
+            Some(operand) => operand.eval(row)?,
+            None => None,
+        };
+        for (when, then) in &self.branches {
+            let holds = match (&self.operand, &operand) {
+                (None, _) => when.eval(row)?.as_deref() == Some(&DataType::Boolean(true)),
+                (Some(_), Some(operand)) => match when.eval(row)? {
+                    Some(when) => condition::compare(operand, &when) == Some(Ordering::Equal),
+                    None => false,
+                },
+                // NULL is equal to nothing.
+                (Some(_), None) => false,
+            };
+            if holds {
+                return Ok(Some(then));
+            }
+        }
+        Ok(self.otherwise.as_deref())
+    }
+
+    fn write(&self, text: &mut String, sql_name: &dyn Fn(&Column) -> String) {
+        text.push_str("CASE");
+        // What is between keywords needs no brackets.
+        let mut part = |word: &str, scalar: &Scalar| {
+            text.push_str(word);
+            match scalar {
+                Scalar::Condition(condition) => condition.write(text, sql_name),
+                scalar => scalar.write(text, sql_name),
+            }
+        };
+        if let Some(operand) = &self.operand {
+            part(" ", operand);
+        }
+        for (when, then) in &self.branches {
+            part(" WHEN ", when);
+            part(" THEN ", then);
+        }
+        if let Some(otherwise) = &self.otherwise {
+            part(" ELSE ", otherwise);
+        }
+        text.push_str(" END");
     }
 }
 
@@ -1105,7 +1290,7 @@ fn unsupported(expr: &Expr) -> FerrousDBError {
             "A condition that something is applied to needs brackets:"
         }
         _ => {
-            "Unsupported expression, use values, columns, + - * / % ||, CAST and the functions \
+            "Unsupported expression, use values, columns, + - * / % ||, CASE, CAST and the functions \
              LOWER, UPPER, LENGTH, TRIM, SUBSTR, REPLACE, ABS, COALESCE and NULLIF:"
         }
     };

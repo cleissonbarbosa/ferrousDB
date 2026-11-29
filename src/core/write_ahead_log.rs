@@ -13,7 +13,13 @@ use super::{
     permissions::keep_as_private,
     view::View,
 };
-use crate::{core::parser::command::SQLCommand, core::query::Select, DataType};
+use crate::{
+    core::{
+        parser::command::{Assignment, SQLCommand},
+        query::Select,
+    },
+    DataType,
+};
 
 pub struct WriteAheadLog {
     writer: BufWriter<File>,
@@ -29,8 +35,7 @@ pub enum LogEntry {
     },
     Update {
         table: String,
-        /// `None` is NULL.
-        assignments: HashMap<String, Option<DataType>>,
+        assignments: HashMap<String, Assignment>,
         condition: Option<String>,
     },
 }

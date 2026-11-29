@@ -6,7 +6,7 @@ use super::{
     condition::Condition,
     error_handling::FerrousDBError,
     index::Index,
-    query::{ambiguous, Join, JoinKind},
+    query::{ambiguous, no_from, Join, JoinKind},
     row::{DataType, Row, Slot, ROW_ID},
     scalar::{Column, Columns, Kind, Record},
     table::{canonical_type, Table},
@@ -44,6 +44,10 @@ impl<'a> Sources<'a> {
             [one] => Some(&one.table),
             _ => None,
         }
+    }
+
+    pub(crate) fn are_none(&self) -> bool {
+        self.sources.is_empty()
     }
 
     pub(crate) fn are_several(&self) -> bool {
@@ -96,7 +100,7 @@ impl<'a> Sources<'a> {
         match (found.next(), found.next()) {
             (Some((at, _)), None) => Ok(Slot::Column(at)),
             (Some(_), Some(_)) => Err(ambiguous(&column.plain())),
-            (None, _) if column.name == ROW_ID => {
+            (None, _) if column.name == ROW_ID && !self.are_none() => {
                 let mut with_ids = (0..count)
                     .filter(|source| is_of(*source) && !self.sources[*source].table.is_view);
                 match with_ids.next() {
@@ -107,6 +111,7 @@ impl<'a> Sources<'a> {
                     None => Err(column.not_found()),
                 }
             }
+            (None, _) if self.are_none() => Err(no_from(&format!("column '{}'", column.plain()))),
             (None, _) => Err(column.not_found()),
         }
     }

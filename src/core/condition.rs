@@ -770,7 +770,7 @@ fn read_as_column(
 }
 
 /// Binds what `operand`, which is of type `kind`, is compared with.
-fn bind_with(
+pub(crate) fn bind_with(
     scalar: &mut Scalar,
     operand: &Scalar,
     kind: Kind,

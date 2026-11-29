@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use sqlparser::{ast, keywords::ALL_KEYWORDS};
 
 use super::{
-    aggregate::{is_aggregate, Aggregate, Total},
+    aggregate::{Aggregate, Total},
     condition::Condition,
     error_handling::FerrousDBError,
     join::Sources,
@@ -434,6 +434,15 @@ impl Select {
         }
     }
 
+    /// Whether it makes sense without a `FROM`: it selects nothing that rows
+    /// would have.
+    pub fn is_of_no_rows(&self) -> bool {
+        self.items.iter().all(|item| match item {
+            SelectItem::Term { term, .. } => term.scalar().is_ok_and(|one| one.is_constant()),
+            SelectItem::Wildcard | SelectItem::TableWildcard(_) => false,
+        })
+    }
+
     /// The tables and views it reads.
     pub fn relations(&self) -> impl Iterator<Item = &Relation> {
         let joined = self.joins.iter().map(|join| &join.relation);
@@ -462,7 +471,7 @@ impl Select {
                 refuse(!modifiers.is_empty(), "WITH ROLLUP, CUBE or TOTALS")?;
                 exprs
                     .iter()
-                    .map(|expr| key(expr, &scope))
+                    .map(|expr| key("GROUP BY", expr, &scope))
                     .collect::<Result<_, _>>()?
             }
             ast::GroupByExpr::All(_) => return Err(unsupported("GROUP BY ALL")),
@@ -609,11 +618,10 @@ fn supported_select(query: &ast::Query) -> Result<&ast::Select, FerrousDBError> 
 fn relations(
     from: &[ast::TableWithJoins],
 ) -> Result<(Option<Relation>, Vec<Join>), FerrousDBError> {
-    let [ast::TableWithJoins { relation, joins }] = from else {
-        return Err(match from {
-            [] => parse_error("No FROM clause in SELECT statement"),
-            _ => unsupported("more than one table in FROM without JOIN"),
-        });
+    let ast::TableWithJoins { relation, joins } = match from {
+        [] => return Ok((None, Vec::new())),
+        [from] => from,
+        _ => return Err(unsupported("more than one table in FROM without JOIN")),
     };
     let first = relation_of(relation)?;
     let mut known = vec![first.clone()];
@@ -793,38 +801,7 @@ fn refuse_wildcard_options(options: &ast::WildcardAdditionalOptions) -> Result<(
 }
 
 fn term(expr: &ast::Expr, scope: &Scope) -> Result<Term, FerrousDBError> {
-    let refused = |expr: &dyn fmt::Display| {
-        unsupported(format!(
-            "the expression {expr}: use columns and COUNT, SUM, AVG, MIN or MAX of a column"
-        ))
-    };
-    let is_plain = match bare(expr) {
-        ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) => true,
-        ast::Expr::Function(function) => {
-            let name = joined(&function.name.0);
-            if function.over.is_none() && !is_aggregate(&name) {
-                return Err(unsupported(format!("the function {name}")));
-            }
-            refuse(function.over.is_some(), "window functions (OVER)")?;
-            true
-        }
-        _ => false,
-    };
-    if !is_plain {
-        return Err(refused(expr));
-    }
-    let scalar = Scalar::from_expr(expr, &Groups(scope))?;
-    if let Scalar::Aggregate(aggregate) = &scalar {
-        if aggregate
-            .on()
-            .is_some_and(|on| !matches!(on, Scalar::Column(_)))
-        {
-            return Err(refused(
-                &aggregate.on().map(Scalar::plain).unwrap_or_default(),
-            ));
-        }
-    }
-    Term::of(&scalar)
+    Term::of(&Scalar::from_expr(expr, &Groups(scope))?)
 }
 
 /// An expression without the brackets around it.
@@ -836,14 +813,29 @@ fn bare(expr: &ast::Expr) -> &ast::Expr {
     expr
 }
 
-fn key(expr: &ast::Expr, scope: &Scope) -> Result<Key, FerrousDBError> {
+/// A key of the clause called `clause`.
+fn key(clause: &str, expr: &ast::Expr, scope: &Scope) -> Result<Key, FerrousDBError> {
     match bare(expr) {
         ast::Expr::Identifier(name) => Ok(Key::Name(name.value.clone())),
         ast::Expr::Value(ast::Value::Number(digits, _)) => digits
             .parse()
             .map(Key::Position)
             .map_err(|_| parse_error(format!("{} is not a position in the select list", digits))),
-        expr => term(expr, scope).map(Key::Term),
+        ast::Expr::Rollup(_) => Err(unsupported("ROLLUP")),
+        ast::Expr::Cube(_) => Err(unsupported("CUBE")),
+        ast::Expr::GroupingSets(_) => Err(unsupported("GROUPING SETS")),
+        expr @ ast::Expr::Tuple(_) => Err(unsupported(expr)),
+        expr => {
+            let scalar = Scalar::from_expr(expr, &Groups(scope))?;
+            // It would be read and make no difference.
+            if scalar.is_constant() {
+                return Err(parse_error(format!(
+                    "{clause} {} is the same for every row: use a column or a position",
+                    scalar.brief()
+                )));
+            }
+            Term::of(&scalar).map(Key::Term)
+        }
     }
 }
 
@@ -857,7 +849,7 @@ fn order_by(order: &ast::OrderByExpr, scope: &Scope) -> Result<OrderBy, FerrousD
     refuse(with_fill.is_some(), "WITH FILL")?;
     let ascending = asc.unwrap_or(true);
     Ok(OrderBy {
-        key: key(expr, scope)?,
+        key: key("ORDER BY", expr, scope)?,
         ascending,
         nulls_first: nulls_first.unwrap_or(ascending),
     })
@@ -869,6 +861,12 @@ fn row_count(clause: &str, expr: &ast::Expr) -> Result<usize, FerrousDBError> {
         _ => None,
     };
     count.ok_or_else(|| parse_error(format!("{} needs a number of rows, not {}", clause, expr)))
+}
+
+pub(crate) fn no_from(wanted: &str) -> FerrousDBError {
+    parse_error(format!(
+        "No FROM clause in SELECT statement: there is no table for {wanted}"
+    ))
 }
 
 pub(crate) fn ambiguous(name: &str) -> FerrousDBError {
@@ -919,9 +917,18 @@ pub(crate) fn run_typed(
             failed?;
             rows
         }
-        None => {
+        None if sources.are_several() => {
             let joined = sources.joined(&select.joins, filter.as_ref())?;
             query.rows(joined.iter())?
+        }
+        // Without a FROM there is one row, of no columns.
+        None => {
+            let row = Row {
+                id: 0,
+                values: Vec::new(),
+            };
+            let is_kept = filter.map_or(Ok(true), |filter| filter.matches(&row))?;
+            query.rows(is_kept.then_some(&row).into_iter())?
         }
     };
     let types = query.outputs.iter().map(|output| match &output.scalar {
@@ -977,6 +984,9 @@ impl Query {
                 .map(|output| &output.scalar)
                 .chain(order.iter().map(|(scalar, _)| scalar))
                 .any(Scalar::has_aggregate);
+        if is_grouped && sources.are_none() {
+            return Err(no_from("aggregates and groups"));
+        }
         let mut grouping = is_grouped.then(|| Grouping {
             keys,
             aggregates: Vec::new(),
@@ -1057,6 +1067,9 @@ fn outputs(items: &[SelectItem], sources: &Sources) -> Result<Vec<OutputColumn>,
         };
         match item {
             SelectItem::Wildcard => {
+                if sources.are_none() {
+                    return Err(no_from("*"));
+                }
                 for column in sources.columns(None) {
                     add(column.name.clone(), Scalar::Column(column), false)?;
                 }
@@ -2182,14 +2195,6 @@ mod tests {
             ("SELECT COUNT(items.*) FROM items", "COUNT(items.*)"),
             ("SELECT COUNT() FROM items", "COUNT()"),
             ("SELECT SUM(*) FROM items", "SUM(*)"),
-            ("SELECT SUM(price + 1) FROM items", "price + 1"),
-            ("SELECT COUNT(1) FROM items", "the expression 1"),
-            ("SELECT LOWER(name) FROM items", "LOWER"),
-            ("SELECT price + 1 FROM items", "price + 1"),
-            ("SELECT 'x' FROM items", "'x'"),
-            ("SELECT (SELECT 1) FROM items", "SELECT 1"),
-            ("SELECT name FROM items ORDER BY LOWER(name)", "LOWER"),
-            ("SELECT name FROM items ORDER BY price + 1", "price + 1"),
             (
                 "SELECT name FROM items GROUP BY (name, city)",
                 "(name, city)",
@@ -2204,16 +2209,45 @@ mod tests {
                 message
             );
         }
-        for sql in [
-            "SELECT 1",
-            "VALUES (1)",
-            "SELECT name FROM items WHERE name IN (SELECT 1)",
+        for (sql, words) in [
+            ("VALUES (1)", "Unsupported query type"),
+            (
+                "SELECT name FROM items WHERE name IN (SELECT 1)",
+                "Unsupported condition",
+            ),
+            ("SELECT (SELECT 1) FROM items", "Subqueries"),
+            (
+                "SELECT EXISTS (SELECT 1) FROM items",
+                "Unsupported condition",
+            ),
+            (
+                "SELECT SOUNDEX(name) FROM items",
+                "Unknown function SOUNDEX",
+            ),
+            ("SELECT price::TEXT FROM items", "CAST(value AS type)"),
+            ("SELECT price ^ 2 FROM items", "Unsupported expression"),
+            ("SELECT SUM(COUNT(*)) FROM items", "COUNT(*) cannot be used"),
+            (
+                "SELECT name FROM items ORDER BY 'name'",
+                "'name' is the same",
+            ),
+            ("SELECT name FROM items ORDER BY -1", "-1 is the same"),
+            ("SELECT name FROM items GROUP BY 1 + 1", "1 + 1 is the same"),
+            ("SELECT name FROM items GROUP BY NULL", "NULL is the same"),
+            ("SELECT name", "No FROM clause"),
+            ("SELECT *", "No FROM clause"),
+            ("SELECT rowid", "No FROM clause"),
+            ("SELECT 1 WHERE name = 'x'", "No FROM clause"),
+            ("SELECT COUNT(*)", "No FROM clause"),
+            ("SELECT 1 HAVING true", "No FROM clause"),
         ] {
-            assert!(
-                matches!(error(sql), FerrousDBError::ParseError(_)),
-                "{}",
-                sql
-            );
+            let sources = Sources::new(Vec::new());
+            let result = match sql.contains("FROM items") {
+                true => run_on(&items(), sql),
+                false => read(sql).and_then(|select| run(&select, &sources)),
+            };
+            let err = result.expect_err(sql).to_string();
+            assert!(err.contains(words), "{sql}: {err}");
         }
     }
 

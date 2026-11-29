@@ -196,6 +196,10 @@ pub fn readiness(statement: &str) -> Readiness {
         // `CREATE TABLE t` is accepted, but the columns are usually on the
         // lines that follow.
         Ok(SQLCommand::CreateTable { columns, .. }) if columns.is_empty() => Readiness::Unfinished,
+        // `SELECT a` is accepted too, and makes sense when a `FROM` follows.
+        Ok(SQLCommand::SelectFrom(select)) if select.from.is_none() && !select.is_of_no_rows() => {
+            Readiness::Unfinished
+        }
         Ok(_) => Readiness::Complete,
         Err(FerrousDBError::ParseError(message)) if message.ends_with("found: EOF") => {
             Readiness::Unfinished
@@ -205,8 +209,8 @@ pub fn readiness(statement: &str) -> Readiness {
     }
 }
 
-/// `SELECT *` is a whole statement for the parser, though not one the
-/// database can run before a `FROM` follows.
+/// `SELECT f(a)` is a whole statement for the parser, though it can be refused
+/// for something else before a `FROM` follows.
 fn is_select_without_from(statement: &str) -> bool {
     match Parser::parse_sql(&GenericDialect {}, statement).as_deref() {
         Ok([Statement::Query(query)]) => match query.body.as_ref() {

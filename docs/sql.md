@@ -39,9 +39,9 @@ nothing.
 | Drop an index | `DROP INDEX [IF EXISTS] name` |
 | Create a view | `CREATE VIEW [IF NOT EXISTS] name [(column, ...)] AS SELECT ...` (see [Views](#views)) |
 | Drop a view | `DROP VIEW [IF EXISTS] name` |
-| Insert | `INSERT INTO table [(column, ...)] VALUES (value, ...), (value, ...), ...` |
-| Select | `SELECT [DISTINCT] item, ... FROM table-or-view [[AS] alias] [JOIN ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` |
-| Update | `UPDATE table SET column = value, ... [WHERE ...]` |
+| Insert | `INSERT INTO table [(column, ...)] VALUES (expression, ...), (expression, ...), ...` |
+| Select | `SELECT [DISTINCT] item, ... [FROM table-or-view [[AS] alias] [JOIN ...]] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` |
+| Update | `UPDATE table SET column = expression, ... [WHERE ...]` |
 | Delete | `DELETE FROM table [WHERE ...]` (`DELETE table WHERE ...` is also read) |
 | Transaction | `BEGIN`, `BEGIN WORK`, `BEGIN TRANSACTION`, `START TRANSACTION`, `COMMIT`, `COMMIT WORK`, `END` (same as `COMMIT`), `ROLLBACK`, `ROLLBACK WORK`, `ROLLBACK TRANSACTION` |
 
@@ -86,12 +86,10 @@ select | a b
 (1 row)
 ```
 
-- Double quotes mean different things in different places. This is the most
-  common surprise.
-  - In `VALUES`, `"text"` is a text value: `INSERT INTO v VALUES ("dq", 1, false)` stores `dq`.
-  - In `SET`, `"name"` is a column name. Copying a column is not supported, so it is an error.
-  - In a `WHERE` clause and in a `CHECK`, `"name"` is a column name, as in standard SQL.
-    `CHECK (s <> "bad")` fails at `CREATE TABLE` with `Column 'bad' not found`.
+- Double quotes always mark a name, and single quotes a text. In a `WHERE`, a `CHECK`, a
+  `SET` or a `SELECT`, `"name"` is a column: `CHECK (s <> "bad")` fails at `CREATE TABLE` with
+  `Column 'bad' not found`. In `VALUES` there is no column to name, so `VALUES ("x")` fails with
+  `Unsupported value "x": it is the name of a column, and text goes in single quotes`.
 - A single quote inside a text is written twice: `'it''s'`.
 
 `WHERE city = "Rio"` looks for a column called `Rio`:
@@ -127,10 +125,9 @@ id
   they promise digits that a floating point number does not keep.
 - `NULL` is allowed in any column that has no `NOT NULL` and no `PRIMARY KEY`.
 - Literals are whole numbers (`10`), numbers with a point or an exponent (`2.5`,
-  `.5`, `1e3`), both with an optional minus sign, `'text'`, `"text"` where a value is
-  expected, bytes (`x'0AFF'`, two digits each), `true` and `false`. Other literals and
-  expressions are refused: `1 + 1`, `'a' || 'b'`, `x'0'`, a whole number that does not
-  fit 64 bits and a number such as `1e999`. The message is `Unsupported value ...`.
+  `.5`, `1e3`), both with an optional minus sign, `'text'`, bytes (`x'0AFF'`, two digits
+  each), `true`, `false` and `NULL`. `x'0'`, a whole number that does not fit 64 bits and a
+  number such as `1e999` are refused with `Unsupported value ...`.
 - A value is checked against its column when it is written. Inserts and updates do
   not convert: a text `'5'` is not stored in an `INTEGER` column, and `'true'` is
   not stored in a `BOOLEAN` column. The exception is a whole number in a `REAL`
@@ -144,6 +141,7 @@ INSERT INTO v VALUES ('it''s longer than two', 1, true);
 INSERT INTO v VALUES ('x', '5', true);
 INSERT INTO v VALUES ('x', 1, 'true');
 INSERT INTO v VALUES ("dq", 1, false);
+INSERT INTO v VALUES ('dq', 1, false);
 SELECT * FROM v;
 ```
 
@@ -152,6 +150,7 @@ Table 'v' created successfully
 Data inserted into table 'v' successfully
 Error: Type mismatch for column 'n'
 Error: Type mismatch for column 'b'
+Error: Parse error: Unsupported value "dq": it is the name of a column, and text goes in single quotes
 Data inserted into table 'v' successfully
 a                    | n | b
 ---------------------+---+------
@@ -218,8 +217,9 @@ let found = db.query_with("SELECT id FROM people WHERE name = ?1 OR age = ?2", p
 - A value can be an integer, a floating point number, a `bool`, text, bytes, a `DataType`
   or an `Option` of one of them. `None` is `NULL`. A number that is infinite or not a
   number is refused: `Value 1 is NaN, which is not a number that can be kept`.
-- A parameter can be where a value can: in `VALUES`, `SET`, `WHERE`, `HAVING`, `LIMIT` and
-  `OFFSET`. It cannot be a name, a keyword or a part of one.
+- A parameter can be where a value can: in an [expression](#expressions), and in `LIMIT` and
+  `OFFSET`. It cannot be a name, a keyword or a part of one. In `ORDER BY ?` and `GROUP BY ?`
+  a whole number is a position, and anything else is refused.
 - Only `SELECT`, `INSERT`, `UPDATE` and `DELETE` have parameters.
 - The statement log has the statement with its values, as it always does.
 
@@ -236,7 +236,9 @@ let found = db.query_with("SELECT id FROM people WHERE name = ?1 OR age = ?2", p
 
 ## Expressions
 
-An expression is a value made of columns and literals. Conditions take them.
+An expression is a value made of columns and literals. It can be wherever a value can: in
+the items of a `SELECT`, in `WHERE`, `ON`, `GROUP BY`, `HAVING`, `ORDER BY` and `CHECK`, in
+`VALUES`, which has no columns, and in `SET`.
 
 | Expression | Gives |
 |------------|-------|
@@ -250,10 +252,12 @@ An expression is a value made of columns and literals. Conditions take them.
 | `ABS(a)` | A number without its sign |
 | `COALESCE(a, b, ...)` | The first one that is not `NULL`. They have to be of one type; whole numbers become `REAL` among `REAL`s |
 | `NULLIF(a, b)` | `a`, or `NULL` if it is equal to `b` |
+| `CASE WHEN condition THEN b ... [ELSE c] END` | What the first condition that is true gives, or `NULL` without one and without `ELSE` |
+| `CASE a WHEN b THEN c ... [ELSE d] END` | The same for `a = b` |
 | `CAST(a AS type)` | The value read as another type |
 | `(condition)` | A `BOOLEAN`, as in `(a > 1) = b` |
 
-- What is computed from a `NULL` is `NULL`, except in `COALESCE`, `NULLIF` and conditions.
+- What is computed from a `NULL` is `NULL`, except in `COALESCE`, `NULLIF`, `CASE` and conditions.
 - `*`, `/`, `%` and `||` are applied before `+` and `-`, from left to right.
 - Types are checked before any row is read: `name + 1` fails with
   `+ takes INTEGER or REAL, and name is TEXT`. Nothing is converted without `CAST`.
@@ -262,8 +266,63 @@ An expression is a value made of columns and literals. Conditions take them.
   The message is `Evaluation error: 10 / 0 divides by zero`. The statement changes nothing.
   `AND` and `OR` stop at what decides them, so `n <> 0 AND 10 / n > 1` is safe.
 - `CAST` does not round: `CAST(2.5 AS INTEGER)` is an error and `CAST(2.0 AS INTEGER)` is 2.
+- `SET` is computed on the row as it was before the statement, so `SET a = b, b = a` swaps
+  two columns. The result has to be of the type of the column.
 - Refused: other functions (`Unknown function SOUNDEX`), `a::type`, `TRY_CAST`, `^`, `&`, `|`,
   `+a`, and subqueries.
+
+```sql
+CREATE TABLE cart (id INT PRIMARY KEY, item TEXT, price REAL, n INT);
+INSERT INTO cart VALUES (1, 'pen', 1.5, 2 * 5), (2, 'Book', 60 / 2, 1), (3, 'ink ' || 'pot', 4, NULL);
+SELECT item, price * n AS total, CASE WHEN n > 5 THEN 'many' WHEN n > 0 THEN 'few' END AS how FROM cart;
+SELECT n > 5, COUNT(*), SUM(price * n) / COUNT(n) FROM cart GROUP BY n > 5;
+SELECT id FROM cart ORDER BY LOWER(item);
+UPDATE cart SET n = COALESCE(n, 0) + 1, price = n WHERE id <> 2;
+SELECT * FROM cart;
+SELECT 1 + 1 AS two, 'a' || 'b';
+SELECT id + item FROM cart;
+SELECT id FROM cart ORDER BY 'item';
+INSERT INTO cart (id, item) VALUES (4, "pen");
+UPDATE cart SET n = 10 / (n - 1);
+```
+
+```text
+Table 'cart' created successfully
+3 row(s) inserted into table 'cart'
+item    | total | how
+--------+-------+-----
+pen     |  15.0 | many
+Book    |  30.0 | few
+ink pot |  NULL | NULL
+(3 rows)
+n > 5 | COUNT(*) | SUM(price * n) / COUNT(n)
+------+----------+--------------------------
+true  |        1 |                      15.0
+false |        1 |                      30.0
+NULL  |        1 |                      NULL
+(3 rows)
+id
+--
+ 2
+ 3
+ 1
+(3 rows)
+2 row(s) updated in table 'cart'
+id | item    | price |  n
+---+---------+-------+---
+ 1 | pen     |  10.0 | 11
+ 2 | Book    |  30.0 |  1
+ 3 | ink pot |  NULL |  1
+(3 rows)
+two | 'a' || 'b'
+----+-----------
+  2 | ab
+(1 row)
+Error: Parse error: + takes INTEGER or REAL, and item is TEXT
+Error: Parse error: ORDER BY 'item' is the same for every row: use a column or a position
+Error: Parse error: Unsupported value "pen": it is the name of a column, and text goes in single quotes
+Error: Evaluation error: 10 / 0 divides by zero
+```
 
 ## Conditions (WHERE, CHECK)
 
@@ -376,24 +435,29 @@ FROM table [[AS] alias]
 [[INNER | LEFT [OUTER]] JOIN table [[AS] alias] ON condition] ...
 [CROSS JOIN table [[AS] alias]] ...
 [WHERE condition]
-[GROUP BY column-or-position, ...]
-[HAVING condition on aggregates]
+[GROUP BY key, ...]
+[HAVING condition]
 [ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...]
 [LIMIT n] [OFFSET n]
 ```
 
-- Items are `*`, columns (optionally qualified), or aggregates: `COUNT(*)`,
-  `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`, each optionally with `DISTINCT` inside the brackets.
-- Items that are not columns or aggregates are refused, as are literals:
-  `SELECT 1.5 FROM z` fails with `SELECT does not support the expression 1.5: use columns and COUNT, SUM, AVG, MIN or MAX of a column`.
-- `SELECT 1 FROM z` is refused the same way. `SELECT` without a `FROM` fails with `No FROM clause in SELECT statement`.
-- `SUM` has the type of its column. Over integers it fails with `SUM(a) does not fit an INTEGER: ...` only when the total does not fit 64 bits; over reals, with `SUM(a) does not fit a REAL`, also when only the total of the rows so far does not. `AVG` is a `REAL`, and fails with its total.
+- Items are `*`, `table.*` and [expressions](#expressions), in which there can be aggregates:
+  `COUNT(*)`, `COUNT(a)`, `SUM(a)`, `AVG(a)`, `MIN(a)` and `MAX(a)`, of any expression, each
+  optionally with `DISTINCT` inside the brackets. `SUM(price * n) / COUNT(*)` is an item.
+- Without `AS`, a column of the result has its own name, and an expression is called as it is
+  written, with the spaces and the parentheses it needs.
+- A `SELECT` without `FROM` has one row: `SELECT 1 + 1`. With a column, `*` or an aggregate it
+  fails with `No FROM clause in SELECT statement: there is no table for column 'a'`.
+- `SUM` has the type of what it adds up. Over integers it fails with `SUM(a) does not fit an INTEGER: ...` only when the total does not fit 64 bits; over reals, with `SUM(a) does not fit a REAL`, also when only the total of the rows so far does not. `AVG` is a `REAL`, and fails with its total.
 - `SUM` and `AVG` are of numbers: `SELECT SUM(note) FROM sales` gives `Type mismatch for column 'note'`. `MIN` and `MAX` work on every type; text is compared by code point.
 - Without `ORDER BY`, rows come in insertion order, and groups in the order of their first row.
-- `ORDER BY` accepts a column, an alias from the select list, a position (`ORDER BY 1`), or a qualified column (`ORDER BY big.t`).
-- `GROUP BY` accepts a column or a position. A column in the select list that is neither grouped nor inside an aggregate fails with
+- `ORDER BY` accepts an expression, an alias from the select list or a position (`ORDER BY 1`).
+  `GROUP BY` does too, but for aggregates. What is the same for every row, such as
+  `ORDER BY 'name'`, is refused.
+- An item, `HAVING` or `ORDER BY` can have what is grouped by inside: `SELECT (a % 2) * 10` with
+  `GROUP BY a % 2`. A column that is neither grouped nor inside an aggregate fails with
   `Column 'id' has to be in GROUP BY or in an aggregate such as MIN(id)`.
-- `HAVING` tests aggregates: `HAVING COUNT(*) > 1`.
+- `HAVING` is a condition on the groups: `HAVING COUNT(*) > 1`.
 - `LIMIT 0` returns no rows. A negative `LIMIT` fails with `LIMIT needs a number of rows, not -1`.
   `OFFSET` works without `LIMIT`.
 - Refused clauses and forms: `UNION` and other set operations, subqueries in `FROM`, `WITH`,
@@ -835,7 +899,8 @@ Error: cannot read 'missing.sql': No such file or directory (os error 2)
 A statement ends with `;`. Several statements on one line are run in order.
 
 - A statement that is whole on one line runs without a `;`, unless it is an
-  `UPDATE` or `DELETE`.
+  `UPDATE` or `DELETE`. A `SELECT` with columns or aggregates is not whole before its `FROM`;
+  `SELECT 1 + 1` is.
 - A statement that goes on over several lines runs at a blank line, at a `;`, or when
   the next statement starts.
 - An `UPDATE` or `DELETE` without a `;` waits for the same signal, because the next

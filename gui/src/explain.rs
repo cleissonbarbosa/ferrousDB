@@ -184,6 +184,17 @@ fn evaluation(detail: &str) -> String {
 /// what they name.
 fn expression(plain: &str) -> Option<String> {
     let after = |start: &str| plain.strip_prefix(start);
+    if let Some((key, _)) = between(plain, "", " is the same for every row: use") {
+        let (clause, value) = key.split_once(" BY ")?;
+        return Some(format!(
+            "O {clause} BY {value} é igual em todas as linhas. Use uma coluna ou uma posição da lista."
+        ));
+    }
+    if let Some((value, _)) = between(plain, "Unsupported value ", ": it is the name of a column") {
+        return Some(format!(
+            "{value} é o nome de uma coluna: um texto vai entre aspas simples."
+        ));
+    }
     if let Some((name, _)) = between(plain, "The name '", "' is ambiguous") {
         return Some(format!(
             "Há mais de uma coluna chamada {name}. Escreva também a tabela, como em tabela.coluna."
@@ -220,7 +231,7 @@ fn expression(plain: &str) -> Option<String> {
     }
     if let Some((_, expression)) = between(plain, "Unsupported expression, use ", ": ") {
         return Some(format!(
-            "A expressão {expression} não é aceita. Use valores, colunas, + - * / % ||, CAST e as funções LOWER, UPPER, LENGTH, TRIM, SUBSTR, REPLACE, ABS, COALESCE e NULLIF."
+            "A expressão {expression} não é aceita. Use valores, colunas, + - * / % ||, CASE, CAST e as funções LOWER, UPPER, LENGTH, TRIM, SUBSTR, REPLACE, ABS, COALESCE e NULLIF."
         ));
     }
     if let Some((_, cast)) = between(plain, "Unsupported conversion, use ", ": ") {
@@ -351,12 +362,6 @@ fn parse(detail: &str) -> String {
     }
     if let Some(name) = after("SELECT does not support the function ") {
         return format!("O motor não tem a função {name}.");
-    }
-    if let Some(expression) = after("SELECT does not support the expression ") {
-        let expression = expression.split(": use").next().unwrap_or(expression);
-        return format!(
-            "O SELECT não aceita a expressão {expression}. Use colunas e COUNT, SUM, AVG, MIN ou MAX."
-        );
     }
     if let Some(what) = after("SELECT does not support ") {
         let advice = match what {
@@ -596,7 +601,9 @@ fn parse_place(sql: &str, detail: &str) -> Option<Range<usize>> {
         .or_else(|| between(&plain, "The name '", "' is ambiguous"))
         .or_else(|| between(&plain, "FROM has two tables called ", ": give"))
         .or_else(|| between(&plain, "Unsupported value ", ": use"))
-        .or_else(|| between(&plain, "the expression ", ": use"))
+        .or_else(|| between(&plain, "Unsupported value ", ": it is"))
+        .or_else(|| between(&plain, "the functions LOWER", "NULLIF: ").map(|(_, rest)| (rest, "")))
+        .or_else(|| between(&plain, " BY ", " is the same for every row"))
         .or_else(|| between(&plain, "Column '", "' has to be"));
     if let Some((text, _)) = named {
         return closest(sql, text, 0);
@@ -804,13 +811,28 @@ mod tests {
                 "COUNT(*) é calculado sobre um grupo",
                 "COUNT(*)",
             ),
-            ("SELECT 1 FROM t", "não aceita a expressão 1", "1"),
+            (
+                "SELECT a ^ 1 FROM t",
+                "A expressão a ^ 1 não é aceita",
+                "a ^ 1",
+            ),
+            (
+                "SELECT b FROM t ORDER BY 'b'",
+                "O ORDER BY 'b' é igual em todas as linhas",
+                "'b'",
+            ),
+            (
+                "INSERT INTO t VALUES (2, \"x\")",
+                "\"x\" é o nome de uma coluna",
+                "\"x\"",
+            ),
             (
                 "SELECT b FROM t GROUP BY a",
                 "A coluna b precisa estar no GROUP BY",
                 "b",
             ),
-            ("UPDATE t SET a = b", "O valor b não é aceito", "b"),
+            ("UPDATE t SET a = b", "não é do tipo da coluna a", "a"),
+            ("INSERT INTO t VALUES (2, b)", "O valor b não é aceito", "b"),
             ("SELECT nada FROM t", "A coluna nada não existe", "nada"),
             ("SELECT a FROM nada", "A tabela nada não existe", "nada"),
             (
@@ -840,7 +862,7 @@ mod tests {
                 "INSERT INTO t (a) VALUES (1, 2)",
                 "O INSERT cita 1 colunas, mas traz 2 valores",
             ),
-            ("CREATE VIEW v AS SELECT 1", "Falta o FROM"),
+            ("CREATE VIEW v AS SELECT b", "Falta o FROM"),
             (
                 "CREATE VIEW v AS SELECT b, b FROM t",
                 "A coluna b aparece mais de uma vez na view v",

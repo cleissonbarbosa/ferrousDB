@@ -404,18 +404,19 @@ fn double_quotes_in_a_condition_mark_a_name_on_both_sides() {
         run(&mut db, "UPDATE t SET age = 31 WHERE \"name\" = 'Alice'"),
         "1 row(s) updated in table 't'"
     );
-    // A column can be meant in SET too, so it is not taken for text.
+    // So they do in SET, and in VALUES, where there is no column to mean.
     let before = db.clone();
-    for sql in [
-        "UPDATE t SET name = \"name\" WHERE id = 1",
-        "UPDATE t SET name = \"x y\"",
-    ] {
-        let err = db.execute_sql(sql).unwrap_err().to_string();
-        assert!(err.contains("single quotes"), "{err}");
-    }
+    run(&mut db, "UPDATE t SET name = \"name\" WHERE id = 1");
     assert!(db == before);
-    // In VALUES there is no column to mean, and double quotes mark text.
-    run(&mut db, "INSERT INTO t (id, name) VALUES (9, \"name\")");
+    assert!(matches!(
+        db.execute_sql("UPDATE t SET name = \"x y\""),
+        Err(FerrousDBError::ColumnNotFound(name)) if name == "x y"
+    ));
+    let err = db.execute_sql("INSERT INTO t (id, name) VALUES (9, \"name\")");
+    let err = err.unwrap_err().to_string();
+    assert!(err.contains("text goes in single quotes"), "{err}");
+    assert!(db == before);
+    run(&mut db, "INSERT INTO t (id, name) VALUES (9, 'name')");
     assert_eq!(select(&db, "name = 'name'"), ["9"]);
     // The text the library takes follows the same rule.
     assert!(matches!(
@@ -701,7 +702,20 @@ fn deep_statements(n: usize) -> Vec<String> {
         wrap("CREATE TABLE u (a ", "STRUCT<x INT, y ", "INT", ">") + ")",
         wrap("CREATE TABLE u (a ", "Nullable(", "INT", ")") + ")",
         wrap("CREATE TABLE u (a ", "MAP(INT, ", "INT", ")") + ")",
-        wrap("SELECT 1 ", "/* ", "", "*/ "),
+        wrap("SELECT 1 FROM ", "/* ", "", "*/ "),
+        wrap("SELECT ", "CASE WHEN true THEN 1 ELSE 1 + ", "1", " END"),
+        wrap(
+            "SELECT ",
+            "CASE 1 WHEN 1 THEN 1 WHEN 2 THEN 2 * ",
+            "1",
+            " END",
+        ),
+        chain("SELECT CASE 1", " WHEN 1 THEN 2 + 1") + " END",
+        chain("SELECT 1 FROM t ORDER BY a", " + a"),
+        chain("SELECT 1 FROM t GROUP BY a", " + a"),
+        chain("SELECT SUM(a", " + a") + ") FROM t",
+        chain("SELECT SUM(a)", " / COUNT(*)") + " FROM t",
+        chain("UPDATE t SET a = a", " + a - a"),
         wrap("", "BEGIN; ", "SELECT 1", ""),
         wrap("", "'", "", ""),
         wrap("", "\"", "", ""),

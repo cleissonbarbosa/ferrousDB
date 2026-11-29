@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use sqlparser::{
     ast::{
-        AlterTableOperation, Assignment, AssignmentTarget, ColumnDef, ColumnOptionDef, CreateIndex,
+        self, AlterTableOperation, AssignmentTarget, ColumnDef, ColumnOptionDef, CreateIndex,
         CreateTableOptions, Delete, Expr, FromTable, Ident, Insert, MySQLColumnPosition,
         ObjectName, ObjectType, OrderByExpr, Query, SetExpr, Statement, TableFactor,
         TableWithJoins, Values, ViewColumnDef,
@@ -22,15 +22,16 @@ use sqlparser::{
     tokenizer::Token,
 };
 
-use super::{command::SQLCommand, sql_parser::literal};
+use super::command::{Assignment, SQLCommand};
 use crate::{
     core::{
         alter::{Alteration, Place},
         constraints::{column_from_definition, refuse_forgotten_words},
         error_handling::FerrousDBError,
         index::IndexType,
-        names, params,
+        names,
         query::Select,
+        scalar::{NoNames, Scalar, Unqualified},
     },
     DataType,
 };
@@ -195,12 +196,12 @@ fn rows_of(source: &Query) -> Result<&[Vec<Expr>], FerrousDBError> {
     Ok(rows)
 }
 
-/// The new values of an UPDATE, by column.
+/// What an UPDATE sets, by column.
 pub(super) fn assignments(
-    assignments: &[Assignment],
-) -> Result<HashMap<String, Option<DataType>>, FerrousDBError> {
+    assignments: &[ast::Assignment],
+) -> Result<HashMap<String, Assignment>, FerrousDBError> {
     let mut values = HashMap::new();
-    for Assignment {
+    for ast::Assignment {
         target,
         value: written,
     } in assignments
@@ -220,16 +221,13 @@ pub(super) fn assignments(
                 column
             )));
         }
-        // Taken for text, as in VALUES, it would store the name of a column
-        // where a copy of the column was asked for.
-        if matches!(written, Expr::Identifier(name) if name.quote_style == Some('"')) {
-            return Err(error(format!(
-                "{} in SET names a column, and copying one is not supported: \
-                 text goes in single quotes",
-                written
-            )));
-        }
-        values.insert(column, value(written)?);
+        refuse_default(written)?;
+        let scalar = Scalar::from_expr(written, &Unqualified)?;
+        let assignment = match scalar.is_constant() {
+            true => Assignment::Value(scalar.constant()?),
+            false => Assignment::Expr(scalar.to_sql()?),
+        };
+        values.insert(column, assignment);
     }
     Ok(values)
 }
@@ -610,14 +608,18 @@ pub(super) fn transaction(statement: &Statement) -> Result<SQLCommand, FerrousDB
 
 /// A value as written in the SQL text, where `None` is NULL.
 fn value(written: &Expr) -> Result<Option<DataType>, FerrousDBError> {
+    refuse_default(written)?;
+    Scalar::from_expr(written, &NoNames)?.constant()
+}
+
+fn refuse_default(written: &Expr) -> Result<(), FerrousDBError> {
     match written {
-        _ if params::is_null(written) => Ok(None),
         Expr::Identifier(name)
             if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("DEFAULT") =>
         {
             Err(unsupported("DEFAULT as a value"))
         }
-        _ => literal(written).map(Some),
+        _ => Ok(()),
     }
 }
 

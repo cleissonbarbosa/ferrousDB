@@ -427,7 +427,7 @@ const REFUSED: &[&str] = &[
     "missing IS NULL",
     "missing",
     "c0 LIKE missing",
-    "c0 IN (1, 'x', true)",
+    "c0 IN (1, x'00')",
     "c0 IN (SELECT 1)",
     "c0 BETWEEN 1 AND missing",
     "c0 ^ 1 = 2",
@@ -657,12 +657,23 @@ impl Generator {
         };
         let columns = self.columns(table);
         let values = self.values(table, &columns);
+        // What some are copied from, instead.
+        let copied: Vec<Option<String>> = columns
+            .iter()
+            .map(|_| {
+                let (from, _) = &table.columns[self.rng.below(table.columns.len())];
+                self.rng.one_in(4).then(|| from.clone())
+            })
+            .collect();
         let assignments: Vec<String> = columns
             .iter()
-            .zip(&values)
-            .map(|(column, value)| {
+            .zip(values.iter().zip(&copied))
+            .map(|(column, (value, copied))| {
                 let column = spelling(column, &mut self.rng);
-                format!("{} = {}", column, nullable(value))
+                match copied {
+                    Some(from) => format!("{} = {}", column, spelling(from, &mut self.rng)),
+                    None => format!("{} = {}", column, nullable(value)),
+                }
             })
             .collect();
         let (filter_sql, filter) = self.filter(table);
@@ -673,16 +684,29 @@ impl Generator {
             filter_sql
         );
 
-        let accepted = columns
-            .iter()
-            .zip(&values)
-            .all(|(column, value)| table.accepts(column, value));
+        let accepted =
+            columns
+                .iter()
+                .zip(values.iter().zip(&copied))
+                .all(|(column, (value, copied))| match copied {
+                    Some(from) => {
+                        let kind = table.type_of(column);
+                        kind.is_some() && kind == table.type_of(from)
+                    }
+                    None => table.accepts(column, value),
+                });
         let next = filter.filter(|_| accepted).map(|condition| {
             let mut next = model.clone();
             let mut count = 0;
             for row in &mut next.tables.get_mut(&name).unwrap().rows {
                 if condition.as_ref().is_none_or(|it| it.matches(row)) {
-                    for (column, value) in columns.iter().zip(&values) {
+                    let before = row.clone();
+                    for (column, (value, copied)) in columns.iter().zip(values.iter().zip(&copied))
+                    {
+                        let value = match copied {
+                            Some(from) => before.get(from),
+                            None => value.as_ref(),
+                        };
                         match value {
                             Some(value) => row.insert(column.clone(), value.clone()),
                             None => row.remove(column),

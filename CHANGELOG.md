@@ -29,8 +29,7 @@ commit `d1c4d81`.
   clause such as `DISTINCT` could be dropped without a message.
 - A word that the SQL parser reads and then keeps nowhere is refused, instead of
   being dropped. Examples are `GENERATED` in `a INT GENERATED` and `OR ALTER`.
-- Double quotes mark a name, not text, in conditions and in `SET`. Text goes in
-  single quotes. In `VALUES` they still mark text.
+- Double quotes mark a name, not text, everywhere. Text goes in single quotes.
 - Empty table and column names are refused.
 - Quotes are not part of a name: `t`, `"t"` and `` `t` `` name the same table.
   Tables that earlier versions stored with the quotes are still found, without
@@ -43,7 +42,7 @@ commit `d1c4d81`.
     `DISTINCT`, the condition, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `OFFSET`.
   - `InsertInto` holds `columns: Option<Vec<String>>` and `rows` instead of a map
     of values.
-  - `Update` assigns `Option<DataType>`, where `None` is `NULL`.
+  - `Update` assigns `Assignment`: a value, where `None` is `NULL`, or an expression.
   - `CreateTable` gained `if_not_exists`. New variants: `DropTable`, `CreateIndex`,
     `DropIndex`, `Begin`, `Commit`, `Rollback`.
   - The `to_string` method and the `FromStr` and `FromIterator<String>` impls
@@ -86,9 +85,11 @@ commit `d1c4d81`.
   `IS NULL`, `IS NOT NULL` and parentheses, in `SELECT`, `UPDATE`, `DELETE` and
   `CHECK`. Literals are converted to the type of the column they are compared
   with.
-- In conditions: `LIKE`, `ILIKE`, `IN`, `BETWEEN` and their opposites, the operators `+`, `-`,
-  `*`, `/`, `%` and `||`, `CAST`, and the functions `LOWER`, `UPPER`, `LENGTH`, `TRIM`,
-  `SUBSTR`, `REPLACE`, `ABS`, `COALESCE` and `NULLIF`. `LIKE` is case sensitive.
+- Conditions: `LIKE`, `ILIKE`, `IN`, `BETWEEN` and their opposites. `LIKE` is case sensitive.
+- Expressions: the operators `+`, `-`, `*`, `/`, `%` and `||`, `CASE`, `CAST`, and the functions
+  `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTR`, `REPLACE`, `ABS`, `COALESCE` and `NULLIF`. They
+  can be in conditions, in every clause of a `SELECT`, in `VALUES` and in `SET`.
+- `SELECT` without `FROM`, as in `SELECT 1 + 1`.
 - Types `REAL` (`FLOAT`, `DOUBLE`, `DOUBLE PRECISION`) and `BLOB`, with the literals
   `2.5`, `1e3` and `x'0AFF'`. `INTEGER` and `REAL` are compared without rounding.
 - Every row has an id, which `rowid` reads. It never changes and is not used again.

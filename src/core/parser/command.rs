@@ -2,7 +2,18 @@ use crate::core::alter::Alteration;
 use crate::core::index::IndexType;
 use crate::core::query::Select;
 use crate::{core::table::ColumnSchema, DataType};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+/// What an UPDATE sets a column to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Assignment {
+    /// A value, where `None` is NULL.
+    Value(Option<DataType>),
+    /// An expression on the row as it was before, as SQL.
+    Expr(String),
+}
 
 #[derive(Debug, PartialEq)]
 pub enum SQLCommand {
@@ -58,8 +69,8 @@ pub enum SQLCommand {
     },
     Update {
         table: String,
-        /// The new value of each column, where `None` is NULL.
-        assignments: HashMap<String, Option<DataType>>,
+        /// What each column is set to.
+        assignments: HashMap<String, Assignment>,
         condition: Option<String>,
     },
     Begin,
