@@ -308,11 +308,11 @@ fn a_statement_that_writes_waits_for_the_changes_in_the_grid() {
 
 #[test]
 fn an_error_is_marked_in_the_text_and_can_be_gone_to() {
-    let sql = "SELECT 'ção' AS x;\nSELECT nome,\n  cidde\nFROM clientes";
+    let sql = "SELECT SOUNDEX('ção') AS x;\nSELECT nome,\n  cidde\nFROM clientes";
     let mut window = query("SELECT nome,\n  cidde\nFROM clientes");
     session(&mut window).active_query().unwrap().editor.text = sql.to_string();
     all(&mut window);
-    // The first one fails already: the engine has no such expression.
+    // The first one fails already: the engine has no such function.
     let query = session(&mut window).active_query().unwrap();
     assert!(query.script.steps[0].result.is_err());
 

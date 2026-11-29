@@ -22,13 +22,14 @@ commit `d1c4d81`.
     `age = '30'` on an `INTEGER` column.
   - Two columns of different types fail the same way.
   - Two literals of different types fail with `Cannot compare ...`.
+- `FerrousDBError` has another variant, `Evaluation`, for what has no value: a division by
+  zero or a number that does not fit is an error, and not `NULL`.
 - A `SELECT` with a clause the engine does not support is refused with an error.
   Earlier versions read some fields of a `SELECT` and ignored the rest, so a
   clause such as `DISTINCT` could be dropped without a message.
 - A word that the SQL parser reads and then keeps nowhere is refused, instead of
   being dropped. Examples are `GENERATED` in `a INT GENERATED` and `OR ALTER`.
-- Double quotes mark a name, not text, in conditions and in `SET`. Text goes in
-  single quotes. In `VALUES` they still mark text.
+- Double quotes mark a name, not text, everywhere. Text goes in single quotes.
 - Empty table and column names are refused.
 - Quotes are not part of a name: `t`, `"t"` and `` `t` `` name the same table.
   Tables that earlier versions stored with the quotes are still found, without
@@ -37,11 +38,11 @@ commit `d1c4d81`.
   - `CreateView` is gone. `CREATE VIEW` is still refused, now by the parser, with
     the same message `Views are not implemented yet`.
   - `SelectFrom { table, page_size, page, group_by, order_by }` is now
-    `SelectFrom(Select)`. `Select` holds the items, `DISTINCT`, the condition,
-    `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `OFFSET`.
-  - `InsertInto` holds `columns: Option<Vec<String>>` and `rows` instead of a map
-    of values.
-  - `Update` assigns `Option<DataType>`, where `None` is `NULL`.
+    `SelectFrom(Select)`. `Select` holds the tables and how they are joined, the items,
+    `DISTINCT`, the condition, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `OFFSET`.
+  - `InsertInto` holds `columns: Option<Vec<String>>` and `rows` of `Inserted` instead of
+    a map of values.
+  - `Update` assigns `Assignment`: a value, where `None` is `NULL`, or an expression.
   - `CreateTable` gained `if_not_exists`. New variants: `DropTable`, `CreateIndex`,
     `DropIndex`, `Begin`, `Commit`, `Rollback`.
   - The `to_string` method and the `FromStr` and `FromIterator<String>` impls
@@ -55,6 +56,8 @@ commit `d1c4d81`.
   name rows by their ids. The database, its tables and its indexes are no longer
   `Serialize`: `FerrousDB::to_bytes` and `from_bytes` take their place, and `bincode`
   is not a dependency anymore.
+- Library: a column that `insert_into`, `insert_many` and `RowEdits::inserts` leave out has
+  its default. `RowEdits::inserts` has an `Option` for each value, where `None` is `NULL`.
 - `1.5` is read as a `REAL` by `DataType::from_str`. `DataType` has two more variants,
   `Real` and `Blob`.
 - The names of tables that earlier versions stored with their quotes are not looked for.
@@ -70,7 +73,7 @@ commit `d1c4d81`.
   to date by every change; the index code supports range scans and ordered
   iteration. `CREATE INDEX [IF NOT EXISTS]
   [name] ON table [USING ...] (column)`, `DROP INDEX [IF EXISTS]`, and the REPL
-  command `.indexes`. Queries do not use the indexes yet.
+  command `.indexes`. Only `JOIN` uses the indexes yet.
 - Constraints: `NOT NULL`, `UNIQUE`, `PRIMARY KEY`, `CHECK` and `REFERENCES`, read
   from `CREATE TABLE` and enforced on every change. A change that breaks one
   leaves the database as it was.
@@ -84,12 +87,23 @@ commit `d1c4d81`.
   `IS NULL`, `IS NOT NULL` and parentheses, in `SELECT`, `UPDATE`, `DELETE` and
   `CHECK`. Literals are converted to the type of the column they are compared
   with.
+- Conditions: `LIKE`, `ILIKE`, `IN`, `BETWEEN` and their opposites. `LIKE` is case sensitive.
+- Expressions: the operators `+`, `-`, `*`, `/`, `%` and `||`, `CASE`, `CAST`, and the functions
+  `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTR`, `REPLACE`, `ABS`, `COALESCE` and `NULLIF`. They
+  can be in conditions, in every clause of a `SELECT`, in `VALUES` and in `SET`.
+- `SELECT` without `FROM`, as in `SELECT 1 + 1`.
+- `DEFAULT` in the definition of a column, as a value in `VALUES` and `SET`, and in `INSERT INTO t
+  DEFAULT VALUES`. `ADD COLUMN` fills the rows with it. In the library, `Constraint::Default` and
+  `ColumnSchema::default_value`.
 - Types `REAL` (`FLOAT`, `DOUBLE`, `DOUBLE PRECISION`) and `BLOB`, with the literals
   `2.5`, `1e3` and `x'0AFF'`. `INTEGER` and `REAL` are compared without rounding.
 - Every row has an id, which `rowid` reads. It never changes and is not used again.
 - Views: `CREATE VIEW [IF NOT EXISTS] name [(columns)] AS SELECT` and `DROP VIEW
   [IF EXISTS]`. What a view needs cannot be taken from it. In the library,
-  `FerrousDB::create_view`, `drop_view`, `view_table`, `view_columns` and `View`.
+  `FerrousDB::create_view`, `drop_view`, `view_table`, `view_columns`, `sources_of_view` and
+  `View`.
+- `SELECT` over several tables and views: `JOIN`, `LEFT JOIN` and `CROSS JOIN`. Equal columns
+  are looked up in an index of the joined table, if there is one.
 - `SELECT`: `DISTINCT`, `GROUP BY`, `HAVING`, the aggregates `COUNT`, `SUM`, `AVG`,
   `MIN` and `MAX` (with `DISTINCT` inside them), `ORDER BY` with `NULLS FIRST` and
   `NULLS LAST`, positions and aliases, qualified column names and table aliases.
@@ -98,6 +112,9 @@ commit `d1c4d81`.
   `ResultSet`. Also `insert_many`, `update_values`, `drop_table`, `drop_index`
   and `create_named_index`. The crate root exports `Output`, `ResultSet`,
   `Index`, `IndexType` and `sql_name`.
+- Library: parameters, `?` and `?1`, whose values are given apart from the SQL.
+  `FerrousDB::execute_with`, `FerrousDB::query_with`, `Param`, the `params!` macro and
+  `parse_sql_with`. Integers, `bool`, text and bytes become a `DataType` with `into`.
 - Library: `FerrousDB::edit_rows` updates, deletes and adds many rows at once, in
   one or several tables, all or nothing. The rows are known by their ids and the
   constraints are checked once, when all the changes are made. The error,

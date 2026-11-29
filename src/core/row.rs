@@ -177,6 +177,16 @@ impl DataType {
     }
 }
 
+impl DataType {
+    /// The value as it is written in SQL.
+    pub fn to_sql(&self) -> String {
+        match self {
+            DataType::Text(value) => format!("'{}'", value.replace('\'', "''")),
+            other => other.get_value(),
+        }
+    }
+}
+
 impl Display for DataType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -229,10 +239,12 @@ pub(crate) enum Slot {
 
 impl Row {
     /// The value of the column at `position` of the schema, unless it is NULL.
+    #[inline]
     pub fn get(&self, position: usize) -> Option<&DataType> {
         self.values.get(position)?.as_ref()
     }
 
+    #[inline]
     pub(crate) fn at(&self, slot: Slot) -> Option<Cow<'_, DataType>> {
         match slot {
             Slot::Column(position) => self.get(position).map(Cow::Borrowed),

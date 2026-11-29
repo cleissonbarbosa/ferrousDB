@@ -4,7 +4,7 @@ use super::{
     constraints::column_from_text,
     error_handling::FerrousDBError,
     names::sql_name,
-    row::{DataType, Row, Slot, ROW_ID},
+    row::{DataType, Real, Row, Slot, ROW_ID},
 };
 
 /// The name stored for a column type, accepting the usual SQL spellings
@@ -32,6 +32,8 @@ pub enum Constraint {
         ref_column: String,
     },
     Check(String), // Expression to check
+    /// What a row that leaves the column out has in it.
+    Default(DataType),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,7 +73,18 @@ impl std::fmt::Display for Constraint {
                 ref_column,
             } => write!(f, "REFERENCES {} ({})", ref_table, ref_column),
             Constraint::Check(condition) => write!(f, "CHECK ({})", condition),
+            Constraint::Default(value) => write!(f, "DEFAULT {}", value.to_sql()),
         }
+    }
+}
+
+/// A value as a column of the stored type `data_type` keeps it, if it is one
+/// that the column can keep.
+pub(crate) fn kept_as(data_type: &str, value: DataType) -> Option<DataType> {
+    match (data_type, value) {
+        // A whole number is written without a point more often than with one.
+        ("REAL", DataType::Integer(number)) => Real::exact(number).map(DataType::Real),
+        (data_type, value) => (data_type == value.get_type()).then_some(value),
     }
 }
 
@@ -90,6 +103,31 @@ impl ColumnSchema {
             data_type,
             constraints,
         }
+    }
+
+    /// What a row that leaves the column out has in it, unless it is NULL.
+    pub fn default_value(&self) -> Option<&DataType> {
+        self.constraints
+            .iter()
+            .find_map(|constraint| match constraint {
+                Constraint::Default(value) => Some(value),
+                _ => None,
+            })
+    }
+
+    /// The column with the one spelling its type is stored in, and with a
+    /// default that is of the type.
+    pub(crate) fn stored(mut self) -> Result<Self, FerrousDBError> {
+        let data_type = canonical_type(&self.data_type)
+            .ok_or_else(|| FerrousDBError::UnsupportedType(self.data_type.clone()))?;
+        self.data_type = data_type.to_string();
+        for constraint in &mut self.constraints {
+            if let Constraint::Default(value) = constraint {
+                *value = kept_as(data_type, value.clone())
+                    .ok_or_else(|| FerrousDBError::TypeMismatch(self.name.clone()))?;
+            }
+        }
+        Ok(self)
     }
 
     /// The column as it has to be written in a statement, with its names in
@@ -184,6 +222,14 @@ impl Table {
             Slot::Column(position) => canonical_type(&self.schema.get(position)?.data_type),
             Slot::RowId => Some("INTEGER"),
         }
+    }
+
+    /// The values of a row that leaves all the columns out.
+    pub(crate) fn defaults(&self) -> Vec<Option<DataType>> {
+        let columns = self.schema.iter();
+        columns
+            .map(|column| column.default_value().cloned())
+            .collect()
     }
 
     /// The position of the row with this id.
@@ -303,7 +349,9 @@ mod tests {
             "nome TEXT NOT",
             "nome TEXT PRIMARY",
             "nome TEXT NOTNULL",
-            "nome TEXT DEFAULT 'x'",
+            "nome TEXT DEFAULT",
+            "nome TEXT DEFAULT outro",
+            "nome TEXT DEFAULT 'x' DEFAULT 'y'",
             "nome TEXT, idade INTEGER",
         ] {
             assert!(text.parse::<ColumnSchema>().is_err(), "{}", text);

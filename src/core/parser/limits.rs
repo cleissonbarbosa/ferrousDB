@@ -17,7 +17,10 @@ use sqlparser::{
     tokenizer::{Token, TokenWithLocation, Tokenizer},
 };
 
-use crate::core::error_handling::FerrousDBError;
+use crate::{
+    core::{error_handling::FerrousDBError, params},
+    DataType,
+};
 
 /// Longest SQL text accepted, in bytes.
 pub(crate) const MAX_SQL_BYTES: usize = 16 * 1024 * 1024;
@@ -56,6 +59,24 @@ pub(crate) fn parse_within_limits<T: Send>(
     sql: &str,
     read: impl FnOnce(&mut Parser) -> Result<T, FerrousDBError> + Send,
 ) -> Result<T, FerrousDBError> {
+    parse_tokens(sql, Ok, read)
+}
+
+/// Like [`parse_within_limits`], with `values` for the parameters in `sql`.
+/// The values do not count as part of its length.
+pub(crate) fn parse_with_values<T: Send>(
+    sql: &str,
+    values: &[Option<DataType>],
+    read: impl FnOnce(&mut Parser) -> Result<T, FerrousDBError> + Send,
+) -> Result<T, FerrousDBError> {
+    parse_tokens(sql, |tokens| params::bind(tokens, values), read)
+}
+
+fn parse_tokens<T: Send>(
+    sql: &str,
+    change: impl FnOnce(Vec<TokenWithLocation>) -> Result<Vec<TokenWithLocation>, FerrousDBError>,
+    read: impl FnOnce(&mut Parser) -> Result<T, FerrousDBError> + Send,
+) -> Result<T, FerrousDBError> {
     if sql.len() > MAX_SQL_BYTES {
         return Err(FerrousDBError::ParseError(format!(
             "The SQL is too long: it has {} bytes and the most is {}",
@@ -67,6 +88,7 @@ pub(crate) fn parse_within_limits<T: Send>(
     let tokens = Tokenizer::new(&dialect, sql)
         .tokenize_with_location()
         .map_err(|err| parser_error(err.into()))?;
+    let tokens = change(tokens)?;
     let size = measure(&tokens)?;
 
     let run = move || read(&mut Parser::new(&dialect).with_tokens_with_locations(tokens));
@@ -149,6 +171,7 @@ fn measure(tokens: &[TokenWithLocation]) -> Result<Size, FerrousDBError> {
             // Names and values have nothing below them.
             Token::Word(word) if word.keyword == Keyword::NoKeyword => {}
             Token::Number(..) | Token::SingleQuotedString(_) => {}
+            Token::TripleSingleQuotedString(_) | Token::Placeholder(_) => {}
             Token::Comma => level.end_item(),
             Token::LParen | Token::LBracket | Token::LBrace => {
                 level.item += 1;

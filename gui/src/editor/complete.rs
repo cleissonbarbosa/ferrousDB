@@ -88,6 +88,10 @@ const STARTS: &[&[&str]] = &[
 /// What can come inside a statement.
 const CLAUSES: &[&[&str]] = &[
     &["FROM"],
+    &["JOIN"],
+    &["INNER", "JOIN"],
+    &["LEFT", "JOIN"],
+    &["CROSS", "JOIN"],
     &["WHERE"],
     &["GROUP", "BY"],
     &["HAVING"],
@@ -99,6 +103,16 @@ const CLAUSES: &[&[&str]] = &[
     &["NOT"],
     &["IS", "NULL"],
     &["IS", "NOT", "NULL"],
+    &["LIKE"],
+    &["ILIKE"],
+    &["ESCAPE"],
+    &["IN"],
+    &["BETWEEN"],
+    &["CASE"],
+    &["WHEN"],
+    &["THEN"],
+    &["ELSE"],
+    &["END"],
     &["NULL"],
     &["TRUE"],
     &["FALSE"],
@@ -109,6 +123,7 @@ const CLAUSES: &[&[&str]] = &[
     &["NULLS", "FIRST"],
     &["NULLS", "LAST"],
     &["VALUES"],
+    &["DEFAULT"],
     &["SET"],
     &["IF", "EXISTS"],
     &["IF", "NOT", "EXISTS"],
@@ -128,6 +143,7 @@ const DEFINITIONS: &[&[&str]] = &[
     &["NOT", "NULL"],
     &["UNIQUE"],
     &["CHECK"],
+    &["DEFAULT"],
     &["REFERENCES"],
     &["FOREIGN", "KEY"],
 ];
@@ -144,7 +160,10 @@ const CHANGES: &[&[&str]] = &[
 /// Where a column of a table that is changed can go.
 const PLACES: &[&[&str]] = &[&["FIRST"], &["AFTER"]];
 
-const FUNCTIONS: [&str; 5] = ["COUNT", "SUM", "AVG", "MIN", "MAX"];
+const FUNCTIONS: [&str; 15] = [
+    "COUNT", "SUM", "AVG", "MIN", "MAX", "LOWER", "UPPER", "LENGTH", "TRIM", "SUBSTR", "REPLACE",
+    "ABS", "COALESCE", "NULLIF", "CAST",
+];
 
 /// What can be written at `cursor`, a position in characters. With `asked`,
 /// the person wants to see it whatever was typed; otherwise only once a word
@@ -389,9 +408,13 @@ fn plain_tokens(text: &str, tokens: &mut Vec<Token>) {
 /// The tables named in a statement, with the name each goes by in it.
 fn tables_in<'a>(tokens: &[Token], catalog: &'a Catalog) -> Vec<(&'a TableNames, String)> {
     let mut found = Vec::new();
+    let makes_index = tokens.first().is_some_and(|first| first.is("CREATE"))
+        && !tokens.iter().any(|token| token.is("SELECT"));
     for (at, token) in tokens.iter().enumerate() {
-        let names = ["FROM", "INTO", "UPDATE", "TABLE", "ON"];
-        if !names.iter().any(|word| token.is(word)) {
+        let names = ["FROM", "JOIN", "INTO", "UPDATE", "TABLE"];
+        // After the ON of a JOIN comes a condition.
+        let is_on = token.is("ON") && makes_index;
+        if !is_on && !names.iter().any(|word| token.is(word)) {
             continue;
         }
         let Some(name) = tokens.get(at + 1) else {
@@ -466,13 +489,13 @@ fn wanted<'a>(
     if of.is("INDEX") || last.is("AS") {
         return Wanted::Nothing;
     }
-    if last.is("FROM") && !first_is("DELETE") {
+    if last.is("FROM") && !first_is("DELETE") || last.is("JOIN") {
         return Wanted::Sources;
     }
     if ["FROM", "INTO", "UPDATE", "REFERENCES"]
         .iter()
         .any(|word| last.is(word))
-        || last.is("ON") && first_is("CREATE")
+        || last.is("ON") && first_is("CREATE") && !has_select
     {
         return Wanted::Tables;
     }
@@ -770,10 +793,33 @@ mod tests {
         assert_eq!(typed("SELECT AV|"), ["AVG"]);
         assert_eq!(typed("CREATE TABLE x (a RE|"), ["REAL", "REFERENCES"]);
         assert_eq!(typed("CREATE TABLE x (a BL|"), ["BLOB"]);
-        for missing in ["JO|", "LIK|", "MED|", "UNIO|", "BETW|", "CASE|"] {
+        for missing in ["MED|", "UNIO|", "RIGH|", "EXCE|"] {
             let text = format!("SELECT * FROM pedidos {missing}");
             assert!(typed(&text).is_empty(), "{missing}");
         }
+        for (written, words) in [
+            ("JO|", &["JOIN"][..]),
+            ("LEF|", &["LEFT JOIN"]),
+            ("CROS|", &["CROSS JOIN"]),
+            ("WHERE id BETW|", &["BETWEEN"]),
+            ("WHERE id ILI|", &["ILIKE"]),
+            ("ORDER BY CAS|", &["CASE", "CAST"]),
+            ("WHERE COAL|", &["COALESCE"]),
+            ("WHERE lowe|", &["lower"]),
+        ] {
+            let text = format!("SELECT * FROM pedidos {written}");
+            let mut found = typed(&text);
+            found.sort();
+            assert_eq!(found, words, "{written}");
+        }
+        assert_eq!(typed("CREATE TABLE x (a INTEGER DEF|"), ["DEFAULT"]);
+        // A joined table and its columns, by whatever name.
+        assert_eq!(typed("SELECT * FROM pedidos JOIN cli|"), ["clientes"]);
+        let on = "SELECT * FROM pedidos p LEFT JOIN clientes c ON";
+        assert_eq!(typed(&format!("{on} c.no|")), ["nome"]);
+        assert_eq!(typed(&format!("{on} p.to|")), ["total"]);
+        assert_eq!(typed(&format!("CREATE VIEW v AS {on} cid|")), ["cidade"]);
+        assert_eq!(typed("CREATE INDEX i ON cli|"), ["clientes"]);
         assert_eq!(typed("CREATE TABLE x (a IN|"), ["INTEGER"]);
         assert_eq!(typed("CREATE TABLE x (a INTEGER PR|"), ["PRIMARY KEY"]);
         assert!(typed("CREATE TABLE x (cl|").is_empty(), "a new column");

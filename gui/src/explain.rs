@@ -38,6 +38,7 @@ pub fn message(err: &FerrousDBError) -> String {
         }
         FerrousDBError::ConstraintViolation(detail) => constraint(detail),
         FerrousDBError::ParseError(detail) => parse(detail),
+        FerrousDBError::Evaluation(detail) => evaluation(detail),
         other => format!("O motor não aceitou o comando: {other}"),
     }
 }
@@ -112,7 +113,8 @@ pub fn problem(problem: &Problem) -> String {
             "{rows} que {} para um valor que não está em {ref_table}.{ref_column}",
             is("aponta", "apontam")
         ),
-        Fault::Unusable(constraint, _) => {
+        // Every one that is wrong is one that cannot be used.
+        Fault::Broken(constraint @ Constraint::Default(_)) | Fault::Unusable(constraint, _) => {
             format!("{} não pode ser verificada", constraint.to_sql())
         }
         Fault::IndexOnNothing(name) => {
@@ -148,6 +150,151 @@ fn between<'a>(text: &'a str, before: &str, after: &str) -> Option<(&'a str, &'a
     Some((&text[start..end], &text[end + after.len()..]))
 }
 
+/// Why an expression has no value.
+fn evaluation(detail: &str) -> String {
+    let strip = |end: &str| detail.strip_suffix(end);
+    if let Some(division) = strip(" divides by zero") {
+        return format!("{division} divide por zero.");
+    }
+    if let Some(expression) = strip(" does not fit an INTEGER") {
+        return format!("O resultado de {expression} é grande demais para um INTEGER.");
+    }
+    if let Some(expression) = strip(" does not fit a REAL") {
+        return format!("O resultado de {expression} é grande demais para um REAL.");
+    }
+    if let Some(expression) = strip(" has no value") {
+        return format!("O resultado de {expression} não cabe no tipo dele.");
+    }
+    if let Some((value, data_type)) = between(detail, "", " cannot be read as ") {
+        return format!("{value} não pode ser lido como {data_type}.");
+    }
+    if detail.ends_with("cannot start at 0") {
+        return "O SUBSTR conta a partir de 1, ou de -1 no fim do texto, e não de 0.".to_string();
+    }
+    if let Some((count, _)) = between(detail, "SUBSTR cannot take ", " characters") {
+        return format!("O SUBSTR não pode pegar {count} caracteres.");
+    }
+    if let Some((what, _)) = between(detail, "", " would make a text of more than ") {
+        return format!("O texto que {what} faria é grande demais.");
+    }
+    if detail.starts_with("a LIKE pattern ends") {
+        return "O padrão do LIKE termina no caractere do ESCAPE, sem nada depois dele."
+            .to_string();
+    }
+    format!("Não deu para calcular: {detail}")
+}
+
+/// What the engine says about operators, functions and parameters, and about
+/// what they name.
+fn expression(plain: &str) -> Option<String> {
+    let after = |start: &str| plain.strip_prefix(start);
+    if let Some((key, _)) = between(plain, "", " is the same for every row: use") {
+        let (clause, value) = key.split_once(" BY ")?;
+        return Some(format!(
+            "O {clause} BY {value} é igual em todas as linhas. Use uma coluna ou uma posição da lista."
+        ));
+    }
+    if let Some((value, _)) = between(plain, "Unsupported value ", ": it is the name of a column") {
+        return Some(format!(
+            "{value} é o nome de uma coluna: um texto vai entre aspas simples."
+        ));
+    }
+    if let Some((name, _)) = between(plain, "The name '", "' is ambiguous") {
+        return Some(format!(
+            "Há mais de uma coluna chamada {name}. Escreva também a tabela, como em tabela.coluna."
+        ));
+    }
+    if let Some((name, _)) = between(plain, "FROM has two tables called ", ": give") {
+        return Some(format!(
+            "Há duas tabelas chamadas {name} no FROM. Dê outro nome a uma delas com AS."
+        ));
+    }
+    if plain == "The rows of a JOIN have no rowid" {
+        return Some(
+            "As linhas de um JOIN não têm rowid. Use a chave de uma das tabelas.".to_string(),
+        );
+    }
+    let types = |types: &str| types.replace(" or ", " ou ");
+
+    if let Some(name) = after("Unknown function ") {
+        return Some(format!("O motor não tem a função {name}."));
+    }
+    if let Some((aggregate, _)) = between(plain, "The aggregate ", " cannot be used here") {
+        return Some(format!(
+            "{aggregate} é calculado sobre um grupo de linhas e não cabe aqui. Use o HAVING."
+        ));
+    }
+    if after("Subqueries are not supported").is_some() {
+        return Some("O motor não aceita um SELECT dentro de outro comando.".to_string());
+    }
+    if after("A condition that something is applied to").is_some() {
+        return Some(
+            "Uma condição que entra em outra precisa de parênteses, como em (a = b) IS NULL."
+                .to_string(),
+        );
+    }
+    if let Some((_, expression)) = between(plain, "Unsupported expression, use ", ": ") {
+        return Some(format!(
+            "A expressão {expression} não é aceita. Use valores, colunas, + - * / % ||, CASE, CAST e as funções LOWER, UPPER, LENGTH, TRIM, SUBSTR, REPLACE, ABS, COALESCE e NULLIF."
+        ));
+    }
+    if let Some((_, cast)) = between(plain, "Unsupported conversion, use ", ": ") {
+        return Some(format!(
+            "{cast} não é aceito: converta com CAST(valor AS tipo)."
+        ));
+    }
+    if let Some((left, right)) = between(plain, "Cannot compare ", " with ") {
+        return Some(format!(
+            "{left} e {right} são de tipos que não se comparam."
+        ));
+    }
+    if let Some((expression, rest)) = between(plain, "", ", which is not a condition") {
+        let (expression, kind) = expression.rsplit_once(" is ")?;
+        debug_assert!(rest.is_empty());
+        return Some(format!("{expression} é {kind}, e não uma condição."));
+    }
+    if let Some((expression, to)) = between(plain, "", ", which is never read as ") {
+        let (expression, kind) = expression.rsplit_once(" is ")?;
+        return Some(format!(
+            "{expression} é {kind}, que não se converte para {to}."
+        ));
+    }
+    if let Some((expressions, _)) = between(plain, "", ": they have to be of one type") {
+        let expressions = expressions.replace(" is ", " é ").replace(" and ", " e ");
+        return Some(format!("{expressions}: precisam ser do mesmo tipo."));
+    }
+    if let Some(escape) = after("ESCAPE takes one character, not ") {
+        return Some(format!("O ESCAPE recebe um caractere, e não {escape}."));
+    }
+    if let Some((what, rest)) = between(plain, "", " takes ") {
+        if let Some((wanted, found)) = between(rest, "", ", and what is before it is ") {
+            let wanted = types(wanted);
+            return Some(format!(
+                "{what} aceita {wanted}, e o que vem antes é {found}."
+            ));
+        }
+        if let Some((wanted, found)) = between(rest, "", ", and ") {
+            let (found, kind) = found.rsplit_once(" is ")?;
+            let wanted = types(wanted);
+            return Some(format!("{what} aceita {wanted}, e {found} é {kind}."));
+        }
+        if let Some((wanted, given)) = between(rest, "", ", not ") {
+            let wanted = types(wanted).replace("at least", "pelo menos");
+            let wanted = wanted
+                .replace("values", "valores")
+                .replace("value", "valor");
+            return Some(format!("{what} recebe {wanted}, e não {given}."));
+        }
+    }
+    if after("The statement has ").is_some_and(|rest| rest.contains(" parameter")) {
+        return Some(
+            "O comando tem parâmetros (?), que só um programa preenche. Escreva os valores."
+                .to_string(),
+        );
+    }
+    None
+}
+
 fn parse(detail: &str) -> String {
     let plain = without_place(detail);
     let after = |start: &str| plain.strip_prefix(start);
@@ -164,7 +311,7 @@ fn parse(detail: &str) -> String {
     if plain.contains("Only single SQL statements") {
         return "Execute um comando por vez: aqui há mais de um, ou nenhum.".to_string();
     }
-    if let Some(message) = view(&plain) {
+    if let Some(message) = view(&plain).or_else(|| expression(&plain)) {
         return message;
     }
     if let Some((table, rest)) = between(&plain, "Table '", "' already has a column '") {
@@ -220,18 +367,27 @@ fn parse(detail: &str) -> String {
     if let Some(name) = after("SELECT does not support the function ") {
         return format!("O motor não tem a função {name}.");
     }
-    if let Some(expression) = after("SELECT does not support the expression ") {
-        let expression = expression.split(": use").next().unwrap_or(expression);
-        return format!(
-            "O SELECT não aceita a expressão {expression}. Use colunas e COUNT, SUM, AVG, MIN ou MAX."
-        );
-    }
     if let Some(what) = after("SELECT does not support ") {
+        let advice = match what {
+            _ if what.starts_with("RIGHT JOIN") => {
+                Some(("RIGHT JOIN", "LEFT JOIN, com as tabelas trocadas"))
+            }
+            _ if what.starts_with("USING in JOIN") => Some(("USING", "ON")),
+            _ if what.starts_with("NATURAL JOIN") => Some(("NATURAL JOIN", "JOIN com ON")),
+            _ if what.starts_with("JOIN without ON") => Some(("JOIN sem ON", "CROSS JOIN")),
+            _ if what.starts_with("more than one table in FROM") => {
+                Some(("mais de uma tabela no FROM com vírgula", "JOIN"))
+            }
+            _ => None,
+        };
+        if let Some((what, instead)) = advice {
+            return format!("O SELECT do motor não aceita {what}. Use {instead}.");
+        }
         return format!("O SELECT do motor não aceita {what}.");
     }
     if let Some((condition, _)) = between(&plain, "Unsupported condition \"", "\": use") {
         return format!(
-            "A condição {condition} não é aceita. Use =, !=, <, <=, >, >=, IS NULL, AND, OR, NOT e parênteses."
+            "A condição {condition} não é aceita. Use =, !=, <, <=, >, >=, LIKE, ILIKE, IN, BETWEEN, IS NULL, AND, OR, NOT e parênteses."
         );
     }
     if let Some((value, _)) = between(&plain, "Unsupported value ", ": use") {
@@ -440,8 +596,18 @@ fn parse_place(sql: &str, detail: &str) -> Option<Range<usize>> {
         return Some(word_at(sql, at));
     }
     let named = between(&plain, "Unsupported condition \"", "\": use")
+        .or_else(|| {
+            plain
+                .strip_prefix("Unknown function ")
+                .map(|name| (name, ""))
+        })
+        .or_else(|| between(&plain, "The aggregate ", " cannot be used here"))
+        .or_else(|| between(&plain, "The name '", "' is ambiguous"))
+        .or_else(|| between(&plain, "FROM has two tables called ", ": give"))
         .or_else(|| between(&plain, "Unsupported value ", ": use"))
-        .or_else(|| between(&plain, "the expression ", ": use"))
+        .or_else(|| between(&plain, "Unsupported value ", ": it is"))
+        .or_else(|| between(&plain, "the functions LOWER", "NULLIF: ").map(|(_, rest)| (rest, "")))
+        .or_else(|| between(&plain, " BY ", " is the same for every row"))
         .or_else(|| between(&plain, "Column '", "' has to be"));
     if let Some((text, _)) = named {
         return closest(sql, text, 0);
@@ -609,24 +775,68 @@ mod tests {
                 "não tem a função MEDIAN",
                 "MEDIAN",
             ),
-            ("SELECT * FROM t JOIN u", "não aceita JOIN", "JOIN"),
+            (
+                "SELECT * FROM t RIGHT JOIN u ON true",
+                "não aceita RIGHT JOIN. Use LEFT JOIN",
+                "RIGHT",
+            ),
+            (
+                "SELECT * FROM t JOIN vista",
+                "não aceita JOIN sem ON. Use CROSS JOIN",
+                "JOIN",
+            ),
+            (
+                "SELECT b FROM t JOIN vista ON true",
+                "Há mais de uma coluna chamada b",
+                "b",
+            ),
+            (
+                "SELECT t.b FROM t JOIN t ON true",
+                "Há duas tabelas chamadas t",
+                "t",
+            ),
             (
                 "SELECT b FROM t UNION SELECT b FROM t",
                 "não aceita UNION",
                 "UNION",
             ),
             (
-                "SELECT a FROM t WHERE b LIKE 'x'",
-                "A condição b LIKE 'x' não é aceita",
-                "b LIKE 'x'",
+                "SELECT a FROM t WHERE b RLIKE 'x'",
+                "A condição b RLIKE 'x' não é aceita",
+                "b RLIKE 'x'",
             ),
-            ("SELECT 1 FROM t", "não aceita a expressão 1", "1"),
+            (
+                "SELECT a FROM t WHERE SOUNDEX(b) = 'x'",
+                "não tem a função SOUNDEX",
+                "SOUNDEX",
+            ),
+            (
+                "SELECT a FROM t WHERE COUNT(*) > 1",
+                "COUNT(*) é calculado sobre um grupo",
+                "COUNT(*)",
+            ),
+            (
+                "SELECT a ^ 1 FROM t",
+                "A expressão a ^ 1 não é aceita",
+                "a ^ 1",
+            ),
+            (
+                "SELECT b FROM t ORDER BY 'b'",
+                "O ORDER BY 'b' é igual em todas as linhas",
+                "'b'",
+            ),
+            (
+                "INSERT INTO t VALUES (2, \"x\")",
+                "\"x\" é o nome de uma coluna",
+                "\"x\"",
+            ),
             (
                 "SELECT b FROM t GROUP BY a",
                 "A coluna b precisa estar no GROUP BY",
                 "b",
             ),
-            ("UPDATE t SET a = b", "O valor b não é aceito", "b"),
+            ("UPDATE t SET a = b", "não é do tipo da coluna a", "a"),
+            ("INSERT INTO t VALUES (2, b)", "O valor b não é aceito", "b"),
             ("SELECT nada FROM t", "A coluna nada não existe", "nada"),
             ("SELECT a FROM nada", "A tabela nada não existe", "nada"),
             (
@@ -656,7 +866,7 @@ mod tests {
                 "INSERT INTO t (a) VALUES (1, 2)",
                 "O INSERT cita 1 colunas, mas traz 2 valores",
             ),
-            ("CREATE VIEW v AS SELECT 1", "Falta o FROM"),
+            ("CREATE VIEW v AS SELECT b", "Falta o FROM"),
             (
                 "CREATE VIEW v AS SELECT b, b FROM t",
                 "A coluna b aparece mais de uma vez na view v",
@@ -912,7 +1122,70 @@ mod tests {
         };
         assert!(say("a >").contains("incompleto"));
         assert!(say("a = 1 ORDER BY a").contains("ORDER não cabe depois da condição"));
-        assert!(say("a LIKE 'x'").contains("não é aceita"));
+        assert!(say("a RLIKE 'x'").contains("não é aceita"));
+        for (filter, words) in [
+            ("a LIKE 'x'", "LIKE aceita TEXT, e a é INTEGER"),
+            ("LENGTH(a) = 1", "LENGTH aceita TEXT ou BLOB, e a é INTEGER"),
+            (
+                "a * 2 || 'x' = 'x'",
+                "|| aceita TEXT, e o que vem antes é INTEGER",
+            ),
+            ("LENGTH(b, b) = 1", "LENGTH recebe 1 valor, e não 2"),
+            (
+                "COALESCE(b) = b",
+                "COALESCE recebe pelo menos 2 valores, e não 1",
+            ),
+            ("SUBSTR(b) = b", "SUBSTR recebe 2 ou 3 valores, e não 1"),
+            (
+                "COALESCE(a, b) = b",
+                "a é INTEGER e b é TEXT: precisam ser do mesmo tipo",
+            ),
+            (
+                "a + 1 = 'x'",
+                "a + 1 e 'x' são de tipos que não se comparam",
+            ),
+            ("a + 1", "a + 1 é INTEGER, e não uma condição"),
+            (
+                "CAST(a = 1 AS INTEGER) = 1",
+                "(a = 1) é BOOLEAN, que não se converte para INTEGER",
+            ),
+            ("a = 1 = 2", "precisa de parênteses"),
+            ("a = (SELECT 1)", "não aceita um SELECT dentro"),
+            ("a ^ 2 = 1", "A expressão a ^ 2 não é aceita"),
+            ("a::TEXT = '1'", "a::TEXT não é aceito"),
+            (
+                "b LIKE 'a' ESCAPE 'ab'",
+                "ESCAPE recebe um caractere, e não 'ab'",
+            ),
+            ("nada(b) = b", "não tem a função nada"),
+            ("SUM(a) = 1", "SUM(a) é calculado sobre um grupo"),
+        ] {
+            let said = say(filter);
+            assert!(said.contains(words), "{filter}: {said}");
+        }
+        let mut db = db.clone();
+        db.execute("INSERT INTO t VALUES (9223372036854775807, 'x')")
+            .unwrap();
+        for (filter, words) in [
+            ("1 / (a - a) = 1", "1 / 0 divide por zero"),
+            ("a + 1 = 1", "grande demais para um INTEGER"),
+            ("a * 1e300 * 1e300 = 1", "grande demais para um REAL"),
+            (
+                "CAST(b AS INTEGER) = 1",
+                "\"x\" não pode ser lido como INTEGER",
+            ),
+            ("SUBSTR(b, 0) = b", "e não de 0"),
+            ("SUBSTR(b, 1, -2) = b", "não pode pegar -2 caracteres"),
+            ("b LIKE 'x!' ESCAPE '!'", "termina no caractere do ESCAPE"),
+            (
+                "-(a - 9223372036854775807 - 9223372036854775807 - 1 - a) = 1",
+                "grande demais",
+            ),
+        ] {
+            let err = db.get_page_where("t", Some(filter), 1, 10, None, None);
+            let said = filter_message(&err.err().expect(filter));
+            assert!(said.contains(words), "{filter}: {said}");
+        }
         assert!(say("nada = 1").contains("A coluna nada não existe"));
     }
 }

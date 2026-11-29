@@ -5,16 +5,31 @@ use super::statements::{self, Words};
 use crate::core::condition::Condition;
 use crate::core::constraints::columns_from_sql;
 use crate::core::names;
-use crate::core::parser::limits::{parse_within_limits, parser_error};
+use crate::core::params;
+use crate::core::parser::limits::{parse_with_values, parser_error};
 use crate::core::query::Select;
 use crate::core::row::{hex, Real};
 use sqlparser::{parser::Parser, tokenizer::Token};
 
 pub fn parse_sql(sql: &str) -> Result<SQLCommand, FerrousDBError> {
-    parse_within_limits(sql, |parser| read_command(parser, sql))
+    parse_sql_with(sql, &[])
 }
 
-fn read_command(parser: &mut Parser, sql: &str) -> Result<SQLCommand, FerrousDBError> {
+/// Reads a statement with `values` for its parameters, where `None` is NULL.
+pub fn parse_sql_with(
+    sql: &str,
+    values: &[Option<DataType>],
+) -> Result<SQLCommand, FerrousDBError> {
+    parse_with_values(sql, values, |parser| {
+        read_command(parser, sql, !values.is_empty())
+    })
+}
+
+fn read_command(
+    parser: &mut Parser,
+    sql: &str,
+    has_parameters: bool,
+) -> Result<SQLCommand, FerrousDBError> {
     let words = Words::ahead_of(parser);
     let ast = parser.parse_statements().map_err(parser_error)?;
     // The parser takes END for the end of a block and leaves the rest unread,
@@ -30,6 +45,19 @@ fn read_command(parser: &mut Parser, sql: &str) -> Result<SQLCommand, FerrousDBE
     if ast.len() != 1 {
         return Err(FerrousDBError::ParseError(
             "Only single SQL statements are supported".to_string(),
+        ));
+    }
+
+    let takes_parameters = matches!(
+        ast[0],
+        Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update { .. }
+            | Statement::Delete(_)
+    );
+    if has_parameters && !takes_parameters {
+        return Err(FerrousDBError::ParseError(
+            "Parameters are for SELECT, INSERT, UPDATE and DELETE".to_string(),
         ));
     }
 
@@ -81,25 +109,25 @@ fn read_command(parser: &mut Parser, sql: &str) -> Result<SQLCommand, FerrousDBE
 }
 
 /// Converts a literal written in the SQL text to the value it stands for.
-///
-/// Where only a value can be, in `VALUES`, double quotes mark text. In
-/// conditions and in `SET`, where a name can be too, they mark a name as
-/// standard SQL says, so those look for names before they get here.
 pub(crate) fn literal(expr: &Expr) -> Result<DataType, FerrousDBError> {
-    let unsupported = || {
-        FerrousDBError::ParseError(format!(
-            "Unsupported value {}: use a number, 'text' in quotes, x'..' for bytes, true or false",
-            expr
-        ))
-    };
+    let unsupported = || literal_error(expr);
+    if let Some(flag) = params::flag(expr) {
+        return Ok(DataType::Boolean(flag));
+    }
     match expr {
+        Expr::Nested(inner) => literal(inner),
         Expr::Value(Value::Number(digits, _)) => number(digits).ok_or_else(unsupported),
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr: negated,
         } => match negated.as_ref() {
             Expr::Value(Value::Number(digits, _)) => {
-                number(&format!("-{}", digits)).ok_or_else(unsupported)
+                // That of a parameter may have a sign of its own.
+                let digits = match digits.strip_prefix('-') {
+                    Some(digits) => digits.to_string(),
+                    None => format!("-{digits}"),
+                };
+                number(&digits).ok_or_else(unsupported)
             }
             _ => Err(unsupported()),
         },
@@ -107,14 +135,20 @@ pub(crate) fn literal(expr: &Expr) -> Result<DataType, FerrousDBError> {
             let bytes = hex::decode(digits).ok_or_else(unsupported)?;
             Ok(DataType::Blob(bytes.into()))
         }
-        Expr::Value(Value::SingleQuotedString(text)) => Ok(DataType::Text(text.clone())),
-        // The parser reads "text" in double quotes as a quoted name.
-        Expr::Identifier(name) if name.quote_style == Some('"') => {
-            Ok(DataType::Text(name.value.clone()))
+        // What the value of a parameter becomes is the second.
+        Expr::Value(Value::SingleQuotedString(text) | Value::TripleSingleQuotedString(text)) => {
+            Ok(DataType::Text(text.clone()))
         }
-        Expr::Value(Value::Boolean(value)) => Ok(DataType::Boolean(*value)),
         _ => Err(unsupported()),
     }
+}
+
+/// Says that an expression is not one of the values there are.
+pub(crate) fn literal_error(expr: &Expr) -> FerrousDBError {
+    FerrousDBError::ParseError(format!(
+        "Unsupported value {}: use a number, 'text' in quotes, x'..' for bytes, true or false",
+        expr
+    ))
 }
 
 /// A number, which is whole unless it has a point or an exponent. One that is
@@ -133,7 +167,7 @@ fn number(digits: &str) -> Option<DataType> {
 /// would change, delete or return rows that were not asked for.
 fn where_text(selection: Option<&Expr>) -> Result<Option<String>, FerrousDBError> {
     selection
-        .map(|expr| Condition::from_expr(expr)?.to_sql())
+        .map(|expr| Condition::unqualified(expr)?.to_sql())
         .transpose()
 }
 
@@ -141,6 +175,7 @@ fn where_text(selection: Option<&Expr>) -> Result<Option<String>, FerrousDBError
 mod tests {
     use super::*;
     use crate::core::index::IndexType;
+    use crate::core::parser::command::{Assignment, Inserted};
     use crate::core::query::{Key, OrderBy, SelectItem, Term};
     use std::collections::HashMap;
 
@@ -150,24 +185,47 @@ mod tests {
 
     #[test]
     fn insert_reads_every_row_with_its_nulls() {
-        let int = |value| Some(DataType::Integer(value));
+        let some = |value| Inserted::Value(Some(value));
+        let null = || Inserted::Value(None);
+        let int = |value| some(DataType::Integer(value));
         let names = |names: &[&str]| Some(names.iter().map(|name| name.to_string()).collect());
         for (sql, columns, rows) in [
             (
-                "INSERT INTO t (a, b, c, d, e) VALUES ('it''s', -7, true, \"x y\", 9999999999)",
+                "INSERT INTO t (a, b, c, d, e) VALUES ('it''s', -7, true, 'x y', 9999999999)",
                 names(&["a", "b", "c", "d", "e"]),
                 vec![vec![
-                    Some(text("it's")),
+                    some(text("it's")),
                     int(-7),
-                    Some(DataType::Boolean(true)),
-                    Some(text("x y")),
+                    some(DataType::Boolean(true)),
+                    some(text("x y")),
                     int(9_999_999_999),
                 ]],
             ),
             (
                 "INSERT INTO t (a, \"b\") VALUES (1, NULL), (null, 2)",
                 names(&["a", "b"]),
-                vec![vec![int(1), None], vec![None, int(2)]],
+                vec![vec![int(1), null()], vec![null(), int(2)]],
+            ),
+            (
+                "INSERT INTO t VALUES (1 + 1, -(2), (3)), (NULL + 1, ABS(-4), 'a' = 'b')",
+                None,
+                vec![
+                    vec![int(2), int(-2), int(3)],
+                    vec![null(), int(4), some(DataType::Boolean(false))],
+                ],
+            ),
+            (
+                "INSERT INTO t VALUES (DEFAULT, default), (1, NULL)",
+                None,
+                vec![
+                    vec![Inserted::Default, Inserted::Default],
+                    vec![int(1), null()],
+                ],
+            ),
+            (
+                "INSERT INTO t DEFAULT VALUES",
+                Some(Vec::new()),
+                vec![Vec::new()],
             ),
             (
                 // Whether the rows fit the table is not known here.
@@ -202,12 +260,18 @@ mod tests {
             ("INSERT INTO t (a) VALUES (x'0')", "X'0'"),
             ("INSERT INTO t (a) VALUES (x'zz')", "X'zz'"),
             ("INSERT INTO t (a) VALUES (bare)", "bare"),
-            ("INSERT INTO t (a) VALUES (1 + 1)", "1 + 1"),
-            ("INSERT INTO t (a) VALUES (-(1))", "-(1)"),
-            ("INSERT INTO t (a) VALUES (-'x')", "-'x'"),
-            ("INSERT INTO t (a) VALUES (DEFAULT)", "DEFAULT"),
-            ("INSERT INTO t (a) VALUES (1), (default)", "DEFAULT"),
-            ("INSERT INTO t DEFAULT VALUES", "DEFAULT VALUES"),
+            ("INSERT INTO t (a) VALUES (\"text\")", "\"text\""),
+            ("INSERT INTO t (a) VALUES (`text`)", "text"),
+            ("INSERT INTO t (a) VALUES (b + 1)", "Unsupported value b"),
+            ("INSERT INTO t (a) VALUES (t.b)", "t.b"),
+            ("INSERT INTO t (a) VALUES (1 + 'x')", "'x' is TEXT"),
+            ("INSERT INTO t (a) VALUES (-'x')", "'x' is TEXT"),
+            ("INSERT INTO t (a) VALUES (1 / 0)", "divides by zero"),
+            ("INSERT INTO t (a) VALUES (COUNT(*))", "COUNT(*)"),
+            ("INSERT INTO t (a) VALUES ((SELECT 1))", "Subqueries"),
+            ("INSERT INTO t (a) VALUES (DEFAULT + 1)", "DEFAULT"),
+            ("INSERT INTO t (a) VALUES (\"default\")", "\"default\""),
+            ("INSERT INTO t (a) DEFAULT VALUES", "DEFAULT"),
             ("INSERT INTO t (a) SELECT a FROM u", "INSERT ... SELECT"),
             ("INSERT INTO t SELECT a FROM u", "INSERT ... SELECT"),
             ("INSERT INTO t (VALUES (1))", "found: ("),
@@ -269,6 +333,7 @@ mod tests {
 
     #[test]
     fn update_and_delete_keep_the_text_of_their_condition() {
+        let value = Assignment::Value;
         assert_eq!(
             parse_sql("DELETE FROM users WHERE name = 'O''Brien'").unwrap(),
             SQLCommand::DeleteFrom {
@@ -297,8 +362,8 @@ mod tests {
             SQLCommand::Update {
                 table: "users".to_string(),
                 assignments: HashMap::from([
-                    ("age".to_string(), Some(DataType::Integer(31))),
-                    ("active".to_string(), Some(DataType::Boolean(false))),
+                    ("age".to_string(), value(Some(DataType::Integer(31)))),
+                    ("active".to_string(), value(Some(DataType::Boolean(false)))),
                 ]),
                 condition: Some("age = 30".to_string()),
             }
@@ -307,10 +372,38 @@ mod tests {
             parse_sql("UPDATE users SET \"age\" = NULL").unwrap(),
             SQLCommand::Update {
                 table: "users".to_string(),
-                assignments: HashMap::from([("age".to_string(), None)]),
+                assignments: HashMap::from([("age".to_string(), value(None))]),
                 condition: None,
             }
         );
+        // What needs no row is computed here, and the rest is kept as text.
+        let expr = |text: &str| Assignment::Expr(text.to_string());
+        for (written, read) in [
+            ("1 + 2 * 3", value(Some(DataType::Integer(7)))),
+            ("LOWER('A') || 'b'", value(Some(text("ab")))),
+            ("1 = 1 AND NOT false", value(Some(DataType::Boolean(true)))),
+            ("NULLIF(1, 1)", value(None)),
+            ("DEFAULT", Assignment::Default),
+            ("\"default\"", expr("\"default\"")),
+            ("b", expr("b")),
+            ("\"b\"", expr("b")),
+            ("(a) + -(1)", expr("a + -1")),
+            ("\"select\" || 'x'", expr("\"select\" || 'x'")),
+            (
+                "case when a>1 then 'x' end",
+                expr("CASE WHEN a > 1 THEN 'x' END"),
+            ),
+        ] {
+            assert_eq!(
+                parse_sql(&format!("UPDATE t SET a = {written}")).unwrap(),
+                SQLCommand::Update {
+                    table: "t".to_string(),
+                    assignments: HashMap::from([("a".to_string(), read)]),
+                    condition: None,
+                },
+                "{written}"
+            );
+        }
     }
 
     #[test]
@@ -330,7 +423,6 @@ mod tests {
             ("UPDATE t SET (a, b) = (1, 2)", "(a, b)"),
             ("UPDATE t SET a = 1, \"a\" = 2", "more than once"),
             ("UPDATE t SET a = NULL, a = 2", "more than once"),
-            ("UPDATE t SET a = DEFAULT", "DEFAULT"),
             ("UPDATE t SET a = 1 LIMIT 1", "LIMIT"),
             ("UPDATE t SET a = 1 ORDER BY a", "ORDER"),
             ("UPDATE t, u SET a = 1", ","),
@@ -404,7 +496,10 @@ mod tests {
         assert_eq!(
             ignored,
             [
+                // NOT NULL is computed, and it is NULL.
+                "INSERT +NOT",
                 "INSERT -INTO",
+                "UPDATE +NOT",
                 "DELETE -FROM",
                 "DELETE -FROM",
                 "DROP +RESTRICT",
@@ -504,7 +599,6 @@ mod tests {
             ("CREATE VIEW v (a INT) AS SELECT b FROM t", "INT"),
             ("CREATE VIEW v WITH (x = 1) AS SELECT b FROM t", "WITH"),
             ("CREATE VIEW v AS SELECT b FROM t WITH CHECK OPTION", "WITH"),
-            ("CREATE VIEW v AS SELECT 1", "FROM"),
             ("CREATE VIEW v AS SELECT b FROM t JOIN u", "JOIN"),
             ("CREATE VIEW v AS VALUES (1)", "query"),
             ("ALTER INDEX i RENAME TO j", "ALTER INDEX"),
@@ -550,14 +644,17 @@ mod tests {
     #[test]
     fn statements_that_cannot_be_honoured_are_errors() {
         for sql in [
-            "UPDATE t SET a = a + 1",
+            "UPDATE t SET a = a ^ 1",
+            "UPDATE t SET a = SUM(a)",
+            "UPDATE t SET a = t.a",
+            "UPDATE t SET a = (SELECT 1)",
             "UPDATE t SET a = 1, a = 2",
-            "UPDATE t SET a = 1 WHERE b LIKE 'x%'",
-            "UPDATE t SET a = 1 WHERE b + 1 = 2",
-            "DELETE FROM t WHERE b IN (1, 2)",
-            "DELETE FROM t WHERE b BETWEEN 1 AND 2",
+            "UPDATE t SET a = 1 WHERE b SIMILAR TO 'x%'",
+            "UPDATE t SET a = 1 WHERE b ^ 1 = 2",
+            "DELETE FROM t WHERE b IN (SELECT 1)",
+            "DELETE FROM t WHERE b = 1 = 2",
             "DELETE FROM t WHERE b = 2 OR c = 1e400",
-            "SELECT * FROM t WHERE lower(b) = 'x'",
+            "SELECT * FROM t WHERE soundex(b) = 'x'",
             "SELECT * FROM t WHERE b = (SELECT 1)",
         ] {
             assert!(parse_sql(sql).is_err(), "{}", sql);

@@ -939,7 +939,7 @@ impl App {
     fn to_drop(&self, name: &str) -> Option<dialogs::Drop> {
         let session = self.session.as_ref()?;
         let made_of_it: Vec<&str> = (session.views.iter())
-            .filter(|view| view.of == name)
+            .filter(|view| view.of.iter().any(|one| one == name))
             .map(|view| view.name.as_str())
             .collect();
         let views = match made_of_it.as_slice() {

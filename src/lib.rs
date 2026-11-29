@@ -8,6 +8,7 @@ pub use core::error_handling::*;
 pub use core::index::{Index, IndexType};
 pub use core::integrity::{Fault, Integrity, Problem};
 pub use core::names::sql_name;
+pub use core::params::Param;
 pub use core::parser::*;
 pub use core::query::{self, Output, ResultSet};
 pub use core::row::*;

@@ -12,7 +12,7 @@ use super::{
     db::FerrousDB,
     error_handling::FerrousDBError,
     names::sql_name,
-    row::{Row, ROW_ID},
+    row::{DataType, Row, ROW_ID},
     table::{canonical_type, ColumnSchema, Constraint, Table},
     undo::Scope,
 };
@@ -25,8 +25,8 @@ pub enum Alteration {
         from: String,
         to: String,
     },
-    /// Adds a column, at the end unless there is a place for it. The rows have
-    /// no value in it.
+    /// Adds a column, at the end unless there is a place for it. The rows get
+    /// its default or, without one, have no value in it.
     AddColumn {
         column: ColumnSchema,
         place: Option<Place>,
@@ -281,7 +281,7 @@ impl Plan {
             Alteration::AddColumn { column, place } => {
                 self.check_free(&column.name)?;
                 let added = Planned {
-                    schema: with_canonical_type(column)?,
+                    schema: column.clone().stored()?,
                     source: None,
                     old: Vec::new(),
                     modified: false,
@@ -295,7 +295,7 @@ impl Plan {
             Alteration::ModifyColumn { column, place } => {
                 let at = self.position(&column.name)?;
                 let mut modified = self.columns.remove(at);
-                modified.schema = with_canonical_type(column)?;
+                modified.schema = column.clone().stored()?;
                 modified.modified = true;
                 modified.broken.clear();
                 let at = self.position_of(place.as_ref(), at)?;
@@ -479,6 +479,8 @@ impl Plan {
             to: &'a str,
             /// The type to convert the value to, if it has another.
             convert: Option<&'a str>,
+            /// What the rows have in a column that is new.
+            default: Option<&'a DataType>,
         }
         let moves: Vec<Move> = (self.columns.iter())
             .map(|column| {
@@ -488,6 +490,7 @@ impl Plan {
                     from: source.and_then(|source| table.position(&source.name)),
                     to: &column.schema.name,
                     convert: column.is_converted().then_some(data_type),
+                    default: column.schema.default_value().filter(|_| source.is_none()),
                 }
             })
             .collect();
@@ -505,7 +508,7 @@ impl Plan {
                         let mismatch = || FerrousDBError::TypeMismatch(one.to.to_string());
                         Some(value.ok_or_else(mismatch)?)
                     }
-                    (value, _) => value,
+                    (value, _) => value.or_else(|| one.default.cloned()),
                 });
             }
             row.values = values;
@@ -591,14 +594,4 @@ fn check_named(name: &str) -> Result<(), FerrousDBError> {
         ));
     }
     Ok(())
-}
-
-/// The column with the one spelling its type is stored in.
-fn with_canonical_type(column: &ColumnSchema) -> Result<ColumnSchema, FerrousDBError> {
-    let data_type = canonical_type(&column.data_type)
-        .ok_or_else(|| FerrousDBError::UnsupportedType(column.data_type.clone()))?;
-    Ok(ColumnSchema {
-        data_type: data_type.to_string(),
-        ..column.clone()
-    })
 }

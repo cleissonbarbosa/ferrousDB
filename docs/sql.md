@@ -13,9 +13,12 @@ nothing.
 - [Statements](#statements)
 - [Names and quotes](#names-and-quotes)
 - [Types and literals](#types-and-literals)
+- [Parameters](#parameters)
 - [NULL and three-valued logic](#null-and-three-valued-logic)
+- [Expressions](#expressions)
 - [Conditions (WHERE, CHECK)](#conditions-where-check)
 - [SELECT](#select)
+- [JOIN](#join)
 - [Constraints](#constraints)
 - [Changing a table](#changing-a-table)
 - [Indexes](#indexes)
@@ -36,9 +39,9 @@ nothing.
 | Drop an index | `DROP INDEX [IF EXISTS] name` |
 | Create a view | `CREATE VIEW [IF NOT EXISTS] name [(column, ...)] AS SELECT ...` (see [Views](#views)) |
 | Drop a view | `DROP VIEW [IF EXISTS] name` |
-| Insert | `INSERT INTO table [(column, ...)] VALUES (value, ...), (value, ...), ...` |
-| Select | `SELECT [DISTINCT] item, ... FROM table-or-view [[AS] alias] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` |
-| Update | `UPDATE table SET column = value, ... [WHERE ...]` |
+| Insert | `INSERT INTO table [(column, ...)] VALUES (expression, ...), (expression, ...), ...`, `INSERT INTO table DEFAULT VALUES` |
+| Select | `SELECT [DISTINCT] item, ... [FROM table-or-view [[AS] alias] [JOIN ...]] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` |
+| Update | `UPDATE table SET column = expression, ... [WHERE ...]` |
 | Delete | `DELETE FROM table [WHERE ...]` (`DELETE table WHERE ...` is also read) |
 | Transaction | `BEGIN`, `BEGIN WORK`, `BEGIN TRANSACTION`, `START TRANSACTION`, `COMMIT`, `COMMIT WORK`, `END` (same as `COMMIT`), `ROLLBACK`, `ROLLBACK WORK`, `ROLLBACK TRANSACTION` |
 
@@ -51,7 +54,7 @@ Refused, with the message in brackets:
 - `ALTER INDEX`, `ALTER VIEW`, `TRUNCATE`, `EXPLAIN`, `SET`, `PRAGMA` (`Unsupported SQL command`).
 - `CREATE VIEW` with `OR REPLACE`, `MATERIALIZED`, `TEMPORARY` or `WITH CHECK OPTION`.
 - `INSERT ... SELECT` (`INSERT without VALUES, as in INSERT ... SELECT, is not supported`),
-  `INSERT ... DEFAULT VALUES`, `INSERT OR IGNORE`, `INSERT OR REPLACE`.
+  `INSERT OR IGNORE`, `INSERT OR REPLACE`.
 - `CREATE TABLE ... AS SELECT`, `CREATE TABLE ... LIKE`, `OR REPLACE`, `TEMPORARY`.
 - `DROP TABLE a, b` (`DROP with several names is not supported`) and `DROP ... CASCADE`.
 - `CREATE UNIQUE INDEX` (`UNIQUE in CREATE INDEX is not supported`), an index on
@@ -83,12 +86,10 @@ select | a b
 (1 row)
 ```
 
-- Double quotes mean different things in different places. This is the most
-  common surprise.
-  - In `VALUES`, `"text"` is a text value: `INSERT INTO v VALUES ("dq", 1, false)` stores `dq`.
-  - In `SET`, `"name"` is a column name. Copying a column is not supported, so it is an error.
-  - In a `WHERE` clause and in a `CHECK`, `"name"` is a column name, as in standard SQL.
-    `CHECK (s <> "bad")` fails at `CREATE TABLE` with `Column 'bad' not found`.
+- Double quotes always mark a name, and single quotes a text. In a `WHERE`, a `CHECK`, a
+  `SET` or a `SELECT`, `"name"` is a column: `CHECK (s <> "bad")` fails at `CREATE TABLE` with
+  `Column 'bad' not found`. In `VALUES` there is no column to name, so `VALUES ("x")` fails with
+  `Unsupported value "x": it is the name of a column, and text goes in single quotes`.
 - A single quote inside a text is written twice: `'it''s'`.
 
 `WHERE city = "Rio"` looks for a column called `Rio`:
@@ -124,10 +125,9 @@ id
   they promise digits that a floating point number does not keep.
 - `NULL` is allowed in any column that has no `NOT NULL` and no `PRIMARY KEY`.
 - Literals are whole numbers (`10`), numbers with a point or an exponent (`2.5`,
-  `.5`, `1e3`), both with an optional minus sign, `'text'`, `"text"` where a value is
-  expected, bytes (`x'0AFF'`, two digits each), `true` and `false`. Other literals and
-  expressions are refused: `1 + 1`, `'a' || 'b'`, `x'0'`, a whole number that does not
-  fit 64 bits and a number such as `1e999`. The message is `Unsupported value ...`.
+  `.5`, `1e3`), both with an optional minus sign, `'text'`, bytes (`x'0AFF'`, two digits
+  each), `true`, `false` and `NULL`. `x'0'`, a whole number that does not fit 64 bits and a
+  number such as `1e999` are refused with `Unsupported value ...`.
 - A value is checked against its column when it is written. Inserts and updates do
   not convert: a text `'5'` is not stored in an `INTEGER` column, and `'true'` is
   not stored in a `BOOLEAN` column. The exception is a whole number in a `REAL`
@@ -141,6 +141,7 @@ INSERT INTO v VALUES ('it''s longer than two', 1, true);
 INSERT INTO v VALUES ('x', '5', true);
 INSERT INTO v VALUES ('x', 1, 'true');
 INSERT INTO v VALUES ("dq", 1, false);
+INSERT INTO v VALUES ('dq', 1, false);
 SELECT * FROM v;
 ```
 
@@ -149,6 +150,7 @@ Table 'v' created successfully
 Data inserted into table 'v' successfully
 Error: Type mismatch for column 'n'
 Error: Type mismatch for column 'b'
+Error: Parse error: Unsupported value "dq": it is the name of a column, and text goes in single quotes
 Data inserted into table 'v' successfully
 a                    | n | b
 ---------------------+---+------
@@ -188,10 +190,39 @@ SUM(price) | AVG(price) | AVG(rowid)
   of the table, unless a rollback takes the first one back. It is not in `*`, cannot be
   written and cannot be in a `CHECK`. In a table with a column called `rowid`, the name
   is that of the column.
-- `INSERT` may leave columns out of its column list; they get `NULL`.
+- `INSERT` may leave columns out of its column list; they get their [default](#constraints) or,
+  without one, `NULL`.
   `INSERT INTO people (id, name) VALUES (3, 'Cy')` stores `NULL` in `age` and `active`
   (see the first example in [README](../README.md#run-the-repl)).
 - A multi-row `INSERT` is all or nothing: if one row fails, no row of that statement is kept.
+
+## Parameters
+
+In the library, `execute_with` and `query_with` take values apart from the SQL. The
+value is never read as SQL, so there is nothing to quote or escape in it.
+
+```rust
+use ferrous_db::{params, FerrousDB};
+
+let mut db = FerrousDB::in_memory();
+db.execute("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)")?;
+db.execute_with("INSERT INTO people VALUES (?, ?, ?)", params![1, "O'Brien; --", None])?;
+let found = db.query_with("SELECT id FROM people WHERE name = ?1 OR age = ?2", params!["Ann", 30])?;
+```
+
+- A parameter is `?`, or a number from `?1` on that can be used more than once. A
+  statement has parameters of one kind or of the other. Named ones, such as `:name` and
+  `$1`, are refused.
+- There has to be one value for each parameter:
+  `The statement has 2 parameters but 1 value was given`.
+- A value can be an integer, a floating point number, a `bool`, text, bytes, a `DataType`
+  or an `Option` of one of them. `None` is `NULL`. A number that is infinite or not a
+  number is refused: `Value 1 is NaN, which is not a number that can be kept`.
+- A parameter can be where a value can: in an [expression](#expressions), and in `LIMIT` and
+  `OFFSET`. It cannot be a name, a keyword or a part of one. In `ORDER BY ?` and `GROUP BY ?`
+  a whole number is a position, and anything else is refused.
+- Only `SELECT`, `INSERT`, `UPDATE` and `DELETE` have parameters.
+- The statement log has the statement with its values, as it always does.
 
 ## NULL and three-valued logic
 
@@ -204,16 +235,162 @@ SUM(price) | AVG(price) | AVG(rowid)
 - `DISTINCT` and `GROUP BY` treat all `NULL`s as one value, and a `NULL` group is a group of its own.
 - `ORDER BY` puts `NULL` first in `ASC` and last in `DESC`. `NULLS FIRST` and `NULLS LAST` override that.
 
+## Expressions
+
+An expression is a value made of columns and literals. It can be wherever a value can: in
+the items of a `SELECT`, in `WHERE`, `ON`, `GROUP BY`, `HAVING`, `ORDER BY` and `CHECK`, in
+`VALUES`, which has no columns, and in `SET`.
+
+| Expression | Gives |
+|------------|-------|
+| `a + b`, `a - b`, `a * b`, `-a` | An `INTEGER` of two `INTEGER`s, and a `REAL` if one of them is a `REAL` |
+| `a / b`, `a % b` | The same. Between `INTEGER`s the division leaves the fraction out: `7 / 2` is 3 and `-7 / 2` is -3 |
+| `a \|\| b` | `TEXT`, of two `TEXT`s. Use `CAST` to join a number |
+| `LOWER(a)`, `UPPER(a)`, `TRIM(a)` | `TEXT`, of a `TEXT`. `TRIM` takes the spaces from both ends |
+| `LENGTH(a)` | The number of characters of a `TEXT`, or of bytes of a `BLOB` |
+| `SUBSTR(a, start [, count])` | A part of a `TEXT`. The first character is 1, and the last one is -1. `SUBSTRING(a, 1, 2)` and `SUBSTRING(a FROM 1 FOR 2)` are read too |
+| `REPLACE(a, from, to)` | `TEXT`, of three `TEXT`s |
+| `ABS(a)` | A number without its sign |
+| `COALESCE(a, b, ...)` | The first one that is not `NULL`. They have to be of one type; whole numbers become `REAL` among `REAL`s |
+| `NULLIF(a, b)` | `a`, or `NULL` if it is equal to `b` |
+| `CASE WHEN condition THEN b ... [ELSE c] END` | What the first condition that is true gives, or `NULL` without one and without `ELSE` |
+| `CASE a WHEN b THEN c ... [ELSE d] END` | The same for `a = b` |
+| `CAST(a AS type)` | The value read as another type |
+| `(condition)` | A `BOOLEAN`, as in `(a > 1) = b` |
+
+- What is computed from a `NULL` is `NULL`, except in `COALESCE`, `NULLIF`, `CASE` and conditions.
+- `*`, `/`, `%` and `||` are applied before `+` and `-`, from left to right.
+- Types are checked before any row is read: `name + 1` fails with
+  `+ takes INTEGER or REAL, and name is TEXT`. Nothing is converted without `CAST`.
+- What has no value is an error, and not `NULL`: a division by zero, an `INTEGER` that does
+  not fit 64 bits, a `REAL` that would be infinite, a text of more than 256 MiB, and a `CAST` of
+  a text that is not a number.
+  The message is `Evaluation error: 10 / 0 divides by zero`. The statement changes nothing.
+  `AND` and `OR` stop at what decides them, so `n <> 0 AND 10 / n > 1` is safe.
+- `CAST` does not round: `CAST(2.5 AS INTEGER)` is an error and `CAST(2.0 AS INTEGER)` is 2.
+- `SET` is computed on the row as it was before the statement, so `SET a = b, b = a` swaps
+  two columns. The result has to be of the type of the column.
+- Refused: other functions (`Unknown function SOUNDEX`), `a::type`, `TRY_CAST`, `^`, `&`, `|`,
+  `+a`, and subqueries.
+
+```sql
+CREATE TABLE cart (id INT PRIMARY KEY, item TEXT, price REAL, n INT);
+INSERT INTO cart VALUES (1, 'pen', 1.5, 2 * 5), (2, 'Book', 60 / 2, 1), (3, 'ink ' || 'pot', 4, NULL);
+SELECT item, price * n AS total, CASE WHEN n > 5 THEN 'many' WHEN n > 0 THEN 'few' END AS how FROM cart;
+SELECT n > 5, COUNT(*), SUM(price * n) / COUNT(n) FROM cart GROUP BY n > 5;
+SELECT id FROM cart ORDER BY LOWER(item);
+UPDATE cart SET n = COALESCE(n, 0) + 1, price = n WHERE id <> 2;
+SELECT * FROM cart;
+SELECT 1 + 1 AS two, 'a' || 'b';
+SELECT id + item FROM cart;
+SELECT id FROM cart ORDER BY 'item';
+INSERT INTO cart (id, item) VALUES (4, "pen");
+UPDATE cart SET n = 10 / (n - 1);
+```
+
+```text
+Table 'cart' created successfully
+3 row(s) inserted into table 'cart'
+item    | total | how
+--------+-------+-----
+pen     |  15.0 | many
+Book    |  30.0 | few
+ink pot |  NULL | NULL
+(3 rows)
+n > 5 | COUNT(*) | SUM(price * n) / COUNT(n)
+------+----------+--------------------------
+true  |        1 |                      15.0
+false |        1 |                      30.0
+NULL  |        1 |                      NULL
+(3 rows)
+id
+--
+ 2
+ 3
+ 1
+(3 rows)
+2 row(s) updated in table 'cart'
+id | item    | price |  n
+---+---------+-------+---
+ 1 | pen     |  10.0 | 11
+ 2 | Book    |  30.0 |  1
+ 3 | ink pot |  NULL |  1
+(3 rows)
+two | 'a' || 'b'
+----+-----------
+  2 | ab
+(1 row)
+Error: Parse error: + takes INTEGER or REAL, and item is TEXT
+Error: Parse error: ORDER BY 'item' is the same for every row: use a column or a position
+Error: Parse error: Unsupported value "pen": it is the name of a column, and text goes in single quotes
+Error: Evaluation error: 10 / 0 divides by zero
+```
+
 ## Conditions (WHERE, CHECK)
 
 Conditions are used by `SELECT`, `UPDATE`, `DELETE` and by `CHECK`.
 
 - Comparisons: `=`, `!=` or `<>`, `<`, `<=`, `>`, `>=`.
 - `IS NULL`, `IS NOT NULL`, `AND`, `OR`, `NOT` and parentheses.
-- Either side can be a column, a literal, or another column. A column may be
+- `a LIKE pattern`, where `%` is any text and `_` is one character. It is case sensitive in
+  all letters, unlike that of SQLite; `ILIKE` is not, also in letters such as `Ç`. With
+  `ESCAPE '!'`, the characters after a `!` stand for themselves. Without it no character does.
+- `a IN (b, c, ...)` and `a BETWEEN low AND high`, which includes both ends.
+- `NOT LIKE`, `NOT ILIKE`, `NOT IN` and `NOT BETWEEN`.
+- A `BOOLEAN` on its own: `WHERE active`, `WHERE true`.
+- Both sides can be any [expression](#expressions). In a `SELECT`, a column may be
   written with its table name or alias: `v.n = 1`, `s.price = 7`.
-- Refused: `BETWEEN`, `LIKE`, `IN` and any other operator or function
-  (`Unsupported condition ... use =, !=, <, <=, >, >=, IS NULL, AND, OR, NOT and parentheses`), and subqueries.
+- What is applied to a condition needs it in brackets, as in `(a = 1) = b` and
+  `(a < b) IS NULL`: `a < b < c` is refused.
+- Refused: `IS TRUE`, `IS DISTINCT FROM`, `SIMILAR TO`, `RLIKE`, `ANY` and `ALL`
+  (`Unsupported condition ... use =, !=, <, ...`), `EXISTS`, `IN (SELECT ...)` and other subqueries.
+
+```sql
+CREATE TABLE goods (id INT PRIMARY KEY, name TEXT, price REAL, stock INT, CHECK (price >= 0 AND name NOT LIKE ' %'));
+INSERT INTO goods VALUES (1, 'Blue pen', 1.5, 10), (2, 'red pen', 2, 0), (3, 'Book 100%', 30, NULL);
+SELECT id FROM goods WHERE name LIKE '%pen';
+SELECT id FROM goods WHERE name ILIKE 'b%' AND id IN (1, 3);
+SELECT id FROM goods WHERE price * COALESCE(stock, 1) BETWEEN 10 AND 30;
+SELECT id FROM goods WHERE stock NOT IN (0, NULL);
+SELECT id FROM goods WHERE name LIKE '%!%' ESCAPE '!';
+SELECT id FROM goods WHERE 100 / stock > 1;
+SELECT id FROM goods WHERE name + 1 = 2;
+SELECT id FROM goods WHERE name LIKE 5;
+INSERT INTO goods VALUES (4, ' x', 1, 1);
+```
+
+```text
+Table 'goods' created successfully
+3 row(s) inserted into table 'goods'
+id
+--
+ 1
+ 2
+(2 rows)
+id
+--
+ 1
+ 3
+(2 rows)
+id
+--
+ 1
+ 3
+(2 rows)
+id
+--
+(0 rows)
+id
+--
+ 3
+(1 row)
+Error: Evaluation error: 100 / 0 divides by zero
+Error: Parse error: + takes INTEGER or REAL, and name is TEXT
+Error: Parse error: LIKE takes TEXT, and 5 is INTEGER
+Error: Constraint violation: CHECK constraint failed: price >= 0 AND name NOT LIKE ' %'
+```
+
+`stock NOT IN (0, NULL)` finds nothing: no number is known to be different from `NULL`.
 
 Types:
 
@@ -224,7 +401,9 @@ Types:
 - `INTEGER` and `REAL` are compared with one another, columns and literals, as the
   numbers they are and without rounding: `n > 2.5`, `n = price`.
 - Otherwise two columns of different types cannot be compared (`n = a` fails with `Type mismatch for column 'n'`),
-  nor can two literals (`1 = 'a'` fails with `Cannot compare 1 with "a"`).
+  nor can two literals (`1 = 'a'` fails with `Cannot compare 1 with "a"`), nor two
+  expressions (`n + 1 = 'a'` fails with `Cannot compare n + 1 with 'a'`).
+- Only a literal is converted, and only next to a column, in a comparison, in `IN` and in `BETWEEN`.
 - Blobs are compared byte by byte, and with nothing but blobs.
 
 ```sql
@@ -255,28 +434,35 @@ The third query is not an error: `a` is a `TEXT` column, so `1` is compared as
 ```text
 SELECT [DISTINCT] item [AS alias], ...
 FROM table [[AS] alias]
+[[INNER | LEFT [OUTER]] JOIN table [[AS] alias] ON condition] ...
+[CROSS JOIN table [[AS] alias]] ...
 [WHERE condition]
-[GROUP BY column-or-position, ...]
-[HAVING condition on aggregates]
+[GROUP BY key, ...]
+[HAVING condition]
 [ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...]
 [LIMIT n] [OFFSET n]
 ```
 
-- Items are `*`, columns (optionally qualified), or aggregates: `COUNT(*)`,
-  `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`, each optionally with `DISTINCT` inside the brackets.
-- Items that are not columns or aggregates are refused, as are literals:
-  `SELECT 1.5 FROM z` fails with `SELECT does not support the expression 1.5: use columns and COUNT, SUM, AVG, MIN or MAX of a column`.
-- `SELECT 1 FROM z` is refused the same way. `SELECT` without a `FROM` fails with `No FROM clause in SELECT statement`.
-- `SUM` has the type of its column. Over integers it fails with `SUM(a) does not fit an INTEGER: ...` only when the total does not fit 64 bits; over reals, with `SUM(a) does not fit a REAL`, also when only the total of the rows so far does not. `AVG` is a `REAL`, and fails with its total.
+- Items are `*`, `table.*` and [expressions](#expressions), in which there can be aggregates:
+  `COUNT(*)`, `COUNT(a)`, `SUM(a)`, `AVG(a)`, `MIN(a)` and `MAX(a)`, of any expression, each
+  optionally with `DISTINCT` inside the brackets. `SUM(price * n) / COUNT(*)` is an item.
+- Without `AS`, a column of the result has its own name, and an expression is called as it is
+  written, with the spaces and the parentheses it needs.
+- A `SELECT` without `FROM` has one row: `SELECT 1 + 1`. With a column, `*` or an aggregate it
+  fails with `No FROM clause in SELECT statement: there is no table for column 'a'`.
+- `SUM` has the type of what it adds up. Over integers it fails with `SUM(a) does not fit an INTEGER: ...` only when the total does not fit 64 bits; over reals, with `SUM(a) does not fit a REAL`, also when only the total of the rows so far does not. `AVG` is a `REAL`, and fails with its total.
 - `SUM` and `AVG` are of numbers: `SELECT SUM(note) FROM sales` gives `Type mismatch for column 'note'`. `MIN` and `MAX` work on every type; text is compared by code point.
 - Without `ORDER BY`, rows come in insertion order, and groups in the order of their first row.
-- `ORDER BY` accepts a column, an alias from the select list, a position (`ORDER BY 1`), or a qualified column (`ORDER BY big.t`).
-- `GROUP BY` accepts a column or a position. A column in the select list that is neither grouped nor inside an aggregate fails with
+- `ORDER BY` accepts an expression, an alias from the select list or a position (`ORDER BY 1`).
+  `GROUP BY` does too, but for aggregates. What is the same for every row, such as
+  `ORDER BY 'name'`, is refused.
+- An item, `HAVING` or `ORDER BY` can have what is grouped by inside: `SELECT (a % 2) * 10` with
+  `GROUP BY a % 2`. A column that is neither grouped nor inside an aggregate fails with
   `Column 'id' has to be in GROUP BY or in an aggregate such as MIN(id)`.
-- `HAVING` tests aggregates: `HAVING COUNT(*) > 1`.
+- `HAVING` is a condition on the groups: `HAVING COUNT(*) > 1`.
 - `LIMIT 0` returns no rows. A negative `LIMIT` fails with `LIMIT needs a number of rows, not -1`.
   `OFFSET` works without `LIMIT`.
-- Refused clauses and forms: `JOIN`, `UNION` and other set operations, subqueries in `FROM`, `WITH`,
+- Refused clauses and forms: `UNION` and other set operations, subqueries in `FROM`, `WITH`,
   window functions (`OVER`), `FETCH` (use `LIMIT`), `TOP`, `DISTINCT ON`, `FOR UPDATE`, `INTO`.
   Each one is named in its error message.
 
@@ -349,6 +535,65 @@ id
 (5 rows)
 ```
 
+## JOIN
+
+A `SELECT` can read several tables and views, put together from left to right.
+
+- `JOIN` (or `INNER JOIN`) has the pairs of rows that the condition in `ON` is true for.
+  `LEFT JOIN` has those too, and once each row on its left that goes with none, with `NULL`
+  in the columns of the other table. `CROSS JOIN` has every pair.
+- `ON` is any [condition](#conditions-where-check) on the tables on its left and the one it joins.
+- A name that several of the tables have needs the one of its table, or its alias:
+  `The name 'id' is ambiguous`. A table that is read twice needs an alias.
+- `*` has the columns of all the tables, and `t.*` those of one. A column of the result is
+  called as it is in its table. When two would have the same name, both have the one of
+  their table before it, such as `people.name`.
+- Rows come in the order of the first table, and then in that of the next.
+- Columns of one type that have to be equal are looked up, in an index of the joined table
+  if there is one. Other conditions are tested for every pair of rows.
+- Refused, each with its name: `RIGHT JOIN`, `FULL JOIN`, `NATURAL JOIN`, `USING`, `JOIN` without
+  `ON`, a comma in `FROM`, `rowid`, and `JOIN` in `UPDATE` and `DELETE`.
+
+```sql
+CREATE TABLE cities (id INT PRIMARY KEY, name TEXT);
+CREATE TABLE people (id INT PRIMARY KEY, name TEXT, city INT REFERENCES cities (id));
+INSERT INTO cities VALUES (1, 'Rio'), (2, 'Porto'), (3, 'Faro');
+INSERT INTO people VALUES (1, 'Ann', 1), (2, 'Bob', 2), (3, 'Cy', NULL), (4, 'Di', 1);
+SELECT p.name, c.name AS city FROM people AS p JOIN cities AS c ON p.city = c.id;
+SELECT people.name, cities.name FROM people LEFT JOIN cities ON city = cities.id WHERE people.id > 2;
+SELECT c.name, COUNT(p.id) AS people FROM cities c LEFT JOIN people p ON p.city = c.id GROUP BY c.name ORDER BY people DESC, c.name;
+SELECT name FROM people JOIN cities ON city = cities.id;
+SELECT people.id FROM people RIGHT JOIN cities ON true;
+SELECT people.id FROM people JOIN cities ON people.name = cities.id;
+```
+
+```text
+Table 'cities' created successfully
+Table 'people' created successfully
+3 row(s) inserted into table 'cities'
+4 row(s) inserted into table 'people'
+name | city
+-----+------
+Ann  | Rio
+Bob  | Porto
+Di   | Rio
+(3 rows)
+people.name | cities.name
+------------+------------
+Cy          | NULL
+Di          | Rio
+(2 rows)
+name  | people
+------+-------
+Rio   |      2
+Porto |      1
+Faro  |      0
+(3 rows)
+Error: Parse error: The name 'name' is ambiguous
+Error: Parse error: SELECT does not support RIGHT JOIN; use LEFT JOIN from the other side
+Error: Type mismatch for column 'people.name'
+```
+
 ## Constraints
 
 Column constraints, written after the type:
@@ -359,9 +604,10 @@ Column constraints, written after the type:
 | `UNIQUE` | No two rows have the same non-`NULL` value. |
 | `PRIMARY KEY` | `UNIQUE` and `NOT NULL` at once. A table has at most one. |
 | `CHECK (condition)` | Every row must satisfy the condition, or make it unknown (see [NULL](#null-and-three-valued-logic)). The condition may name only columns of the table, and it must name at least one. |
+| `DEFAULT value` | What a new row has in the column when the `INSERT` leaves it out. The value is an [expression](#expressions) without columns, computed once, of the type of the column. |
 | `REFERENCES table (column)` | Every non-`NULL` value must be a value of `column` in `table`. The types must be the same. |
 
-The same constraints can be written as table constraints, each for one column:
+All but `NOT NULL` and `DEFAULT` can be written as table constraints too, each for one column:
 `PRIMARY KEY (c)`, `UNIQUE (c)`, `FOREIGN KEY (c) REFERENCES t (d)` and `CHECK (condition)`.
 
 ```sql
@@ -409,7 +655,7 @@ id | code | n
 - The referenced table and column must exist when the table is created
   (`Table 'nope' not found`, `Column 'parent.nope' not found`), and the two columns must have the same type.
 - Refused in a column or table definition: named constraints (`CONSTRAINT k`),
-  `DEFAULT`, `COLLATE`, `GENERATED`, `AUTO_INCREMENT`, `ON DELETE CASCADE` and other
+  `COLLATE`, `GENERATED`, `AUTO_INCREMENT`, `ON DELETE CASCADE` and other
   referential actions (`NO ACTION` and `RESTRICT` are accepted), `UNIQUE` or
   `PRIMARY KEY` over several columns, two primary keys in one table, a column
   listed twice, and a column declared both `NULL` and `NOT NULL`.
@@ -422,6 +668,39 @@ Constraints are printed by `.schema` in the form that `CREATE TABLE` accepts:
 CREATE TABLE c6 (x INTEGER REFERENCES parent (id) CHECK (x > 0));
 ```
 
+The word `DEFAULT` stands for the default of a column in `VALUES` and in `SET`, and
+`INSERT INTO t DEFAULT VALUES` adds a row of nothing else. A `NULL` that is written is kept as
+`NULL`. Without a default, and with `DEFAULT NULL`, it is `NULL`.
+
+```sql
+CREATE TABLE posts (id INT PRIMARY KEY, title TEXT NOT NULL DEFAULT 'Untitled', stars INT DEFAULT 0, note TEXT);
+INSERT INTO posts (id) VALUES (1);
+INSERT INTO posts VALUES (2, DEFAULT, NULL, 'x'), (3, 'Third', 2 + 3, DEFAULT);
+ALTER TABLE posts ADD COLUMN open BOOLEAN NOT NULL DEFAULT true;
+UPDATE posts SET stars = DEFAULT WHERE stars IS NULL;
+SELECT * FROM posts;
+.schema posts
+CREATE TABLE bad (n INT DEFAULT 'x');
+CREATE TABLE bad (n INT DEFAULT m, m INT);
+```
+
+```text
+Table 'posts' created successfully
+Data inserted into table 'posts' successfully
+2 row(s) inserted into table 'posts'
+Table 'posts' altered
+1 row(s) updated in table 'posts'
+id | title    | stars | note | open
+---+----------+-------+------+-----
+ 1 | Untitled |     0 | NULL | true
+ 2 | Untitled |     0 | x    | true
+ 3 | Third    |     5 | NULL | true
+(3 rows)
+CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT 'Untitled', stars INTEGER DEFAULT 0, note TEXT, open BOOLEAN NOT NULL DEFAULT true);
+Error: Type mismatch for column 'n'
+Error: Parse error: Unsupported value m: use a number, 'text' in quotes, x'..' for bytes, true or false
+```
+
 ## Changing a table
 
 ```text
@@ -432,7 +711,7 @@ ALTER TABLE name change, ...
 |--------|--------------|
 | `RENAME TO name` | Gives the table another name. |
 | `RENAME [COLUMN] name TO name` | Gives a column another name. |
-| `ADD [COLUMN] definition [FIRST \| AFTER column]` | Adds a column, at the end unless a place is given. The rows have `NULL` in it. |
+| `ADD [COLUMN] definition [FIRST \| AFTER column]` | Adds a column, at the end unless a place is given. The rows get its `DEFAULT` or, without one, `NULL`. |
 | `DROP [COLUMN] name` | Removes a column, with its values, its index and the conditions that name it alone. |
 | `MODIFY [COLUMN] definition [FIRST \| AFTER column]` | Gives the column of that name the type and the constraints written, in place of those it has. |
 
@@ -446,7 +725,8 @@ ALTER TABLE name change, ...
   to `REAL`, and `true` or `false` to `BOOLEAN`. If one value cannot be converted without
   losing something, nothing changes (`Type mismatch for column 'n'`).
 - What is new is tested on the rows there are. So `ADD COLUMN x INT NOT NULL` fails
-  if the table has rows: add it without `NOT NULL`, fill it, then use `MODIFY`.
+  if the table has rows, and `ADD COLUMN x INT NOT NULL DEFAULT 0` does not. The `DEFAULT` that
+  `MODIFY` gives a column is for the rows to come: those there are keep what they have.
 - A column cannot be dropped while a foreign key points to it, or while a condition
   names it together with another column. Nor can it lose its `UNIQUE` or
   `PRIMARY KEY`, or change type, while the foreign key of another table points to it.
@@ -508,9 +788,9 @@ CREATE TABLE t (a INTEGER, b TEXT);
   `Column a of table 't' already has an index, 't_a'`.
 - `CREATE INDEX IF NOT EXISTS name ...` prints `Index 'name' already exists` when it exists.
 - `DROP TABLE` drops the table's indexes too.
-- `INSERT`, `UPDATE` and `DELETE` keep the indexes up to date. **Queries do not use them yet**:
-  the select code never reads an index, so creating one changes nothing about how a
-  query runs. An index is not a constraint either.
+- `INSERT`, `UPDATE` and `DELETE` keep the indexes up to date. **Only [`JOIN`](#join) uses them
+  yet**, to find the rows of the table it joins: `WHERE` and `ORDER BY` never read an index. The
+  result is the same with and without one. An index is not a constraint either.
 - `DROP INDEX nope` fails with `Index on 'nope' not found`. The wording says "on" although the name given is the index's name.
 
 ## Views
@@ -627,6 +907,7 @@ Warning: the transaction was not committed, so it was rolled back
 | `View 'x' not found` / `View 'x' already exists` | Unknown or duplicate view. |
 | `'x' is a view, not a table` / `'x' is a table, not a view` | The statement is for the other one. |
 | `Unsupported column type 'T'` | The type is not INTEGER, REAL, TEXT, BOOLEAN or BLOB (or a synonym). |
+| `Evaluation error: ...` | Something in an expression has no value, such as `1 / 0`. |
 | `Parse error: ...` | The SQL is not accepted. The rest of the message says why, or quotes the SQL parser. |
 | `IO error: ...` | The file could not be read or written. |
 | `Database '...' is already open in another session` | Another process has the file open. |
@@ -655,7 +936,8 @@ Error: cannot read 'missing.sql': No such file or directory (os error 2)
 A statement ends with `;`. Several statements on one line are run in order.
 
 - A statement that is whole on one line runs without a `;`, unless it is an
-  `UPDATE` or `DELETE`.
+  `UPDATE` or `DELETE`. A `SELECT` with columns or aggregates is not whole before its `FROM`;
+  `SELECT 1 + 1` is.
 - A statement that goes on over several lines runs at a blank line, at a `;`, or when
   the next statement starts.
 - An `UPDATE` or `DELETE` without a `;` waits for the same signal, because the next

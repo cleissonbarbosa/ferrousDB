@@ -10,8 +10,9 @@ use std::{
 };
 
 use ferrous_db::{
-    command::SQLCommand, sql_parser::parse_sql, ColumnSchema, Constraint, DataType, FerrousDB,
-    FerrousDBError, PageResult,
+    command::{Inserted, SQLCommand},
+    sql_parser::parse_sql,
+    ColumnSchema, Constraint, DataType, FerrousDB, FerrousDBError, PageResult,
 };
 
 /// A directory of its own for one test, removed when dropped.
@@ -404,18 +405,19 @@ fn double_quotes_in_a_condition_mark_a_name_on_both_sides() {
         run(&mut db, "UPDATE t SET age = 31 WHERE \"name\" = 'Alice'"),
         "1 row(s) updated in table 't'"
     );
-    // A column can be meant in SET too, so it is not taken for text.
+    // So they do in SET, and in VALUES, where there is no column to mean.
     let before = db.clone();
-    for sql in [
-        "UPDATE t SET name = \"name\" WHERE id = 1",
-        "UPDATE t SET name = \"x y\"",
-    ] {
-        let err = db.execute_sql(sql).unwrap_err().to_string();
-        assert!(err.contains("single quotes"), "{err}");
-    }
+    run(&mut db, "UPDATE t SET name = \"name\" WHERE id = 1");
     assert!(db == before);
-    // In VALUES there is no column to mean, and double quotes mark text.
-    run(&mut db, "INSERT INTO t (id, name) VALUES (9, \"name\")");
+    assert!(matches!(
+        db.execute_sql("UPDATE t SET name = \"x y\""),
+        Err(FerrousDBError::ColumnNotFound(name)) if name == "x y"
+    ));
+    let err = db.execute_sql("INSERT INTO t (id, name) VALUES (9, \"name\")");
+    let err = err.unwrap_err().to_string();
+    assert!(err.contains("text goes in single quotes"), "{err}");
+    assert!(db == before);
+    run(&mut db, "INSERT INTO t (id, name) VALUES (9, 'name')");
     assert_eq!(select(&db, "name = 'name'"), ["9"]);
     // The text the library takes follows the same rule.
     assert!(matches!(
@@ -641,6 +643,31 @@ fn deep_statements(n: usize) -> Vec<String> {
         chain("SELECT a", " || 'x'"),
         chain("SELECT * FROM t", " PIVOT(sum(a) FOR b IN ('x'))"),
         chain("SELECT * FROM t", " JOIN t ON a = b"),
+        chain("SELECT * FROM t WHERE a = 1", " + 1"),
+        chain("SELECT * FROM t WHERE a = 1", " - 1 + 2"),
+        chain("SELECT * FROM t WHERE a = 1", " * 2 % 3 || 'x'"),
+        chain("DELETE FROM t WHERE a", " LIKE 'x'"),
+        chain("DELETE FROM t WHERE a", " BETWEEN 1 AND 2"),
+        chain("DELETE FROM t WHERE a", " IN (1)"),
+        chain(
+            "DELETE FROM t WHERE a BETWEEN 1 AND 2",
+            " AND a BETWEEN 1 AND 2",
+        ),
+        chain("DELETE FROM t WHERE a", " IS NULL"),
+        chain("DELETE FROM t WHERE a", " = a"),
+        chain("DELETE FROM t WHERE a", "::INT"),
+        wrap("SELECT * FROM t WHERE a = ", "(1 + ", "1", ")"),
+        wrap("SELECT * FROM t WHERE a = ", "(1 + 2 * ", "1", ")"),
+        wrap("SELECT * FROM t WHERE a = ", "ABS(", "1", ")"),
+        wrap("SELECT * FROM t WHERE a = ", "COALESCE(1 + 1, ", "1", ")"),
+        wrap("SELECT * FROM t WHERE a = ", "CAST(", "1", " AS INT)"),
+        wrap(
+            "SELECT * FROM t WHERE ",
+            "(1 = ABS(1 + 2 * ",
+            "a",
+            ")) = true AND true",
+        ),
+        wrap("CREATE TABLE u (a INT CHECK (a = ", "(1 - ", "a", ")") + "))",
         chain("CREATE TABLE u (a INT", "[]") + ")",
         chain("CREATE TABLE u (a INT DEFAULT 1", " + 1") + ")",
         chain("CREATE TABLE u (a INT CHECK (a = 1", " OR a = 2") + "))",
@@ -676,7 +703,20 @@ fn deep_statements(n: usize) -> Vec<String> {
         wrap("CREATE TABLE u (a ", "STRUCT<x INT, y ", "INT", ">") + ")",
         wrap("CREATE TABLE u (a ", "Nullable(", "INT", ")") + ")",
         wrap("CREATE TABLE u (a ", "MAP(INT, ", "INT", ")") + ")",
-        wrap("SELECT 1 ", "/* ", "", "*/ "),
+        wrap("SELECT 1 FROM ", "/* ", "", "*/ "),
+        wrap("SELECT ", "CASE WHEN true THEN 1 ELSE 1 + ", "1", " END"),
+        wrap(
+            "SELECT ",
+            "CASE 1 WHEN 1 THEN 1 WHEN 2 THEN 2 * ",
+            "1",
+            " END",
+        ),
+        chain("SELECT CASE 1", " WHEN 1 THEN 2 + 1") + " END",
+        chain("SELECT 1 FROM t ORDER BY a", " + a"),
+        chain("SELECT 1 FROM t GROUP BY a", " + a"),
+        chain("SELECT SUM(a", " + a") + ") FROM t",
+        chain("SELECT SUM(a)", " / COUNT(*)") + " FROM t",
+        chain("UPDATE t SET a = a", " + a - a"),
         wrap("", "BEGIN; ", "SELECT 1", ""),
         wrap("", "'", "", ""),
         wrap("", "\"", "", ""),
@@ -785,7 +825,10 @@ fn wide_statements_are_not_taken_for_deep_ones() {
             panic!("a wide INSERT was refused");
         };
         assert_eq!(columns.map(|columns| columns.len()), Some(20_000));
-        assert_eq!(rows[0][19_999], Some(DataType::Integer(-20_000)));
+        assert_eq!(
+            rows[0][19_999],
+            Inserted::Value(Some(DataType::Integer(-20_000)))
+        );
 
         let update = format!(
             "UPDATE t SET {}",

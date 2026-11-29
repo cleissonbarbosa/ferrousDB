@@ -17,17 +17,19 @@ in memory and saved to one file. It is three things:
   `BOOLEAN` and `BLOB`.
 - **Views:** `CREATE` and `DROP VIEW`. They are read-only.
 - **Data:** `INSERT` of one or many rows, `UPDATE`, `DELETE`, `NULL`.
-- **Queries:** `WHERE`, `DISTINCT`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`,
-  `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `rowid`.
+- **Queries:** `JOIN`, `LEFT JOIN` and `CROSS JOIN`, `WHERE`, `DISTINCT`, `GROUP BY`, `HAVING`,
+  `ORDER BY`, `LIMIT`, `OFFSET`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `rowid`.
+- **Expressions:** arithmetic, `||`, `LIKE`, `IN`, `BETWEEN`, `CASE`, `CAST` and functions such
+  as `LOWER`, `LENGTH` and `COALESCE`, in queries, in `VALUES` and in `SET`.
 - **Transactions:** `BEGIN`, `COMMIT` and `ROLLBACK`.
-- **Library:** batch row edits, integrity check and copy of the database.
+- **Library:** statement parameters, batch row edits, integrity check and copy of the database.
 - **GUI:** grid to sort, filter and edit rows, with changes reviewed as SQL before they
   are written; SQL editor; schema editor and diagram; views; import and export of CSV,
   JSON and SQL.
 
-Not supported: joins, subqueries, triggers, `UNION`, `WITH`, `DEFAULT`, savepoints,
-`ON DELETE CASCADE` and similar actions, `LIKE`, `IN`, `BETWEEN`, exact decimal types, and
-expressions in `VALUES`, `SET` and `SELECT`. Each is refused with an error.
+Not supported: `RIGHT`, `FULL` and `NATURAL JOIN`, subqueries, triggers, `UNION`, `WITH`,
+savepoints, `ON DELETE CASCADE` and similar actions, and exact decimal types. Each is refused
+with an error.
 
 ## Install
 
@@ -104,17 +106,18 @@ ferrous_db = { path = "/path/to/FerrousDB" }
 ```
 
 ```rust
-use ferrous_db::{FerrousDB, Output};
+use ferrous_db::{params, FerrousDB, Output};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = FerrousDB::open("example.ferrous")?; // or FerrousDB::in_memory()
 
     db.execute_sql("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT)")?;
-    db.execute_sql("INSERT INTO users VALUES (1, 'Ann'), (2, 'Bob')")?;
+    // Values for `?` are never read as SQL, whatever is in them. `None` is NULL.
+    db.execute_with("INSERT INTO users VALUES (?, ?), (?, ?)", params![1, "Ann", 2, "Bob; --"])?;
 
-    // `execute` returns values (`None` is NULL); `execute_sql`, the text the REPL prints.
+    // `execute` returns values; `execute_sql`, the text the REPL prints.
     if let Output::Rows(result) = db.execute("SELECT * FROM users WHERE id > 1")? {
-        println!("{:?}", result.rows); // [[Some(Integer(2)), Some(Text("Bob"))]]
+        println!("{:?}", result.rows); // [[Some(Integer(2)), Some(Text("Bob; --"))]]
     }
     Ok(())
 }
@@ -132,7 +135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Every statement that parses is recorded in `ferrousdb.log` (`ferrousdb-<name>.log` if
   the database is not `data.ferrous`), with its values. Nothing reads it back. At 4 MiB it
   becomes `<log>.1`.
-- `CREATE INDEX` works and indexes are kept up to date, but queries do not use them yet.
+- `CREATE INDEX` works and indexes are kept up to date, but only `JOIN` uses them yet.
 - `VARCHAR(n)` does not limit the length. `INTEGER` and `REAL` are 64-bit.
 
 ## Documentation

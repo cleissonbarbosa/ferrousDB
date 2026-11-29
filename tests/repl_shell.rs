@@ -349,6 +349,36 @@ fn a_statement_may_span_lines() {
 }
 
 #[test]
+fn a_select_waits_for_its_from_unless_it_needs_none() {
+    for (input, shown) in [
+        (
+            "SELECT 1 + 1\nSELECT 'x' || 'y'\n",
+            &["2\n(1 row)", "xy\n(1 row)"][..],
+        ),
+        ("SELECT a\nFROM t\nWHERE a > 2\n", &["3\n(1 row)"]),
+        ("SELECT COUNT(*)\nFROM t\n", &["3\n(1 row)"]),
+        ("SELECT a + 1,\n'x'\nFROM t LIMIT 1\n", &["2 | x\n(1 row)"]),
+        ("SELECT *\nFROM t LIMIT 1;\n", &["(1 row)"]),
+        (
+            "SELECT 1\nUPDATE t SET a = a + 1\nSELECT a FROM t LIMIT 1\n",
+            &["2\n(1 row)"],
+        ),
+    ] {
+        let dir = dir_with_rows();
+        let session = run(&dir, input);
+        session.assert_ok();
+        assert_eq!(session.errors(), 0, "{input}: {}", session.stdout);
+        for shown in shown {
+            session.assert_contains(shown);
+        }
+    }
+    let dir = dir_with_rows();
+    let session = run(&dir, "SELECT a;\nSELECT COUNT(*);\n");
+    assert_eq!(session.errors(), 2, "{}", session.stdout);
+    session.assert_contains("No FROM clause in SELECT statement");
+}
+
+#[test]
 fn a_blank_line_ends_an_unfinished_statement() {
     for unfinished in ["SELECT *", "INSERT INTO t (a,", "CREATE TABLE", "SELECT (1"] {
         let dir = dir_with_rows();
@@ -499,7 +529,9 @@ fn an_unfinished_line_does_not_take_the_next_statement_with_it() {
         "SELECT *",
         // The parser would take the next word for the name of a column, a
         // table or something else.
-        "SELECT 1",
+        "SELECT a",
+        "SELECT 1, COUNT(*)",
+        "SELECT LENGTH(b)",
         "SELECT b,",
         "SELECT * FROM",
         "SELECT * FROM t WHERE",
@@ -995,8 +1027,8 @@ fn a_long_chain_of_operators_does_not_overflow_the_stack() {
     );
 
     session.assert_ok();
-    assert_eq!(session.errors(), 3, "{:.500}", session.stdout);
-    assert_eq!(dir.column("t", "a"), ["1", "2", "3", "4"]);
+    assert_eq!(session.errors(), 2, "{:.500}", session.stdout);
+    assert_eq!(dir.column("t", "a"), ["24000", "24000", "24000", "4"]);
     assert_eq!(dir.column("t", "b")[..3], ["updated", "two", "three"]);
 }
 

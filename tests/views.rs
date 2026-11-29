@@ -107,9 +107,9 @@ fn its_columns_have_the_types_of_what_they_are() {
     );
     assert_eq!((table.rows.len(), table.name.as_str()), (3, "by_city"));
     assert_eq!(db.view_columns("by_city").unwrap(), table.schema);
-    assert_eq!(db.source_of_view("by_city").as_deref(), Some("clients"));
+    assert_eq!(db.sources_of_view("by_city"), ["clients"]);
     assert!(db.view_columns("clients").is_err());
-    assert_eq!(db.source_of_view("clients"), None);
+    assert!(db.sources_of_view("clients").is_empty());
     assert!(matches!(
         db.view_table("clients"),
         Err(FerrousDBError::ViewNotFound(name)) if name == "clients"

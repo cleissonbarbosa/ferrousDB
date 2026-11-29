@@ -12,27 +12,25 @@ use std::collections::{HashMap, HashSet};
 
 use sqlparser::{
     ast::{
-        AlterTableOperation, Assignment, AssignmentTarget, ColumnDef, ColumnOptionDef, CreateIndex,
+        self, AlterTableOperation, AssignmentTarget, ColumnDef, ColumnOptionDef, CreateIndex,
         CreateTableOptions, Delete, Expr, FromTable, Ident, Insert, MySQLColumnPosition,
         ObjectName, ObjectType, OrderByExpr, Query, SetExpr, Statement, TableFactor,
-        TableWithJoins, Value, Values, ViewColumnDef,
+        TableWithJoins, Values, ViewColumnDef,
     },
     keywords::Keyword,
     parser::Parser,
     tokenizer::Token,
 };
 
-use super::{command::SQLCommand, sql_parser::literal};
-use crate::{
-    core::{
-        alter::{Alteration, Place},
-        constraints::{column_from_definition, refuse_forgotten_words},
-        error_handling::FerrousDBError,
-        index::IndexType,
-        names,
-        query::Select,
-    },
-    DataType,
+use super::command::{Assignment, Inserted, SQLCommand};
+use crate::core::{
+    alter::{Alteration, Place},
+    constraints::{column_from_definition, refuse_forgotten_words},
+    error_handling::FerrousDBError,
+    index::IndexType,
+    names,
+    query::Select,
+    scalar::{NoNames, Scalar, Unqualified},
 };
 
 /// The words a statement starts with, and the dots between them.
@@ -124,7 +122,15 @@ pub(super) fn insert(insert: &Insert, words: &Words) -> Result<SQLCommand, Ferro
         ],
     )?;
     let Some(source) = source else {
-        return Err(unsupported("DEFAULT VALUES in INSERT"));
+        // DEFAULT VALUES, which names no columns.
+        return match columns.is_empty() {
+            true => Ok(SQLCommand::InsertInto {
+                table: names::plain(table_name),
+                columns: Some(Vec::new()),
+                rows: vec![Vec::new()],
+            }),
+            false => Err(unsupported("A list of columns with DEFAULT VALUES")),
+        };
     };
 
     let rows = rows_of(source)?
@@ -195,12 +201,12 @@ fn rows_of(source: &Query) -> Result<&[Vec<Expr>], FerrousDBError> {
     Ok(rows)
 }
 
-/// The new values of an UPDATE, by column.
+/// What an UPDATE sets, by column.
 pub(super) fn assignments(
-    assignments: &[Assignment],
-) -> Result<HashMap<String, Option<DataType>>, FerrousDBError> {
+    assignments: &[ast::Assignment],
+) -> Result<HashMap<String, Assignment>, FerrousDBError> {
     let mut values = HashMap::new();
-    for Assignment {
+    for ast::Assignment {
         target,
         value: written,
     } in assignments
@@ -220,16 +226,17 @@ pub(super) fn assignments(
                 column
             )));
         }
-        // Taken for text, as in VALUES, it would store the name of a column
-        // where a copy of the column was asked for.
-        if matches!(written, Expr::Identifier(name) if name.quote_style == Some('"')) {
-            return Err(error(format!(
-                "{} in SET names a column, and copying one is not supported: \
-                 text goes in single quotes",
-                written
-            )));
-        }
-        values.insert(column, value(written)?);
+        let assignment = match is_default(written) {
+            true => Assignment::Default,
+            false => {
+                let scalar = Scalar::from_expr(written, &Unqualified)?;
+                match scalar.is_constant() {
+                    true => Assignment::Value(scalar.constant()?),
+                    false => Assignment::Expr(scalar.to_sql()?),
+                }
+            }
+        };
+        values.insert(column, assignment);
     }
     Ok(values)
 }
@@ -608,17 +615,22 @@ pub(super) fn transaction(statement: &Statement) -> Result<SQLCommand, FerrousDB
     }
 }
 
-/// A value as written in the SQL text, where `None` is NULL.
-fn value(written: &Expr) -> Result<Option<DataType>, FerrousDBError> {
-    match written {
-        Expr::Value(Value::Null) => Ok(None),
-        Expr::Identifier(name)
-            if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("DEFAULT") =>
-        {
-            Err(unsupported("DEFAULT as a value"))
+/// A value as written in the SQL text.
+fn value(written: &Expr) -> Result<Inserted, FerrousDBError> {
+    match is_default(written) {
+        true => Ok(Inserted::Default),
+        false => {
+            let value = Scalar::from_expr(written, &NoNames)?.constant()?;
+            Ok(Inserted::Value(value))
         }
-        _ => literal(written).map(Some),
     }
+}
+
+/// Whether it is the word DEFAULT, which a column is never called without
+/// quotes where this can be.
+fn is_default(written: &Expr) -> bool {
+    matches!(written, Expr::Identifier(name)
+        if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("DEFAULT"))
 }
 
 /// Fails for the first of `clauses` that is written in the statement.

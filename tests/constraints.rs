@@ -162,7 +162,8 @@ fn create_table_refuses_what_it_cannot_keep() {
     ]);
     for (definition, expected) in [
         // Things a constraint cannot hold.
-        ("(a INT DEFAULT 5)", "DEFAULT 5 on column a"),
+        ("(a INT DEFAULT (b))", "Unsupported value b"),
+        ("(a INT GENERATED ALWAYS AS (1) STORED)", "on column a"),
         ("(a INT PRIMARY KEY AUTOINCREMENT)", "AUTOINCREMENT"),
         ("(a INT AUTO_INCREMENT)", "AUTO_INCREMENT"),
         ("(a TEXT COLLATE nocase)", "COLLATE"),
@@ -235,12 +236,19 @@ fn create_table_refuses_what_it_cannot_keep() {
         ("(a INT, b TEXT, CHECK (a = b))", "'a'"),
         ("(a INT CHECK (1 = 2))", "name a column"),
         ("(a INT CHECK (a > 0 AND 1 = 'x'))", "Cannot compare 1"),
-        ("(a INT CHECK (a + 1 > 0))", "a + 1"),
-        ("(a INT CHECK (a IN (1, 2)))", "Unsupported"),
-        ("(a INT CHECK (a BETWEEN 1 AND 2))", "Unsupported"),
-        ("(a TEXT CHECK (a LIKE 'x%'))", "Unsupported"),
-        ("(a TEXT CHECK (length(a) > 2))", "Unsupported"),
-        ("(a INT CHECK (a > (SELECT 1)))", "Unsupported"),
+        ("(a INT CHECK (a + 1))", "not a condition"),
+        ("(a INT CHECK (a || 'x' = 'x'))", "|| takes TEXT"),
+        ("(a INT CHECK (a IN (1, 'x')))", "'a'"),
+        ("(a INT CHECK (a LIKE 'x%'))", "LIKE takes TEXT"),
+        ("(a TEXT CHECK (soundex(a) > 'x'))", "soundex"),
+        (
+            "(a INT CHECK (COUNT(*) > 2))",
+            "COUNT(*) cannot be used here",
+        ),
+        ("(a INT CHECK (t.a > 2))", "t.a"),
+        ("(a INT CHECK (LENGTH('x') > 2))", "name a column"),
+        ("(a INT CHECK (a > (SELECT 1)))", "Subqueries"),
+        ("(a INT CHECK (a IN (SELECT 1)))", "Unsupported"),
         // Double quotes mark a name, as in WHERE.
         ("(a TEXT CHECK (a <> \"x\"))", "'x'"),
         ("(a INT CHECK (\"a\" > 'x'))", "'a'"),

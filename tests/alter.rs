@@ -782,7 +782,7 @@ fn what_cannot_be_done_is_refused() {
                 "ALTER TABLE people CHANGE COLUMN name n TEXT",
                 "CHANGE COLUMN",
             ),
-            ("ALTER TABLE people ADD COLUMN x INT DEFAULT 1", "DEFAULT"),
+            ("ALTER TABLE people ADD COLUMN x INT DEFAULT 'x'", "'x'"),
             ("ALTER TABLE people ADD COLUMN x INT GENERATED", "GENERATED"),
             (
                 "ALTER TABLE people ADD COLUMN x INT LOCATION 'a'",

@@ -174,7 +174,8 @@ fn a_column_takes_only_numbers_it_can_hold() {
         ("1e999", "Unsupported value"),
         ("-1e999", "Unsupported value"),
         ("1234567890123456789012", "Unsupported value"),
-        ("1.5 + 1", "Unsupported value"),
+        ("1.5 + 'x'", "'x' is TEXT"),
+        ("1e308 * 10", "does not fit a REAL"),
     ] {
         refused(&mut db, &[(&insert(value), words)]);
     }
@@ -197,8 +198,8 @@ fn a_column_takes_only_numbers_it_can_hold() {
             values: [("price".to_string(), Some(DataType::Integer(7)))].into(),
         }],
         inserts: vec![[
-            ("id".to_string(), DataType::Integer(7)),
-            ("price".to_string(), DataType::Integer(8)),
+            ("id".to_string(), Some(DataType::Integer(7))),
+            ("price".to_string(), Some(DataType::Integer(8))),
         ]
         .into()],
         ..Default::default()

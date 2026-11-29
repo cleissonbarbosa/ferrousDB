@@ -23,6 +23,7 @@ use super::{
     names,
     parser::limits::{parse_within_limits, parser_error},
     row::Row,
+    scalar::{NoNames, Scalar},
     table::{canonical_type, ColumnSchema, Constraint, Table},
 };
 use crate::DataType;
@@ -169,9 +170,15 @@ pub(crate) fn check_schema(
                 column.name
             )));
         }
+        check_one_default(column)?;
         for constraint in &column.constraints {
             match constraint {
                 Constraint::NotNull | Constraint::Unique => {}
+                Constraint::Default(value) => {
+                    if canonical_type(&column.data_type) != Some(value.get_type()) {
+                        return Err(FerrousDBError::TypeMismatch(column.name.clone()));
+                    }
+                }
                 Constraint::PrimaryKey => primary_keys += 1,
                 Constraint::ForeignKey {
                     ref_table,
@@ -284,8 +291,22 @@ pub(crate) fn check_constraint(
                 return Err(violation("CHECK", text));
             }
         }
+        // It says what rows get, and they may have anything else.
+        Constraint::Default(_) => {}
     }
     Ok(())
+}
+
+fn check_one_default(column: &ColumnSchema) -> Result<(), FerrousDBError> {
+    let constraints = column.constraints.iter();
+    let defaults = constraints.filter(|one| matches!(one, Constraint::Default(_)));
+    match defaults.count() {
+        0 | 1 => Ok(()),
+        _ => Err(FerrousDBError::ParseError(format!(
+            "Column {} has more than one DEFAULT",
+            column.name
+        ))),
+    }
 }
 
 /// The values of each column of a table that foreign keys point to, as they
@@ -370,10 +391,16 @@ pub(crate) fn references_to<'a>(
 /// Whether the condition of a CHECK is true or unknown for every row in
 /// `rows`.
 fn check_holds(table: &Table, text: &str, rows: &[&Row]) -> Result<bool, FerrousDBError> {
-    let condition = Condition::parse(table, text).map_err(|err| {
+    let fault = |err: FerrousDBError| {
         FerrousDBError::ConstraintViolation(format!("CHECK {} cannot be evaluated: {}", text, err))
-    })?;
-    Ok(!rows.iter().any(|row| condition.is_false(row)))
+    };
+    let condition = Condition::parse(table, text).map_err(fault)?;
+    for row in rows {
+        if condition.is_false(*row).map_err(fault)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The values the rows have in the column at a position, but for NULL.
@@ -494,8 +521,13 @@ pub(crate) fn column_from_definition(
                 *on_delete,
                 *on_update,
             )?),
+            ColumnOption::Default(written) => {
+                let value = Scalar::from_expr(written, &NoNames)?.constant()?;
+                // NULL is what there is without one.
+                constraints.extend(value.map(Constraint::Default));
+            }
             ColumnOption::Check(condition) => {
-                let condition = Condition::from_expr(condition)?;
+                let condition = Condition::unqualified(condition)?;
                 first_column(&condition)?;
                 constraints.push(Constraint::Check(condition.to_sql()?))
             }
@@ -512,11 +544,10 @@ pub(crate) fn column_from_definition(
             name
         )));
     }
-    Ok(ColumnSchema::with_constraints(
-        name.clone(),
-        definition.data_type.to_string(),
-        constraints,
-    ))
+    let column =
+        ColumnSchema::with_constraints(name.clone(), definition.data_type.to_string(), constraints);
+    check_one_default(&column)?;
+    Ok(column)
 }
 
 /// A constraint written after the columns, with the column it is kept in.
@@ -567,7 +598,7 @@ fn table_constraint(constraint: &TableConstraint) -> Result<(String, Constraint)
             refuse_name(name.as_ref())?;
             // A CHECK is tested on whole rows, so it means the same wherever
             // it is kept.
-            let condition = Condition::from_expr(expr)?;
+            let condition = Condition::unqualified(expr)?;
             let column = first_column(&condition)?.to_string();
             Ok((column, Constraint::Check(condition.to_sql()?)))
         }

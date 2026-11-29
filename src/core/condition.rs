@@ -3,30 +3,47 @@
 
 use std::{borrow::Cow, cmp::Ordering, collections::HashMap};
 
-use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
+use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator};
 use sqlparser::tokenizer::Token;
 
 use super::{
     error_handling::FerrousDBError,
-    parser::{
-        limits::{parse_within_limits, parser_error},
-        sql_parser::literal,
-    },
-    row::{Real, Row, Slot},
-    table::Table,
+    like::is_like,
+    parser::limits::{parse_within_limits, parser_error},
+    row::Real,
+    scalar::{self, AsWritten, Column, Columns, Kind, Names, Record, Scalar, Unqualified},
 };
 use crate::DataType;
 
 /// A condition that a row either satisfies or not.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Condition {
-    Compare(Operand, Comparison, Operand),
-    /// A BOOLEAN column on its own, as in `WHERE active`.
-    Column(Column),
+    Compare(Scalar, Comparison, Scalar),
+    /// A BOOLEAN on its own, as in `WHERE active`.
+    Test(Scalar),
     /// `operand IS NULL`, or `operand IS NOT NULL` when `negated`. A row has
     /// no value for a column that was left out when the row was inserted.
     IsNull {
-        operand: Operand,
+        operand: Scalar,
+        negated: bool,
+    },
+    /// `LIKE`, or `ILIKE` when not of `case`.
+    Like {
+        operand: Scalar,
+        pattern: Scalar,
+        escape: Option<char>,
+        case: bool,
+        negated: bool,
+    },
+    In {
+        operand: Scalar,
+        list: Vec<Scalar>,
+        negated: bool,
+    },
+    Between {
+        operand: Scalar,
+        low: Scalar,
+        high: Scalar,
         negated: bool,
     },
     /// True when every part is true.
@@ -34,29 +51,6 @@ pub(crate) enum Condition {
     /// True when at least one part is true.
     Or(Vec<Condition>),
     Not(Box<Condition>),
-}
-
-/// One side of a comparison.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Operand {
-    Column(Column),
-    Value(DataType),
-    Null,
-}
-
-/// A column that a condition names.
-#[derive(Debug, PartialEq)]
-pub(crate) struct Column {
-    name: String,
-    /// Where its values are, in a condition that is for a table. Without one
-    /// the condition is never tested.
-    slot: Option<Slot>,
-}
-
-impl Column {
-    fn value<'a>(&self, row: &'a Row) -> Option<Cow<'a, DataType>> {
-        row.at(self.slot?)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,19 +65,173 @@ pub(crate) enum Comparison {
 
 impl Condition {
     /// Reads the text of a `WHERE` clause, such as
-    /// `age >= 18 AND name != 'Bob'`, for use on the rows of `table`.
+    /// `age >= 18 AND name != 'Bob'`, for use on rows with these columns.
     ///
     /// Fails if the text is not a condition this module supports, names a
-    /// column the table does not have, or compares a column with a value that
-    /// cannot be read as the column's type.
-    pub(crate) fn parse(table: &Table, text: &str) -> Result<Condition, FerrousDBError> {
-        read(text, Some(table))
+    /// column there is not, or has an operator or a function that does not
+    /// take values of the types it is given.
+    pub(crate) fn parse(columns: &dyn Columns, text: &str) -> Result<Condition, FerrousDBError> {
+        let mut condition = Condition::read(text, false)?;
+        condition.bind(columns)?;
+        Ok(condition)
     }
 
     /// The condition an already parsed expression stands for. It is not known
     /// which table it is for, so its columns and types are not checked.
-    pub(crate) fn from_expr(expr: &Expr) -> Result<Condition, FerrousDBError> {
-        build(expr, None)
+    pub(crate) fn unqualified(expr: &Expr) -> Result<Condition, FerrousDBError> {
+        Condition::from_expr(expr, &Unqualified)
+    }
+
+    /// Like [`Condition::unqualified`], with names that `names` knows.
+    pub(crate) fn from_expr(expr: &Expr, names: &dyn Names) -> Result<Condition, FerrousDBError> {
+        let operand = |expr| Scalar::operand(expr, names);
+        match expr {
+            Expr::Nested(inner) => Condition::from_expr(inner, names),
+            Expr::UnaryOp {
+                op: UnaryOperator::Not,
+                expr: inner,
+            } => {
+                let inner = Condition::from_expr(inner, names)?;
+                Ok(Condition::Not(Box::new(inner)))
+            }
+            Expr::BinaryOp {
+                op: op @ (BinaryOperator::And | BinaryOperator::Or),
+                ..
+            } => {
+                let parts = chain_operands(expr, op)
+                    .into_iter()
+                    .map(|part| Condition::from_expr(part, names))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(match op {
+                    BinaryOperator::And => Condition::And(parts),
+                    _ => Condition::Or(parts),
+                })
+            }
+            Expr::BinaryOp { left, op, right } if is_condition(expr) => {
+                let comparison = Comparison::from_operator(op).ok_or_else(|| unsupported(expr))?;
+                let (left, right) = (operand(left)?, operand(right)?);
+                Ok(Condition::Compare(left, comparison, right))
+            }
+            Expr::IsNull(inner) | Expr::IsNotNull(inner) => Ok(Condition::IsNull {
+                operand: operand(inner)?,
+                negated: matches!(expr, Expr::IsNotNull(_)),
+            }),
+            Expr::Like {
+                negated,
+                expr: inner,
+                pattern,
+                escape_char,
+            }
+            | Expr::ILike {
+                negated,
+                expr: inner,
+                pattern,
+                escape_char,
+            } => Ok(Condition::Like {
+                operand: operand(inner)?,
+                pattern: operand(pattern)?,
+                escape: escape_char.as_deref().map(escape).transpose()?,
+                case: matches!(expr, Expr::Like { .. }),
+                negated: *negated,
+            }),
+            Expr::InList {
+                expr: inner,
+                list,
+                negated,
+            } if !list.is_empty() => Ok(Condition::In {
+                operand: operand(inner)?,
+                list: list
+                    .iter()
+                    .map(|one| Scalar::from_expr(one, names))
+                    .collect::<Result<_, _>>()?,
+                negated: *negated,
+            }),
+            Expr::Between {
+                expr: inner,
+                negated,
+                low,
+                high,
+            } => Ok(Condition::Between {
+                operand: operand(inner)?,
+                low: operand(low)?,
+                high: operand(high)?,
+                negated: *negated,
+            }),
+            _ if is_condition(expr) => Err(unsupported(expr)),
+            _ => Scalar::operand(expr, names).map(Condition::Test),
+        }
+    }
+
+    /// Reads all of `text` as a condition, which may be for groups of rows.
+    pub(crate) fn read(text: &str, groups: bool) -> Result<Condition, FerrousDBError> {
+        parse_within_limits(text, |parser| {
+            let expr = parser.parse_expr().map_err(parser_error)?;
+            let next = parser.peek_token();
+            if next.token != Token::EOF {
+                return Err(FerrousDBError::ParseError(format!(
+                    "Unexpected {} after the condition \"{}\"",
+                    next.token, expr
+                )));
+            }
+            Condition::from_expr(&expr, &AsWritten { groups })
+        })
+    }
+
+    /// Looks for the columns the condition names and checks the types in it.
+    pub(crate) fn bind(&mut self, columns: &dyn Columns) -> Result<(), FerrousDBError> {
+        match self {
+            Condition::Compare(left, _, right) => {
+                let left_kind = left.bind(columns)?;
+                let right_kind = right.bind(columns)?;
+                let right_kind = read_as_column(right, right_kind, left, left_kind)?;
+                let left_kind = read_as_column(left, left_kind, right, right_kind)?;
+                // Values of different types are never equal nor ordered, so a
+                // CHECK that compares them would accept every row.
+                scalar::check_comparable(left, left_kind, right, right_kind)
+            }
+            Condition::Test(operand) => match operand.bind(columns)? {
+                None | Some("BOOLEAN") => Ok(()),
+                Some(kind) => Err(match operand {
+                    Scalar::Column(_) | Scalar::Aggregate(_) => {
+                        FerrousDBError::TypeMismatch(operand.plain())
+                    }
+                    _ => FerrousDBError::ParseError(format!(
+                        "{} is {kind}, which is not a condition",
+                        operand.brief()
+                    )),
+                }),
+            },
+            Condition::IsNull { operand, .. } => operand.bind(columns).map(|_| ()),
+            Condition::Like {
+                operand,
+                pattern,
+                case,
+                ..
+            } => {
+                let name = if *case { "LIKE" } else { "ILIKE" };
+                for operand in [operand, pattern] {
+                    let kind = operand.bind(columns)?;
+                    scalar::needs(name, operand, kind, &["TEXT"])?;
+                }
+                Ok(())
+            }
+            Condition::In { operand, list, .. } => {
+                let kind = operand.bind(columns)?;
+                let mut items = list.iter_mut();
+                items.try_for_each(|item| bind_with(item, operand, kind, columns))
+            }
+            Condition::Between {
+                operand, low, high, ..
+            } => {
+                let kind = operand.bind(columns)?;
+                bind_with(low, operand, kind, columns)?;
+                bind_with(high, operand, kind, columns)
+            }
+            Condition::And(parts) | Condition::Or(parts) => {
+                parts.iter_mut().try_for_each(|part| part.bind(columns))
+            }
+            Condition::Not(inner) => inner.bind(columns),
+        }
     }
 
     /// The text of the condition, which [`Condition::parse`] reads back as the
@@ -92,8 +240,8 @@ impl Condition {
     pub(crate) fn to_sql(&self) -> Result<String, FerrousDBError> {
         // Some names are only read as names when quoted, such as `true`.
         for quote_all_names in [false, true] {
-            let text = self.to_sql_with_names(|name| sql_name(name, quote_all_names));
-            if read(&text, None).is_ok_and(|condition| condition == *self) {
+            let text = self.to_sql_with_names(&|column| sql_column(column, quote_all_names));
+            if Condition::read(&text, true).is_ok_and(|condition| condition == *self) {
                 return Ok(text);
             }
         }
@@ -103,23 +251,70 @@ impl Condition {
     }
 
     /// The text of the condition, with the columns written as `sql_name` says.
-    pub(crate) fn to_sql_with_names(&self, sql_name: impl Fn(&str) -> String) -> String {
+    pub(crate) fn to_sql_with_names(&self, sql_name: &dyn Fn(&Column) -> String) -> String {
         let mut text = String::new();
-        self.write(&mut text, &sql_name);
+        self.write(&mut text, sql_name);
         text
     }
 
-    fn write(&self, text: &mut String, sql_name: &dyn Fn(&str) -> String) {
+    pub(crate) fn write(&self, text: &mut String, sql_name: &dyn Fn(&Column) -> String) {
+        let not = |negated: bool| if negated { " NOT" } else { "" };
         match self {
             Condition::Compare(left, comparison, right) => {
                 left.write(text, sql_name);
                 text.push_str(comparison.symbol());
                 right.write(text, sql_name);
             }
-            Condition::Column(column) => text.push_str(&sql_name(&column.name)),
+            Condition::Test(operand) => operand.write(text, sql_name),
             Condition::IsNull { operand, negated } => {
                 operand.write(text, sql_name);
                 text.push_str(if *negated { " IS NOT NULL" } else { " IS NULL" });
+            }
+            Condition::Like {
+                operand,
+                pattern,
+                escape,
+                case,
+                negated,
+            } => {
+                operand.write(text, sql_name);
+                text.push_str(not(*negated));
+                text.push_str(if *case { " LIKE " } else { " ILIKE " });
+                pattern.write(text, sql_name);
+                match escape {
+                    Some('\'') => text.push_str(" ESCAPE ''''"),
+                    Some(escape) => text.push_str(&format!(" ESCAPE '{escape}'")),
+                    None => {}
+                }
+            }
+            Condition::In {
+                operand,
+                list,
+                negated,
+            } => {
+                operand.write(text, sql_name);
+                text.push_str(not(*negated));
+                text.push_str(" IN (");
+                for (position, item) in list.iter().enumerate() {
+                    if position > 0 {
+                        text.push_str(", ");
+                    }
+                    item.write(text, sql_name);
+                }
+                text.push(')');
+            }
+            Condition::Between {
+                operand,
+                low,
+                high,
+                negated,
+            } => {
+                operand.write(text, sql_name);
+                text.push_str(not(*negated));
+                text.push_str(" BETWEEN ");
+                low.write(text, sql_name);
+                text.push_str(" AND ");
+                high.write(text, sql_name);
             }
             Condition::And(parts) | Condition::Or(parts) => {
                 let is_and = matches!(self, Condition::And(_));
@@ -144,7 +339,12 @@ impl Condition {
         }
     }
 
-    fn write_grouped(&self, text: &mut String, sql_name: &dyn Fn(&str) -> String, grouped: bool) {
+    fn write_grouped(
+        &self,
+        text: &mut String,
+        sql_name: &dyn Fn(&Column) -> String,
+        grouped: bool,
+    ) {
         if grouped {
             text.push('(');
         }
@@ -154,51 +354,113 @@ impl Condition {
         }
     }
 
-    /// The columns the condition names, in the order they are written.
+    /// The names of the columns in the condition, in the order they are
+    /// written.
     pub(crate) fn columns(&self) -> Vec<&str> {
-        match self {
-            Condition::Compare(left, _, right) => {
-                left.column().into_iter().chain(right.column()).collect()
-            }
-            Condition::Column(column) => vec![&column.name],
-            Condition::IsNull { operand, .. } => operand.column().into_iter().collect(),
-            Condition::And(parts) | Condition::Or(parts) => {
-                parts.iter().flat_map(Condition::columns).collect()
-            }
-            Condition::Not(inner) => inner.columns(),
-        }
+        let mut columns = Vec::new();
+        self.each_column(&mut |column| columns.push(column.name.as_str()));
+        columns
     }
 
-    /// Gives columns other names, all at the same time.
-    fn rename(&mut self, names: &HashMap<String, String>) {
-        self.change_columns(&mut |column| {
-            if let Some(new) = names.get(&column.name) {
-                column.name.clone_from(new);
+    /// Calls `visit` with each column, in the order they are written.
+    pub(crate) fn each_column<'a>(&'a self, visit: &mut dyn FnMut(&'a Column)) {
+        self.visit(&mut |scalar| {
+            if let Scalar::Column(column) = scalar {
+                visit(column);
             }
         });
     }
 
-    fn change_columns(&mut self, change: &mut dyn FnMut(&mut Column)) {
+    /// Calls `visit` with each expression in it, as [`Scalar::visit`] does.
+    pub(crate) fn visit<'a>(&'a self, visit: &mut dyn FnMut(&'a Scalar)) {
         match self {
-            Condition::Compare(left, _, right) => {
-                for operand in [left, right] {
-                    if let Operand::Column(column) = operand {
-                        change(column);
-                    }
-                }
-            }
-            Condition::IsNull {
-                operand: Operand::Column(column),
-                ..
-            }
-            | Condition::Column(column) => change(column),
-            Condition::IsNull { .. } => {}
             Condition::And(parts) | Condition::Or(parts) => {
                 for part in parts {
-                    part.change_columns(change);
+                    part.visit(visit);
                 }
             }
-            Condition::Not(inner) => inner.change_columns(change),
+            Condition::Not(inner) => inner.visit(visit),
+            Condition::Compare(left, _, right) => {
+                left.visit(visit);
+                right.visit(visit);
+            }
+            Condition::Test(operand) | Condition::IsNull { operand, .. } => operand.visit(visit),
+            Condition::Like {
+                operand, pattern, ..
+            } => {
+                operand.visit(visit);
+                pattern.visit(visit);
+            }
+            Condition::In { operand, list, .. } => {
+                operand.visit(visit);
+                for item in list {
+                    item.visit(visit);
+                }
+            }
+            Condition::Between {
+                operand, low, high, ..
+            } => {
+                for operand in [operand, low, high] {
+                    operand.visit(visit);
+                }
+            }
+        }
+    }
+
+    /// Calls `change` with each expression in it, as [`Scalar::change`] does.
+    pub(crate) fn change(
+        &mut self,
+        change: &mut dyn FnMut(&mut Scalar) -> Result<bool, FerrousDBError>,
+    ) -> Result<(), FerrousDBError> {
+        match self {
+            Condition::And(parts) | Condition::Or(parts) => {
+                parts.iter_mut().try_for_each(|part| part.change(change))
+            }
+            Condition::Not(inner) => inner.change(change),
+            Condition::Compare(left, _, right) => {
+                left.change(change)?;
+                right.change(change)
+            }
+            Condition::Test(operand) | Condition::IsNull { operand, .. } => operand.change(change),
+            Condition::Like {
+                operand, pattern, ..
+            } => {
+                operand.change(change)?;
+                pattern.change(change)
+            }
+            Condition::In { operand, list, .. } => {
+                operand.change(change)?;
+                list.iter_mut().try_for_each(|item| item.change(change))
+            }
+            Condition::Between {
+                operand, low, high, ..
+            } => {
+                let mut operands = [operand, low, high].into_iter();
+                operands.try_for_each(|operand| operand.change(change))
+            }
+        }
+    }
+
+    /// Gives columns other names, all at the same time.
+    fn rename(&mut self, names: &HashMap<String, String>) -> Result<(), FerrousDBError> {
+        self.change(&mut |scalar| {
+            if let Scalar::Column(column) = scalar {
+                if let Some(new) = names.get(&column.name) {
+                    column.name.clone_from(new);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    /// The pairs of columns that have to be equal for it to be true.
+    pub(crate) fn equal_columns(&self) -> Vec<(&Column, &Column)> {
+        match self {
+            Condition::Compare(Scalar::Column(left), Comparison::Eq, Scalar::Column(right)) => {
+                vec![(left, right)]
+            }
+            Condition::And(parts) => parts.iter().flat_map(Condition::equal_columns).collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -206,93 +468,176 @@ impl Condition {
     ///
     /// As in SQL, a comparison with a value the row does not have is neither
     /// true nor false, and a row is selected only when the condition is true.
-    pub(crate) fn matches(&self, row: &Row) -> bool {
-        self.test(row) == Some(true)
+    pub(crate) fn matches<'r, R: Record<'r>>(&self, row: R) -> Result<bool, FerrousDBError> {
+        Ok(self.test(row)? == Some(true))
     }
 
     /// Whether the condition is false for `row`, as opposed to true or
     /// unknown. A CHECK refuses only the rows it is false for.
-    pub(crate) fn is_false(&self, row: &Row) -> bool {
-        self.test(row) == Some(false)
+    pub(crate) fn is_false<'r, R: Record<'r>>(&self, row: R) -> Result<bool, FerrousDBError> {
+        Ok(self.test(row)? == Some(false))
     }
 
-    /// The condition on `row`, where `None` stands for "unknown".
-    fn test(&self, row: &Row) -> Option<bool> {
-        match self {
+    /// The condition on `row`, where `None` stands for "unknown". Fails if
+    /// something in it has no value, such as `1 / 0`.
+    pub(crate) fn test<'r, R: Record<'r>>(&self, row: R) -> Result<Option<bool>, FerrousDBError> {
+        Ok(match self {
             Condition::Compare(left, comparison, right) => {
-                let (left, right) = (left.value(row)?, right.value(row)?);
-                let ordering = compare(&left, &right)?;
-                Some(comparison.holds(ordering))
+                let (left, right) = match (left.simple(row), right.simple(row)) {
+                    (Some(left), Some(right)) => (left, right),
+                    _ => (left.eval(row)?, right.eval(row)?),
+                };
+                match (left, right) {
+                    (Some(left), Some(right)) => {
+                        compare(&left, &right).map(|ordering| comparison.holds(ordering))
+                    }
+                    _ => None,
+                }
             }
-            Condition::Column(column) => match *column.value(row)? {
-                DataType::Boolean(value) => Some(value),
+            Condition::Test(operand) => match operand.eval(row)?.as_deref() {
+                Some(DataType::Boolean(value)) => Some(*value),
                 _ => None,
             },
             Condition::IsNull { operand, negated } => {
-                Some(operand.value(row).is_some() == *negated)
+                Some(operand.eval(row)?.is_some() == *negated)
             }
-            Condition::And(parts) => {
-                let mut unknown = false;
-                for part in parts {
-                    match part.test(row) {
-                        Some(false) => return Some(false),
-                        Some(true) => {}
-                        None => unknown = true,
-                    }
+            Condition::Like {
+                operand,
+                pattern,
+                escape,
+                case,
+                negated,
+            } => match (operand.eval(row)?.as_deref(), pattern.eval(row)?.as_deref()) {
+                (Some(DataType::Text(text)), Some(DataType::Text(pattern))) => {
+                    let is_like = is_like(text, pattern, *escape, *case).ok_or_else(|| {
+                        FerrousDBError::Evaluation(
+                            "a LIKE pattern ends with its ESCAPE and nothing after it".to_string(),
+                        )
+                    })?;
+                    Some(is_like != *negated)
                 }
-                if unknown {
-                    None
-                } else {
-                    Some(true)
-                }
-            }
-            Condition::Or(parts) => {
+                _ => None,
+            },
+            Condition::In {
+                operand,
+                list,
+                negated,
+            } => {
+                let Some(value) = operand.eval(row)? else {
+                    return Ok(None);
+                };
                 let mut unknown = false;
-                for part in parts {
-                    match part.test(row) {
-                        Some(true) => return Some(true),
+                for item in list {
+                    let is_equal = item.eval(row)?;
+                    let is_equal = is_equal.and_then(|item| compare(&value, &item));
+                    match is_equal.map(Ordering::is_eq) {
+                        Some(true) => return Ok(Some(!negated)),
                         Some(false) => {}
                         None => unknown = true,
                     }
                 }
-                if unknown {
-                    None
-                } else {
-                    Some(false)
-                }
+                (!unknown).then_some(*negated)
             }
-            Condition::Not(inner) => inner.test(row).map(|holds| !holds),
-        }
+            Condition::Between {
+                operand,
+                low,
+                high,
+                negated,
+            } => {
+                let value = operand.eval(row)?;
+                let holds = |limit: Option<Cow<DataType>>, wrong: Ordering| {
+                    let ordering = compare(value.as_deref()?, limit.as_deref()?)?;
+                    Some(ordering != wrong)
+                };
+                let low = holds(low.eval(row)?, Ordering::Less);
+                let high = holds(high.eval(row)?, Ordering::Greater);
+                let within = match (low, high) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                };
+                within.map(|within| within != *negated)
+            }
+            Condition::And(parts) => {
+                let mut unknown = false;
+                for part in parts {
+                    match part.test(row)? {
+                        Some(false) => return Ok(Some(false)),
+                        Some(true) => {}
+                        None => unknown = true,
+                    }
+                }
+                (!unknown).then_some(true)
+            }
+            Condition::Or(parts) => {
+                let mut unknown = false;
+                for part in parts {
+                    match part.test(row)? {
+                        Some(true) => return Ok(Some(true)),
+                        Some(false) => {}
+                        None => unknown = true,
+                    }
+                }
+                (!unknown).then_some(false)
+            }
+            Condition::Not(inner) => inner.test(row)?.map(|holds| !holds),
+        })
     }
 }
 
-impl Operand {
-    fn value<'a>(&'a self, row: &'a Row) -> Option<Cow<'a, DataType>> {
-        match self {
-            Operand::Column(column) => column.value(row),
-            Operand::Value(value) => Some(Cow::Borrowed(value)),
-            Operand::Null => None,
+/// Whether an expression is a condition and not a value, also if it is one
+/// that is not supported.
+pub(crate) fn is_condition(expr: &Expr) -> bool {
+    match expr {
+        Expr::BinaryOp { op, .. } => {
+            matches!(op, BinaryOperator::And | BinaryOperator::Or)
+                || Comparison::from_operator(op).is_some()
         }
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            ..
+        } => true,
+        Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotUnknown(_)
+        | Expr::IsDistinctFrom(..)
+        | Expr::IsNotDistinctFrom(..)
+        | Expr::Like { .. }
+        | Expr::ILike { .. }
+        | Expr::SimilarTo { .. }
+        | Expr::RLike { .. }
+        | Expr::InList { .. }
+        | Expr::InSubquery { .. }
+        | Expr::InUnnest { .. }
+        | Expr::Between { .. }
+        | Expr::AnyOp { .. }
+        | Expr::AllOp { .. }
+        | Expr::Exists { .. } => true,
+        _ => false,
     }
+}
 
-    fn column(&self) -> Option<&str> {
-        match self {
-            Operand::Column(column) => Some(&column.name),
-            Operand::Value(_) | Operand::Null => None,
-        }
+fn escape(written: &str) -> Result<char, FerrousDBError> {
+    let mut chars = written.chars();
+    match (chars.next(), chars.next()) {
+        (Some(escape), None) => Ok(escape),
+        _ => Err(FerrousDBError::ParseError(format!(
+            "ESCAPE takes one character, not '{written}'"
+        ))),
     }
+}
 
-    fn write(&self, text: &mut String, sql_name: &dyn Fn(&str) -> String) {
-        match self {
-            Operand::Column(column) => text.push_str(&sql_name(&column.name)),
-            Operand::Value(DataType::Text(value)) => {
-                text.push('\'');
-                text.push_str(&value.replace('\'', "''"));
-                text.push('\'');
-            }
-            Operand::Value(value) => text.push_str(&value.get_value()),
-            Operand::Null => text.push_str("NULL"),
-        }
+/// A column as it is written in SQL.
+pub(crate) fn sql_column(column: &Column, always_quoted: bool) -> String {
+    let name = sql_name(&column.name, always_quoted);
+    match &column.qualifier {
+        Some(qualifier) => format!("{}.{name}", sql_name(qualifier, always_quoted)),
+        None => name,
     }
 }
 
@@ -353,38 +698,27 @@ pub fn rename_in_condition(
     text: &str,
     names: &HashMap<String, String>,
 ) -> Result<String, FerrousDBError> {
-    let mut condition = read(text, None)?;
-    condition.rename(names);
+    let mut condition = read(text)?;
+    condition.rename(names)?;
     condition.to_sql()
 }
 
 /// The columns a condition names, or none if it is not a condition.
 pub fn columns_in_condition(text: &str) -> Vec<String> {
-    let condition = read(text, None);
+    let condition = read(text);
     condition.map_or_else(
         |_| Vec::new(),
         |condition| condition.columns().into_iter().map(String::from).collect(),
     )
 }
 
-/// Reads all of `text` as a condition, for `table` if there is one.
-fn read(text: &str, table: Option<&Table>) -> Result<Condition, FerrousDBError> {
-    parse_within_limits(text, |parser| {
-        let expr = parser.parse_expr().map_err(parser_error)?;
-        let next = parser.peek_token();
-        if next.token != Token::EOF {
-            return Err(FerrousDBError::ParseError(format!(
-                "Unexpected {} after the condition \"{}\"",
-                next.token, expr
-            )));
-        }
-        build(&expr, table)
-    })
+fn read(text: &str) -> Result<Condition, FerrousDBError> {
+    Condition::read(text, false)
 }
 
 /// Orders two values of the same type, or two numbers. Other values of
 /// different types have no order, and no equality either.
-fn compare(left: &DataType, right: &DataType) -> Option<Ordering> {
+pub(crate) fn compare(left: &DataType, right: &DataType) -> Option<Ordering> {
     match (left, right) {
         (DataType::Real(left), DataType::Integer(right)) => Some(left.cmp_integer(*right)),
         (DataType::Integer(left), DataType::Real(right)) => {
@@ -396,51 +730,6 @@ fn compare(left: &DataType, right: &DataType) -> Option<Ordering> {
         (DataType::Text(left), DataType::Text(right)) => Some(left.cmp(right)),
         (DataType::Boolean(left), DataType::Boolean(right)) => Some(left.cmp(right)),
         _ => None,
-    }
-}
-
-/// Turns the parsed expression into a condition. With a `table`, the columns
-/// it names have to exist there and the values compared with them have to
-/// fit their types.
-fn build(expr: &Expr, table: Option<&Table>) -> Result<Condition, FerrousDBError> {
-    match expr {
-        Expr::Nested(inner) => build(inner, table),
-        Expr::UnaryOp {
-            op: UnaryOperator::Not,
-            expr: inner,
-        } => Ok(Condition::Not(Box::new(build(inner, table)?))),
-        Expr::BinaryOp {
-            op: op @ (BinaryOperator::And | BinaryOperator::Or),
-            ..
-        } => {
-            let parts = chain_operands(expr, op)
-                .into_iter()
-                .map(|part| build(part, table))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(match op {
-                BinaryOperator::And => Condition::And(parts),
-                _ => Condition::Or(parts),
-            })
-        }
-        Expr::BinaryOp { left, op, right } => {
-            let comparison = Comparison::from_operator(op).ok_or_else(|| unsupported(expr))?;
-            let left = operand(left, table)?;
-            let right = operand(right, table)?;
-            let (left, right) = with_matching_types(left, right, table)?;
-            Ok(Condition::Compare(left, comparison, right))
-        }
-        Expr::IsNull(inner) | Expr::IsNotNull(inner) => Ok(Condition::IsNull {
-            operand: operand(inner, table)?,
-            negated: matches!(expr, Expr::IsNotNull(_)),
-        }),
-        _ => {
-            let name = column_name(expr).ok_or_else(|| unsupported(expr))?;
-            let column = column(name, table)?;
-            if column_type(table, &column).is_some_and(|declared| declared != "BOOLEAN") {
-                return Err(FerrousDBError::TypeMismatch(column.name));
-            }
-            Ok(Condition::Column(column))
-        }
     }
 }
 
@@ -463,106 +752,44 @@ fn chain_operands<'a>(expr: &'a Expr, operator: &BinaryOperator) -> Vec<&'a Expr
     operands
 }
 
-/// The column an expression names, if it is a name. In a condition that is
-/// what double quotes mark, unlike in the values of an `INSERT` or an
-/// `UPDATE`: see [`literal`].
-fn column_name(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::Identifier(name) => Some(&name.value),
-        _ => None,
-    }
-}
-
-/// The column called `name`, which `table` has to have if there is one.
-fn column(name: &str, table: Option<&Table>) -> Result<Column, FerrousDBError> {
-    let slot = table.map(|table| {
-        let slot = table.slot(name);
-        slot.ok_or_else(|| FerrousDBError::ColumnNotFound(name.to_string()))
-    });
-    Ok(Column {
-        name: name.to_string(),
-        slot: slot.transpose()?,
-    })
-}
-
-/// The stored type of `column`, when there is a table to look it up in.
-fn column_type(table: Option<&Table>, column: &Column) -> Option<&'static str> {
-    table?.type_at(column.slot?)
-}
-
-fn operand(expr: &Expr, table: Option<&Table>) -> Result<Operand, FerrousDBError> {
-    match expr {
-        Expr::Nested(inner) => operand(inner, table),
-        Expr::Value(Value::Null) => Ok(Operand::Null),
-        _ => match column_name(expr) {
-            Some(name) => Ok(Operand::Column(column(name, table)?)),
-            None => literal(expr).map(Operand::Value),
-        },
-    }
-}
-
 /// Gives a value that is compared with a column the type of that column, so
-/// that `age = '30'` finds the integer 30.
-fn with_matching_types(
-    left: Operand,
-    right: Operand,
-    table: Option<&Table>,
-) -> Result<(Operand, Operand), FerrousDBError> {
-    match (left, right) {
-        (Operand::Column(column), Operand::Value(value)) => {
-            let value = value_for_column(&column, value, table)?;
-            Ok((Operand::Column(column), Operand::Value(value)))
-        }
-        (Operand::Value(value), Operand::Column(column)) => {
-            let value = value_for_column(&column, value, table)?;
-            Ok((Operand::Value(value), Operand::Column(column)))
-        }
-        // Values of different types are never equal nor ordered, so a CHECK
-        // that compares them would accept every row.
-        (Operand::Column(left), Operand::Column(right)) => {
-            let types = (column_type(table, &left), column_type(table, &right));
-            match types {
-                (Some(left_type), Some(right_type)) if !comparable(left_type, right_type) => {
-                    Err(FerrousDBError::TypeMismatch(left.name))
-                }
-                _ => Ok((Operand::Column(left), Operand::Column(right))),
-            }
-        }
-        (Operand::Value(left), Operand::Value(right)) => {
-            if !comparable(left.get_type(), right.get_type()) {
-                return Err(FerrousDBError::ParseError(format!(
-                    "Cannot compare {} with {}",
-                    left, right
-                )));
-            }
-            Ok((Operand::Value(left), Operand::Value(right)))
-        }
-        // A comparison with NULL is unknown whatever it is compared with.
-        operands @ ((Operand::Null, _) | (_, Operand::Null)) => Ok(operands),
+/// that `age = '30'` finds the integer 30, and returns that type. A number
+/// that is compared with numbers is left as it is.
+fn read_as_column(
+    scalar: &mut Scalar,
+    kind: Kind,
+    other: &Scalar,
+    other_kind: Kind,
+) -> Result<Kind, FerrousDBError> {
+    let (Scalar::Value(value), Scalar::Column(_) | Scalar::Aggregate(_), Some(declared)) =
+        (&mut *scalar, other, other_kind)
+    else {
+        return Ok(kind);
+    };
+    if !comparable(declared, value.get_type()) {
+        *value = converted(declared, value.clone())
+            .ok_or_else(|| FerrousDBError::TypeMismatch(other.plain()))?;
     }
+    Ok(Some(value.get_type()))
+}
+
+/// Binds what `operand`, which is of type `kind`, is compared with.
+pub(crate) fn bind_with(
+    scalar: &mut Scalar,
+    operand: &Scalar,
+    kind: Kind,
+    columns: &dyn Columns,
+) -> Result<(), FerrousDBError> {
+    let own_kind = scalar.bind(columns)?;
+    let own_kind = read_as_column(scalar, own_kind, operand, kind)?;
+    scalar::check_comparable(operand, kind, scalar, own_kind)
 }
 
 /// Whether values of these types can be compared: they are of the same one or
 /// numbers.
-fn comparable(left: &str, right: &str) -> bool {
+pub(crate) fn comparable(left: &str, right: &str) -> bool {
     let is_number = |one: &str| matches!(one, "INTEGER" | "REAL");
     left == right || (is_number(left) && is_number(right))
-}
-
-/// Reads `value` as the type of `column`, failing if it cannot be. A number
-/// that is compared with numbers is left as it is.
-fn value_for_column(
-    column: &Column,
-    value: DataType,
-    table: Option<&Table>,
-) -> Result<DataType, FerrousDBError> {
-    let Some(declared) = column_type(table, column) else {
-        return Ok(value);
-    };
-    if comparable(declared, value.get_type()) {
-        return Ok(value);
-    }
-    converted(declared, value).ok_or_else(|| FerrousDBError::TypeMismatch(column.name.clone()))
 }
 
 /// A value as one of the stored type `declared`, if it can be read as one.
@@ -583,7 +810,8 @@ pub(crate) fn converted(declared: &str, value: DataType) -> Option<DataType> {
 
 fn unsupported(expr: &Expr) -> FerrousDBError {
     FerrousDBError::ParseError(format!(
-        "Unsupported condition \"{}\": use =, !=, <, <=, >, >=, IS NULL, AND, OR, NOT and parentheses",
+        "Unsupported condition \"{}\": use =, !=, <, <=, >, >=, LIKE, ILIKE, IN, BETWEEN, \
+         IS NULL, AND, OR, NOT and parentheses",
         expr
     ))
 }
@@ -591,7 +819,13 @@ fn unsupported(expr: &Expr) -> FerrousDBError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ColumnSchema;
+    use crate::{
+        core::{
+            row::{Row, Slot},
+            table::Table,
+        },
+        ColumnSchema,
+    };
 
     /// Alice (30, active), Bob (25, inactive), Carol (41, active) and Dave
     /// (no age, inactive).
@@ -631,7 +865,7 @@ mod tests {
         table
             .rows
             .iter()
-            .filter(|row| parsed.matches(row))
+            .filter(|row| parsed.matches(*row).unwrap())
             .map(|row| table.value(row, "name").unwrap().get_value())
             .collect()
     }
@@ -749,7 +983,7 @@ mod tests {
         let is_false: Vec<bool> = table
             .rows
             .iter()
-            .map(|row| condition.is_false(row))
+            .map(|row| condition.is_false(row).unwrap())
             .collect();
         assert_eq!(is_false, [true, true, false, false]);
     }
@@ -769,21 +1003,331 @@ mod tests {
             "age = 30 OR",
             "age = 30 garbage",
             "age = 30; DROP TABLE people",
-            "name LIKE 'A%'",
-            "age IN (25, 30)",
-            "age BETWEEN 1 AND 50",
-            "age + 1 = 31",
             "age = 1e999",
             "age = x'0'",
-            "lower(name) = 'alice'",
-            "true",
+            "age + 1",
+            "age IS TRUE",
+            "age IS DISTINCT FROM 1",
+            "age IN ()",
+            "age IN (SELECT 1)",
+            "age = (SELECT 1)",
+            "EXISTS (SELECT 1)",
+            "name SIMILAR TO 'a'",
+            "name RLIKE 'a'",
+            "name LIKE 'a' ESCAPE 'ab'",
+            "name LIKE 'a' ESCAPE ''",
+            "age = ANY (1)",
+            "age ^ 2 = 1",
+            "age::TEXT = '1'",
+            "TRY_CAST(age AS TEXT) = '1'",
+            "CAST(age AS DATE) = 1",
+            "+age = 1",
+            "nothing(age) = 1",
+            "LOWER() = 'a'",
+            "LOWER(name, name) = 'a'",
+            "LOWER(DISTINCT name) = 'a'",
+            "LOWER(*) = 'a'",
+            "SUBSTR(name) = 'a'",
+            "COALESCE(name) = 'a'",
+            "TRIM(LEADING 'a' FROM name) = 'a'",
+            "COUNT(*) = 1",
+            "SUM(age) = 1",
+            // What is applied to a condition has to be told apart from it.
+            "age = 1 = active",
+            "age < 1 < 2",
+            "age = 1 IS NULL",
+            "age IS NULL IS NULL",
+            "name LIKE 'a' LIKE 'b'",
+            "name LIKE 'a' = active",
+            "age BETWEEN 1 AND 2 = active",
         ] {
             assert!(
-                matches!(error(condition), FerrousDBError::ParseError(_)),
+                matches!(
+                    error(condition),
+                    FerrousDBError::ParseError(_) | FerrousDBError::UnsupportedType(_)
+                ),
                 "{}",
                 condition
             );
         }
+    }
+
+    #[test]
+    fn values_can_be_computed() {
+        assert_eq!(select("age + 1 = 31"), ["Alice"]);
+        assert_eq!(select("age * 2 - 10 > 50 AND age % 2 = 1"), ["Carol"]);
+        assert_eq!(select("-age < -30"), ["Carol"]);
+        assert_eq!(select("1 + age / 2 = 16"), ["Alice"]);
+        assert_eq!(select("(1 + age) / 2 = 15"), ["Alice"]);
+        assert_eq!(select("age / 2.0 = 12.5"), ["Bob"]);
+        assert_eq!(select("rowid + age = 31"), ["Alice"]);
+        assert_eq!(select("name || '!' = 'Bob!'"), ["Bob"]);
+        assert_eq!(select("LOWER(name) = 'alice'"), ["Alice"]);
+        assert_eq!(select("lower(name) = 'x' OR Upper(name) = 'BOB'"), ["Bob"]);
+    }
+
+    #[test]
+    fn like_in_and_between_select_rows() {
+        assert_eq!(select("name LIKE '%o%'"), ["Bob", "Carol"]);
+        assert_eq!(select("name NOT LIKE '_____'"), ["Bob", "Dave"]);
+        assert_eq!(select("name LIKE 'a%'"), Vec::<String>::new());
+        assert_eq!(select("name ILIKE 'a%'"), ["Alice"]);
+        assert_eq!(select("name NOT ILIKE '%A%'"), ["Bob"]);
+        assert_eq!(select("name LIKE 'A!lice' ESCAPE '!'"), ["Alice"]);
+        assert_eq!(select("name LIKE LOWER(name)"), Vec::<String>::new());
+        assert_eq!(select("age IN (25, 30)"), ["Alice", "Bob"]);
+        assert_eq!(select("age IN ('25', 30.0)"), ["Alice", "Bob"]);
+        assert_eq!(select("age NOT IN (25, 30)"), ["Carol"]);
+        assert_eq!(select("30 IN (age, age + 5)"), ["Alice", "Bob"]);
+        assert_eq!(select("name IN (LOWER(name), 'Dave')"), ["Dave"]);
+        assert_eq!(select("age BETWEEN 25 AND 30"), ["Alice", "Bob"]);
+        assert_eq!(select("age NOT BETWEEN 25 AND '30'"), ["Carol"]);
+        assert_eq!(select("age BETWEEN 30 AND 25"), Vec::<String>::new());
+        assert_eq!(select("name BETWEEN 'B' AND 'C'"), ["Bob"]);
+        assert_eq!(select("NOT age BETWEEN 25 AND 30 AND active"), ["Carol"]);
+        assert_eq!(select("(age > 26) = active"), ["Alice", "Bob", "Carol"]);
+        assert_eq!(select("(age > 26) IS NULL"), ["Dave"]);
+        assert_eq!(
+            select("COALESCE(age > 26, true)"),
+            ["Alice", "Carol", "Dave"]
+        );
+        assert_eq!(select("true"), ["Alice", "Bob", "Carol", "Dave"]);
+        assert_eq!(select("NULL"), Vec::<String>::new());
+    }
+
+    /// Conditions that need no row, as true, false or unknown.
+    fn value_of(condition: &str) -> Option<bool> {
+        let parsed = Condition::parse(&people(), condition);
+        let parsed = parsed.unwrap_or_else(|err| panic!("{condition}: {err}"));
+        let row = Row {
+            id: 1,
+            values: Vec::new(),
+        };
+        let value = parsed.test(&row);
+        value.unwrap_or_else(|err| panic!("{condition}: {err}"))
+    }
+
+    #[test]
+    fn null_makes_a_condition_unknown_unless_the_rest_decides_it() {
+        for (condition, value) in [
+            ("1 IN (1)", Some(true)),
+            ("1 IN (2)", Some(false)),
+            ("1 IN (1, NULL)", Some(true)),
+            ("1 IN (2, NULL)", None),
+            ("NULL IN (1)", None),
+            ("NULL IN (NULL)", None),
+            ("1 NOT IN (1, NULL)", Some(false)),
+            ("1 NOT IN (2, NULL)", None),
+            ("1 NOT IN (2)", Some(true)),
+            ("NULL NOT IN (1)", None),
+            ("2 BETWEEN 1 AND 3", Some(true)),
+            ("0 BETWEEN 1 AND 3", Some(false)),
+            ("4 BETWEEN 1 AND 3", Some(false)),
+            ("2 BETWEEN NULL AND 3", None),
+            ("4 BETWEEN NULL AND 3", Some(false)),
+            ("2 BETWEEN 1 AND NULL", None),
+            ("0 BETWEEN 1 AND NULL", Some(false)),
+            ("NULL BETWEEN 1 AND 3", None),
+            ("4 NOT BETWEEN NULL AND 3", Some(true)),
+            ("2 NOT BETWEEN NULL AND 3", None),
+            ("2 NOT BETWEEN 1 AND 3", Some(false)),
+            ("'a' LIKE 'a'", Some(true)),
+            ("'a' NOT LIKE 'a'", Some(false)),
+            ("NULL LIKE 'a'", None),
+            ("'a' LIKE NULL", None),
+            ("'a' NOT LIKE NULL", None),
+            ("NULL NOT ILIKE NULL", None),
+            ("1 + NULL = 1", None),
+            ("(1 + NULL) IS NULL", Some(true)),
+            ("NULL || 'a' = 'a'", None),
+            ("-NULL = 1", None),
+            ("NULL", None),
+            ("NOT NULL", None),
+            ("NULL AND false", Some(false)),
+            ("NULL OR true", Some(true)),
+        ] {
+            assert_eq!(value_of(condition), value, "{condition}");
+        }
+    }
+
+    #[test]
+    fn functions_give_what_is_documented() {
+        for condition in [
+            "LOWER('AÇÃO') = 'ação' AND UPPER('ß') = 'SS'",
+            "LENGTH('😀é') = 2 AND LENGTH('') = 0 AND LENGTH(x'00FF') = 2",
+            "TRIM('  a b ') = 'a b'",
+            "SUBSTR('abc', 2) = 'bc' AND SUBSTR('abc', 2, 1) = 'b'",
+            "SUBSTR('abc', -2) = 'bc' AND SUBSTR('abc', -2, 1) = 'b'",
+            "SUBSTR('abc', 4) = '' AND SUBSTR('abc', 9, 9) = '' AND SUBSTR('abc', 1, 0) = ''",
+            "SUBSTR('abc', -5, 3) = 'a' AND SUBSTR('😀é', 2, 5) = 'é'",
+            "SUBSTR('abc', 2, 9223372036854775807) = 'bc'",
+            "SUBSTR('abc', -9223372036854775808) = 'abc'",
+            "SUBSTRING('abc', 2, 1) = 'b' AND SUBSTRING('abc' FROM 2 FOR 1) = 'b'",
+            "REPLACE('a-b-c', '-', '') = 'abc' AND REPLACE('abc', '', 'x') = 'abc'",
+            "ABS(-5) = 5 AND ABS(-2.5) = 2.5 AND ABS(3) = 3",
+            "COALESCE(NULL, 1, 2) = 1 AND COALESCE(NULL, NULL) IS NULL",
+            "COALESCE(NULL, 1, 2.5) = 1 AND COALESCE(age, 0.5) IS NOT NULL",
+            "COALESCE(1, 1 / 0) = 1",
+            "NULLIF(1, 1) IS NULL AND NULLIF(1, 2) = 1 AND NULLIF(1, NULL) = 1",
+            "NULLIF(NULL, 1) IS NULL AND NULLIF(1, 1.0) IS NULL",
+            "CAST('12' AS INT) = 12 AND CAST(' 1.5 ' AS REAL) = 1.5",
+            "CAST(12 AS TEXT) || '!' = '12!' AND CAST(2.0 AS INTEGER) = 2",
+            "CAST(true AS VARCHAR(9)) = 'true' AND CAST('false' AS BOOLEAN) = false",
+            "CAST(NULL AS INTEGER) IS NULL AND CAST(3 AS REAL) / 2 = 1.5",
+            "LOWER(NULL) IS NULL AND REPLACE('a', NULL, 'b') IS NULL",
+            "7 / 2 = 3 AND -7 / 2 = -3 AND 7 % 3 = 1 AND -7 % 3 = -1",
+            "7.5 % 2 = 1.5 AND 1 - 2 - 3 = -4 AND 2 * 3 % 4 = 2 AND 8 / 2 / 2 = 2",
+            "1 + 2 * 3 = 7 AND (1 + 2) * 3 = 9 AND 1 + 1.5 = 2.5",
+            "-(5) = -5 AND - -5 = 5 AND 1 - -1 = 2 AND -(-5) = 5",
+            "9223372036854775807 + 0.0 > 9e18",
+            "-9223372036854775808 % -1 = 0",
+            "'a' || 'b' || 'c' = 'abc' AND 'a' || CAST(1 + 1 AS TEXT) = 'a2'",
+        ] {
+            assert_eq!(value_of(condition), Some(true), "{condition}");
+        }
+    }
+
+    #[test]
+    fn what_has_no_value_is_an_error() {
+        let table = people();
+        for (condition, expected) in [
+            ("1 / 0 = 1", "1 / 0 divides by zero"),
+            ("1 % 0 = 1", "1 % 0 divides by zero"),
+            ("1.5 / 0 = 1", "1.5 / 0 divides by zero"),
+            ("1 % 0.0 = 1", "1 % 0.0 divides by zero"),
+            (
+                "9223372036854775807 + 1 = 1",
+                "9223372036854775807 + 1 does not fit an INTEGER",
+            ),
+            ("-9223372036854775808 - 1 = 1", "does not fit an INTEGER"),
+            ("4611686018427387904 * 2 = 1", "does not fit an INTEGER"),
+            ("-9223372036854775808 / -1 = 1", "does not fit an INTEGER"),
+            ("-(-9223372036854775808) = 1", "has no value"),
+            ("ABS(-9223372036854775808) = 1", "does not fit an INTEGER"),
+            ("1e308 * 10 = 1", "does not fit a REAL"),
+            ("1e-300 / 1e300 + 1e308 * 100 = 1", "does not fit a REAL"),
+            (
+                "CAST('abc' AS INTEGER) = 1",
+                "\"abc\" cannot be read as INTEGER",
+            ),
+            ("CAST(2.5 AS INTEGER) = 1", "2.5 cannot be read as INTEGER"),
+            ("CAST('x' AS BOOLEAN)", "cannot be read as BOOLEAN"),
+            ("SUBSTR('a', 0) = 'a'", "cannot start at 0"),
+            ("SUBSTR('a', 1, -1) = 'a'", "cannot take -1 characters"),
+            ("'a' LIKE 'a!' ESCAPE '!'", "ends with its ESCAPE"),
+            ("'b' NOT ILIKE 'a!' ESCAPE '!'", "ends with its ESCAPE"),
+            (
+                "COALESCE(9007199254740993, 0.5) = 1",
+                "cannot be read as REAL",
+            ),
+            ("1 / (age - age) = 1 AND active", "1 / 0"),
+        ] {
+            let parsed = Condition::parse(&table, condition).unwrap();
+            let err = parsed.matches(&table.rows[0]).expect_err(condition);
+            assert!(matches!(err, FerrousDBError::Evaluation(_)), "{condition}");
+            let err = err.to_string();
+            assert!(err.contains(expected), "{condition}: {err}");
+        }
+        // What already decides it comes before what has no value.
+        let decided = "active OR age < 30 OR age IS NULL OR 1 / 0 = 1";
+        assert_eq!(select(decided).len(), 4);
+        assert_eq!(value_of("false AND 1 / 0 = 1"), Some(false));
+        assert_eq!(value_of("true OR 1 / 0 = 1"), Some(true));
+        assert_eq!(value_of("1 IN (1, 1 / 0)"), Some(true));
+    }
+
+    #[test]
+    fn operators_and_functions_refuse_the_wrong_types() {
+        for (condition, expected) in [
+            ("name + 1 = 2", "+ takes INTEGER or REAL, and name is TEXT"),
+            ("1 + name = 2", "+ takes INTEGER or REAL, and name is TEXT"),
+            ("1 + 2 + active = 2", "and active is BOOLEAN"),
+            (
+                "1 * age || 'x' = 'x'",
+                "|| takes TEXT, and what is before it is INTEGER",
+            ),
+            ("age || 'x' = 'x'", "|| takes TEXT, and age is INTEGER"),
+            ("'1' * 2 = 2", "* takes INTEGER or REAL, and '1' is TEXT"),
+            ("-name = 1", "- takes INTEGER or REAL, and name is TEXT"),
+            ("LOWER(age) = 'a'", "LOWER takes TEXT, and age is INTEGER"),
+            ("LENGTH(age) = 1", "LENGTH takes TEXT or BLOB"),
+            ("ABS(name) = 1", "ABS takes INTEGER or REAL"),
+            ("SUBSTR(name, 'a') = 'a'", "SUBSTR takes INTEGER"),
+            (
+                "REPLACE(name, 'a', 1) = 'a'",
+                "REPLACE takes TEXT, and 1 is INTEGER",
+            ),
+            (
+                "COALESCE(name, age) = 'a'",
+                "name is TEXT and age is INTEGER",
+            ),
+            (
+                "NULLIF(age + 1, 'a') = 1",
+                "Cannot compare age + 1 with 'a'",
+            ),
+            ("age LIKE '3%'", "LIKE takes TEXT, and age is INTEGER"),
+            ("name ILIKE 3", "ILIKE takes TEXT, and 3 is INTEGER"),
+            ("age + 1 = 'a'", "Cannot compare age + 1 with 'a'"),
+            ("LOWER(name) = 5", "Cannot compare LOWER(name) with 5"),
+            ("age + 1 IN (2, 'a')", "Cannot compare age + 1 with 'a'"),
+            (
+                "age + 1 BETWEEN 2 AND 'a'",
+                "Cannot compare age + 1 with 'a'",
+            ),
+            ("(age = 1) = 1", "Cannot compare (age = 1) with 1"),
+            (
+                "CAST(active AS INTEGER) = 1",
+                "active is BOOLEAN, which is never read as INTEGER",
+            ),
+            (
+                "CAST(x'00' AS TEXT) = 'a'",
+                "x'00' is BLOB, which is never read as TEXT",
+            ),
+            ("age + 1", "age + 1 is INTEGER, which is not a condition"),
+            ("1", "1 is INTEGER, which is not a condition"),
+            (
+                "NOT name || 'a'",
+                "name || 'a' is TEXT, which is not a condition",
+            ),
+            ("1 IN ('a')", "Cannot compare 1 with \"a\""),
+        ] {
+            let err = error(condition).to_string();
+            assert!(err.contains(expected), "{condition}: {err}");
+        }
+        for condition in [
+            "age IN ('abc')",
+            "active IN (1)",
+            "age BETWEEN 1 AND 'x'",
+            "name IN (age)",
+        ] {
+            assert!(
+                matches!(error(condition), FerrousDBError::TypeMismatch(_)),
+                "{condition}"
+            );
+        }
+        for condition in [
+            "LOWER(height) = 'a'",
+            "age + height = 1",
+            "1 IN (height)",
+            "t.age = 1",
+        ] {
+            assert!(
+                matches!(error(condition), FerrousDBError::ColumnNotFound(_)),
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_chains_of_operators_are_computed_without_deep_recursion() {
+        let sum = format!("age{} = 8030", " + 1 - 1 + 1".repeat(8000));
+        assert_eq!(select(&sum), ["Alice"]);
+        let product = format!("age{} = 30", " * 2 / 2 % 100".repeat(2000));
+        assert_eq!(select(&product), ["Alice"]);
+        let text = format!("LENGTH(name{}) = 5003", " || 'x'".repeat(5000));
+        assert_eq!(select(&text), ["Bob"]);
+        let list: Vec<String> = (0..20_000).map(|n| format!("{n} + 1")).collect();
+        assert_eq!(select(&format!("age IN ({})", list.join(", "))).len(), 3);
     }
 
     /// A small generator of repeatable pseudo-random numbers (xorshift64).
@@ -825,17 +1369,66 @@ mod tests {
         }
 
         fn column(&mut self) -> Column {
+            let qualifier = (self.below(6) == 0).then(|| self.name());
             Column {
-                name: self.name(),
-                slot: None,
+                qualifier,
+                ..Column::named(self.name())
             }
         }
 
-        fn operand(&mut self) -> Operand {
-            match self.below(8) {
-                0 => Operand::Null,
-                1..=4 => Operand::Column(self.column()),
-                _ => Operand::Value(self.value()),
+        fn scalar(&mut self, depth: usize) -> Scalar {
+            use scalar::{Function, Operator::*};
+            match self.below(if depth == 0 { 8 } else { 14 }) {
+                0 => Scalar::Null,
+                1..=4 => Scalar::Column(self.column()),
+                5..=7 => Scalar::Value(self.value()),
+                8 => match self.scalar(depth - 1) {
+                    // A number with a sign is a number.
+                    Scalar::Value(DataType::Integer(number)) if number != i64::MIN => {
+                        Scalar::Value(DataType::Integer(-number))
+                    }
+                    Scalar::Value(DataType::Text(_) | DataType::Boolean(_)) => Scalar::Null,
+                    inner => Scalar::Negative(Box::new(inner)),
+                },
+                9 | 10 => {
+                    let operators = match self.below(2) {
+                        0 => vec![Add, Subtract],
+                        _ => vec![Multiply, Divide, Remainder, Concatenate],
+                    };
+                    let first = Box::new(self.scalar(depth - 1));
+                    let links = (0..1 + self.below(3)).map(|_| {
+                        let operator = operators[self.below(operators.len())];
+                        (operator, self.scalar(depth - 1))
+                    });
+                    Scalar::Chain(first, links.collect())
+                }
+                11 => {
+                    let to = self.pick(&["INTEGER", "TEXT", "REAL", "BOOLEAN", "BLOB"]);
+                    let to = crate::core::table::canonical_type(to).unwrap();
+                    Scalar::Cast(Box::new(self.scalar(depth - 1)), to)
+                }
+                12 => {
+                    let (function, most) = [
+                        (Function::Lower, 1),
+                        (Function::Upper, 1),
+                        (Function::Length, 1),
+                        (Function::Trim, 1),
+                        (Function::Substr, 2),
+                        (Function::Substr, 3),
+                        (Function::Replace, 3),
+                        (Function::Abs, 1),
+                        (Function::Coalesce, 2),
+                        (Function::Coalesce, 4),
+                        (Function::NullIf, 2),
+                    ][self.below(11)];
+                    let arguments = (0..most).map(|_| self.scalar(depth - 1));
+                    Scalar::Call(function, arguments.collect())
+                }
+                _ => match self.condition(depth - 1) {
+                    // One on its own is the value itself.
+                    Condition::Test(inner) => inner,
+                    condition => Scalar::Condition(Box::new(condition)),
+                },
             }
         }
 
@@ -845,26 +1438,45 @@ mod tests {
                     .map(|_| random.condition(depth - 1))
                     .collect()
             };
-            match self.below(if depth == 0 { 4 } else { 9 }) {
-                0 => Condition::Column(self.column()),
+            let inside = depth.saturating_sub(1);
+            let negated = self.below(2) == 0;
+            match self.below(if depth == 0 { 7 } else { 12 }) {
+                0 => match self.scalar(inside) {
+                    Scalar::Condition(condition) => *condition,
+                    scalar => Condition::Test(scalar),
+                },
                 1 => Condition::IsNull {
-                    operand: self.operand(),
-                    negated: self.below(2) == 0,
+                    operand: self.scalar(inside),
+                    negated,
                 },
                 2 | 3 => {
                     use Comparison::*;
                     let comparison = [Eq, NotEq, Lt, LtEq, Gt, GtEq][self.below(6)];
-                    loop {
-                        // Values of different types cannot be compared.
-                        match (self.operand(), self.operand()) {
-                            (Operand::Value(left), Operand::Value(right))
-                                if !comparable(left.get_type(), right.get_type()) => {}
-                            (left, right) => break Condition::Compare(left, comparison, right),
-                        }
-                    }
+                    let left = self.scalar(inside);
+                    Condition::Compare(left, comparison, self.scalar(inside))
                 }
-                4 | 5 => Condition::And(parts(self)),
-                6 | 7 => Condition::Or(parts(self)),
+                4 => Condition::Like {
+                    operand: self.scalar(inside),
+                    pattern: self.scalar(inside),
+                    escape: [None, Some('!'), Some('\''), Some('"'), Some('é')][self.below(5)],
+                    case: self.below(2) == 0,
+                    negated,
+                },
+                5 => Condition::In {
+                    operand: self.scalar(inside),
+                    list: (0..1 + self.below(3))
+                        .map(|_| self.scalar(inside))
+                        .collect(),
+                    negated,
+                },
+                6 => Condition::Between {
+                    operand: self.scalar(inside),
+                    low: self.scalar(inside),
+                    high: self.scalar(inside),
+                    negated,
+                },
+                7 | 8 => Condition::And(parts(self)),
+                9 | 10 => Condition::Or(parts(self)),
                 _ => Condition::Not(Box::new(self.condition(depth - 1))),
             }
         }
@@ -880,10 +1492,14 @@ mod tests {
 
     /// Says where the columns are, each at the place of its name.
     fn place(condition: &mut Condition, names: &[String]) {
-        condition.change_columns(&mut |column| {
-            let place = names.iter().position(|name| *name == column.name);
-            column.slot = place.map(Slot::Column);
+        let placed = condition.change(&mut |scalar| {
+            if let Scalar::Column(column) = scalar {
+                let place = names.iter().position(|name| *name == column.name);
+                column.slot = place.map(Slot::Column);
+            }
+            Ok(false)
         });
+        placed.unwrap();
     }
 
     #[test]
@@ -895,7 +1511,7 @@ mod tests {
                 .to_sql()
                 .unwrap_or_else(|err| panic!("{:?}: {}", condition, err));
             let mut condition = condition;
-            let mut read = read(&text, None).unwrap();
+            let mut read = read(&text).unwrap();
             assert_eq!(read, condition, "{}", text);
 
             let names: Vec<String> = condition.columns().into_iter().map(String::from).collect();
@@ -904,7 +1520,11 @@ mod tests {
             }
             for _ in 0..5 {
                 let row = random.row(names.len());
-                assert_eq!(read.test(&row), condition.test(&row), "{}", text);
+                let values = [&read, &condition].map(|condition| {
+                    let value = condition.test(&row);
+                    value.map_err(|err| err.to_string())
+                });
+                assert_eq!(values[0], values[1], "{}", text);
             }
         }
     }
@@ -925,8 +1545,33 @@ mod tests {
             ("a = -9223372036854775808", "a = -9223372036854775808"),
             ("(a) IS NOT NULL", "a IS NOT NULL"),
             ("null is null", "NULL IS NULL"),
+            ("((a + b)) * (c - 1)", "(a + b) * (c - 1)"),
+            ("(a * b) + (c / 1)", "a * b + c / 1"),
+            ("a - (b - c) - d", "a - (b - c) - d"),
+            ("(a - b) - c", "(a - b) - c"),
+            ("a || (b || c)", "a || (b || c)"),
+            ("-(a) + -(a * b) - -1", "-a + -(a * b) - -1"),
+            ("- - a = - (5)", "-(-a) = -5"),
+            (
+                "lower( a )=Substring(b from 2 for 1)",
+                "LOWER(a) = SUBSTR(b, 2, 1)",
+            ),
+            (
+                "trim(a) = cast(b as varchar(3))",
+                "TRIM(a) = CAST(b AS TEXT)",
+            ),
+            ("a not in (1,(2),b)", "a NOT IN (1, 2, b)"),
+            ("a between (1) and 2 and b", "a BETWEEN 1 AND 2 AND b"),
+            ("a not like 'x' escape '!'", "a NOT LIKE 'x' ESCAPE '!'"),
+            ("a ilike '''' escape ''''", "a ILIKE '''' ESCAPE ''''"),
+            ("not (a like 'x')", "NOT a LIKE 'x'"),
+            ("(a) = ((b = c))", "a = (b = c)"),
+            ("coalesce(a = 1, (b or c))", "COALESCE((a = 1), (b OR c))"),
+            ("((a + 1) is null)", "a + 1 IS NULL"),
+            ("\"lower\" = lower(\"lower\")", "lower = LOWER(lower)"),
+            ("t.a = \"t u\".b", "t.a = \"t u\".b"),
         ] {
-            assert_eq!(read(written, None).unwrap().to_sql().unwrap(), kept);
+            assert_eq!(read(written).unwrap().to_sql().unwrap(), kept);
         }
     }
 

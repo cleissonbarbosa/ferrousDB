@@ -329,8 +329,8 @@ fn clauses_that_cannot_be_honoured_are_refused() {
             ("INSERT INTO LOCAL t VALUES (3, 3)", "LOCAL"),
             ("INSERT LOCAL t VALUES (3, 3)", "LOCAL"),
             ("INSERT INTO t SELECT a, a FROM u", "SELECT"),
-            ("INSERT INTO t (a) VALUES (DEFAULT)", "DEFAULT"),
-            ("INSERT INTO t DEFAULT VALUES", "DEFAULT VALUES"),
+            ("INSERT INTO t (a) VALUES (DEFAULT + 1)", "DEFAULT"),
+            ("INSERT INTO t (a) DEFAULT VALUES", "DEFAULT"),
             (
                 "CREATE TEMPORARY INDEX x ON u (a)",
                 "between CREATE and INDEX",
@@ -533,7 +533,7 @@ fn create_table_if_not_exists_leaves_an_existing_table_alone() {
         &[
             ("CREATE TABLE t (b TEXT)", "already exists"),
             ("CREATE TABLE IF NOT EXISTS u (b DATE)", "DATE"),
-            ("CREATE TABLE IF NOT EXISTS u (b INT DEFAULT 1)", "DEFAULT"),
+            ("CREATE TABLE IF NOT EXISTS u (b INT DEFAULT b)", "b"),
         ],
     );
 }

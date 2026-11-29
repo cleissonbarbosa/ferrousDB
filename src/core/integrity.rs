@@ -10,6 +10,7 @@ use super::{
     condition::Condition,
     constraints::check_foreign_key,
     db::FerrousDB,
+    error_handling::FerrousDBError,
     index::Index,
     row::{DataType, Row},
     table::{canonical_type, ColumnSchema, Constraint, Table},
@@ -269,9 +270,16 @@ fn broken_rows(
                 value.is_some_and(|value| !keys.contains(value))
             })
         }
+        Constraint::Default(value) => {
+            if canonical_type(&column.data_type) != Some(value.get_type()) {
+                return Err(FerrousDBError::TypeMismatch(column.name.clone()).to_string());
+            }
+            None
+        }
         Constraint::Check(text) => {
             let condition = Condition::parse(table, text).map_err(|err| err.to_string())?;
-            in_rows(table, |row| condition.is_false(row))
+            // One that has no value for a row is not one the row satisfies.
+            in_rows(table, |row| condition.is_false(row).unwrap_or(true))
         }
     })
 }

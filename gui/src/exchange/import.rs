@@ -249,8 +249,9 @@ impl Plan {
                     return Some(format!("A tabela {name} não existe mais."));
                 };
                 let is_needed = |column: &&ColumnSchema| {
-                    (column.constraints.iter())
-                        .any(|one| matches!(one, Constraint::NotNull | Constraint::PrimaryKey))
+                    column.default_value().is_none()
+                        && (column.constraints.iter())
+                            .any(|one| matches!(one, Constraint::NotNull | Constraint::PrimaryKey))
                 };
                 let missing = (table.schema.iter().filter(is_needed))
                     .find(|column| !seen.contains(&column.name.as_str()));
@@ -270,19 +271,26 @@ impl Plan {
     }
 
     /// The rows as values, or the first value that does not fit.
-    fn rows(&self, sheet: &Sheet) -> Result<Vec<HashMap<String, DataType>>, ImportError> {
+    ///
+    /// An empty cell is NULL, and a column that the file does not fill has its
+    /// default.
+    fn rows(&self, sheet: &Sheet) -> Result<Vec<ImportedRow>, ImportError> {
         let mut rows = Vec::with_capacity(sheet.rows.len());
         for row in &sheet.rows {
             let mut data = HashMap::with_capacity(self.columns.len());
             for (mapping, cell) in self.columns.iter().zip(&row.cells) {
-                let (Some(to), Some(text)) = (&mapping.to, cell) else {
+                let Some(to) = &mapping.to else {
                     continue;
                 };
-                match value(text, mapping.kind) {
-                    Ok(Some(value)) => {
+                let text = cell.as_deref().unwrap_or_default();
+                let read = match cell {
+                    Some(text) => value(text, mapping.kind),
+                    None => Ok(None),
+                };
+                match read {
+                    Ok(value) => {
                         data.insert(self.place(to).to_string(), value);
                     }
-                    Ok(None) => {}
                     Err(Misfit) => {
                         return Err(ImportError {
                             line: Some(row.line),
@@ -300,6 +308,9 @@ impl Plan {
         Ok(rows)
     }
 }
+
+/// The values of a row, by the name of their column, where `None` is NULL.
+type ImportedRow = HashMap<String, Option<DataType>>;
 
 /// A value as it is told in a message.
 pub fn short(text: &str) -> String {
@@ -370,7 +381,7 @@ fn repeated(
     db: &FerrousDB,
     name: &str,
     sheet: &Sheet,
-    rows: &[HashMap<String, DataType>],
+    rows: &[ImportedRow],
 ) -> Option<ImportError> {
     let table = db.tables.get(name)?;
     let is_once = |column: &&ColumnSchema| {
@@ -383,7 +394,7 @@ fn repeated(
         let stored = table.rows.iter().filter_map(|row| row.get(at?));
         let mut seen: HashMap<&DataType, Option<usize>> = stored.map(|one| (one, None)).collect();
         for (at, row) in rows.iter().enumerate() {
-            let Some(value) = row.get(&column.name) else {
+            let Some(Some(value)) = row.get(&column.name) else {
                 continue;
             };
             let line = sheet.rows.get(at).map_or(0, |row| row.line);
@@ -593,6 +604,30 @@ mod tests {
         less.target = Target::Table("nada".to_string());
         less.columns[0].to = Some("x".to_string());
         assert!(less.problem(&db).unwrap().contains("não existe mais"));
+    }
+
+    /// An empty cell is NULL, and what the file does not have is the default.
+    #[test]
+    fn a_column_the_file_does_not_fill_has_its_default() {
+        let mut db = FerrousDB::in_memory();
+        db.execute(
+            "CREATE TABLE p (id INT, nome TEXT DEFAULT 'ninguém', n INT NOT NULL DEFAULT 7)",
+        )
+        .unwrap();
+        let file = sheet("id,nome\n1,Ana\n2,\n");
+        let schema = db.tables["p"].schema.clone();
+        let plan = Plan::into_table(&file, "p", &schema);
+        assert_eq!(plan.problem(&db), None);
+        assert_eq!(run(&mut db, &file, &plan), Ok(2));
+        let rows = db.query("SELECT nome, n FROM p").unwrap().rows;
+        let seven = Some(DataType::Integer(7));
+        assert_eq!(
+            rows,
+            [
+                vec![Some(DataType::Text("Ana".to_string())), seven.clone()],
+                vec![None, seven]
+            ]
+        );
     }
 
     /// Names that only look alike are told apart.

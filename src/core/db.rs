@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{self, File},
@@ -13,16 +14,24 @@ use super::{
     file::{self, Unreadable},
     index::{Index, IndexType},
     lock::{self, DatabaseLock},
+    params::{self, Param},
     permissions::keep_permissions,
     query::{self, Output, ResultSet},
-    row::{Real, Row},
-    table::{canonical_type, ColumnSchema, Table},
+    row::Row,
+    scalar::{Kind, Scalar},
+    table::{canonical_type, kept_as, ColumnSchema, Table},
     transaction::Transaction,
     undo::{Attempt, Scope},
     view::View,
     write_ahead_log::WriteAheadLog,
 };
-use crate::{core::parser::command::SQLCommand, core::parser::sql_parser::parse_sql, DataType};
+use crate::{
+    core::parser::{
+        command::{Assignment, Inserted, SQLCommand},
+        sql_parser::parse_sql_with,
+    },
+    params, DataType,
+};
 
 /// File used by [`FerrousDB::new`], relative to the current directory.
 const DEFAULT_PATH: &str = "data.ferrous";
@@ -35,6 +44,25 @@ const LOG_FILE_NAME: &str = "ferrousdb.log";
 /// index is built again, which costs less than the UPDATE has already spent
 /// on looking for them.
 const MAX_INDEX_MOVES: usize = 64;
+
+/// What an UPDATE writes: the columns and the values for them, in the same
+/// order for every row.
+enum NewValues {
+    /// The same for all the rows.
+    Same(Vec<(usize, Option<DataType>)>),
+    /// Those of each row.
+    Each(Vec<Vec<(usize, Option<DataType>)>>),
+}
+
+impl NewValues {
+    /// Those of the row that is the `n`th to be written.
+    fn of(&self, n: usize) -> &[(usize, Option<DataType>)] {
+        match self {
+            NewValues::Same(values) => values,
+            NewValues::Each(rows) => &rows[n],
+        }
+    }
+}
 
 pub enum PageResult<'a> {
     TableNotFound,
@@ -152,7 +180,7 @@ impl FerrousDB {
     fn create_table_in_place(
         &mut self,
         name: &str,
-        mut columns: Vec<ColumnSchema>,
+        columns: Vec<ColumnSchema>,
     ) -> Result<(), FerrousDBError> {
         self.check_free(name)?;
         if name.is_empty() || columns.iter().any(|column| column.name.is_empty()) {
@@ -162,11 +190,8 @@ impl FerrousDB {
         }
         // Store one spelling per type, so `INT`, `integer` and `INTEGER`
         // columns all accept integers.
-        for column in &mut columns {
-            column.data_type = canonical_type(&column.data_type)
-                .ok_or_else(|| FerrousDBError::UnsupportedType(column.data_type.clone()))?
-                .to_string();
-        }
+        let columns = columns.into_iter().map(ColumnSchema::stored);
+        let columns = columns.collect::<Result<Vec<_>, _>>()?;
 
         let table = Table::new(name.to_string(), columns);
         constraints::check_schema(&self.tables, &table)?;
@@ -197,8 +222,9 @@ impl FerrousDB {
     /// Inserts all the rows or, if one of them cannot be, none. Returns how
     /// many they are.
     ///
-    /// A column that a row leaves out is NULL in it. The rows are checked as a
-    /// whole, so they can reference one another in any order.
+    /// A column that a row leaves out has its default in it or, without one,
+    /// is NULL. The rows are checked as a whole, so they can reference one
+    /// another in any order.
     pub fn insert_many(
         &mut self,
         table_name: &str,
@@ -207,7 +233,10 @@ impl FerrousDB {
         let table = self.table(table_name)?;
         let rows = rows
             .into_iter()
-            .map(|row| fitted_row(table, row))
+            .map(|row| {
+                let values = row.into_iter();
+                fitted_row(table, values.map(|(column, value)| (column, Some(value))))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         self.insert_listed(table_name, rows)
     }
@@ -266,14 +295,15 @@ impl FerrousDB {
     }
 
     /// Inserts rows of values that are for `columns` or, without them, for all
-    /// the columns of the table in their order. `None` is NULL.
+    /// the columns of the table in their order.
     fn insert_values(
         &mut self,
         table_name: &str,
         columns: Option<Vec<String>>,
-        rows: Vec<Vec<Option<DataType>>>,
+        rows: Vec<Vec<Inserted>>,
     ) -> Result<usize, FerrousDBError> {
         let table = self.table(table_name)?;
+        let defaults = table.defaults();
         let columns: Vec<usize> = match columns {
             Some(columns) => {
                 let columns = columns
@@ -293,11 +323,12 @@ impl FerrousDB {
                     row.len()
                 )));
             }
-            let mut values = vec![None; table.schema.len()];
+            let mut values = defaults.clone();
             for (&column, value) in columns.iter().zip(row) {
-                values[column] = value
-                    .map(|value| fitted_at(table, column, value))
-                    .transpose()?;
+                if let Inserted::Value(value) = value {
+                    let value = value.map(|value| fitted_at(table, column, value));
+                    values[column] = value.transpose()?;
+                }
             }
             data.push(values);
         }
@@ -335,50 +366,98 @@ impl FerrousDB {
         assignments: HashMap<String, Option<DataType>>,
         condition: Option<String>,
     ) -> Result<usize, FerrousDBError> {
-        let table = self.table(table_name)?;
         let assignments = assignments
             .into_iter()
-            .map(|(column, value)| fitted(table, &column, value))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|(column, value)| (column, Assignment::Value(value)))
+            .collect();
+        self.assign(table_name, assignments, condition)
+    }
+
+    /// Sets columns of the rows that satisfy `condition`. What is computed is
+    /// of the rows as they are before any of them changes.
+    fn assign(
+        &mut self,
+        table_name: &str,
+        assignments: HashMap<String, Assignment>,
+        condition: Option<String>,
+    ) -> Result<usize, FerrousDBError> {
+        let table = self.table(table_name)?;
+        let mut values = Vec::with_capacity(assignments.len());
+        let mut expressions = Vec::new();
+        for (column, assignment) in assignments {
+            match assignment {
+                Assignment::Value(value) => values.push(fitted(table, &column, value)?),
+                Assignment::Default => {
+                    let column = query::check_column(table, &column)?;
+                    values.push((column, table.schema[column].default_value().cloned()));
+                }
+                Assignment::Expr(text) => {
+                    let column = query::check_column(table, &column)?;
+                    let mut expression = Scalar::read(&text)?;
+                    let kind = expression.bind(table)?;
+                    check_fits(table, column, kind)?;
+                    expressions.push((column, expression));
+                }
+            }
+        }
         let updated = matching_rows(table, condition.as_deref())?;
         if updated.is_empty() {
             return Ok(0);
         }
+        let new = match expressions.is_empty() {
+            true => NewValues::Same(values),
+            false => {
+                let mut each = Vec::with_capacity(updated.len());
+                for &position in &updated {
+                    let row = &table.rows[position];
+                    let mut values = values.clone();
+                    for (column, expression) in &expressions {
+                        let value = expression.eval(row)?.map(Cow::into_owned);
+                        let value = value.map(|value| fitted_at(table, *column, value));
+                        values.push((*column, value.transpose()?));
+                    }
+                    each.push(values);
+                }
+                NewValues::Each(each)
+            }
+        };
         self.apply(Scope::Rows(table_name, &updated), |db| {
-            db.update_in_place(table_name, &updated, &assignments)
+            db.update_in_place(table_name, &updated, &new)
         })?;
         Ok(updated.len())
     }
 
-    /// Writes `assignments`, the new value of each column, to the rows at the
-    /// positions in `updated`.
+    /// Writes the values in `new` to the rows at the positions in `updated`.
     fn update_in_place(
         &mut self,
         table_name: &str,
         updated: &[usize],
-        assignments: &[(usize, Option<DataType>)],
+        new: &NewValues,
     ) -> Result<(), FerrousDBError> {
         let keys = ReferencedKeys::before(&self.tables, table_name);
         let table = self
             .tables
             .get_mut(table_name)
             .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
-        let mut indexes: Vec<(&mut Index, usize, &Option<DataType>)> = self
+        // Each with the place of its column among the new values.
+        let mut indexes: Vec<(&mut Index, usize, usize)> = self
             .indexes
             .values_mut()
             .filter(|index| index.table_name() == table_name)
             .filter_map(|index| {
                 let column = table.position(index.column_name())?;
-                let (_, new) = assignments.iter().find(|(at, _)| *at == column)?;
-                Some((index, column, new))
+                let mut written = new.of(0).iter();
+                let place = written.position(|(at, _)| *at == column)?;
+                Some((index, column, place))
             })
             .collect();
         let columns = table.schema.len();
-        for &position in updated {
+        for (n, &position) in updated.iter().enumerate() {
             let row = &mut table.rows[position];
+            let new = new.of(n);
             if updated.len() <= MAX_INDEX_MOVES {
-                for (index, column, new) in &mut indexes {
-                    match (row.get(*column), (*new).clone()) {
+                for (index, column, place) in &mut indexes {
+                    match (row.get(*column), new[*place].1.clone()) {
                         (Some(old), Some(new)) => index.update(old, new, position),
                         (Some(old), None) => index.remove(old, position),
                         (None, Some(new)) => index.insert(new, position),
@@ -387,7 +466,7 @@ impl FerrousDB {
                 }
             }
             row.values.resize(columns, None);
-            for (column, value) in assignments {
+            for (column, value) in new {
                 row.values[*column].clone_from(value);
             }
         }
@@ -397,7 +476,12 @@ impl FerrousDB {
             }
         }
         let table = self.table(table_name)?;
-        let written = assignments.iter().filter(|(_, value)| value.is_some());
+        let rows = match new {
+            NewValues::Same(_) => 1,
+            NewValues::Each(rows) => rows.len(),
+        };
+        let written = (0..rows).flat_map(|n| new.of(n));
+        let written = written.filter(|(_, value)| value.is_some());
         let written = written.map(|(column, _)| table.schema[*column].name.as_str());
         constraints::check_rows(&self.tables, table_name, updated, &written.collect())?;
         keys.check_after(&self.tables, table_name)
@@ -470,7 +554,13 @@ impl FerrousDB {
         let group_by = group_by.and_then(|column| table.position(&column));
         let order_by =
             order_by.and_then(|(column, ascending)| Some((table.position(&column)?, ascending)));
-        page_of(table, None, page_number, page_size, group_by, order_by)
+        page_of(
+            table.rows.iter(),
+            page_number,
+            page_size,
+            group_by,
+            order_by,
+        )
     }
 
     /// Like [`FerrousDB::get_page`], but only over the rows that satisfy
@@ -499,14 +589,10 @@ impl FerrousDB {
             .map(|(column, ascending)| Ok((query::check_column(table, &column)?, ascending)))
             .transpose()
             .map_err(|err: FerrousDBError| err)?;
-        Ok(page_of(
-            table,
-            filter.as_ref(),
-            page_number,
-            page_size,
-            group_by,
-            order_by,
-        ))
+        let mut failed = Ok(());
+        let rows = query::matching(&table.rows, filter.as_ref(), &mut failed);
+        let page = page_of(rows, page_number, page_size, group_by, order_by);
+        failed.map(|()| page)
     }
 
     pub fn total_pages(&self, table_name: &str, page_size: usize) -> Option<usize> {
@@ -519,7 +605,17 @@ impl FerrousDB {
     /// Runs a `SELECT` without changing anything, not even the statement log.
     /// Any other statement is an error.
     pub fn query(&self, sql: &str) -> Result<ResultSet, FerrousDBError> {
-        match parse_sql(sql)? {
+        self.query_with(sql, params![])
+    }
+
+    /// Like [`FerrousDB::query`], with a value for each parameter in `sql`:
+    /// see [`FerrousDB::execute_with`].
+    pub fn query_with<P: Into<Param>>(
+        &self,
+        sql: &str,
+        params: impl IntoIterator<Item = P>,
+    ) -> Result<ResultSet, FerrousDBError> {
+        match parse_sql_with(sql, &params::values_of(params)?)? {
             SQLCommand::SelectFrom(select) => self.select(&select),
             _ => Err(FerrousDBError::ParseError(
                 "Only SELECT can be run as a query".to_string(),
@@ -537,7 +633,34 @@ impl FerrousDB {
 
     /// Runs one statement.
     pub fn execute(&mut self, sql: &str) -> Result<Output, FerrousDBError> {
-        let command = parse_sql(sql)?;
+        self.execute_with(sql, params![])
+    }
+
+    /// Runs one statement with a value for each parameter in it.
+    ///
+    /// A parameter is `?`, where the values are taken in order, or `?1`, `?2`
+    /// and so on, which can be used more than once. One can be wherever a value
+    /// can in a `SELECT`, `INSERT`, `UPDATE` or `DELETE`. The values are never
+    /// read as SQL, so there is nothing to quote or escape in them.
+    /// [`params!`](crate::params) makes a list of values of different types.
+    ///
+    /// ```
+    /// # use ferrous_db::{params, FerrousDB};
+    /// # let mut db = FerrousDB::in_memory();
+    /// # db.execute("CREATE TABLE people (id INT, name TEXT)")?;
+    /// db.execute_with("INSERT INTO people VALUES (?, ?)", params![1, "O'Brien"])?;
+    /// # Ok::<(), ferrous_db::FerrousDBError>(())
+    /// ```
+    pub fn execute_with<P: Into<Param>>(
+        &mut self,
+        sql: &str,
+        params: impl IntoIterator<Item = P>,
+    ) -> Result<Output, FerrousDBError> {
+        let command = parse_sql_with(sql, &params::values_of(params)?)?;
+        self.run(command)
+    }
+
+    fn run(&mut self, command: SQLCommand) -> Result<Output, FerrousDBError> {
         self.log_command(&command)?;
         match command {
             SQLCommand::CreateTable {
@@ -582,7 +705,7 @@ impl FerrousDB {
                 table,
                 assignments,
                 condition,
-            } => match self.update_values(&table, assignments, condition) {
+            } => match self.assign(&table, assignments, condition) {
                 Ok(count) => Ok(Output::Affected {
                     rows: count,
                     message: format!("{} row(s) updated in table '{}'", count, table),
@@ -829,20 +952,14 @@ impl ParentDir {
     }
 }
 
-/// One page of the rows of `table` that `filter` accepts, grouped and ordered
-/// as asked.
+/// One page of `rows`, grouped and ordered as asked.
 fn page_of<'a>(
-    table: &'a Table,
-    filter: Option<&Condition>,
+    rows: impl Iterator<Item = &'a Row>,
     page_number: usize,
     page_size: usize,
     group_by: Option<usize>,
     order_by: Option<(usize, bool)>,
 ) -> PageResult<'a> {
-    let rows = table
-        .rows
-        .iter()
-        .filter(|row| filter.is_none_or(|filter| filter.matches(row)));
     // Pages are numbered from 1; page 0 is read as the first page.
     let start = page_number.saturating_sub(1).saturating_mul(page_size);
 
@@ -874,25 +991,36 @@ fn matching_rows(table: &Table, condition: Option<&str>) -> Result<Vec<usize>, F
         return Ok((0..table.rows.len()).collect());
     };
     let filter = Condition::parse(table, condition)?;
-    Ok(table
-        .rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| filter.matches(row))
-        .map(|(position, _)| position)
-        .collect())
+    let mut matching = Vec::new();
+    for (position, row) in table.rows.iter().enumerate() {
+        if filter.matches(row)? {
+            matching.push(position);
+        }
+    }
+    Ok(matching)
 }
 
 /// A value as the column of `table` at a position keeps it, if it is one that
 /// the column can keep.
 fn fitted_at(table: &Table, column: usize, value: DataType) -> Result<DataType, FerrousDBError> {
     let schema = &table.schema[column];
-    match (canonical_type(&schema.data_type), value) {
-        // A whole number is written without a point more often than with one.
-        (Some("REAL"), DataType::Integer(number)) => Real::exact(number).map(DataType::Real),
-        (declared, value) => (declared == Some(value.get_type())).then_some(value),
+    canonical_type(&schema.data_type)
+        .and_then(|data_type| kept_as(data_type, value))
+        .ok_or_else(|| FerrousDBError::TypeMismatch(schema.name.clone()))
+}
+
+/// Fails if no value of type `kind` can be kept by the column of `table` at a
+/// position.
+fn check_fits(table: &Table, column: usize, kind: Kind) -> Result<(), FerrousDBError> {
+    let schema = &table.schema[column];
+    let fits = match (canonical_type(&schema.data_type), kind) {
+        (Some("REAL"), Some("INTEGER")) | (_, None) => true,
+        (declared, kind) => declared == kind,
+    };
+    match fits {
+        true => Ok(()),
+        false => Err(FerrousDBError::TypeMismatch(schema.name.clone())),
     }
-    .ok_or_else(|| FerrousDBError::TypeMismatch(schema.name.clone()))
 }
 
 /// A value for a column of `table` and the position of the column.
@@ -906,14 +1034,15 @@ pub(super) fn fitted(
     Ok((column, value.transpose()?))
 }
 
-/// The values of a row by the name of their column, in the order of the schema.
+/// The values of a new row, in the order of the schema, of which some are given
+/// by the name of their column.
 pub(super) fn fitted_row(
     table: &Table,
-    values: HashMap<String, DataType>,
+    values: impl IntoIterator<Item = (String, Option<DataType>)>,
 ) -> Result<Vec<Option<DataType>>, FerrousDBError> {
-    let mut row = vec![None; table.schema.len()];
+    let mut row = table.defaults();
     for (column, value) in values {
-        let (column, value) = fitted(table, &column, Some(value))?;
+        let (column, value) = fitted(table, &column, value)?;
         row[column] = value;
     }
     Ok(row)
@@ -1293,16 +1422,18 @@ mod tests {
             "INSERT INTO users (name, age) VALUES ('Carol', 41), ('Dave', 'x')",
             "INSERT INTO users VALUES ('Carol')",
             "INSERT INTO users (name, age) VALUES (Carol, 41)",
-            "UPDATE users SET age = 99 WHERE name LIKE 'A%'",
+            "UPDATE users SET age = 99 WHERE name LIKE 5",
+            "UPDATE users SET age = 99 WHERE 1 / 0 = age",
             "UPDATE users SET age = 99 WHERE age = 'thirty'",
-            "UPDATE users SET age = age + 1",
+            "UPDATE users SET age = name",
+            "UPDATE users SET age = age / 0",
             "UPDATE users SET age = 1.5",
             "DELETE FROM users WHERE age = 30 OR height = 1",
             "DELETE FROM users WHERE name = Alice",
             "DELETE FROM missing",
             "SELECT * FROM missing",
             "SELECT * FROM users WHERE height = 30",
-            "SELECT * FROM users WHERE age IN (25, 30)",
+            "SELECT * FROM users WHERE age IN (SELECT 25)",
         ];
         for statement in rejected {
             assert!(db.execute_sql(statement).is_err(), "{}", statement);

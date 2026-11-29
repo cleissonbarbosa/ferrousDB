@@ -71,8 +71,8 @@ pub fn indexes(db: &FerrousDB) -> Vec<IndexInfo> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewInfo {
     pub name: String,
-    /// The table or view it is made of.
-    pub of: String,
+    /// The tables and views it is made of.
+    pub of: Vec<String>,
     /// Name and type of each column, or none if it cannot be read.
     pub columns: Vec<(String, String)>,
 }
@@ -81,7 +81,7 @@ pub fn views(db: &FerrousDB) -> Vec<ViewInfo> {
     let mut views: Vec<ViewInfo> = (db.views.keys())
         .map(|name| ViewInfo {
             name: name.clone(),
-            of: db.source_of_view(name).unwrap_or_default(),
+            of: db.sources_of_view(name),
             columns: (db.view_columns(name).unwrap_or_default().into_iter())
                 .map(|column| (column.name, column.data_type))
                 .collect(),

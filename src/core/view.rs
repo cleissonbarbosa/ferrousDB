@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use super::{
     db::FerrousDB,
     error_handling::FerrousDBError,
+    join::{Source, Sources},
     names::sql_name,
     parser::{command::SQLCommand, sql_parser::parse_sql},
     query::{self, Select},
@@ -69,7 +70,9 @@ impl FerrousDB {
             }
             db.check_free(name)?;
             // It cannot be made of itself.
-            db.relation(&select.table, false, 0)?;
+            for relation in select.relations() {
+                db.relation(&relation.table, false, 0)?;
+            }
             let query = select.to_string();
             // It is this text that is kept.
             if !read(&query).is_ok_and(|read| read == *select) {
@@ -118,15 +121,50 @@ impl FerrousDB {
         }
     }
 
-    /// The table or view that a view is made of.
-    pub fn source_of_view(&self, name: &str) -> Option<String> {
-        let view = self.views.get(name)?;
-        Some(read(&view.query).ok()?.table)
+    /// The tables and views that a view is made of.
+    pub fn sources_of_view(&self, name: &str) -> Vec<String> {
+        let view = self.views.get(name);
+        let Some(Ok(select)) = view.map(|view| read(&view.query)) else {
+            return Vec::new();
+        };
+        let mut sources = Vec::new();
+        for relation in select.relations() {
+            if !sources.contains(&relation.table) {
+                sources.push(relation.table.clone());
+            }
+        }
+        sources
     }
 
-    /// Runs a `SELECT` over a table or a view.
+    /// Runs a `SELECT` over tables and views.
     pub(super) fn select(&self, select: &Select) -> Result<query::ResultSet, FerrousDBError> {
-        query::run(select, &*self.relation(&select.table, true, 0)?)
+        query::run(select, &self.sources(select, true, 0)?)
+    }
+
+    /// What a `SELECT` reads, as [`FerrousDB::relation`] gives it.
+    fn sources(
+        &self,
+        select: &Select,
+        rows: bool,
+        depth: usize,
+    ) -> Result<Sources<'_>, FerrousDBError> {
+        let sources = select.relations().map(|relation| {
+            let table = self.relation(&relation.table, rows, depth)?;
+            // They are of the rows of the table, which there have to be.
+            let indexes = match table {
+                Cow::Borrowed(_) => (self.indexes.values())
+                    .filter(|index| index.table_name() == relation.table)
+                    .collect(),
+                Cow::Owned(_) => Vec::new(),
+            };
+            Ok(Source {
+                qualifier: relation.qualifier().to_string(),
+                table,
+                indexes,
+            })
+        });
+        let sources = sources.collect::<Result<_, FerrousDBError>>()?;
+        Ok(Sources::new(sources))
     }
 
     /// The table called `name`, or what the view called `name` shows. Without
@@ -154,8 +192,8 @@ impl FerrousDB {
             )));
         }
         let select = read(&view.query)?;
-        let source = self.relation(&select.table, rows, depth + 1)?;
-        let (result, types) = query::run_typed(&select, &source)?;
+        let sources = self.sources(&select, rows, depth + 1)?;
+        let (result, types) = query::run_typed(&select, &sources)?;
 
         let names = match view.columns.is_empty() {
             true => result.columns,
@@ -176,6 +214,11 @@ impl FerrousDB {
                     "Column {column} is listed more than once in view '{name}'"
                 )));
             }
+            let data_type = data_type.ok_or_else(|| {
+                error(&format!(
+                    "Column {column} of view '{name}' has no type: give it one with CAST"
+                ))
+            })?;
             table.schema.push(ColumnSchema::new(column, data_type));
         }
         for values in result.rows {

@@ -130,11 +130,9 @@ impl Pending {
             inserts: (self.filled_rows().into_iter())
                 .map(|(index, filled)| {
                     let cells = &self.inserted[index];
-                    let named = |c: usize| Some((columns[c].name.clone(), value(c, &cells[c])?));
-                    filled
-                        .into_iter()
-                        .filter_map(named)
-                        .collect::<HashMap<_, _>>()
+                    // What is not filled gets the default of its column.
+                    let named = |c: usize| (columns[c].name.clone(), value(c, &cells[c]));
+                    filled.into_iter().map(named).collect::<HashMap<_, _>>()
                 })
                 .collect(),
         }
