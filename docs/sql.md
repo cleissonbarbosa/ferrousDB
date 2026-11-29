@@ -13,6 +13,7 @@ nothing.
 - [Statements](#statements)
 - [Names and quotes](#names-and-quotes)
 - [Types and literals](#types-and-literals)
+- [Parameters](#parameters)
 - [NULL and three-valued logic](#null-and-three-valued-logic)
 - [Conditions (WHERE, CHECK)](#conditions-where-check)
 - [SELECT](#select)
@@ -192,6 +193,33 @@ SUM(price) | AVG(price) | AVG(rowid)
   `INSERT INTO people (id, name) VALUES (3, 'Cy')` stores `NULL` in `age` and `active`
   (see the first example in [README](../README.md#run-the-repl)).
 - A multi-row `INSERT` is all or nothing: if one row fails, no row of that statement is kept.
+
+## Parameters
+
+In the library, `execute_with` and `query_with` take values apart from the SQL. The
+value is never read as SQL, so there is nothing to quote or escape in it.
+
+```rust
+use ferrous_db::{params, FerrousDB};
+
+let mut db = FerrousDB::in_memory();
+db.execute("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)")?;
+db.execute_with("INSERT INTO people VALUES (?, ?, ?)", params![1, "O'Brien; --", None])?;
+let found = db.query_with("SELECT id FROM people WHERE name = ?1 OR age = ?2", params!["Ann", 30])?;
+```
+
+- A parameter is `?`, or a number from `?1` on that can be used more than once. A
+  statement has parameters of one kind or of the other. Named ones, such as `:name` and
+  `$1`, are refused.
+- There has to be one value for each parameter:
+  `The statement has 2 parameters but 1 value was given`.
+- A value can be an integer, a floating point number, a `bool`, text, bytes, a `DataType`
+  or an `Option` of one of them. `None` is `NULL`. A number that is infinite or not a
+  number is refused: `Value 1 is NaN, which is not a number that can be kept`.
+- A parameter can be where a value can: in `VALUES`, `SET`, `WHERE`, `HAVING`, `LIMIT` and
+  `OFFSET`. It cannot be a name, a keyword or a part of one.
+- Only `SELECT`, `INSERT`, `UPDATE` and `DELETE` have parameters.
+- The statement log has the statement with its values, as it always does.
 
 ## NULL and three-valued logic
 

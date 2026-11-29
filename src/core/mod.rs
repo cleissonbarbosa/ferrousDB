@@ -13,6 +13,7 @@ pub mod integrity;
 mod lock;
 mod log_rotation;
 pub mod names;
+pub mod params;
 pub mod parser;
 mod permissions;
 pub mod query;

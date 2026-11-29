@@ -13,6 +13,7 @@ use super::{
     file::{self, Unreadable},
     index::{Index, IndexType},
     lock::{self, DatabaseLock},
+    params::{self, Param},
     permissions::keep_permissions,
     query::{self, Output, ResultSet},
     row::{Real, Row},
@@ -22,7 +23,10 @@ use super::{
     view::View,
     write_ahead_log::WriteAheadLog,
 };
-use crate::{core::parser::command::SQLCommand, core::parser::sql_parser::parse_sql, DataType};
+use crate::{
+    core::parser::{command::SQLCommand, sql_parser::parse_sql_with},
+    params, DataType,
+};
 
 /// File used by [`FerrousDB::new`], relative to the current directory.
 const DEFAULT_PATH: &str = "data.ferrous";
@@ -519,7 +523,17 @@ impl FerrousDB {
     /// Runs a `SELECT` without changing anything, not even the statement log.
     /// Any other statement is an error.
     pub fn query(&self, sql: &str) -> Result<ResultSet, FerrousDBError> {
-        match parse_sql(sql)? {
+        self.query_with(sql, params![])
+    }
+
+    /// Like [`FerrousDB::query`], with a value for each parameter in `sql`:
+    /// see [`FerrousDB::execute_with`].
+    pub fn query_with<P: Into<Param>>(
+        &self,
+        sql: &str,
+        params: impl IntoIterator<Item = P>,
+    ) -> Result<ResultSet, FerrousDBError> {
+        match parse_sql_with(sql, &params::values_of(params)?)? {
             SQLCommand::SelectFrom(select) => self.select(&select),
             _ => Err(FerrousDBError::ParseError(
                 "Only SELECT can be run as a query".to_string(),
@@ -537,7 +551,34 @@ impl FerrousDB {
 
     /// Runs one statement.
     pub fn execute(&mut self, sql: &str) -> Result<Output, FerrousDBError> {
-        let command = parse_sql(sql)?;
+        self.execute_with(sql, params![])
+    }
+
+    /// Runs one statement with a value for each parameter in it.
+    ///
+    /// A parameter is `?`, where the values are taken in order, or `?1`, `?2`
+    /// and so on, which can be used more than once. One can be wherever a value
+    /// can in a `SELECT`, `INSERT`, `UPDATE` or `DELETE`. The values are never
+    /// read as SQL, so there is nothing to quote or escape in them.
+    /// [`params!`](crate::params) makes a list of values of different types.
+    ///
+    /// ```
+    /// # use ferrous_db::{params, FerrousDB};
+    /// # let mut db = FerrousDB::in_memory();
+    /// # db.execute("CREATE TABLE people (id INT, name TEXT)")?;
+    /// db.execute_with("INSERT INTO people VALUES (?, ?)", params![1, "O'Brien"])?;
+    /// # Ok::<(), ferrous_db::FerrousDBError>(())
+    /// ```
+    pub fn execute_with<P: Into<Param>>(
+        &mut self,
+        sql: &str,
+        params: impl IntoIterator<Item = P>,
+    ) -> Result<Output, FerrousDBError> {
+        let command = parse_sql_with(sql, &params::values_of(params)?)?;
+        self.run(command)
+    }
+
+    fn run(&mut self, command: SQLCommand) -> Result<Output, FerrousDBError> {
         self.log_command(&command)?;
         match command {
             SQLCommand::CreateTable {

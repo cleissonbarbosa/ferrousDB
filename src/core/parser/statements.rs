@@ -15,7 +15,7 @@ use sqlparser::{
         AlterTableOperation, Assignment, AssignmentTarget, ColumnDef, ColumnOptionDef, CreateIndex,
         CreateTableOptions, Delete, Expr, FromTable, Ident, Insert, MySQLColumnPosition,
         ObjectName, ObjectType, OrderByExpr, Query, SetExpr, Statement, TableFactor,
-        TableWithJoins, Value, Values, ViewColumnDef,
+        TableWithJoins, Values, ViewColumnDef,
     },
     keywords::Keyword,
     parser::Parser,
@@ -29,7 +29,7 @@ use crate::{
         constraints::{column_from_definition, refuse_forgotten_words},
         error_handling::FerrousDBError,
         index::IndexType,
-        names,
+        names, params,
         query::Select,
     },
     DataType,
@@ -611,7 +611,7 @@ pub(super) fn transaction(statement: &Statement) -> Result<SQLCommand, FerrousDB
 /// A value as written in the SQL text, where `None` is NULL.
 fn value(written: &Expr) -> Result<Option<DataType>, FerrousDBError> {
     match written {
-        Expr::Value(Value::Null) => Ok(None),
+        _ if params::is_null(written) => Ok(None),
         Expr::Identifier(name)
             if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("DEFAULT") =>
         {

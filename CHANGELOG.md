@@ -98,6 +98,9 @@ commit `d1c4d81`.
   `ResultSet`. Also `insert_many`, `update_values`, `drop_table`, `drop_index`
   and `create_named_index`. The crate root exports `Output`, `ResultSet`,
   `Index`, `IndexType` and `sql_name`.
+- Library: parameters, `?` and `?1`, whose values are given apart from the SQL.
+  `FerrousDB::execute_with`, `FerrousDB::query_with`, `Param`, the `params!` macro and
+  `parse_sql_with`. Integers, `bool`, text and bytes become a `DataType` with `into`.
 - Library: `FerrousDB::edit_rows` updates, deletes and adds many rows at once, in
   one or several tables, all or nothing. The rows are known by their ids and the
   constraints are checked once, when all the changes are made. The error,

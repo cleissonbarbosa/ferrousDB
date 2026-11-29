@@ -3,11 +3,12 @@
 
 use std::{borrow::Cow, cmp::Ordering, collections::HashMap};
 
-use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
+use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator};
 use sqlparser::tokenizer::Token;
 
 use super::{
     error_handling::FerrousDBError,
+    params,
     parser::{
         limits::{parse_within_limits, parser_error},
         sql_parser::literal,
@@ -493,7 +494,7 @@ fn column_type(table: Option<&Table>, column: &Column) -> Option<&'static str> {
 fn operand(expr: &Expr, table: Option<&Table>) -> Result<Operand, FerrousDBError> {
     match expr {
         Expr::Nested(inner) => operand(inner, table),
-        Expr::Value(Value::Null) => Ok(Operand::Null),
+        _ if params::is_null(expr) => Ok(Operand::Null),
         _ => match column_name(expr) {
             Some(name) => Ok(Operand::Column(column(name, table)?)),
             None => literal(expr).map(Operand::Value),

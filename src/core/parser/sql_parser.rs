@@ -5,16 +5,31 @@ use super::statements::{self, Words};
 use crate::core::condition::Condition;
 use crate::core::constraints::columns_from_sql;
 use crate::core::names;
-use crate::core::parser::limits::{parse_within_limits, parser_error};
+use crate::core::params;
+use crate::core::parser::limits::{parse_with_values, parser_error};
 use crate::core::query::Select;
 use crate::core::row::{hex, Real};
 use sqlparser::{parser::Parser, tokenizer::Token};
 
 pub fn parse_sql(sql: &str) -> Result<SQLCommand, FerrousDBError> {
-    parse_within_limits(sql, |parser| read_command(parser, sql))
+    parse_sql_with(sql, &[])
 }
 
-fn read_command(parser: &mut Parser, sql: &str) -> Result<SQLCommand, FerrousDBError> {
+/// Reads a statement with `values` for its parameters, where `None` is NULL.
+pub fn parse_sql_with(
+    sql: &str,
+    values: &[Option<DataType>],
+) -> Result<SQLCommand, FerrousDBError> {
+    parse_with_values(sql, values, |parser| {
+        read_command(parser, sql, !values.is_empty())
+    })
+}
+
+fn read_command(
+    parser: &mut Parser,
+    sql: &str,
+    has_parameters: bool,
+) -> Result<SQLCommand, FerrousDBError> {
     let words = Words::ahead_of(parser);
     let ast = parser.parse_statements().map_err(parser_error)?;
     // The parser takes END for the end of a block and leaves the rest unread,
@@ -30,6 +45,19 @@ fn read_command(parser: &mut Parser, sql: &str) -> Result<SQLCommand, FerrousDBE
     if ast.len() != 1 {
         return Err(FerrousDBError::ParseError(
             "Only single SQL statements are supported".to_string(),
+        ));
+    }
+
+    let takes_parameters = matches!(
+        ast[0],
+        Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update { .. }
+            | Statement::Delete(_)
+    );
+    if has_parameters && !takes_parameters {
+        return Err(FerrousDBError::ParseError(
+            "Parameters are for SELECT, INSERT, UPDATE and DELETE".to_string(),
         ));
     }
 
@@ -92,14 +120,23 @@ pub(crate) fn literal(expr: &Expr) -> Result<DataType, FerrousDBError> {
             expr
         ))
     };
+    if let Some(flag) = params::flag(expr) {
+        return Ok(DataType::Boolean(flag));
+    }
     match expr {
+        Expr::Nested(inner) => literal(inner),
         Expr::Value(Value::Number(digits, _)) => number(digits).ok_or_else(unsupported),
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr: negated,
         } => match negated.as_ref() {
             Expr::Value(Value::Number(digits, _)) => {
-                number(&format!("-{}", digits)).ok_or_else(unsupported)
+                // That of a parameter may have a sign of its own.
+                let digits = match digits.strip_prefix('-') {
+                    Some(digits) => digits.to_string(),
+                    None => format!("-{digits}"),
+                };
+                number(&digits).ok_or_else(unsupported)
             }
             _ => Err(unsupported()),
         },
@@ -107,12 +144,14 @@ pub(crate) fn literal(expr: &Expr) -> Result<DataType, FerrousDBError> {
             let bytes = hex::decode(digits).ok_or_else(unsupported)?;
             Ok(DataType::Blob(bytes.into()))
         }
-        Expr::Value(Value::SingleQuotedString(text)) => Ok(DataType::Text(text.clone())),
+        // What the value of a parameter becomes is the second.
+        Expr::Value(Value::SingleQuotedString(text) | Value::TripleSingleQuotedString(text)) => {
+            Ok(DataType::Text(text.clone()))
+        }
         // The parser reads "text" in double quotes as a quoted name.
         Expr::Identifier(name) if name.quote_style == Some('"') => {
             Ok(DataType::Text(name.value.clone()))
         }
-        Expr::Value(Value::Boolean(value)) => Ok(DataType::Boolean(*value)),
         _ => Err(unsupported()),
     }
 }
