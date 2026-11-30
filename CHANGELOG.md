@@ -79,7 +79,15 @@ commit `d1c4d81`.
   to date by every change; the index code supports range scans and ordered
   iteration. `CREATE INDEX [IF NOT EXISTS]
   [name] ON table [USING ...] (...)`, `DROP INDEX [IF EXISTS]`, and the REPL
-  command `.indexes`. Only `JOIN` uses the indexes yet.
+  command `.indexes`. A `JOIN` uses the indexes, and so does a `WHERE` that says what a
+  column is equal to.
+- A `WHERE` is tested on no more rows than it takes. An index on one column answers
+  `column = value` and `column IN (...)` in `SELECT`, `UPDATE` and `DELETE`, and in a `JOIN`
+  the parts of a `WHERE` that name the tables already joined are tested before the next one
+  is. Only what cannot fail is tested early, so the rows and the errors are the same. In a
+  test with 50,000 orders and 150,000 items, joining three tables for one order took 1.6 ms
+  instead of 25 ms, and a trigger that finds its row by an indexed `id`, fired for 10,000
+  rows, 0.2 s instead of 1.0 s.
 - Constraints: `NOT NULL`, `UNIQUE`, `PRIMARY KEY`, `CHECK` and `REFERENCES`, read
   from `CREATE TABLE` and enforced on every change. A change that breaks one
   leaves the database as it was.

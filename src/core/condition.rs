@@ -473,6 +473,86 @@ impl Condition {
         }
     }
 
+    /// The conditions that all have to be true for this one to be, in the
+    /// order they are written: what its `AND`s join, or itself.
+    pub(crate) fn parts(&self) -> Vec<&Condition> {
+        let mut parts = Vec::new();
+        let mut left = vec![self];
+        while let Some(one) = left.pop() {
+            match one {
+                Condition::And(inner) => left.extend(inner.iter().rev()),
+                one => parts.push(one),
+            }
+        }
+        parts
+    }
+
+    /// Whether it is true, false or unknown for every row there can be, and
+    /// never fails as `1 / n > 0` does where `n` is 0. See
+    /// [`Scalar::never_fails`].
+    pub(crate) fn never_fails(&self) -> bool {
+        match self {
+            Condition::Compare(left, _, right) => left.never_fails() && right.never_fails(),
+            Condition::Test(operand) | Condition::IsNull { operand, .. } => operand.never_fails(),
+            Condition::Like {
+                operand,
+                pattern,
+                escape,
+                case,
+                ..
+            } => {
+                // A pattern cannot end with its ESCAPE, which is known of one
+                // that is written.
+                let is_whole = match (escape, pattern) {
+                    (None, _) => true,
+                    (Some(_), Scalar::Value(DataType::Text(pattern))) => {
+                        is_like("", pattern, *escape, *case).is_some()
+                    }
+                    (Some(_), _) => false,
+                };
+                is_whole && operand.never_fails() && pattern.never_fails()
+            }
+            Condition::In { operand, list, .. } => {
+                operand.never_fails() && list.iter().all(Scalar::never_fails)
+            }
+            Condition::Between {
+                operand, low, high, ..
+            } => [operand, low, high].into_iter().all(Scalar::never_fails),
+            Condition::And(parts) | Condition::Or(parts) => {
+                parts.iter().all(Condition::never_fails)
+            }
+            Condition::Not(inner) => inner.never_fails(),
+        }
+    }
+
+    /// The column and the values that it has to be one of for the condition
+    /// to be true, if that is all it says: `a = 1`, `1 = a` or `a IN (1, 2)`.
+    /// NULL is not among them, as nothing is equal to it.
+    pub(crate) fn one_of(&self) -> Option<(&Column, Vec<&DataType>)> {
+        match self {
+            Condition::Compare(Scalar::Column(column), Comparison::Eq, Scalar::Value(value))
+            | Condition::Compare(Scalar::Value(value), Comparison::Eq, Scalar::Column(column)) => {
+                Some((column, vec![value]))
+            }
+            Condition::In {
+                operand: Scalar::Column(column),
+                list,
+                negated: false,
+            } => {
+                let mut values = Vec::with_capacity(list.len());
+                for item in list {
+                    match item {
+                        Scalar::Value(value) => values.push(value),
+                        Scalar::Null => {}
+                        _ => return None,
+                    }
+                }
+                Some((column, values))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether `row` satisfies the condition.
     ///
     /// As in SQL, a comparison with a value the row does not have is neither
@@ -1590,5 +1670,292 @@ mod tests {
 
         assert_eq!(select(&terms.join(" OR ")), ["Alice", "Bob", "Carol"]);
         assert_eq!(select(&terms.join(" AND ")), Vec::<String>::new());
+    }
+
+    /// A table with a column or two of each type, and rows of what expressions
+    /// fail on: nothing, zero, the largest numbers and texts that are no
+    /// number.
+    fn extremes() -> Table {
+        let column = |name: &str, kind: &str| ColumnSchema::new(name.to_string(), kind.to_string());
+        let schema = vec![
+            column("n", "INTEGER"),
+            column("m", "INTEGER"),
+            column("s", "TEXT"),
+            column("t", "TEXT"),
+            column("b", "BOOLEAN"),
+            column("x", "REAL"),
+        ];
+        let mut table = Table::new("extremes".to_string(), schema);
+        let int = |number: i64| Some(DataType::Integer(number));
+        let text = |text: &str| Some(DataType::Text(text.to_string()));
+        let flag = |flag: bool| Some(DataType::Boolean(flag));
+        let real = |number: f64| Real::new(number).map(DataType::Real);
+        let (most, least) = (i64::MAX, i64::MIN);
+        let rows = [
+            vec![int(0), int(0), text(""), text(""), flag(true), real(0.0)],
+            vec![
+                int(1),
+                int(-1),
+                text("a"),
+                text("A%"),
+                flag(false),
+                real(1.5),
+            ],
+            vec![
+                int(most),
+                int(least),
+                text("1"),
+                text("a!"),
+                flag(true),
+                real(1e308),
+            ],
+            vec![
+                int(least),
+                int(0),
+                text("abc"),
+                text("!"),
+                flag(false),
+                real(-1e308),
+            ],
+            vec![None, None, None, None, None, None],
+            vec![
+                int(-1),
+                int(most),
+                text("{\"a\": 1}"),
+                text("$.a"),
+                None,
+                real(-0.5),
+            ],
+            vec![int(2), None, text(" 12 "), text("é😀"), flag(false), None],
+        ];
+        for values in rows {
+            table.add_row(values).unwrap();
+        }
+        table
+    }
+
+    #[test]
+    fn what_never_fails_is_told_from_what_may() {
+        let table = extremes();
+        let never_fails = |condition: &str| {
+            let parsed = Condition::parse(&table, condition);
+            let parsed = parsed.unwrap_or_else(|err| panic!("{condition}: {err}"));
+            parsed.never_fails()
+        };
+        for condition in [
+            "n = 1",
+            "x > n",
+            "true",
+            "1 = 2",
+            "b",
+            "NOT b",
+            "s IS NULL",
+            "s LIKE 'a%'",
+            "s NOT ILIKE t",
+            "s LIKE 'a!%' ESCAPE '!'",
+            "n IN (1, m, NULL)",
+            "n BETWEEN 1 AND m",
+            "LENGTH(s) > 2",
+            "LOWER(s) = UPPER(TRIM(t))",
+            "SUBSTR(s, 1, 2) = 'ab'",
+            "SUBSTR(s, -2) = 'ab'",
+            "SUBSTR(s, 3, 0) = ''",
+            "COALESCE(n, m, 0) = 1",
+            "NULLIF(s, t) IS NULL",
+            "CASE WHEN b THEN n ELSE m END = 1",
+            "CASE n WHEN 1 THEN s ELSE t END = 'a'",
+            "(n > 1) = b",
+            "JSON_VALID(s)",
+            "s < CURRENT_TIMESTAMP",
+            "n = 1 AND (s = 'a' OR NOT b)",
+        ] {
+            assert!(never_fails(condition), "{condition}");
+        }
+        for condition in [
+            "n + 1 = 2",
+            "n / m = 1",
+            "n % m = 0",
+            "-n = 1",
+            "(n + 1) IS NULL",
+            "CAST(s AS INTEGER) = 1",
+            "ABS(n) = 1",
+            "s || t = 'a'",
+            "LENGTH(s || t) = 1",
+            "REPLACE(s, 'a', 'b') = 'b'",
+            "HEX(s) = '61'",
+            "SUBSTR(s, 0) = 'a'",
+            "SUBSTR(s, n) = 'a'",
+            "SUBSTR(s, 1, -1) = ''",
+            "SUBSTR(s, 1, n) = ''",
+            "s LIKE 'a!' ESCAPE '!'",
+            "s LIKE t ESCAPE '!'",
+            "JSON_EXTRACT(s, '$.a') = '1'",
+            "JSON_TYPE(s) = 'object'",
+            "RANDOMBLOB(n) = x'00'",
+            "COALESCE(n, 0.5) = 1",
+            "n IN (1, m + 1)",
+            "n BETWEEN 1 AND m * 2",
+            "n = 1 AND m / n = 1",
+            "n = 1 OR 1 / m = 1",
+            "NOT (n / m = 1)",
+            "(n / m = 1) = b",
+            "CASE WHEN n / m = 1 THEN 1 END = 1",
+        ] {
+            assert!(!never_fails(condition), "{condition}");
+        }
+    }
+
+    /// Expressions of the columns of [`extremes`] as SQL: a whole number, a
+    /// text and a condition. Most are of the right types.
+    impl Random {
+        fn whole(&mut self, depth: usize) -> String {
+            const LEAVES: [&str; 8] =
+                ["n", "m", "0", "1", "-1", "2", "9223372036854775807", "NULL"];
+            let Some(depth) = depth.checked_sub(1) else {
+                return self.pick(&LEAVES).to_string();
+            };
+            match self.below(12) {
+                0 => {
+                    let operator = self.pick(&["+", "-", "*", "/", "%"]);
+                    let left = self.whole(depth);
+                    format!("({left}) {operator} ({})", self.whole(depth))
+                }
+                1 => format!("-({})", self.whole(depth)),
+                2 => format!("ABS({})", self.whole(depth)),
+                3 => format!("LENGTH({})", self.words(depth)),
+                4 => format!("CAST({} AS INTEGER)", self.words(depth)),
+                5 => {
+                    let first = self.whole(depth);
+                    format!("COALESCE({first}, {})", self.whole(depth))
+                }
+                6 => {
+                    let first = self.whole(depth);
+                    format!("NULLIF({first}, {})", self.whole(depth))
+                }
+                7 => {
+                    let (when, then) = (self.holds(depth), self.whole(depth));
+                    format!(
+                        "CASE WHEN {when} THEN {then} ELSE {} END",
+                        self.whole(depth)
+                    )
+                }
+                _ => self.pick(&LEAVES).to_string(),
+            }
+        }
+
+        fn words(&mut self, depth: usize) -> String {
+            const LEAVES: [&str; 8] = ["s", "t", "''", "'a'", "'A%'", "'1'", "'a!'", "NULL"];
+            let Some(depth) = depth.checked_sub(1) else {
+                return self.pick(&LEAVES).to_string();
+            };
+            match self.below(16) {
+                0 => {
+                    let function = self.pick(&["LOWER", "UPPER", "TRIM", "HEX"]);
+                    format!("{function}({})", self.words(depth))
+                }
+                1 => {
+                    let start = self.pick(&["1", "2", "-1", "-3", "0"]);
+                    format!("SUBSTR({}, {start})", self.words(depth))
+                }
+                2 => {
+                    let start = self.pick(&["1", "2", "-1", "0"]);
+                    let count = self.pick(&["0", "1", "5", "-1"]);
+                    format!("SUBSTR({}, {start}, {count})", self.words(depth))
+                }
+                3 => {
+                    let text = self.words(depth);
+                    format!("SUBSTR({text}, {})", self.whole(depth))
+                }
+                4 => {
+                    let left = self.words(depth);
+                    format!("({left}) || ({})", self.words(depth))
+                }
+                5 => {
+                    let (text, from) = (self.words(depth), self.words(depth));
+                    format!("REPLACE({text}, {from}, {})", self.words(depth))
+                }
+                6 => {
+                    let first = self.words(depth);
+                    format!("COALESCE({first}, {})", self.words(depth))
+                }
+                7 => format!("CAST({} AS TEXT)", self.whole(depth)),
+                8 => format!("JSON_EXTRACT({}, '$.a')", self.words(depth)),
+                9 => "CURRENT_TIMESTAMP".to_string(),
+                10 => {
+                    let when = self.holds(depth);
+                    format!("CASE WHEN {when} THEN {} END", self.words(depth))
+                }
+                _ => self.pick(&LEAVES).to_string(),
+            }
+        }
+
+        fn holds(&mut self, depth: usize) -> String {
+            const LEAVES: [&str; 6] = ["b", "true", "n = 1", "s = 'a'", "n IS NULL", "x > 1"];
+            let Some(depth) = depth.checked_sub(1) else {
+                return self.pick(&LEAVES).to_string();
+            };
+            let compared = self.pick(&["=", "<>", "<", "<=", ">", ">="]);
+            match self.below(18) {
+                0 | 1 => {
+                    let left = self.whole(depth);
+                    format!("{left} {compared} {}", self.whole(depth))
+                }
+                2 | 3 => {
+                    let left = self.words(depth);
+                    format!("{left} {compared} {}", self.words(depth))
+                }
+                4 => format!("x {compared} {}", self.whole(depth)),
+                5 | 6 => {
+                    let like = self.pick(&["LIKE", "NOT LIKE", "ILIKE"]);
+                    let escape = self.pick(&["", "", " ESCAPE '!'"]);
+                    let text = self.words(depth);
+                    format!("{text} {like} {}{escape}", self.words(depth))
+                }
+                7 => {
+                    let (value, first) = (self.whole(depth), self.whole(depth));
+                    format!("{value} IN ({first}, {})", self.whole(depth))
+                }
+                8 => {
+                    let (value, low) = (self.whole(depth), self.whole(depth));
+                    format!("{value} NOT BETWEEN {low} AND {}", self.whole(depth))
+                }
+                9 => format!("({}) IS NULL", self.words(depth)),
+                10 => format!("({}) IS NOT NULL", self.whole(depth)),
+                11 | 12 => {
+                    let word = self.pick(&["AND", "OR"]);
+                    let left = self.holds(depth);
+                    format!("({left}) {word} ({})", self.holds(depth))
+                }
+                13 => format!("NOT ({})", self.holds(depth)),
+                14 => format!("({}) = b", self.holds(depth)),
+                15 => format!("JSON_VALID({})", self.words(depth)),
+                _ => self.pick(&LEAVES).to_string(),
+            }
+        }
+    }
+
+    /// The rows that are left out by what never fails are not tested by the
+    /// rest of a `WHERE`, so it must be true that it never fails.
+    #[test]
+    fn what_is_said_never_to_fail_has_a_value_for_every_row() {
+        let table = extremes();
+        let mut random = Random(0x5afe_5afe);
+        let (mut sure, mut failed) = (0, 0);
+        for _ in 0..8000 {
+            let text = random.holds(3);
+            // Not all of them are of the right types.
+            let Ok(condition) = Condition::parse(&table, &text) else {
+                continue;
+            };
+            let fails = table.rows.iter().any(|row| condition.test(row).is_err());
+            if condition.never_fails() {
+                assert!(!fails, "{text}");
+                sure += 1;
+            } else {
+                failed += usize::from(fails);
+            }
+        }
+        // Enough of both to tell.
+        assert!(sure > 1500 && failed > 800, "{sure} {failed}");
     }
 }

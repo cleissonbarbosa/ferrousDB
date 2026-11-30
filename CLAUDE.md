@@ -74,6 +74,8 @@ Conditions travel as SQL text: `SQLCommand::Update` and `DeleteFrom` hold `condi
 
 `CURRENT_TIMESTAMP` and `RANDOMBLOB` are *volatile* (`Scalar::volatile`): they are never computed while a statement is parsed, and are refused in what has to be the same whenever it is looked at (`CHECK`, generated columns, indexes). `clock.rs` gives a statement one time: whatever runs statements starts it.
 
+**A `WHERE` is tested early only where it cannot fail.** `join.rs` tests each part of a `WHERE` (what its `AND`s join) as soon as a row has the tables it names (`Tests`), and `filter.rs` asks an index instead of reading every row. Both leave rows out before the rest of the statement sees them, so they act only on what `Condition::never_fails` says, and only when nothing that may fail, a later part or an `ON`, is left untested for those rows: a statement fails for the same rows as it is written. A new operator or function needs its line in `never_fails`. `tests/filters.rs` compares every `WHERE` with its condition computed on all the rows.
+
 `SELECT`: `query.rs` reads it and runs it, `join.rs` puts together the rows of the tables in `FROM` (`Sources`, `Joined`), and `aggregate.rs` has `COUNT`, `SUM` and the like. `FerrousDB::select` is in `view.rs`, where `sources()` gives each table of the `FROM`, or what a view shows, as a `Table`. Which clauses are read and which are refused changes often: `docs/sql.md` says, not this file.
 
 ### Changing the database
@@ -91,7 +93,7 @@ The rule: a statement that fails changes nothing, in memory or in the file.
 - `file.rs` is the file format, version 1: a header and one section per table, index, view, trigger and set of table constraints, each with a CRC-32. What is new gets a new kind of section or constraint, so that files without it stay the same byte by byte. The module documentation is the specification, so change them together. Equal databases give equal bytes. Files from before format 1 are refused; there is no migration.
 - `lock.rs`: the lock is the operating system's, on `<database>.lock`, which is never removed. One session per file.
 - `write_ahead_log.rs` is, despite its name, an append-only log of statements as JSON lines, moved aside at 4 MiB by `log_rotation.rs`. Nothing reads it back; durability comes from the rewrite of the file.
-- Indexes (`index.rs`, `bptree.rs`) are kept up to date by every change and rebuilt when a database is opened. An `index::Reader` tells where a row goes in one. **Only `JOIN` uses them**, to look up the rows that go with one (`Finder` in `join.rs`), and only those on one column and of all the rows; `WHERE` reads every row. An index is found by its table and what it is on, not by its name (`definitions.rs`).
+- Indexes (`index.rs`, `bptree.rs`) are kept up to date by every change and rebuilt when a database is opened. An `index::Reader` tells where a row goes in one. They are read in two places, and only those on one column and of all the rows: `JOIN` looks up the rows that go with one (`Finder` in `join.rs`), and a `WHERE` that says what a column is equal to reads only those rows (`filter.rs`, in `SELECT`, `UPDATE` and `DELETE`). Any other `WHERE` reads every row. An index is found by its table and what it is on, not by its name (`definitions.rs`).
 - A `Row` is an `id` and `values` in the order of the schema. An id never changes and is not used again.
 
 ## Shell (`src/bin/repl/`)

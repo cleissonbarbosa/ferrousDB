@@ -137,7 +137,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Every statement that parses is recorded in `ferrousdb.log` (`ferrousdb-<name>.log` if
   the database is not `data.ferrous`), with its values. Nothing reads it back. At 4 MiB it
   becomes `<log>.1`.
-- `CREATE INDEX` works and indexes are kept up to date, but only `JOIN` uses them yet.
+- An index is used by `JOIN` and by a `WHERE` that says what one column is equal to. Other
+  conditions, and `ORDER BY`, read every row.
 - `VARCHAR(n)` does not limit the length. `INTEGER` and `REAL` are 64-bit.
 
 ## Documentation

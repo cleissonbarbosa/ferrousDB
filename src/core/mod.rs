@@ -12,6 +12,7 @@ mod definitions;
 pub mod edits;
 pub mod error_handling;
 mod file;
+mod filter;
 pub mod generated;
 pub mod index;
 pub mod integrity;

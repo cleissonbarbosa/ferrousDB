@@ -603,6 +603,13 @@ A `SELECT` can read several tables and views, put together from left to right.
 - Rows come in the order of the first table, and then in that of the next.
 - Columns of one type that have to be equal are looked up, in an index of the joined table
   if there is one. Other conditions are tested for every pair of rows.
+- What a `WHERE` says of the tables that are already put together is tested before the next
+  one is joined, so the rows it leaves out are joined with nothing: in
+  `FROM a JOIN b ON ... WHERE a.n = 1 AND b.s = 'x'`, only the rows of `a` with that `n` are
+  joined. This is for the parts of a `WHERE`, between its `AND`s, that cannot fail, such as
+  comparisons, `LIKE`, `IN`, `BETWEEN` and `IS NULL` of columns and values. A part that can
+  fail, such as a division, is tested after all the joins, and so is what comes after it.
+  The rows and the errors are the same as if all of it were.
 - Refused, each with its name: `RIGHT JOIN`, `FULL JOIN`, `NATURAL JOIN`, `USING`, `JOIN` without
   `ON`, a comma in `FROM`, `rowid`, and `JOIN` in `UPDATE` and `DELETE`.
 
@@ -1057,10 +1064,15 @@ t_a_b on t (a, b)
 - An index cannot name `rowid`, nor use `CURRENT_TIMESTAMP` or `RANDOMBLOB`.
 - `CREATE INDEX IF NOT EXISTS name ...` prints `Index 'name' already exists` when it exists.
 - `DROP TABLE` drops the table's indexes too.
-- `INSERT`, `UPDATE` and `DELETE` keep the indexes up to date. **Only [`JOIN`](#join) uses them
-  yet**, to find the rows of the table it joins, and only those on one column and of all the
-  rows: `WHERE` and `ORDER BY` never read an index. The result is the same with and without
-  one. An index is not a constraint either.
+- `INSERT`, `UPDATE` and `DELETE` keep the indexes up to date. An index on one column and of
+  all the rows is used in two ways. A [`JOIN`](#join) finds with it the rows of the table it
+  joins. And a `WHERE` that says what the column is equal to reads only the rows with those
+  values, and not the whole table: `n = 1`, `n IN (1, 2)`, `n = 1 AND name LIKE 'a%'`. That is
+  so in `SELECT`, `UPDATE` and `DELETE`, for the first table of a `FROM`, with values of the
+  type of the column, and when no part of the `WHERE` can fail as a division can.
+- Any other `WHERE` reads every row, such as `n > 1` and `n = 1 OR m = 2`, and `ORDER BY` never
+  reads an index. The result is the same with and without one. An index is not a constraint
+  either, and a `PRIMARY KEY` has no index unless one is created.
 - `DROP INDEX nope` fails with `Index on 'nope' not found`. The wording says "on" although the name given is the index's name.
 
 ## Triggers
@@ -1139,9 +1151,10 @@ Error: Parse error: A BEFORE trigger is not supported
 - What a trigger names has to be there, and of types that make sense, when it is created. A
   table it uses cannot be dropped or renamed afterwards, nor a column of it dropped, renamed or
   changed to a type that it cannot work with. The triggers of a table go with it.
-- Each row a trigger is fired for runs its statements, and a `WHERE` reads every row of the
-  table. One that finds its row with `WHERE id = NEW.id` takes a time that grows with the
-  square of the rows: 1.5 s for 10,000 of 10,000 rows, in a test.
+- Each row a trigger is fired for runs its statements. One that finds its row with
+  `WHERE id = NEW.id` reads every row of the table, unless `id` has an [index](#indexes), and
+  then takes a time that grows with the square of the rows: 1.0 s for 10,000 of 10,000 rows
+  without an index and 0.2 s with one, in a test.
 - Refused: `BEFORE`, `INSTEAD OF`, `FOR EACH STATEMENT`, several events, `TEMPORARY`,
   `OR REPLACE`, `SELECT` (and so `RAISE`) in the body, and parameters. A trigger is refused
   whole: the statements between its `BEGIN` and its `END;` are not run by themselves.

@@ -25,6 +25,7 @@ use super::{
     aggregate::{Aggregate, Total},
     condition::Condition,
     error_handling::FerrousDBError,
+    filter,
     join::Sources,
     row::{DataType, Row, Slot},
     scalar::{joined, AsWritten, Column, Columns, Kind, Names, Record, Scalar},
@@ -875,12 +876,12 @@ pub(crate) fn ambiguous(name: &str) -> FerrousDBError {
 
 /// The rows that satisfy `filter`, up to one that it has no value for, which
 /// `failed` says.
-pub(crate) fn matching<'a, 'f>(
-    rows: &'a [Row],
+pub(crate) fn matching<'a, 'f, I: Iterator<Item = &'a Row>>(
+    rows: I,
     filter: Option<&'f Condition>,
     failed: &'f mut Result<(), FerrousDBError>,
-) -> impl Iterator<Item = &'a Row> + use<'a, 'f> {
-    let tested = rows.iter().map_while(move |row| {
+) -> impl Iterator<Item = &'a Row> + use<'a, 'f, I> {
+    let tested = rows.map_while(move |row| {
         let matches = filter.map_or(Ok(true), |filter| filter.matches(row));
         match matches {
             Ok(matches) => Some(matches.then_some(row)),
@@ -911,9 +912,20 @@ pub(crate) fn run_typed(
         .transpose()?;
     let query = Query::new(select, sources)?;
     let rows = match sources.only() {
-        Some(table) => {
+        Some(source) => {
+            let table = &source.table;
+            let places = filter
+                .as_ref()
+                .and_then(|filter| filter::places(table, &source.indexes, filter));
             let mut failed = Ok(());
-            let rows = query.rows(matching(&table.rows, filter.as_ref(), &mut failed))?;
+            let rows = match &places {
+                // An index tells which rows to read.
+                Some(places) => {
+                    let found = filter::rows_at(&table.rows, places).map(|(_, row)| row);
+                    query.rows(matching(found, filter.as_ref(), &mut failed))?
+                }
+                None => query.rows(matching(table.rows.iter(), filter.as_ref(), &mut failed))?,
+            };
             failed?;
             rows
         }

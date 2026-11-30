@@ -15,6 +15,7 @@ use super::{
     defaults::Defaults,
     error_handling::FerrousDBError,
     file::{self, Unreadable},
+    filter,
     generated::{self, Changed, Generated},
     index::{Index, IndexKey, IndexType},
     lock::{self, DatabaseLock},
@@ -393,7 +394,8 @@ impl FerrousDB {
                 }
             }
         }
-        let updated = matching_rows(table, condition.as_deref())?;
+        let indexes = self.indexes_on(table_name);
+        let updated = matching_rows(table, &indexes, condition.as_deref())?;
         if updated.is_empty() {
             return Ok(None);
         }
@@ -450,7 +452,16 @@ impl FerrousDB {
         table_name: &str,
         condition: Option<String>,
     ) -> Result<Vec<usize>, FerrousDBError> {
-        matching_rows(self.table(table_name)?, condition.as_deref())
+        let indexes = self.indexes_on(table_name);
+        matching_rows(self.table(table_name)?, &indexes, condition.as_deref())
+    }
+
+    /// The indexes of a table, which tell where its rows are.
+    fn indexes_on(&self, table_name: &str) -> Vec<&Index> {
+        let indexes = self.indexes.values();
+        indexes
+            .filter(|index| index.table_name() == table_name)
+            .collect()
     }
 
     /// One page of the rows of `table_name`. Pages are numbered from 1.
@@ -509,9 +520,23 @@ impl FerrousDB {
             .map(|(column, ascending)| Ok((query::check_column(table, &column)?, ascending)))
             .transpose()
             .map_err(|err: FerrousDBError| err)?;
+        let indexes = self.indexes_on(table_name);
+        let places = filter
+            .as_ref()
+            .and_then(|filter| filter::places(table, &indexes, filter));
         let mut failed = Ok(());
-        let rows = query::matching(&table.rows, filter.as_ref(), &mut failed);
-        let page = page_of(rows, page_number, page_size, group_by, order_by);
+        let page = match &places {
+            // An index tells which rows to read.
+            Some(places) => {
+                let found = filter::rows_at(&table.rows, places).map(|(_, row)| row);
+                let rows = query::matching(found, filter.as_ref(), &mut failed);
+                page_of(rows, page_number, page_size, group_by, order_by)
+            }
+            None => {
+                let rows = query::matching(table.rows.iter(), filter.as_ref(), &mut failed);
+                page_of(rows, page_number, page_size, group_by, order_by)
+            }
+        };
         failed.map(|()| page)
     }
 
@@ -938,15 +963,33 @@ fn page_of<'a>(
 
 /// The positions of the rows of `table` that satisfy `condition`, or of all of
 /// them without one, in ascending order.
-fn matching_rows(table: &Table, condition: Option<&str>) -> Result<Vec<usize>, FerrousDBError> {
+fn matching_rows(
+    table: &Table,
+    indexes: &[&Index],
+    condition: Option<&str>,
+) -> Result<Vec<usize>, FerrousDBError> {
     let Some(condition) = condition else {
         return Ok((0..table.rows.len()).collect());
     };
     let filter = Condition::parse(table, condition)?;
     let mut matching = Vec::new();
-    for (position, row) in table.rows.iter().enumerate() {
+    let mut test = |position: usize, row: &Row| {
         if filter.matches(row)? {
             matching.push(position);
+        }
+        Ok::<(), FerrousDBError>(())
+    };
+    match filter::places(table, indexes, &filter) {
+        // An index tells which rows to read.
+        Some(places) => {
+            for (position, row) in filter::rows_at(&table.rows, &places) {
+                test(position, row)?;
+            }
+        }
+        None => {
+            for (position, row) in table.rows.iter().enumerate() {
+                test(position, row)?;
+            }
         }
     }
     Ok(matching)

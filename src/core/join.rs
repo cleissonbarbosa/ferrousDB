@@ -5,6 +5,7 @@ use std::{borrow::Cow, collections::HashMap};
 use super::{
     condition::Condition,
     error_handling::FerrousDBError,
+    filter,
     index::Index,
     query::{ambiguous, no_from, Join, JoinKind},
     row::{DataType, Row, Slot, ROW_ID},
@@ -38,10 +39,10 @@ impl<'a> Sources<'a> {
         Sources { sources, columns }
     }
 
-    /// The table, if it is all that is read.
-    pub(crate) fn only(&self) -> Option<&Table> {
+    /// The table, if it is all that is read, with its indexes.
+    pub(crate) fn only(&self) -> Option<&Source<'a>> {
         match self.sources.as_slice() {
-            [one] => Some(&one.table),
+            [one] => Some(one),
             _ => None,
         }
     }
@@ -118,51 +119,108 @@ impl<'a> Sources<'a> {
 
     /// The rows that `joins` make of those of the sources, if `filter` is true
     /// for them.
+    ///
+    /// The parts of `filter` are tested as soon as a row has what they name,
+    /// so that the rows they leave out are not joined with anything. See
+    /// [`Tests`] for which parts can be. They are tested as rows are joined,
+    /// so there have to be several sources.
     pub(crate) fn joined(
         &self,
         joins: &[Join],
         filter: Option<&Condition>,
     ) -> Result<Joined<'_>, FerrousDBError> {
+        debug_assert!(self.are_several());
+        let Some(first) = self.sources.first() else {
+            return Ok(Joined {
+                width: 0,
+                rows: Vec::new(),
+                columns: &self.columns,
+            });
+        };
+        // What an `ON` can name is what is on its left, and itself. One that
+        // is wrong is told when its turn comes, as the ones before it may fail
+        // first.
+        let ons = (1..self.sources.len()).map(|at| {
+            let on = joins.get(at - 1).and_then(|join| join.on.as_deref());
+            on.map(|text| Condition::parse(&First(self, at + 1), text))
+        });
+        let ons: Vec<Option<Result<Condition, FerrousDBError>>> = ons.collect();
+        let may_fail = |on: &Option<Result<Condition, FerrousDBError>>| match on {
+            Some(Ok(on)) => !on.never_fails(),
+            Some(Err(_)) => true,
+            None => false,
+        };
+        let last_to_fail = ons
+            .iter()
+            .rposition(may_fail)
+            .map_or(0, |before| before + 1);
+        let tests = Tests::new(self, filter, last_to_fail);
+
+        // An index leaves rows out before anything is tested on them. The
+        // others are tested when they are joined: a row is read once, for all
+        // that is asked of it.
+        let looked_up = filter.filter(|_| tests.whole && last_to_fail == 0);
+        let places =
+            looked_up.and_then(|filter| filter::places(&first.table, &first.indexes, filter));
+        let rows = &first.table.rows;
         let mut joined = Joined {
-            width: 0,
-            rows: Vec::new(),
+            width: 1,
+            rows: match &places {
+                Some(places) => (filter::rows_at(rows, places).map(|(_, row)| Some(row))).collect(),
+                None => rows.iter().map(Some).collect(),
+            },
             columns: &self.columns,
         };
-        for (at, source) in self.sources.iter().enumerate() {
-            let is_last = at + 1 == self.sources.len();
-            let filter = filter.filter(|_| is_last);
-            joined = match at.checked_sub(1).and_then(|before| joins.get(before)) {
-                None => Joined {
-                    width: 1,
-                    rows: source.table.rows.iter().map(Some).collect(),
-                    columns: &self.columns,
-                },
-                Some(join) => self.join(joined, at, join, filter)?,
-            };
+        for (before, on) in ons.into_iter().enumerate() {
+            let kind = joins.get(before).map_or(JoinKind::Cross, |join| join.kind);
+            joined = self.join(joined, before + 1, kind, on.transpose()?, &tests)?;
         }
         Ok(joined)
     }
 
-    /// The rows of `left` with those of the source at `at`.
+    /// The last of the sources that a condition names, or the first if it
+    /// names none. One that names what is of no source needs them all.
+    fn last_source(&self, condition: &Condition) -> usize {
+        let mut last = 0;
+        condition.each_column(&mut |column| {
+            let source = match column.slot {
+                Some(Slot::Column(at)) => self.columns.get(at).map(|(source, _)| *source),
+                _ => None,
+            };
+            last = last.max(source.unwrap_or(self.sources.len().saturating_sub(1)));
+        });
+        last
+    }
+
+    /// The rows of `left` with those of the source at `at`, as `on` says they
+    /// go together.
     fn join<'r>(
         &'r self,
         left: Joined<'r>,
         at: usize,
-        join: &Join,
-        filter: Option<&Condition>,
+        kind: JoinKind,
+        on: Option<Condition>,
+        tests: &Tests,
     ) -> Result<Joined<'r>, FerrousDBError> {
-        // What it can name is what is on its left, and itself.
-        let on = (join.on.as_deref())
-            .map(|text| Condition::parse(&First(self, at + 1), text))
-            .transpose()?;
         let right = &self.sources[at];
         let rows = &right.table.rows;
         let finder = Finder::new(self, at, on.as_ref());
+        let tests = (tests.of(at - 1), tests.of(at));
+        // The rows of the first source were not tested when they were found.
+        let (first, tests) = (tests.0.filter(|_| at == 1), tests.1);
+        let keeps = |row: JoinedRow| tests.as_ref().map_or(Ok(true), |tests| tests.keeps(row));
 
         let mut joined = Vec::new();
         let mut one: Vec<Option<&Row>> = Vec::with_capacity(left.width + 1);
         let columns = self.columns.as_slice();
         for row in left.rows.chunks(left.width) {
+            let record = JoinedRow {
+                parts: row,
+                columns,
+            };
+            if matches!(&first, Some(first) if !first.keeps(record)?) {
+                continue;
+            }
             let mut is_alone = true;
             finder.each(row, rows.len(), &mut |position| {
                 one.clear();
@@ -176,12 +234,12 @@ impl<'a> Sources<'a> {
                     return Ok(());
                 }
                 is_alone = false;
-                if filter.map_or(Ok(true), |filter| filter.matches(record))? {
+                if keeps(record)? {
                     joined.extend(&one);
                 }
                 Ok::<(), FerrousDBError>(())
             })?;
-            if is_alone && join.kind == JoinKind::Left {
+            if is_alone && kind == JoinKind::Left {
                 one.clear();
                 one.extend(row);
                 one.push(None);
@@ -189,7 +247,7 @@ impl<'a> Sources<'a> {
                     parts: &one,
                     columns,
                 };
-                if filter.map_or(Ok(true), |filter| filter.matches(record))? {
+                if keeps(record)? {
                     joined.extend(&one);
                 }
             }
@@ -211,6 +269,114 @@ impl Columns for Sources<'_> {
         match slot {
             Slot::Column(_) => canonical_type(self.declared(slot)?),
             Slot::RowId => Some("INTEGER"),
+        }
+    }
+}
+
+/// When the parts of a `WHERE` are tested, as rows are put together.
+///
+/// A part that never fails is tested when a row has the last source that it
+/// names, and the row goes no further if the part is not true for it. What is
+/// put together afterwards, from left to right, are only the rows that are
+/// left, which have the same order as they would.
+///
+/// A row that goes no further is not tested by what comes after, so nothing
+/// of that may fail, or the statement would go through where it has to fail:
+///
+/// - An `ON` that may fail keeps the parts for when it has been tested.
+/// - A part that may fail keeps those written after it for the end, as the
+///   whole `WHERE` is then tested on the rows of all the sources, the way it is
+///   written. The parts before it leave out only the rows they are false for:
+///   `AND` goes past one that is unknown, to what may fail.
+struct Tests<'c> {
+    /// The parts to test on a row once it has each source, in the order they
+    /// are written.
+    parts: Vec<Vec<&'c Condition>>,
+    /// Whether the parts are the whole `WHERE`, so that a row needs them all
+    /// to be true.
+    whole: bool,
+    /// The whole `WHERE`, to test in the end when the parts are not all of it.
+    rest: Option<&'c Condition>,
+}
+
+impl<'c> Tests<'c> {
+    /// Those of `filter` on `sources`, the last of whose `ON`s that may fail
+    /// is that of the source at `last_to_fail`. It is 0 if none may.
+    fn new(sources: &Sources, filter: Option<&'c Condition>, last_to_fail: usize) -> Self {
+        let count = sources.sources.len();
+        let mut parts = vec![Vec::new(); count];
+        let Some(filter) = filter else {
+            return Tests {
+                parts,
+                whole: true,
+                rest: None,
+            };
+        };
+        let written = filter.parts();
+        let sure = written.iter().take_while(|part| part.never_fails()).count();
+        let whole = sure == written.len();
+        for part in &written[..sure] {
+            let at = sources.last_source(part).max(last_to_fail);
+            // The whole of it tests the rows of all the sources anyway.
+            if whole || at + 1 < count {
+                parts[at].push(*part);
+            }
+        }
+        // With nothing to test before the rows have all the sources, the
+        // whole of it is tested on them as it is written.
+        let last = count.saturating_sub(1);
+        if parts[..last].iter().all(Vec::is_empty) {
+            parts[last].clear();
+            return Tests {
+                parts,
+                whole,
+                rest: Some(filter),
+            };
+        }
+        Tests {
+            parts,
+            whole,
+            rest: (!whole).then_some(filter),
+        }
+    }
+
+    /// What is tested on the rows that have the sources up to the one at
+    /// `at`, if anything is.
+    fn of(&self, at: usize) -> Option<Step<'_, 'c>> {
+        let step = Step {
+            parts: &self.parts[at],
+            whole: self.whole,
+            rest: self.rest.filter(|_| at + 1 == self.parts.len()),
+        };
+        (!step.parts.is_empty() || step.rest.is_some()).then_some(step)
+    }
+}
+
+/// The tests of the rows that have the sources up to one of them.
+struct Step<'t, 'c> {
+    parts: &'t [&'c Condition],
+    whole: bool,
+    /// The whole `WHERE`, if these are the rows of all the sources and the
+    /// parts are not all of it.
+    rest: Option<&'c Condition>,
+}
+
+impl Step<'_, '_> {
+    /// Whether a row goes on to be joined with more, or is in the result if
+    /// it has all the sources.
+    #[inline]
+    fn keeps(&self, row: JoinedRow) -> Result<bool, FerrousDBError> {
+        for part in self.parts {
+            match part.test(row)? {
+                Some(true) => {}
+                Some(false) => return Ok(false),
+                None if self.whole => return Ok(false),
+                None => {}
+            }
+        }
+        match self.rest {
+            Some(rest) => rest.matches(row),
+            None => Ok(true),
         }
     }
 }

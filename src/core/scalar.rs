@@ -402,6 +402,32 @@ impl Function {
         self.is_random() || self == Function::CurrentTimestamp
     }
 
+    /// Whether it has a result for whatever values of the types it takes, so
+    /// that a call fails only if one of `arguments` does.
+    fn never_fails(self, arguments: &[Scalar]) -> bool {
+        // A whole number that is written.
+        let whole = |at: usize| match arguments.get(at) {
+            Some(Scalar::Value(DataType::Integer(number))) => Some(*number),
+            _ => None,
+        };
+        match self {
+            Function::Lower | Function::Upper | Function::Length | Function::Trim => true,
+            Function::Coalesce | Function::NullIf | Function::JsonValid => true,
+            Function::CurrentTimestamp => true,
+            // It counts from 1 or from the end, and takes no fewer than no
+            // characters, which only what is written is known to keep to.
+            Function::Substr => {
+                let starts = whole(1).is_some_and(|start| start != 0);
+                let takes = arguments.len() == 2 || whole(2).is_some_and(|count| count >= 0);
+                starts && takes
+            }
+            // A text can get too long, a number may have no opposite that
+            // fits, and a text may not be JSON.
+            Function::Replace | Function::Hex | Function::Abs | Function::RandomBlob => false,
+            Function::JsonType | Function::JsonExtract => false,
+        }
+    }
+
     /// The fewest and the most values it takes.
     fn takes(self) -> (usize, usize) {
         match self {
@@ -1294,6 +1320,26 @@ impl Scalar {
             _ => {}
         });
         found
+    }
+
+    /// Whether it has a value, or NULL, for every row there can be. One that
+    /// may fail has to be computed for the rows it is written for and no
+    /// others: computing it for more could fail a statement that has nothing
+    /// wrong, and for fewer could let one through.
+    pub(crate) fn never_fails(&self) -> bool {
+        match self {
+            Scalar::Column(_) | Scalar::Value(_) | Scalar::Null => true,
+            // A number may not fit, a division may be by zero, a text may not
+            // be a number.
+            Scalar::Negative(_) | Scalar::Chain(..) | Scalar::Cast(..) => false,
+            Scalar::Call(function, arguments) => {
+                function.never_fails(arguments) && arguments.iter().all(Scalar::never_fails)
+            }
+            Scalar::Case(case) => case.parts().all(Scalar::never_fails),
+            Scalar::Condition(condition) => condition.never_fails(),
+            // It is of a group, and has no value for a row.
+            Scalar::Aggregate(_) => false,
+        }
     }
 
     /// Whether it is another each time, also in one statement.
