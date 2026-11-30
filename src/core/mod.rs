@@ -33,4 +33,5 @@ mod transaction;
 pub mod trigger;
 mod undo;
 pub mod view;
+mod wanted;
 pub mod write_ahead_log;

@@ -134,6 +134,17 @@ impl Aggregate {
         self.on.as_deref_mut()
     }
 
+    /// Whether it has a value, or NULL, for every group there can be. A total
+    /// may not fit. See [`Scalar::never_fails`].
+    pub(crate) fn never_fails(&self) -> bool {
+        match self.function {
+            AggregateFunction::Sum | AggregateFunction::Avg => false,
+            AggregateFunction::Count | AggregateFunction::Min | AggregateFunction::Max => {
+                self.on().is_none_or(Scalar::never_fails)
+            }
+        }
+    }
+
     pub(crate) fn write(&self, text: &mut String, sql_name: &dyn Fn(&Column) -> String) {
         text.push_str(self.function.name());
         text.push('(');

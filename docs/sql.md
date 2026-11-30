@@ -1069,7 +1069,8 @@ t_a_b on t (a, b)
   joins. And a `WHERE` that says what the column is equal to reads only the rows with those
   values, and not the whole table: `n = 1`, `n IN (1, 2)`, `n = 1 AND name LIKE 'a%'`. That is
   so in `SELECT`, `UPDATE` and `DELETE`, for the first table of a `FROM`, with values of the
-  type of the column, and when no part of the `WHERE` can fail as a division can.
+  type of the column, and when no part of the `WHERE` can fail as a division can. It is so for
+  the first table of a [view](#views) too, with what is asked of the view.
 - Any other `WHERE` reads every row, such as `n > 1` and `n = 1 OR m = 2`, and `ORDER BY` never
   reads an index. The result is the same with and without one. An index is not a constraint
   either, and a `PRIMARY KEY` has no index unless one is created.
@@ -1186,6 +1187,18 @@ CREATE VIEW cheap (what, cost) AS SELECT "name", price FROM p WHERE price < 9.8;
 ```
 
 - What it shows is worked out each time it is read, from the rows there are.
+- It makes no more rows than the statement that reads it wants, where it can tell. The parts of a
+  `WHERE` or an `ON` that name only its columns are tested on the rows it is made of, before they
+  are joined, sorted or grouped, and an index of a table may answer them. With an index on
+  `p (name)`, `SELECT * FROM cheap WHERE what = 'pen'` reads only the rows of `p` with that name.
+  So are the values that a column of it has to be equal to in a `JOIN`, if they are 32 or fewer.
+  Columns that the statement does not name are not computed. With a `LIMIT`, and no `WHERE`,
+  `ORDER BY`, `DISTINCT` or groups, it stops at the last row of that.
+- The rows and the errors are the same as if it made them all. So nothing is left out where
+  something may fail for a row, as arithmetic, `CAST`, `SUM` and `AVG` may, be it in the view or
+  in the `WHERE` and the `ON`s that read it. `10 / n` in a view fails for a row where `n` is 0,
+  whatever rows are asked for. Nor are rows left out of a view with a `LIMIT` or an `OFFSET`, or by
+  columns of a view with `GROUP BY` that are not made of what it groups by.
 - The names of its columns are those of the `SELECT`, or the ones listed after its name.
   No two can be the same. Their types are those of what is selected.
 - Views and tables share their names. A view can be made of another view, up to 32 deep.

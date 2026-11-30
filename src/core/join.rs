@@ -1,6 +1,9 @@
 //! What a `SELECT` reads: one table, or the rows of several put together.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use super::{
     condition::Condition,
@@ -19,6 +22,29 @@ pub(crate) struct Source<'a> {
     pub(crate) table: Cow<'a, Table>,
     /// Those of the table, which hold the positions of its rows.
     pub(crate) indexes: Vec<&'a Index>,
+}
+
+/// How a source is put together with those before it.
+pub(crate) struct Joining {
+    pub(crate) kind: JoinKind,
+    /// What its `ON` says, if it has one. One that is wrong is told when its
+    /// turn comes, as the ones before it may fail first.
+    pub(crate) on: Option<Result<Condition, FerrousDBError>>,
+}
+
+impl Joining {
+    /// Its `ON`, unless it has none or a wrong one.
+    pub(crate) fn condition(&self) -> Option<&Condition> {
+        self.on.as_ref()?.as_ref().ok()
+    }
+
+    pub(crate) fn never_fails(&self) -> bool {
+        match &self.on {
+            Some(Ok(on)) => on.never_fails(),
+            Some(Err(_)) => false,
+            None => true,
+        }
+    }
 }
 
 /// All that a `SELECT` reads, in the order of its `FROM`.
@@ -44,6 +70,58 @@ impl<'a> Sources<'a> {
         match self.sources.as_slice() {
             [one] => Some(one),
             _ => None,
+        }
+    }
+
+    pub(crate) fn get(&self, at: usize) -> Option<&Source<'a>> {
+        self.sources.get(at)
+    }
+
+    /// Adds rows to the source at `at`.
+    pub(crate) fn fill(
+        &mut self,
+        at: usize,
+        rows: Vec<Vec<Option<DataType>>>,
+    ) -> Result<(), FerrousDBError> {
+        let Some(source) = self.sources.get_mut(at) else {
+            return Ok(());
+        };
+        let table = source.table.to_mut();
+        rows.into_iter()
+            .try_for_each(|values| table.add_row(values).map(|_| ()))
+    }
+
+    /// Takes the rows of what is read, if it is a view alone, whose rows are for
+    /// nothing else.
+    pub(crate) fn take_rows(&mut self) -> Option<Vec<Row>> {
+        match self.sources.as_mut_slice() {
+            [Source {
+                table: Cow::Owned(table),
+                ..
+            }] => Some(std::mem::take(&mut table.rows)),
+            _ => None,
+        }
+    }
+
+    /// How many rows they have.
+    pub(crate) fn rows(&self) -> usize {
+        self.sources.iter().map(|one| one.table.rows.len()).sum()
+    }
+
+    /// Where those of some columns that are of the source at `at` are there.
+    pub(crate) fn positions(&self, at: usize, columns: &HashSet<usize>) -> HashSet<usize> {
+        let places = columns
+            .iter()
+            .filter_map(|&column| self.columns.get(column));
+        let of_it = places.filter(|(source, _)| *source == at);
+        of_it.map(|(_, position)| *position).collect()
+    }
+
+    /// The source of the column at `slot`, and where it is there.
+    pub(crate) fn place(&self, slot: Slot) -> Option<(usize, usize)> {
+        match slot {
+            Slot::Column(at) => self.columns.get(at).copied(),
+            Slot::RowId => None,
         }
     }
 
@@ -78,13 +156,8 @@ impl<'a> Sources<'a> {
 
     /// The type that the column at `slot` was declared with.
     pub(crate) fn declared(&self, slot: Slot) -> Option<&str> {
-        match slot {
-            Slot::Column(at) => {
-                let (source, position) = *self.columns.get(at)?;
-                Some(&self.sources[source].table.schema[position].data_type)
-            }
-            Slot::RowId => None,
-        }
+        let (source, position) = self.place(slot)?;
+        Some(&self.sources[source].table.schema[position].data_type)
     }
 
     /// Where a column of one of the first `count` sources is.
@@ -117,8 +190,22 @@ impl<'a> Sources<'a> {
         }
     }
 
+    /// How the sources after the first are joined with those before them. What
+    /// an `ON` can name is what is on its left, and itself.
+    pub(crate) fn joinings(&self, joins: &[Join]) -> Vec<Joining> {
+        let joinings = (1..self.sources.len()).map(|at| {
+            let join = joins.get(at - 1);
+            let on = join.and_then(|join| join.on.as_deref());
+            Joining {
+                kind: join.map_or(JoinKind::Cross, |join| join.kind),
+                on: on.map(|text| Condition::parse(&First(self, at + 1), text)),
+            }
+        });
+        joinings.collect()
+    }
+
     /// The rows that `joins` make of those of the sources, if `filter` is true
-    /// for them.
+    /// for them. Only the first `most` are needed, and there may be more.
     ///
     /// The parts of `filter` are tested as soon as a row has what they name,
     /// so that the rows they leave out are not joined with anything. See
@@ -126,8 +213,9 @@ impl<'a> Sources<'a> {
     /// so there have to be several sources.
     pub(crate) fn joined(
         &self,
-        joins: &[Join],
+        joins: Vec<Joining>,
         filter: Option<&Condition>,
+        most: usize,
     ) -> Result<Joined<'_>, FerrousDBError> {
         debug_assert!(self.are_several());
         let Some(first) = self.sources.first() else {
@@ -137,22 +225,9 @@ impl<'a> Sources<'a> {
                 columns: &self.columns,
             });
         };
-        // What an `ON` can name is what is on its left, and itself. One that
-        // is wrong is told when its turn comes, as the ones before it may fail
-        // first.
-        let ons = (1..self.sources.len()).map(|at| {
-            let on = joins.get(at - 1).and_then(|join| join.on.as_deref());
-            on.map(|text| Condition::parse(&First(self, at + 1), text))
-        });
-        let ons: Vec<Option<Result<Condition, FerrousDBError>>> = ons.collect();
-        let may_fail = |on: &Option<Result<Condition, FerrousDBError>>| match on {
-            Some(Ok(on)) => !on.never_fails(),
-            Some(Err(_)) => true,
-            None => false,
-        };
-        let last_to_fail = ons
+        let last_to_fail = joins
             .iter()
-            .rposition(may_fail)
+            .rposition(|join| !join.never_fails())
             .map_or(0, |before| before + 1);
         let tests = Tests::new(self, filter, last_to_fail);
 
@@ -171,9 +246,11 @@ impl<'a> Sources<'a> {
             },
             columns: &self.columns,
         };
-        for (before, on) in ons.into_iter().enumerate() {
-            let kind = joins.get(before).map_or(JoinKind::Cross, |join| join.kind);
-            joined = self.join(joined, before + 1, kind, on.transpose()?, &tests)?;
+        // What comes after the last one takes the rows as they are.
+        let last = joins.len();
+        for (at, Joining { kind, on }) in (1..).zip(joins) {
+            let most = if at == last { most } else { usize::MAX };
+            joined = self.join(joined, at, kind, on.transpose()?, &tests, most)?;
         }
         Ok(joined)
     }
@@ -193,7 +270,11 @@ impl<'a> Sources<'a> {
     }
 
     /// The rows of `left` with those of the source at `at`, as `on` says they
-    /// go together.
+    /// go together. No more are looked for once there are `most`.
+    ///
+    /// As a part of the function that calls it, it was measured to take 15%
+    /// longer to join two tables by an index.
+    #[inline(never)]
     fn join<'r>(
         &'r self,
         left: Joined<'r>,
@@ -201,6 +282,7 @@ impl<'a> Sources<'a> {
         kind: JoinKind,
         on: Option<Condition>,
         tests: &Tests,
+        most: usize,
     ) -> Result<Joined<'r>, FerrousDBError> {
         let right = &self.sources[at];
         let rows = &right.table.rows;
@@ -213,7 +295,11 @@ impl<'a> Sources<'a> {
         let mut joined = Vec::new();
         let mut one: Vec<Option<&Row>> = Vec::with_capacity(left.width + 1);
         let columns = self.columns.as_slice();
+        let enough = most.saturating_mul(left.width + 1);
         for row in left.rows.chunks(left.width) {
+            if joined.len() >= enough {
+                break;
+            }
             let record = JoinedRow {
                 parts: row,
                 columns,

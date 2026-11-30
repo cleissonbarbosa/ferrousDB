@@ -88,6 +88,13 @@ commit `d1c4d81`.
   test with 50,000 orders and 150,000 items, joining three tables for one order took 1.6 ms
   instead of 25 ms, and a trigger that finds its row by an indexed `id`, fired for 10,000
   rows, 0.2 s instead of 1.0 s.
+- A view makes no more rows than the statement that reads it wants. What a `WHERE` or an `ON`
+  says of its columns is tested on the rows it is made of, where an index may answer it, and so
+  are the values that a `JOIN` looks for in it when they are few. Columns that are not read are
+  not computed, and with only a `LIMIT` it stops at the last row of that. One order of a view of
+  129,000 rows took 66 ms, and takes 0.1 ms. A view that may fail for some row, as by arithmetic
+  or `SUM`, is still read whole, and fails if it does. A view read alone gives its rows without
+  copying them.
 - Constraints: `NOT NULL`, `UNIQUE`, `PRIMARY KEY`, `CHECK` and `REFERENCES`, read
   from `CREATE TABLE` and enforced on every change. A change that breaks one
   leaves the database as it was.
@@ -208,6 +215,10 @@ commit `d1c4d81`.
 - A change to a table that foreign keys point to copied all of its keys, even if none of them
   changed. 10,000 updates by key on 10,000 rows of a table that points to itself took 16.9 s, and
   take 1.6 s.
+- A statement took 0.3 ms more for each time it named a column by a word that is also a keyword,
+  such as `id`, `name`, `date` or `status`, in an expression or in the columns of a `JOIN`. Whether
+  such a word needs quotes was found out each time, and now is once. Joining three tables for one
+  order, all of them by index, took 0.38 ms, and takes 0.06 ms.
 - A `CREATE TRIGGER` is refused whole, as `Unsupported SQL command: CREATE TRIGGER`. The shell and
   the GUI ended it at the first `;` of its body: the statements after that were run by
   themselves, and its `END` was read as a `COMMIT`. In the GUI, that `END` also made `Tudo ou

@@ -487,6 +487,15 @@ impl Condition {
         parts
     }
 
+    /// The condition that all of these are true, if there are any.
+    pub(crate) fn all(parts: impl IntoIterator<Item = Condition>) -> Option<Condition> {
+        let mut parts: Vec<Condition> = parts.into_iter().collect();
+        match parts.len() {
+            0 | 1 => parts.pop(),
+            _ => Some(Condition::And(parts)),
+        }
+    }
+
     /// Whether it is true, false or unknown for every row there can be, and
     /// never fails as `1 / n > 0` does where `n` is 0. See
     /// [`Scalar::never_fails`].

@@ -26,10 +26,11 @@ use super::{
     condition::Condition,
     error_handling::FerrousDBError,
     filter,
-    join::Sources,
+    join::{Joining, Sources},
     row::{DataType, Row, Slot},
     scalar::{joined, AsWritten, Column, Columns, Kind, Names, Record, Scalar},
     table::Table,
+    wanted::Wanted,
 };
 
 /// What a statement produced.
@@ -895,65 +896,184 @@ pub(crate) fn matching<'a, 'f, I: Iterator<Item = &'a Row>>(
 }
 
 /// Runs `select` on `sources`, which are what it says it reads.
-pub(crate) fn run(select: &Select, sources: &Sources) -> Result<ResultSet, FerrousDBError> {
-    run_typed(select, sources).map(|(result, _)| result)
+#[cfg(test)]
+pub(crate) fn run(select: &Select, sources: Sources) -> Result<ResultSet, FerrousDBError> {
+    Prepared::new(select, &sources)?.run(sources)
 }
 
-/// Runs `select` on `sources`, and says the type of each column of the result,
-/// where it has one.
-pub(crate) fn run_typed(
-    select: &Select,
-    sources: &Sources,
-) -> Result<(ResultSet, Vec<Option<String>>), FerrousDBError> {
-    let filter = select
-        .condition
-        .as_deref()
-        .map(|condition| Condition::parse(sources, condition))
-        .transpose()?;
-    let query = Query::new(select, sources)?;
-    let rows = match sources.only() {
-        Some(source) => {
-            let table = &source.table;
-            let places = filter
-                .as_ref()
-                .and_then(|filter| filter::places(table, &source.indexes, filter));
-            let mut failed = Ok(());
-            let rows = match &places {
-                // An index tells which rows to read.
-                Some(places) => {
-                    let found = filter::rows_at(&table.rows, places).map(|(_, row)| row);
-                    query.rows(matching(found, filter.as_ref(), &mut failed))?
+/// A `SELECT` that is ready to be run. What it names was found in what it
+/// reads, of which no row has been looked at.
+pub(crate) struct Prepared {
+    pub(super) joins: Vec<Joining>,
+    /// The `WHERE`, if there is one.
+    pub(super) filter: Option<Condition>,
+    /// What else is wanted of the rows that it reads, see [`super::wanted`].
+    pub(super) wanted: Vec<Wanted>,
+    query: Query,
+}
+
+impl Prepared {
+    /// Makes `select` ready to be run on `sources`, which are what it says it
+    /// reads. Their rows may still be missing.
+    pub(crate) fn new(select: &Select, sources: &Sources) -> Result<Prepared, FerrousDBError> {
+        let filter = select
+            .condition
+            .as_deref()
+            .map(|condition| Condition::parse(sources, condition))
+            .transpose()?;
+        Ok(Prepared {
+            query: Query::new(select, sources)?,
+            joins: sources.joinings(&select.joins),
+            filter,
+            wanted: Vec::new(),
+        })
+    }
+
+    /// The name of each column of the result, and its type where it has one.
+    pub(crate) fn columns<'p>(
+        &'p self,
+        sources: &'p Sources,
+    ) -> impl ExactSizeIterator<Item = (&'p str, Option<&'p str>)> {
+        self.query.outputs.iter().map(|output| {
+            let kind = match &output.scalar {
+                // One that a table was given without being known.
+                Scalar::Column(Column {
+                    slot: Some(slot), ..
+                }) if output.kind.is_none() => sources.declared(*slot),
+                _ => output.kind,
+            };
+            (output.name.as_str(), kind)
+        })
+    }
+
+    /// Runs it on `sources`, which are those it was made ready for.
+    pub(crate) fn run(self, mut sources: Sources) -> Result<ResultSet, FerrousDBError> {
+        let most = self.first_rows().filter(|_| self.reads_without_failing());
+        let Prepared {
+            joins,
+            filter,
+            wanted,
+            query,
+        } = self;
+        let wanted = wanted.into_iter().map(|one| one.condition);
+        let filter = Condition::all(filter.into_iter().chain(wanted));
+        let taken = query.taken();
+        let rows = match taken.and_then(|places| Some((places, sources.take_rows()?))) {
+            Some((places, rows)) => query.plan.take(&places, rows, filter.as_ref())?,
+            None => query.read(&sources, joins, filter.as_ref(), most)?,
+        };
+        let columns = query.outputs.into_iter().map(|output| output.name);
+        let columns = columns.collect();
+        Ok(ResultSet { columns, rows })
+    }
+
+    /// Whether telling which rows are in the result fails for none there can
+    /// be.
+    pub(super) fn reads_without_failing(&self) -> bool {
+        let filter = self.filter.as_ref();
+        // What is wanted of them never fails, or it would not be there.
+        filter.is_none_or(Condition::never_fails) && self.joins.iter().all(Joining::never_fails)
+    }
+
+    /// How many rows it needs, if those are the first ones that there are.
+    fn first_rows(&self) -> Option<usize> {
+        let plan = &self.query.plan;
+        let are_first = self.query.grouping.is_none() && plan.order.is_empty() && !plan.distinct;
+        let limit = plan.limit.filter(|_| are_first)?;
+        Some(limit.saturating_add(plan.offset))
+    }
+
+    /// How many rows it needs of the source at `at`, if those are the first
+    /// ones.
+    pub(super) fn first_rows_of(&self, sources: &Sources, at: usize) -> Option<usize> {
+        let takes_all = self.filter.is_none() && self.wanted.is_empty();
+        let is_only = at == 0 && sources.only().is_some();
+        self.first_rows().filter(|_| takes_all && is_only)
+    }
+
+    /// Gives no more than the first `count` rows, unless something may fail
+    /// for the others.
+    pub(super) fn stop_after(&mut self, count: usize) {
+        if self.reads_without_failing() && self.query.plan.never_fails() {
+            let limit = &mut self.query.plan.limit;
+            *limit = Some(limit.map_or(count, |limit| limit.min(count)));
+        }
+    }
+
+    /// The columns whose values it may ask for, by their places among those of
+    /// the sources.
+    pub(super) fn columns_read(&self) -> HashSet<usize> {
+        let mut read = HashSet::new();
+        let mut visit = |scalar: &Scalar| {
+            if let Scalar::Column(Column {
+                slot: Some(Slot::Column(at)),
+                ..
+            }) = scalar
+            {
+                read.insert(*at);
+            }
+        };
+        let ons = self.joins.iter().filter_map(Joining::condition);
+        let wanted = self.wanted.iter().map(|one| &one.condition);
+        for condition in ons.chain(&self.filter).chain(wanted) {
+            condition.visit(&mut visit);
+        }
+        let query = &self.query;
+        match &query.grouping {
+            // The rest is computed from these.
+            Some(grouping) => {
+                let aggregates = grouping.aggregates.iter().filter_map(Aggregate::on);
+                for scalar in grouping.keys.iter().chain(aggregates) {
+                    scalar.visit(&mut visit);
                 }
-                None => query.rows(matching(table.rows.iter(), filter.as_ref(), &mut failed))?,
-            };
-            failed?;
-            rows
+            }
+            None => {
+                let order = query.plan.order.iter().map(|key| &key.scalar);
+                for scalar in query.plan.outputs.iter().chain(order) {
+                    scalar.visit(&mut visit);
+                }
+            }
         }
-        None if sources.are_several() => {
-            let joined = sources.joined(&select.joins, filter.as_ref())?;
-            query.rows(joined.iter())?
+        read
+    }
+
+    /// Gives NULL in the columns of the result that are not `read`, unless
+    /// computing them may fail.
+    pub(super) fn leave_out_columns(&mut self, read: impl Fn(usize) -> bool) {
+        // They tell its rows apart.
+        if self.query.plan.distinct {
+            return;
         }
-        // Without a FROM there is one row, of no columns.
-        None => {
-            let row = Row {
-                id: 0,
-                values: Vec::new(),
-            };
-            let is_kept = filter.map_or(Ok(true), |filter| filter.matches(&row))?;
-            query.rows(is_kept.then_some(&row).into_iter())?
+        for (at, output) in self.query.plan.outputs.iter_mut().enumerate() {
+            if !read(at) && output.never_fails() {
+                *output = Scalar::Null;
+            }
         }
-    };
-    let types = query.outputs.iter().map(|output| match &output.scalar {
-        // One that a table was given without being known.
-        Scalar::Column(Column {
-            slot: Some(slot), ..
-        }) if output.kind.is_none() => sources.declared(*slot).map(str::to_string),
-        _ => output.kind.map(str::to_string),
-    });
-    let types = types.collect();
-    let columns = query.outputs.into_iter().map(|output| output.name);
-    let columns = columns.collect();
-    Ok((ResultSet { columns, rows }, types))
+    }
+
+    /// Whether the result is the same when it reads fewer rows, but for the
+    /// rows that would come of the others.
+    pub(super) fn can_leave_out(&self) -> bool {
+        let Query { grouping, plan, .. } = &self.query;
+        // Without keys there is a group even of no rows.
+        let in_groups = grouping
+            .as_ref()
+            .is_none_or(|grouping| !grouping.keys.is_empty() && grouping.never_fails());
+        // The place of a row says whether a LIMIT has it.
+        plan.limit.is_none() && plan.offset == 0 && plan.never_fails() && in_groups
+    }
+
+    /// Leaves out the rows of the result that what is `wanted` of them is not
+    /// true for, without computing the rest of them, where that can be told
+    /// from what they are made of.
+    pub(super) fn leave_out(&mut self, wanted: Vec<Wanted>) {
+        if self.can_leave_out() {
+            let wanted = wanted.into_iter();
+            let traced = wanted.filter_map(|one| one.traced(&|at| self.query.origin(at)));
+            let traced: Vec<Wanted> = traced.collect();
+            self.wanted.extend(traced);
+        }
+    }
 }
 
 /// A column of the result.
@@ -1049,6 +1169,78 @@ impl Query {
                 offset: select.offset,
             },
         })
+    }
+
+    /// The rows that those of `sources` give, if `filter` is true for them.
+    /// Only the first `most` of those are needed, if it says so.
+    fn read(
+        &self,
+        sources: &Sources,
+        joins: Vec<Joining>,
+        filter: Option<&Condition>,
+        most: Option<usize>,
+    ) -> Result<Vec<Vec<Option<DataType>>>, FerrousDBError> {
+        match sources.only() {
+            Some(source) => {
+                let rows = &source.table.rows;
+                let places = filter
+                    .and_then(|filter| filter::places(&source.table, &source.indexes, filter));
+                let mut failed = Ok(());
+                let rows = match &places {
+                    // An index tells which rows to read.
+                    Some(places) => {
+                        let found = filter::rows_at(rows, places).map(|(_, row)| row);
+                        self.rows(matching(found, filter, &mut failed))?
+                    }
+                    None => self.rows(matching(rows.iter(), filter, &mut failed))?,
+                };
+                failed?;
+                Ok(rows)
+            }
+            None if sources.are_several() => {
+                let joined = sources.joined(joins, filter, most.unwrap_or(usize::MAX))?;
+                self.rows(joined.iter())
+            }
+            // Without a FROM there is one row, of no columns.
+            None => {
+                let row = Row {
+                    id: 0,
+                    values: Vec::new(),
+                };
+                let is_kept = filter.map_or(Ok(true), |filter| filter.matches(&row))?;
+                self.rows(is_kept.then_some(&row).into_iter())
+            }
+        }
+    }
+
+    /// Where the columns of the result are in the rows that are read, if its
+    /// rows are those with nothing computed, so that their values can be taken
+    /// from them. NULL is nowhere.
+    fn taken(&self) -> Option<Vec<Option<usize>>> {
+        let Plan {
+            order, distinct, ..
+        } = &self.plan;
+        if self.grouping.is_some() || !order.is_empty() || *distinct {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let outputs = self.plan.outputs.iter().map(|output| match output {
+            Scalar::Null => Some(None),
+            Scalar::Column(Column {
+                slot: Some(Slot::Column(at)),
+                ..
+            }) if seen.insert(*at) => Some(Some(*at)),
+            _ => None,
+        });
+        outputs.collect()
+    }
+
+    /// What the column of the result at `at` is made of, if that tells it of
+    /// each row that is read. In groups, what has no aggregate is made of what
+    /// they are grouped by, which is the same for all their rows.
+    fn origin(&self, at: usize) -> Option<&Scalar> {
+        let scalar = &self.outputs.get(at)?.scalar;
+        (!scalar.has_aggregate()).then_some(scalar)
     }
 
     fn rows<'r, R: Record<'r>>(
@@ -1273,6 +1465,13 @@ struct Direction {
 }
 
 impl Plan {
+    /// Whether what it computes has a value, or NULL, for every record there
+    /// can be.
+    fn never_fails(&self) -> bool {
+        let order = self.order.iter().map(|key| &key.scalar);
+        self.outputs.iter().chain(order).all(Scalar::never_fails)
+    }
+
     fn rows<'r, R: Record<'r>>(
         &self,
         records: impl Iterator<Item = R>,
@@ -1299,6 +1498,41 @@ impl Plan {
                 .unwrap_or(Ordering::Equal)
         });
         self.slice(sorted.into_iter().map(|index| records[index]))
+    }
+
+    /// The rows with the values that are at `places` of those that satisfy
+    /// `filter`, which are not copied. Reads no more than it takes to fill the
+    /// limit.
+    fn take(
+        &self,
+        places: &[Option<usize>],
+        rows: Vec<Row>,
+        filter: Option<&Condition>,
+    ) -> Result<Vec<Vec<Option<DataType>>>, FerrousDBError> {
+        let limit = self.limit.unwrap_or(usize::MAX);
+        let mut left_out = self.offset;
+        let width = rows.first().map_or(0, |row| row.values.len());
+        let are_all = places.iter().copied().eq((0..width).map(Some));
+        let mut taken = Vec::new();
+        let mut rows = rows.into_iter();
+        while taken.len() < limit {
+            let Some(mut row) = rows.next() else {
+                break;
+            };
+            if matches!(filter, Some(filter) if !filter.matches(&row)?) {
+                continue;
+            }
+            if left_out > 0 {
+                left_out -= 1;
+                continue;
+            }
+            let mut take = |at: &Option<usize>| row.values.get_mut((*at)?)?.take();
+            taken.push(match are_all {
+                true => row.values,
+                false => places.iter().map(&mut take).collect(),
+            });
+        }
+        Ok(taken)
     }
 
     /// Reads no more records than it takes to fill the limit, and copies only
@@ -1401,6 +1635,14 @@ impl Grouping {
             ..Column::named(scalar.plain())
         });
         Ok(true)
+    }
+
+    /// Whether there is nothing to fail in telling the groups apart, in what
+    /// is computed of them and in telling which are kept.
+    fn never_fails(&self) -> bool {
+        self.keys.iter().all(Scalar::never_fails)
+            && self.aggregates.iter().all(Aggregate::never_fails)
+            && self.filter.as_ref().is_none_or(Condition::never_fails)
     }
 
     /// The groups of `rows` that are kept, in the order of their first rows.
@@ -1544,7 +1786,7 @@ mod tests {
             table: Cow::Borrowed(table),
             indexes: Vec::new(),
         };
-        run(&read(sql)?, &Sources::new(vec![source]))
+        run(&read(sql)?, Sources::new(vec![source]))
     }
 
     /// The rows `sql` returns from the items, as `lamp|10|-`.
@@ -2271,10 +2513,10 @@ mod tests {
             ("SELECT COUNT(*)", "No FROM clause"),
             ("SELECT 1 HAVING true", "No FROM clause"),
         ] {
-            let sources = Sources::new(Vec::new());
+            let sources = || Sources::new(Vec::new());
             let result = match sql.contains("FROM items") {
                 true => run_on(&items(), sql),
-                false => read(sql).and_then(|select| run(&select, &sources)),
+                false => read(sql).and_then(|select| run(&select, sources())),
             };
             let err = result.expect_err(sql).to_string();
             assert!(err.contains(words), "{sql}: {err}");
