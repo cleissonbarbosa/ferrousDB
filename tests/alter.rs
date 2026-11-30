@@ -54,7 +54,7 @@ fn check_indexes(db: &FerrousDB) {
         let mut fresh = index.clone();
         fresh.rebuild(table);
         assert!(*index == fresh, "{name}");
-        let column = index.column_name();
+        let column = index.column_name().unwrap();
         assert!(table.schema.iter().any(|one| one.name == column), "{name}");
     }
 }
@@ -305,7 +305,7 @@ fn a_renamed_column_takes_everything_with_it() {
         rows(&db, "SELECT number, years, \"home town\" FROM people"),
         [["1", "30", "1"], ["2", "NULL", "2"], ["3", "41", "NULL"]]
     );
-    assert_eq!(db.indexes["by_city"].column_name(), "home town");
+    assert_eq!(db.indexes["by_city"].column_name(), Some("home town"));
     check_indexes(&db);
     refused(
         &mut db,
@@ -340,7 +340,7 @@ fn names_can_be_exchanged() {
     ]);
     assert_eq!(columns(&db, "t"), ["b INTEGER CHECK (b < a)", "a INTEGER"]);
     assert_eq!(rows(&db, "SELECT a, b FROM t"), [["2", "1"], ["4", "3"]]);
-    assert_eq!(db.indexes["on_a"].column_name(), "b");
+    assert_eq!(db.indexes["on_a"].column_name(), Some("b"));
     check_indexes(&db);
     refused(&mut db, &[("INSERT INTO t (a, b) VALUES (1, 2)", "CHECK")]);
 }
@@ -755,12 +755,23 @@ fn what_cannot_be_done_is_refused() {
     refused(
         &mut db,
         &[
-            ("ALTER TABLE people ADD UNIQUE (name)", "ADD UNIQUE (name)"),
             (
-                "ALTER TABLE people ADD CONSTRAINT k CHECK (age > 1)",
-                "ADD CONSTRAINT",
+                "ALTER TABLE people ADD UNIQUE (name)",
+                "UNIQUE (name) without a name in ALTER TABLE, as MODIFY COLUMN name does it",
             ),
-            ("ALTER TABLE people DROP CONSTRAINT k", "DROP CONSTRAINT"),
+            (
+                "ALTER TABLE people ADD CONSTRAINT k PRIMARY KEY (name)",
+                "A PRIMARY KEY with a name",
+            ),
+            (
+                "ALTER TABLE people DROP CONSTRAINT k",
+                "Table 'people' has no constraint called 'k'",
+            ),
+            (
+                "ALTER TABLE people DROP CONSTRAINT IF EXISTS k",
+                "IF EXISTS",
+            ),
+            ("ALTER TABLE people DROP CONSTRAINT k CASCADE", "CASCADE"),
             ("ALTER TABLE people DROP PRIMARY KEY", "DROP PRIMARY KEY"),
             ("ALTER TABLE people DROP COLUMN name CASCADE", "CASCADE"),
             ("ALTER TABLE people DROP COLUMN IF EXISTS name", "IF EXISTS"),

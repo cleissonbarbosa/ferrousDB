@@ -407,6 +407,15 @@ impl Condition {
         }
     }
 
+    /// The name of a function in it that is not the same when it is computed
+    /// again, if there is one.
+    pub(crate) fn volatile(&self) -> Option<&'static str> {
+        let mut found = None;
+        // Each expression tells of those in it.
+        self.visit(&mut |scalar| found = found.or_else(|| scalar.volatile()));
+        found
+    }
+
     /// Calls `change` with each expression in it, as [`Scalar::change`] does.
     pub(crate) fn change(
         &mut self,

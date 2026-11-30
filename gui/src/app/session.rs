@@ -410,15 +410,18 @@ impl Session {
                 if row >= overlay.row_count() {
                     return None;
                 }
-                let editable = !table.is_view();
+                let of = table.columns.get(column)?;
+                let computed = of.generated && !table.is_view();
+                let editable = !table.is_view() && !of.generated;
                 let id = editable.then(|| (overlay.row_id(row), column));
                 let value = overlay.cell(row, column);
                 let text = CellText {
-                    title: title(&table.columns.get(column)?.name, overlay.row_number(row)),
+                    title: title(&of.name, overlay.row_number(row)),
                     is_null: value.is_none(),
                     original: value.clone().unwrap_or_default(),
                     text: value.clone().unwrap_or_default(),
-                    error: None,
+                    error: computed
+                        .then(|| format!("Só dá para ver. {}", crate::pending::computed(&of.name))),
                     editable,
                     bytes: bytes_of(table.columns.get(column)?, value.as_deref()),
                 };

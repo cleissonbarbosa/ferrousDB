@@ -14,7 +14,7 @@ use std::{
 use common::{quote, rounds, seed, text, values, Rng, TempDir};
 use ferrous_db::{
     ColumnSchema, Constraint, DataType, FerrousDB, FerrousDBError, IndexType, Output, PageResult,
-    Row,
+    Reference, Row,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1277,10 +1277,7 @@ fn a_row_that_is_referred_to_stays() {
     };
     db.create_table("parent", vec![column("id", vec![Constraint::PrimaryKey])])
         .unwrap();
-    let reference = Constraint::ForeignKey {
-        ref_table: "parent".to_string(),
-        ref_column: "id".to_string(),
-    };
+    let reference = Constraint::ForeignKey(Reference::new("parent", "id"));
     db.create_table("child", vec![column("parent", vec![reference])])
         .unwrap();
     let id = |n| DataType::Integer(n);

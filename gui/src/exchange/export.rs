@@ -8,7 +8,8 @@ use std::{
 };
 
 use ferrous_db::{
-    sql_name, Alteration, ColumnSchema, Constraint, DataType, FerrousDB, Table, View,
+    sql_name, Alteration, ColumnSchema, Constraint, DataType, FerrousDB, Table, TableConstraint,
+    TableRule, View,
 };
 use serde::{Deserialize, Serialize};
 
@@ -128,14 +129,17 @@ pub fn table(
         }
         Format::Sql => {
             let mut out = out;
-            if options.create {
-                if let Some(definition) = Definition::of(db, name) {
-                    for statement in sql::definition(&definition) {
-                        writeln!(out, "{statement}\n")?;
-                    }
+            let definition = Definition::of(db, name).filter(|_| options.create);
+            if let Some(definition) = &definition {
+                let indexes = sql::indexes(definition);
+                for statement in [sql::table(definition)].into_iter().chain(indexes) {
+                    writeln!(out, "{statement}\n")?;
                 }
             }
             insert(&mut out, table, rows)?;
+            for trigger in definition.iter().flat_map(sql::triggers) {
+                writeln!(out, "{trigger}\n")?;
+            }
             out.flush()?;
         }
     }
@@ -171,13 +175,25 @@ pub fn result(
     Ok(rows.len())
 }
 
+/// Writes the statements that add rows to a table. The columns that the
+/// database computes are left out, as it takes no value for them.
 fn insert<'a>(
     out: &mut impl Write,
     table: &Table,
     rows: impl Iterator<Item = &'a ferrous_db::Row>,
 ) -> io::Result<()> {
-    let names: Vec<String> = (table.schema.iter())
-        .map(|column| sql_name(&column.name))
+    let written: Vec<usize> = (0..table.schema.len())
+        .filter(|column| table.schema[*column].generated().is_none())
+        .collect();
+    if written.is_empty() {
+        // Every column is computed, so a row brings nothing.
+        for _ in rows {
+            writeln!(out, "INSERT INTO {} DEFAULT VALUES;", sql_name(&table.name))?;
+        }
+        return out.write_all(b"\n");
+    }
+    let names: Vec<String> = (written.iter())
+        .map(|column| sql_name(&table.schema[*column].name))
         .collect();
     let start = format!(
         "INSERT INTO {} ({}) VALUES\n",
@@ -186,8 +202,8 @@ fn insert<'a>(
     );
     let (mut count, mut bytes) = (0, 0);
     for row in rows {
-        let values: Vec<String> = (0..table.schema.len())
-            .map(|column| literal(row.get(column)))
+        let values: Vec<String> = (written.iter())
+            .map(|column| literal(row.get(*column)))
             .collect();
         let line = format!("({})", values.join(", "));
         if count > 0 && (count >= MOST_ROWS || bytes + line.len() > MOST_BYTES) {
@@ -227,15 +243,17 @@ pub fn database(out: impl Write, db: &FerrousDB, options: Options) -> io::Result
     writeln!(out, "-- Banco do FerrousDB em SQL.\n\nBEGIN;\n")?;
     if options.create {
         for name in &order {
-            let columns = (db.tables[name].schema.iter())
-                .map(|column| without_keys(column, |key| later.contains(&(name.as_str(), key))));
-            let columns: Vec<String> = columns.map(|column| column.to_sql()).collect();
-            writeln!(
-                out,
-                "CREATE TABLE {} (\n    {}\n);\n",
-                sql_name(name),
-                columns.join(",\n    ")
-            )?;
+            let waits = |key: &str| later.contains(&(name.as_str(), key));
+            let columns = db.tables[name].schema.iter();
+            let columns: Vec<ColumnSchema> =
+                columns.map(|column| without_keys(column, waits)).collect();
+            let constraints = db.tables[name].constraints.iter();
+            let constraints: Vec<String> = constraints
+                .filter(|one| !key_of(one).is_some_and(waits))
+                .map(TableConstraint::to_sql)
+                .collect();
+            let table = sql::create_table(name, &columns, &constraints);
+            writeln!(out, "{table}\n")?;
         }
     }
     if options.rows {
@@ -253,29 +271,34 @@ pub fn database(out: impl Write, db: &FerrousDB, options: Options) -> io::Result
                 keys.into_iter()
                     .any(|key| later.contains(&(name.as_str(), key)))
             });
+            let waits = |key: &str| later.contains(&(name.as_str(), key));
+            let constraints = db.tables[name].constraints.iter();
+            let constraints = constraints.filter(|one| key_of(one).is_some_and(waits));
+            let constraints = constraints.map(|one| Alteration::AddConstraint(one.clone()));
             let changes: Vec<String> = waiting
-                .map(|column| {
-                    let change = Alteration::ModifyColumn {
-                        column: column.clone(),
-                        place: None,
-                    };
-                    change.to_string()
+                .map(|column| Alteration::ModifyColumn {
+                    column: column.clone(),
+                    place: None,
                 })
+                .chain(constraints)
+                .map(|change| change.to_string())
                 .collect();
             if !changes.is_empty() {
                 let changes = changes.join(",\n    ");
                 writeln!(out, "ALTER TABLE {}\n    {changes};\n", sql_name(name))?;
             }
         }
-        for name in &order {
-            let definition = Definition::of(db, name);
-            let statements = definition.map_or_else(Vec::new, |one| sql::definition(&one));
-            for index in statements.iter().skip(1) {
-                writeln!(out, "{index}\n")?;
-            }
+        let definitions = order.iter().filter_map(|name| Definition::of(db, name));
+        let definitions: Vec<Definition> = definitions.collect();
+        for index in definitions.iter().flat_map(sql::indexes) {
+            writeln!(out, "{index}\n")?;
         }
         for view in views_in_order(db) {
             writeln!(out, "{};\n", view.to_sql())?;
+        }
+        // The last ones, so that nothing here fires them.
+        for trigger in definitions.iter().flat_map(sql::triggers) {
+            writeln!(out, "{trigger}\n")?;
         }
     }
     writeln!(out, "COMMIT;")?;
@@ -313,10 +336,18 @@ pub fn views_in_order(db: &FerrousDB) -> Vec<&View> {
 fn foreign_keys(column: &ColumnSchema) -> Vec<&str> {
     (column.constraints.iter())
         .filter_map(|constraint| match constraint {
-            Constraint::ForeignKey { ref_table, .. } => Some(ref_table.as_str()),
+            Constraint::ForeignKey(to) => Some(to.table.as_str()),
             _ => None,
         })
         .collect()
+}
+
+/// The table that a constraint which is kept in no column points to.
+fn key_of(constraint: &TableConstraint) -> Option<&str> {
+    match &constraint.rule {
+        TableRule::ForeignKey(_, to) => Some(to.table.as_str()),
+        _ => None,
+    }
 }
 
 /// A column without the keys to some tables.
@@ -324,7 +355,7 @@ fn without_keys(column: &ColumnSchema, gone: impl Fn(&str) -> bool) -> ColumnSch
     let mut column = column.clone();
     column
         .constraints
-        .retain(|one| !matches!(one, Constraint::ForeignKey { ref_table, .. } if gone(ref_table)));
+        .retain(|one| !matches!(one, Constraint::ForeignKey(to) if gone(&to.table)));
     column
 }
 
@@ -336,7 +367,7 @@ fn creation_order(db: &FerrousDB) -> (Vec<String>, HashSet<(&str, &str)>) {
     let mut points: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut later = HashSet::new();
     for (name, table) in &db.tables {
-        for key in table.schema.iter().flat_map(foreign_keys) {
+        for key in table.foreign_keys().map(|key| key.to.table.as_str()) {
             if key == name {
                 // The rows can be in any order, and in many statements.
                 later.insert((name.as_str(), key));
@@ -502,6 +533,52 @@ mod tests {
         assert!(!dump(&db, options).contains("CREATE"));
     }
 
+    /// What is of no column alone is written too, and no trigger is fired by
+    /// the rows that are written.
+    #[test]
+    fn all_that_a_table_has_is_written() {
+        let db = db(&[
+            "CREATE TABLE a (id INT PRIMARY KEY, up INT, b INT, CONSTRAINT par UNIQUE (id, up), \
+             CONSTRAINT mais CHECK (id > 0), CONSTRAINT self FOREIGN KEY (up) REFERENCES a (id) ON DELETE CASCADE)",
+            "CREATE TABLE b (id INT PRIMARY KEY, a INT, dobro INT AS (a * 2) VIRTUAL, feito TEXT DEFAULT \
+             CURRENT_TIMESTAMP, CONSTRAINT to_a FOREIGN KEY (a) REFERENCES a (id) ON UPDATE CASCADE)",
+            "ALTER TABLE a ADD CONSTRAINT to_b FOREIGN KEY (b) REFERENCES b (id) ON DELETE SET NULL",
+            "CREATE INDEX dois ON a (up, id DESC) WHERE up IS NOT NULL",
+            "CREATE INDEX conta ON b ((a + 1))",
+            "CREATE TRIGGER g AFTER INSERT ON a BEGIN INSERT INTO b (id, a) VALUES (NEW.id + 100, NEW.id); END",
+            "CREATE TRIGGER h AFTER UPDATE OF a ON b WHEN NEW.a > 1 BEGIN DELETE FROM b WHERE id = 1; \
+             UPDATE b SET feito = 'it''s; END' WHERE id = NEW.id; END",
+            // The first points to the second.
+            "INSERT INTO a VALUES (1, 2, NULL), (2, NULL, NULL)",
+            "UPDATE a SET b = 101 WHERE id = 1",
+        ]);
+        let made = run(&dump(&db, Options::default()));
+        same(&made, &db);
+        assert_eq!(made.triggers, db.triggers);
+        assert_eq!(made.to_bytes().unwrap(), db.to_bytes().unwrap());
+        // One table alone.
+        let written = text(|out| {
+            let options = Options {
+                format: Format::Sql,
+                ..Default::default()
+            };
+            table(out, &db, "b", None, options).unwrap();
+        });
+        let trigger = written.find("CREATE TRIGGER h").unwrap();
+        assert!(
+            trigger > written.rfind("INSERT INTO b").unwrap(),
+            "{written}"
+        );
+        assert!(
+            written.contains("CREATE INDEX conta ON b ((a + 1));"),
+            "{written}"
+        );
+        assert!(
+            written.contains("CONSTRAINT to_a FOREIGN KEY (a)"),
+            "{written}"
+        );
+    }
+
     #[test]
     fn tables_that_point_to_one_another_are_made_again() {
         let mut db = db(&[
@@ -518,6 +595,34 @@ mod tests {
         same(&run(&dump(&db, Options::default())), &db);
         db.execute("ALTER TABLE a RENAME TO z").unwrap();
         same(&run(&dump(&db, Options::default())), &db);
+    }
+
+    /// What the database computes is not written as a value, so that the
+    /// statements can be run again.
+    #[test]
+    fn a_column_the_database_computes_is_made_again_without_its_values() {
+        let db = db(&[
+            "CREATE TABLE notas (id INT PRIMARY KEY, a INT, b INT, soma INT GENERATED ALWAYS AS (a + b) STORED UNIQUE, \
+             acima INT REFERENCES notas (soma))",
+            "INSERT INTO notas (id, a, b, acima) VALUES (1, 2, 3, NULL), (2, 4, 4, 5), (3, NULL, 1, 8)",
+            "CREATE TABLE fixa (um INT AS (1) STORED, nome TEXT GENERATED ALWAYS AS ('x') STORED)",
+            "INSERT INTO fixa DEFAULT VALUES",
+            "INSERT INTO fixa DEFAULT VALUES",
+        ]);
+        let written = dump(&db, Options::default());
+        assert!(
+            written.contains("INSERT INTO notas (id, a, b, acima) VALUES\n(1, 2, 3, NULL),"),
+            "{written}"
+        );
+        assert!(
+            written.contains("soma INTEGER GENERATED ALWAYS AS (a + b) STORED UNIQUE"),
+            "{written}"
+        );
+        assert_eq!(
+            written.matches("INSERT INTO fixa DEFAULT VALUES;").count(),
+            2
+        );
+        same(&run(&written), &db);
     }
 
     #[test]

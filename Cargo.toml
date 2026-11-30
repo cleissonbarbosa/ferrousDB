@@ -19,6 +19,8 @@ serde = { version = "1.0.204", features = ["derive"] }
 sqlparser = "0.51.0"
 thiserror = "1.0"
 serde_json = "1.0"
+# The bytes of RANDOMBLOB, which the standard library has nothing for.
+getrandom = "0.4"
 
 # The shell. Its name is the one people install, so it is not just `repl`.
 [[bin]]

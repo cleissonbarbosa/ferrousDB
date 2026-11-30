@@ -246,6 +246,54 @@ fn a_column_is_added_renamed_and_kept() {
     assert!(!runs[0].failed);
 }
 
+/// What a column is computed from is seen in a table that has such a column,
+/// and goes on being so through the other changes.
+#[test]
+fn what_a_column_is_computed_from_is_seen_and_kept() {
+    let mut db = store();
+    db.execute(
+        "ALTER TABLE produtos ADD COLUMN reais REAL GENERATED ALWAYS AS (centavos / 100.0) STORED",
+    )
+    .unwrap();
+    let mut window = window_with(db, Theme::Light, vec2(1360.0, 820.0));
+    session(&mut window).open_structure("produtos");
+    settle(&mut window);
+    use egui_kittest::kittest::NodeT as _;
+    let field = window.get_by_label("Calculada de, coluna 5");
+    let node = field.accesskit_node();
+    assert_eq!(node.value().as_deref(), Some("centavos / 100.0"));
+    assert!(node.is_disabled(), "it is not written here");
+    assert!(window.query_by_label("Calculada de, coluna 1").is_none());
+    assert!(statements(&mut window).is_empty());
+
+    write(&mut window, "Nome, coluna 3", "preco");
+    click(&mut window, "Única, coluna 5");
+    assert_eq!(
+        statements(&mut window),
+        ["ALTER TABLE produtos\n    RENAME COLUMN centavos TO preco,\n    MODIFY COLUMN reais REAL UNIQUE GENERATED ALWAYS AS (preco / 100.0) STORED;"]
+    );
+    ctrl(&mut window, Key::S);
+    assert_eq!(problem(&mut window), None);
+    assert_eq!(
+        columns(&mut window, "produtos")[2..],
+        [
+            "preco INTEGER NOT NULL CHECK (preco > 0)",
+            "categoria_id INTEGER NOT NULL REFERENCES categorias (id)",
+            "reais REAL UNIQUE GENERATED ALWAYS AS (preco / 100.0) STORED",
+        ]
+    );
+    let field = window.get_by_label("Calculada de, coluna 5");
+    assert_eq!(
+        field.accesskit_node().value().as_deref(),
+        Some("preco / 100.0")
+    );
+
+    // A table without one has no place for it.
+    session(&mut window).open_structure("cidades");
+    settle(&mut window);
+    assert!(window.query_by_label("Calculada de, coluna 1").is_none());
+}
+
 #[test]
 fn boxes_and_lists_change_the_definition() {
     let mut window = structure_of("clientes");
@@ -912,4 +960,39 @@ fn the_diagram_follows_the_tables() {
     press(&mut empty, Key::F7);
     settle(&mut empty);
     empty.get_by_label("O diagrama aparece quando houver tabelas.");
+}
+
+/// What has no field is shown, and nothing that is changed takes it away.
+#[test]
+fn what_is_defined_in_sql_is_shown_and_kept() {
+    let mut db = FerrousDB::in_memory();
+    for statement in [
+        "CREATE TABLE recursos (id TEXT PRIMARY KEY DEFAULT (LOWER(HEX(RANDOMBLOB(16)))), dono TEXT AS (UPPER(id)) VIRTUAL, pai TEXT, versao INTEGER DEFAULT 1, CONSTRAINT pai_existe FOREIGN KEY (pai) REFERENCES recursos (id) ON DELETE SET NULL ON UPDATE CASCADE, UNIQUE (pai, versao))",
+        "CREATE INDEX por_pai ON recursos (pai, versao DESC) WHERE versao > 1",
+        "CREATE TRIGGER nova_versao AFTER UPDATE ON recursos WHEN NEW.versao = OLD.versao BEGIN UPDATE recursos SET versao = OLD.versao + 1 WHERE id = NEW.id; END",
+        "INSERT INTO recursos (id) VALUES ('a')",
+    ] {
+        db.execute(statement).unwrap();
+    }
+    let mut window = window_with(db, Theme::Light, vec2(1360.0, 820.0));
+    session(&mut window).open_structure("recursos");
+    settle(&mut window);
+    let shown = [
+        "CONSTRAINT pai_existe FOREIGN KEY (pai) REFERENCES recursos (id) ON DELETE SET NULL ON UPDATE CASCADE",
+        "UNIQUE (pai, versao)",
+        "INDEX por_pai (pai, versao DESC) WHERE versao > 1",
+        "TRIGGER nova_versao AFTER UPDATE ON recursos FOR EACH ROW WHEN NEW.versao = OLD.versao",
+    ];
+    for text in shown {
+        window.get_by_label(text);
+    }
+    if let Ok(path) = std::env::var("FERROUS_SHOW") {
+        window.render().unwrap().save(path).unwrap();
+    }
+
+    write(&mut window, "Nome da tabela", "coisas");
+    assert!(
+        problem(&mut window).is_some_and(|told| told.contains("o gatilho nova_versao")),
+        "what a trigger needs is told"
+    );
 }

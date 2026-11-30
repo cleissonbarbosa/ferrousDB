@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 
 use super::{
+    clock,
     db::FerrousDB,
     error_handling::FerrousDBError,
     join::{Source, Sources},
@@ -138,6 +139,7 @@ impl FerrousDB {
 
     /// Runs a `SELECT` over tables and views.
     pub(super) fn select(&self, select: &Select) -> Result<query::ResultSet, FerrousDBError> {
+        let _running = clock::start();
         query::run(select, &self.sources(select, true, 0)?)
     }
 

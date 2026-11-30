@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::OsString,
     fs::{self, File},
     io::{self, Write},
@@ -8,19 +8,24 @@ use std::{
 };
 
 use super::{
+    changes::{NewValues, PlannedUpdate},
+    clock,
     condition::Condition,
-    constraints::{self, ReferencedKeys},
+    constraints,
+    defaults::Defaults,
     error_handling::FerrousDBError,
     file::{self, Unreadable},
-    index::{Index, IndexType},
+    generated::{self, Changed, Generated},
+    index::{Index, IndexKey, IndexType},
     lock::{self, DatabaseLock},
     params::{self, Param},
     permissions::keep_permissions,
     query::{self, Output, ResultSet},
     row::Row,
     scalar::{Kind, Scalar},
-    table::{canonical_type, kept_as, ColumnSchema, Table},
+    table::{canonical_type, kept_as, ColumnSchema, Table, TableConstraint},
     transaction::Transaction,
+    trigger::Trigger,
     undo::{Attempt, Scope},
     view::View,
     write_ahead_log::WriteAheadLog,
@@ -39,31 +44,6 @@ const DEFAULT_PATH: &str = "data.ferrous";
 /// Name of the statement log of [`DEFAULT_PATH`], kept in the same directory.
 const LOG_FILE_NAME: &str = "ferrousdb.log";
 
-/// Rows an UPDATE moves one by one in an index. Moving a row costs as much as
-/// the number of rows with the same value, so for more rows than these the
-/// index is built again, which costs less than the UPDATE has already spent
-/// on looking for them.
-const MAX_INDEX_MOVES: usize = 64;
-
-/// What an UPDATE writes: the columns and the values for them, in the same
-/// order for every row.
-enum NewValues {
-    /// The same for all the rows.
-    Same(Vec<(usize, Option<DataType>)>),
-    /// Those of each row.
-    Each(Vec<Vec<(usize, Option<DataType>)>>),
-}
-
-impl NewValues {
-    /// Those of the row that is the `n`th to be written.
-    fn of(&self, n: usize) -> &[(usize, Option<DataType>)] {
-        match self {
-            NewValues::Same(values) => values,
-            NewValues::Each(rows) => &rows[n],
-        }
-    }
-}
-
 pub enum PageResult<'a> {
     TableNotFound,
     PageOutOfRange,
@@ -76,6 +56,7 @@ pub struct FerrousDB {
     pub tables: HashMap<String, Table>,
     pub indexes: HashMap<String, Index>,
     pub views: HashMap<String, View>,
+    pub triggers: HashMap<String, Trigger>,
     /// File the database is saved to, or `None` for a database that lives
     /// only in memory. It is not part of the saved data.
     path: Option<PathBuf>,
@@ -141,6 +122,7 @@ impl FerrousDB {
             tables: HashMap::new(),
             indexes: HashMap::new(),
             views: HashMap::new(),
+            triggers: HashMap::new(),
             path: None,
             lock: DatabaseLock::default(),
             transaction: None,
@@ -158,8 +140,20 @@ impl FerrousDB {
         scope: Scope<'_>,
         change: impl FnOnce(&mut FerrousDB) -> Result<T, FerrousDBError>,
     ) -> Result<T, FerrousDBError> {
-        let attempt = Attempt::new(self, scope);
-        let result = change(attempt.db)?;
+        self.attempt(|attempt| {
+            attempt.about_to_change(scope);
+            change(attempt.db)
+        })
+    }
+
+    /// The same for a change that is made in steps, each of which says what it
+    /// is about to change.
+    pub(super) fn attempt<T>(
+        &mut self,
+        change: impl FnOnce(&mut Attempt<'_>) -> Result<T, FerrousDBError>,
+    ) -> Result<T, FerrousDBError> {
+        let mut attempt = Attempt::new(self);
+        let result = change(&mut attempt)?;
         if attempt.db.transaction.is_none() && attempt.changed() {
             attempt.db.save()?;
         }
@@ -172,8 +166,19 @@ impl FerrousDB {
         name: &str,
         columns: Vec<ColumnSchema>,
     ) -> Result<(), FerrousDBError> {
+        self.create_constrained_table(name, columns, Vec::new())
+    }
+
+    /// Creates a table with constraints that are kept in none of its columns,
+    /// because they have a name or are about several of them.
+    pub fn create_constrained_table(
+        &mut self,
+        name: &str,
+        columns: Vec<ColumnSchema>,
+        constraints: Vec<TableConstraint>,
+    ) -> Result<(), FerrousDBError> {
         self.apply(Scope::Table(name), |db| {
-            db.create_table_in_place(name, columns)
+            db.create_table_in_place(name, columns, constraints)
         })
     }
 
@@ -181,6 +186,7 @@ impl FerrousDB {
         &mut self,
         name: &str,
         columns: Vec<ColumnSchema>,
+        constraints: Vec<TableConstraint>,
     ) -> Result<(), FerrousDBError> {
         self.check_free(name)?;
         if name.is_empty() || columns.iter().any(|column| column.name.is_empty()) {
@@ -193,7 +199,8 @@ impl FerrousDB {
         let columns = columns.into_iter().map(ColumnSchema::stored);
         let columns = columns.collect::<Result<Vec<_>, _>>()?;
 
-        let table = Table::new(name.to_string(), columns);
+        let mut table = Table::new(name.to_string(), columns);
+        table.constraints = constraints;
         constraints::check_schema(&self.tables, &table)?;
         self.tables.insert(name.to_string(), table);
         Ok(())
@@ -205,10 +212,9 @@ impl FerrousDB {
         column_name: &str,
         index_type: IndexType,
     ) -> Result<(), FerrousDBError> {
-        self.apply(Scope::Table(table_name), |db| {
-            db.add_unnamed_index(table_name, column_name, index_type)
-        })?;
-        Ok(())
+        let column = IndexKey::column(column_name);
+        let index = Index::on(table_name.to_string(), vec![column], None, index_type);
+        self.create_index_on(None, index).map(|_| ())
     }
 
     pub fn insert_into(
@@ -223,87 +229,40 @@ impl FerrousDB {
     /// many they are.
     ///
     /// A column that a row leaves out has its default in it or, without one,
-    /// is NULL. The rows are checked as a whole, so they can reference one
-    /// another in any order.
+    /// is NULL. A generated column is computed, and a row that has a value for
+    /// one is refused. The rows are checked as a whole, so they can reference
+    /// one another in any order.
     pub fn insert_many(
         &mut self,
         table_name: &str,
         rows: Vec<HashMap<String, DataType>>,
     ) -> Result<usize, FerrousDBError> {
+        let _running = clock::start();
         let table = self.table(table_name)?;
+        let defaults = Defaults::of(table)?;
         let rows = rows
             .into_iter()
             .map(|row| {
                 let values = row.into_iter();
-                fitted_row(table, values.map(|(column, value)| (column, Some(value))))
+                let values = values.map(|(column, value)| (column, Some(value)));
+                fitted_row(table, &defaults, values)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.insert_listed(table_name, rows)
+        let rows = filled(table, rows)?;
+        self.attempt(|attempt| attempt.insert(table_name, rows))
     }
 
-    /// Inserts rows of values in the order of the schema, which are of its
-    /// types.
-    fn insert_listed(
-        &mut self,
-        table_name: &str,
-        rows: Vec<Vec<Option<DataType>>>,
-    ) -> Result<usize, FerrousDBError> {
-        self.apply(Scope::NewRows(table_name), |db| {
-            db.insert_in_place(table_name, rows)
-        })
-    }
-
-    fn insert_in_place(
-        &mut self,
-        table_name: &str,
-        rows: Vec<Vec<Option<DataType>>>,
-    ) -> Result<usize, FerrousDBError> {
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
-        let first = table.rows.len();
-        for row in rows {
-            table.add_row(row)?;
-        }
-
-        let Some(table) = self.tables.get(table_name) else {
-            return Ok(0);
-        };
-        let positions: Vec<usize> = (first..table.rows.len()).collect();
-        // The columns that any of the rows has a value in.
-        let added = &table.rows[first..];
-        let written = table.schema.iter().enumerate();
-        let written = written.filter(|(at, _)| added.iter().any(|row| row.get(*at).is_some()));
-        let written: HashSet<&str> = written.map(|(_, column)| column.name.as_str()).collect();
-        constraints::check_rows(&self.tables, table_name, &positions, &written)?;
-
-        for index in self.indexes.values_mut() {
-            if index.table_name() != table_name {
-                continue;
-            }
-            let Some(column) = table.position(index.column_name()) else {
-                continue;
-            };
-            for (position, row) in table.rows.iter().enumerate().skip(first) {
-                if let Some(value) = row.get(column) {
-                    index.insert(value.clone(), position);
-                }
-            }
-        }
-        Ok(positions.len())
-    }
-
-    /// Inserts rows of values that are for `columns` or, without them, for all
-    /// the columns of the table in their order.
-    fn insert_values(
-        &mut self,
+    /// The rows that an INSERT adds, of values in the order of the schema. The
+    /// values in it are for `columns` or, without them, for all the columns of
+    /// the table in their order.
+    pub(super) fn planned_insert(
+        &self,
         table_name: &str,
         columns: Option<Vec<String>>,
         rows: Vec<Vec<Inserted>>,
-    ) -> Result<usize, FerrousDBError> {
+    ) -> Result<Vec<Vec<Option<DataType>>>, FerrousDBError> {
         let table = self.table(table_name)?;
-        let defaults = table.defaults();
+        let defaults = Defaults::of(table)?;
         let columns: Vec<usize> = match columns {
             Some(columns) => {
                 let columns = columns
@@ -323,16 +282,21 @@ impl FerrousDB {
                     row.len()
                 )));
             }
-            let mut values = defaults.clone();
+            let mut given = Vec::with_capacity(columns.len());
             for (&column, value) in columns.iter().zip(row) {
-                if let Inserted::Value(value) = value {
-                    let value = value.map(|value| fitted_at(table, column, value));
-                    values[column] = value.transpose()?;
-                }
+                let value = match value {
+                    Inserted::Value(value) => value,
+                    Inserted::Expr(text) => Scalar::read(&text)?.constant()?,
+                    // It is what a generated column can be given.
+                    Inserted::Default => continue,
+                };
+                generated::refuse_value(&table.schema[column])?;
+                let value = value.map(|value| fitted_at(table, column, value));
+                given.push((column, value.transpose()?));
             }
-            data.push(values);
+            data.push(defaults.row(given)?);
         }
-        self.insert_listed(table_name, data)
+        filled(table, data)
     }
 
     /// The table called `name`.
@@ -359,7 +323,8 @@ impl FerrousDB {
     }
 
     /// Like [`FerrousDB::update`], but can also set columns to NULL, written
-    /// as `None`.
+    /// as `None`. The generated columns that are made from those that are set
+    /// are computed again, and none can be set.
     pub fn update_values(
         &mut self,
         table_name: &str,
@@ -374,25 +339,53 @@ impl FerrousDB {
     }
 
     /// Sets columns of the rows that satisfy `condition`. What is computed is
-    /// of the rows as they are before any of them changes.
+    /// of the rows as they are before any of them changes, but for the
+    /// generated columns, which are of the rows as they are left.
     fn assign(
         &mut self,
         table_name: &str,
         assignments: HashMap<String, Assignment>,
         condition: Option<String>,
     ) -> Result<usize, FerrousDBError> {
+        let _running = clock::start();
+        match self.planned_update(table_name, assignments, condition)? {
+            Some(planned) => self.attempt(|attempt| attempt.update(table_name, &planned)),
+            None => Ok(0),
+        }
+    }
+
+    /// What an UPDATE does. `None` if there are no rows to change.
+    pub(super) fn planned_update(
+        &self,
+        table_name: &str,
+        assignments: HashMap<String, Assignment>,
+        condition: Option<String>,
+    ) -> Result<Option<PlannedUpdate>, FerrousDBError> {
         let table = self.table(table_name)?;
+        let generated = Generated::of(table)?;
         let mut values = Vec::with_capacity(assignments.len());
         let mut expressions = Vec::new();
+        // The generated columns that are set to DEFAULT.
+        let mut asked = Vec::new();
         for (column, assignment) in assignments {
             match assignment {
                 Assignment::Value(value) => values.push(fitted(table, &column, value)?),
                 Assignment::Default => {
                     let column = query::check_column(table, &column)?;
-                    values.push((column, table.schema[column].default_value().cloned()));
+                    let schema = &table.schema[column];
+                    match schema.default_expression() {
+                        _ if generated.has(column) => asked.push(column),
+                        Some(text) => {
+                            let mut expression = Scalar::read(text)?;
+                            expression.bind(table)?;
+                            expressions.push((column, expression));
+                        }
+                        None => values.push((column, schema.default_value().cloned())),
+                    }
                 }
                 Assignment::Expr(text) => {
                     let column = query::check_column(table, &column)?;
+                    generated::refuse_value(&table.schema[column])?;
                     let mut expression = Scalar::read(&text)?;
                     let kind = expression.bind(table)?;
                     check_fits(table, column, kind)?;
@@ -402,9 +395,13 @@ impl FerrousDB {
         }
         let updated = matching_rows(table, condition.as_deref())?;
         if updated.is_empty() {
-            return Ok(0);
+            return Ok(None);
         }
-        let new = match expressions.is_empty() {
+        let written = values.iter().map(|(column, _)| *column);
+        let written: Vec<usize> =
+            (written.chain(expressions.iter().map(|(column, _)| *column))).collect();
+        let computed = generated.following(&written, &asked);
+        let new = match expressions.is_empty() && computed.is_empty() {
             true => NewValues::Same(values),
             false => {
                 let mut each = Vec::with_capacity(updated.len());
@@ -416,75 +413,23 @@ impl FerrousDB {
                         let value = value.map(|value| fitted_at(table, *column, value));
                         values.push((*column, value.transpose()?));
                     }
+                    let mut made = Vec::with_capacity(computed.len());
+                    for one in &computed {
+                        let changed = Changed { row, new: &values };
+                        made.push((one.position(), one.value(changed)?));
+                    }
+                    values.append(&mut made);
                     each.push(values);
                 }
                 NewValues::Each(each)
             }
         };
-        self.apply(Scope::Rows(table_name, &updated), |db| {
-            db.update_in_place(table_name, &updated, &new)
-        })?;
-        Ok(updated.len())
-    }
-
-    /// Writes the values in `new` to the rows at the positions in `updated`.
-    fn update_in_place(
-        &mut self,
-        table_name: &str,
-        updated: &[usize],
-        new: &NewValues,
-    ) -> Result<(), FerrousDBError> {
-        let keys = ReferencedKeys::before(&self.tables, table_name);
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
-        // Each with the place of its column among the new values.
-        let mut indexes: Vec<(&mut Index, usize, usize)> = self
-            .indexes
-            .values_mut()
-            .filter(|index| index.table_name() == table_name)
-            .filter_map(|index| {
-                let column = table.position(index.column_name())?;
-                let mut written = new.of(0).iter();
-                let place = written.position(|(at, _)| *at == column)?;
-                Some((index, column, place))
-            })
-            .collect();
-        let columns = table.schema.len();
-        for (n, &position) in updated.iter().enumerate() {
-            let row = &mut table.rows[position];
-            let new = new.of(n);
-            if updated.len() <= MAX_INDEX_MOVES {
-                for (index, column, place) in &mut indexes {
-                    match (row.get(*column), new[*place].1.clone()) {
-                        (Some(old), Some(new)) => index.update(old, new, position),
-                        (Some(old), None) => index.remove(old, position),
-                        (None, Some(new)) => index.insert(new, position),
-                        (None, None) => {}
-                    }
-                }
-            }
-            row.values.resize(columns, None);
-            for (column, value) in new {
-                row.values[*column].clone_from(value);
-            }
-        }
-        if updated.len() > MAX_INDEX_MOVES {
-            for (index, ..) in indexes {
-                index.rebuild(table);
-            }
-        }
-        let table = self.table(table_name)?;
-        let rows = match new {
-            NewValues::Same(_) => 1,
-            NewValues::Each(rows) => rows.len(),
-        };
-        let written = (0..rows).flat_map(|n| new.of(n));
-        let written = written.filter(|(_, value)| value.is_some());
-        let written = written.map(|(column, _)| table.schema[*column].name.as_str());
-        constraints::check_rows(&self.tables, table_name, updated, &written.collect())?;
-        keys.check_after(&self.tables, table_name)
+        let set = written.into_iter().chain(asked).collect();
+        Ok(Some(PlannedUpdate {
+            positions: updated,
+            new,
+            set,
+        }))
     }
 
     pub fn delete_from(
@@ -492,46 +437,20 @@ impl FerrousDB {
         table_name: &str,
         condition: Option<String>,
     ) -> Result<usize, FerrousDBError> {
-        let table = self.table(table_name)?;
-        let deleted = matching_rows(table, condition.as_deref())?;
-        if deleted.is_empty() {
-            return Ok(0);
+        let _running = clock::start();
+        match self.planned_delete(table_name, condition)? {
+            deleted if deleted.is_empty() => Ok(0),
+            deleted => self.attempt(|attempt| attempt.delete(table_name, deleted)),
         }
-        self.apply(Scope::Rows(table_name, &deleted), |db| {
-            db.delete_in_place(table_name, &deleted)
-        })?;
-        Ok(deleted.len())
     }
 
-    /// Deletes the rows at the positions in `deleted`, which are in ascending
-    /// order.
-    fn delete_in_place(
-        &mut self,
+    /// The rows that a DELETE takes away, by their positions.
+    pub(super) fn planned_delete(
+        &self,
         table_name: &str,
-        deleted: &[usize],
-    ) -> Result<(), FerrousDBError> {
-        let keys = ReferencedKeys::before(&self.tables, table_name);
-        let table = self
-            .tables
-            .get_mut(table_name)
-            .ok_or_else(|| FerrousDBError::TableNotFound(table_name.to_string()))?;
-
-        let mut position = 0;
-        let mut next = deleted.iter().copied().peekable();
-        table.rows.retain(|_| {
-            let keep = next.next_if_eq(&position).is_none();
-            position += 1;
-            keep
-        });
-
-        // The rows after a deleted one move up, so the positions kept by the
-        // table's indexes are built again.
-        for index in self.indexes.values_mut() {
-            if index.table_name() == table_name {
-                index.rebuild(table);
-            }
-        }
-        keys.check_after(&self.tables, table_name)
+        condition: Option<String>,
+    ) -> Result<Vec<usize>, FerrousDBError> {
+        matching_rows(self.table(table_name)?, condition.as_deref())
     }
 
     /// One page of the rows of `table_name`. Pages are numbered from 1.
@@ -576,6 +495,7 @@ impl FerrousDB {
         group_by: Option<String>,
         order_by: Option<(String, bool)>,
     ) -> Result<PageResult<'_>, FerrousDBError> {
+        let _running = clock::start();
         let Some(table) = self.tables.get(table_name) else {
             return Ok(PageResult::TableNotFound);
         };
@@ -661,17 +581,19 @@ impl FerrousDB {
     }
 
     fn run(&mut self, command: SQLCommand) -> Result<Output, FerrousDBError> {
+        let _running = clock::start();
         self.log_command(&command)?;
         match command {
             SQLCommand::CreateTable {
                 name,
                 columns,
+                constraints,
                 if_not_exists,
             } => {
                 if if_not_exists && self.tables.contains_key(&name) {
                     return Ok(Output::Done(format!("Table '{}' already exists", name)));
                 }
-                self.create_table(&name, columns)?;
+                self.create_constrained_table(&name, columns, constraints)?;
                 Ok(Output::Done(format!(
                     "Table '{}' created successfully",
                     name
@@ -682,7 +604,8 @@ impl FerrousDB {
                 columns,
                 rows,
             } => {
-                let count = self.insert_values(&table, columns, rows)?;
+                let rows = self.planned_insert(&table, columns, rows)?;
+                let count = self.attempt(|attempt| attempt.insert(&table, rows))?;
                 Ok(Output::Affected {
                     rows: count,
                     message: match count {
@@ -727,24 +650,25 @@ impl FerrousDB {
             SQLCommand::CreateIndex {
                 name,
                 table,
-                column,
+                keys,
+                condition,
                 index_type,
                 if_not_exists,
             } => {
-                let name = match name {
-                    Some(name) if if_not_exists && self.indexes.contains_key(&name) => {
-                        return Ok(Output::Done(format!("Index '{}' already exists", name)));
+                if let Some(name) = &name {
+                    if if_not_exists && self.indexes.contains_key(name) {
+                        return Ok(Output::Done(format!("Index '{name}' already exists")));
                     }
-                    Some(name) => {
-                        self.create_named_index(&name, &table, &column, index_type)?;
-                        name
+                }
+                let index = Index::on(table, keys, condition, index_type);
+                let on = match index.column_name() {
+                    Some(column) if !index.keys()[0].descending => {
+                        format!("{}.{column}", index.table_name())
                     }
-                    None => self.apply(Scope::Table(&table), |db| {
-                        db.add_unnamed_index(&table, &column, index_type)
-                    })?,
+                    _ => format!("{} {}", index.table_name(), index.on_sql()),
                 };
-                let message = format!("Index '{}' created on {}.{}", name, table, column);
-                Ok(Output::Done(message))
+                let name = self.create_index_on(name, index)?;
+                Ok(Output::Done(format!("Index '{name}' created on {on}")))
             }
             SQLCommand::DropIndex { name, if_exists } => {
                 if if_exists && !self.indexes.contains_key(&name) {
@@ -773,6 +697,31 @@ impl FerrousDB {
                 self.drop_view(&name)?;
                 Ok(Output::Done(format!("View '{}' dropped", name)))
             }
+            SQLCommand::CreateTrigger {
+                trigger,
+                if_not_exists,
+            } => {
+                let name = trigger.name.clone();
+                if if_not_exists && self.triggers.contains_key(&name) {
+                    return Ok(Output::Done(format!("Trigger '{name}' already exists")));
+                }
+                self.create_trigger(trigger)?;
+                Ok(Output::Done(format!("Trigger '{name}' created")))
+            }
+            SQLCommand::DropTrigger { name, if_exists } => {
+                if if_exists && !self.triggers.contains_key(&name) {
+                    return Ok(Output::Done(format!("Trigger '{name}' does not exist")));
+                }
+                self.drop_trigger(&name)?;
+                Ok(Output::Done(format!("Trigger '{name}' dropped")))
+            }
+            SQLCommand::PragmaForeignKeys { set: true } => {
+                Ok(Output::Done("Foreign keys are always enforced".to_string()))
+            }
+            SQLCommand::PragmaForeignKeys { set: false } => Ok(Output::Rows(ResultSet {
+                columns: vec!["foreign_keys".to_string()],
+                rows: vec![vec![Some(DataType::Integer(1))]],
+            })),
             SQLCommand::Begin => {
                 self.begin()?;
                 Ok(Output::Done("Transaction started".to_string()))
@@ -801,7 +750,10 @@ impl FerrousDB {
         };
         let logged = WriteAheadLog::new(&log_path(path), path).and_then(|mut wal| wal.log(command));
         match command {
-            SQLCommand::SelectFrom { .. } | SQLCommand::Commit | SQLCommand::Rollback => Ok(()),
+            SQLCommand::SelectFrom { .. }
+            | SQLCommand::PragmaForeignKeys { .. }
+            | SQLCommand::Commit
+            | SQLCommand::Rollback => Ok(()),
             _ => Ok(logged?),
         }
     }
@@ -1000,6 +952,21 @@ fn matching_rows(table: &Table, condition: Option<&str>) -> Result<Vec<usize>, F
     Ok(matching)
 }
 
+/// Rows of values in the order of the schema, with what the generated columns
+/// have in them.
+fn filled(
+    table: &Table,
+    mut rows: Vec<Vec<Option<DataType>>>,
+) -> Result<Vec<Vec<Option<DataType>>>, FerrousDBError> {
+    let generated = Generated::of(table)?;
+    if !generated.is_empty() {
+        for row in &mut rows {
+            generated.fill(row)?;
+        }
+    }
+    Ok(rows)
+}
+
 /// A value as the column of `table` at a position keeps it, if it is one that
 /// the column can keep.
 fn fitted_at(table: &Table, column: usize, value: DataType) -> Result<DataType, FerrousDBError> {
@@ -1023,13 +990,15 @@ fn check_fits(table: &Table, column: usize, kind: Kind) -> Result<(), FerrousDBE
     }
 }
 
-/// A value for a column of `table` and the position of the column.
+/// A value for a column of `table` and the position of the column. A
+/// generated column takes none, not even NULL.
 pub(super) fn fitted(
     table: &Table,
     column: &str,
     value: Option<DataType>,
 ) -> Result<(usize, Option<DataType>), FerrousDBError> {
     let column = query::check_column(table, column)?;
+    generated::refuse_value(&table.schema[column])?;
     let value = value.map(|value| fitted_at(table, column, value));
     Ok((column, value.transpose()?))
 }
@@ -1038,14 +1007,12 @@ pub(super) fn fitted(
 /// by the name of their column.
 pub(super) fn fitted_row(
     table: &Table,
+    defaults: &Defaults,
     values: impl IntoIterator<Item = (String, Option<DataType>)>,
 ) -> Result<Vec<Option<DataType>>, FerrousDBError> {
-    let mut row = table.defaults();
-    for (column, value) in values {
-        let (column, value) = fitted(table, &column, value)?;
-        row[column] = value;
-    }
-    Ok(row)
+    let values = values.into_iter();
+    let given = values.map(|(column, value)| fitted(table, &column, value));
+    defaults.row(given.collect::<Result<_, _>>()?)
 }
 
 #[cfg(test)]

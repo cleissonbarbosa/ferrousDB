@@ -9,7 +9,8 @@
 use std::{collections::HashMap, sync::Arc};
 
 use super::{
-    db::FerrousDB, error_handling::FerrousDBError, index::Index, table::Table, view::View,
+    db::FerrousDB, error_handling::FerrousDBError, index::Index, table::Table, trigger::Trigger,
+    view::View,
 };
 
 /// A transaction that is open. It is not part of the saved data.
@@ -26,6 +27,7 @@ struct Contents {
     tables: HashMap<String, Table>,
     indexes: HashMap<String, Index>,
     views: HashMap<String, View>,
+    triggers: HashMap<String, Trigger>,
 }
 
 /// The function that ends the transaction of a database does not see the
@@ -108,6 +110,7 @@ impl FerrousDB {
                 tables: self.tables.clone(),
                 indexes: self.indexes.clone(),
                 views: self.views.clone(),
+                triggers: self.triggers.clone(),
             }),
             scoped,
         });
@@ -132,7 +135,8 @@ impl FerrousDB {
         };
         let is_same = self.tables == before.tables
             && self.indexes == before.indexes
-            && self.views == before.views;
+            && self.views == before.views
+            && self.triggers == before.triggers;
         if !is_same {
             self.save()?;
         }
@@ -147,6 +151,7 @@ impl FerrousDB {
             self.tables = before.tables;
             self.indexes = before.indexes;
             self.views = before.views;
+            self.triggers = before.triggers;
         }
     }
 }

@@ -17,15 +17,16 @@ use sqlparser::tokenizer::Token;
 
 use super::{
     aggregate::{is_aggregate, Aggregate},
+    clock,
     condition::{self, Condition},
     error_handling::FerrousDBError,
-    names, params,
+    json, names, params,
     parser::{
         limits::{parse_within_limits, parser_error},
         sql_parser::{literal, literal_error},
     },
     query::refuse,
-    row::{Real, Row, Slot},
+    row::{hex, Real, Row, Slot},
     table::{canonical_type, Table},
 };
 use crate::DataType;
@@ -35,6 +36,8 @@ use crate::DataType;
 pub(crate) type Kind = Option<&'static str>;
 
 pub(crate) const NUMBERS: &[&str] = &["INTEGER", "REAL"];
+
+pub(crate) const CURRENT_TIMESTAMP: &str = "CURRENT_TIMESTAMP";
 
 /// An expression with a value.
 #[derive(Debug, Clone, PartialEq)]
@@ -152,6 +155,12 @@ pub(crate) enum Function {
     Abs,
     Coalesce,
     NullIf,
+    Hex,
+    RandomBlob,
+    CurrentTimestamp,
+    JsonValid,
+    JsonType,
+    JsonExtract,
 }
 
 /// Says what the names in an expression stand for, when it is read.
@@ -232,7 +241,7 @@ pub(crate) trait Columns {
     fn kind(&self, slot: Slot) -> Kind;
 }
 
-struct NoColumns;
+pub(crate) struct NoColumns;
 
 impl Columns for NoColumns {
     fn find(&self, column: &Column) -> Result<Slot, FerrousDBError> {
@@ -352,6 +361,12 @@ impl Function {
             "ABS" => Function::Abs,
             "COALESCE" => Function::Coalesce,
             "NULLIF" => Function::NullIf,
+            "HEX" => Function::Hex,
+            "RANDOMBLOB" => Function::RandomBlob,
+            "CURRENT_TIMESTAMP" => Function::CurrentTimestamp,
+            "JSON_VALID" => Function::JsonValid,
+            "JSON_TYPE" => Function::JsonType,
+            "JSON_EXTRACT" => Function::JsonExtract,
             _ => return None,
         })
     }
@@ -367,14 +382,35 @@ impl Function {
             Function::Abs => "ABS",
             Function::Coalesce => "COALESCE",
             Function::NullIf => "NULLIF",
+            Function::Hex => "HEX",
+            Function::RandomBlob => "RANDOMBLOB",
+            Function::CurrentTimestamp => CURRENT_TIMESTAMP,
+            Function::JsonValid => "JSON_VALID",
+            Function::JsonType => "JSON_TYPE",
+            Function::JsonExtract => "JSON_EXTRACT",
         }
+    }
+
+    /// Whether it gives another value each time it is asked for one.
+    fn is_random(self) -> bool {
+        self == Function::RandomBlob
+    }
+
+    /// Whether what it gives depends on more than what it is given, so that it
+    /// is not the same when it is computed again.
+    fn is_volatile(self) -> bool {
+        self.is_random() || self == Function::CurrentTimestamp
     }
 
     /// The fewest and the most values it takes.
     fn takes(self) -> (usize, usize) {
         match self {
             Function::Lower | Function::Upper | Function::Length => (1, 1),
-            Function::Trim | Function::Abs => (1, 1),
+            Function::Trim | Function::Abs | Function::Hex | Function::RandomBlob => (1, 1),
+            Function::CurrentTimestamp => (0, 0),
+            Function::JsonValid => (1, 1),
+            Function::JsonType => (1, 2),
+            Function::JsonExtract => (2, 2),
             Function::Substr => (2, 3),
             Function::Replace => (3, 3),
             Function::Coalesce => (2, usize::MAX),
@@ -420,6 +456,31 @@ impl Function {
             Function::Length => {
                 needs(0, &["TEXT", "BLOB"])?;
                 Ok(Some("INTEGER"))
+            }
+            Function::Hex => {
+                needs(0, &["TEXT", "BLOB"])?;
+                Ok(Some("TEXT"))
+            }
+            Function::RandomBlob => {
+                needs(0, &["INTEGER"])?;
+                Ok(Some("BLOB"))
+            }
+            Function::CurrentTimestamp => Ok(Some("TEXT")),
+            Function::JsonValid => {
+                needs(0, &["TEXT"])?;
+                Ok(Some("BOOLEAN"))
+            }
+            Function::JsonType | Function::JsonExtract => {
+                needs(0, &["TEXT"])?;
+                needs(1, &["TEXT"])?;
+                // The path hardly ever comes from a row.
+                if let Some(Scalar::Value(DataType::Text(path))) = arguments.get(1) {
+                    json_path(path).map_err(|err| match err {
+                        FerrousDBError::Evaluation(why) => FerrousDBError::ParseError(why),
+                        err => err,
+                    })?;
+                }
+                Ok(Some("TEXT"))
             }
             Function::Substr => {
                 needs(0, &["TEXT"])?;
@@ -481,7 +542,41 @@ impl Function {
             }
         }
         let known: Vec<&DataType> = known.iter().map(Cow::as_ref).collect();
+        if let Function::JsonType | Function::JsonExtract = self {
+            let value = self.of_json(&known)?;
+            return Ok(value.map(Cow::Owned));
+        }
         self.of_values(&known).map(|value| Some(Cow::Owned(value)))
+    }
+
+    /// Its result, for a text that is JSON and maybe a path in it.
+    fn of_json(self, values: &[&DataType]) -> Result<Option<DataType>, FerrousDBError> {
+        let name = self.name();
+        let (text, path) = match values {
+            [DataType::Text(text)] => (text, "$"),
+            [DataType::Text(text), DataType::Text(path)] => (text, path.as_str()),
+            _ => {
+                return Err(FerrousDBError::Evaluation(format!(
+                    "{name} was given values of the wrong type"
+                )))
+            }
+        };
+        let path = json_path(path)?;
+        let found = match self {
+            Function::JsonType => json::kind(text, &path).map(|kind| kind.map(String::from)),
+            _ => json::extract(text, &path),
+        };
+        found
+            .map(|found| found.map(DataType::Text))
+            .map_err(|fault| {
+                let text = cut(text);
+                FerrousDBError::Evaluation(match fault {
+                    json::Fault::NotJson => format!("{name} takes JSON, and '{text}' is not"),
+                    json::Fault::HalfCharacter => {
+                        format!("{name} found half of a character in '{text}'")
+                    }
+                })
+            })
     }
 
     /// Its result, for values that are not NULL.
@@ -494,6 +589,11 @@ impl Function {
             }
             (Function::Length, [DataType::Text(text)]) => length(text.chars().count()),
             (Function::Length, [DataType::Blob(bytes)]) => length(bytes.len()),
+            (Function::RandomBlob, [DataType::Integer(count)]) => random_blob(*count)?,
+            (Function::JsonValid, [DataType::Text(text)]) => DataType::Boolean(json::is_json(text)),
+            (Function::CurrentTimestamp, []) => DataType::Text(clock::now()),
+            (Function::Hex, [DataType::Text(text)]) => hex_of(text.as_bytes())?,
+            (Function::Hex, [DataType::Blob(bytes)]) => hex_of(bytes)?,
             (Function::Substr, [DataType::Text(text), DataType::Integer(start)]) => {
                 DataType::Text(substr(text, *start, None)?)
             }
@@ -545,6 +645,35 @@ fn check_length(what: &str, bytes: usize) -> Result<(), FerrousDBError> {
         )));
     }
     Ok(())
+}
+
+fn json_path(text: &str) -> Result<json::Path, FerrousDBError> {
+    json::Path::parse(text).ok_or_else(|| {
+        FerrousDBError::Evaluation(format!(
+            "'{}' is not a path in JSON, such as $.name, $.\"a name\" or $.list[0]",
+            cut(text)
+        ))
+    })
+}
+
+/// As many bytes as asked for, which nobody can tell beforehand.
+fn random_blob(count: i64) -> Result<DataType, FerrousDBError> {
+    let failed = |why: String| FerrousDBError::Evaluation(why);
+    let length = match usize::try_from(count) {
+        Ok(length) if length > 0 => length,
+        _ => return Err(failed(format!("RANDOMBLOB cannot make {count} bytes"))),
+    };
+    check_length("RANDOMBLOB", length)?;
+    let mut bytes = vec![0; length];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| failed(format!("RANDOMBLOB got no bytes from the system: {err}")))?;
+    Ok(DataType::Blob(bytes.into()))
+}
+
+/// The bytes as text, two digits each.
+fn hex_of(bytes: &[u8]) -> Result<DataType, FerrousDBError> {
+    check_length("HEX", bytes.len().saturating_mul(2))?;
+    Ok(DataType::Text(hex::encode(bytes)))
 }
 
 fn length(count: usize) -> DataType {
@@ -797,7 +926,7 @@ impl Scalar {
         let ast::Function {
             name: _,
             parameters: ast::FunctionArguments::None,
-            args: ast::FunctionArguments::List(list),
+            args,
             filter: None,
             null_treatment: None,
             over: None,
@@ -805,6 +934,17 @@ impl Scalar {
         } = function
         else {
             return Err(wrong());
+        };
+        let list = match (known, args) {
+            // The one that is written without brackets.
+            (Function::CurrentTimestamp, ast::FunctionArguments::None)
+                if within_group.is_empty() =>
+            {
+                return known.call(Vec::new())
+            }
+            (Function::CurrentTimestamp, _) => return Err(wrong()),
+            (_, ast::FunctionArguments::List(list)) => list,
+            _ => return Err(wrong()),
         };
         let ast::FunctionArgumentList {
             duplicate_treatment: None,
@@ -1013,6 +1153,7 @@ impl Scalar {
                 text.push_str(to);
                 text.push(')');
             }
+            Scalar::Call(Function::CurrentTimestamp, _) => text.push_str(CURRENT_TIMESTAMP),
             Scalar::Call(function, arguments) => {
                 text.push_str(function.name());
                 text.push('(');
@@ -1142,7 +1283,29 @@ impl Scalar {
         Ok(value.map(Cow::into_owned))
     }
 
-    /// Whether it has one value, whatever the row.
+    /// The name of a function in it that is not the same when it is computed
+    /// again, if there is one.
+    pub(crate) fn volatile(&self) -> Option<&'static str> {
+        let mut found = None;
+        self.visit(&mut |scalar| match scalar {
+            Scalar::Call(function, _) if function.is_volatile() => {
+                found = found.or(Some(function.name()));
+            }
+            _ => {}
+        });
+        found
+    }
+
+    /// Whether it is another each time, also in one statement.
+    pub(crate) fn is_random(&self) -> bool {
+        let mut is_one = false;
+        self.visit(&mut |scalar| {
+            is_one |= matches!(scalar, Scalar::Call(function, _) if function.is_random());
+        });
+        is_one
+    }
+
+    /// Whether it needs no row to have a value.
     pub(crate) fn is_constant(&self) -> bool {
         let mut is_one = true;
         self.visit(&mut |scalar| {
@@ -1179,6 +1342,14 @@ impl Scalar {
 
     /// Reads all of `text` as an expression, which may be for groups of rows.
     pub(crate) fn read(text: &str) -> Result<Scalar, FerrousDBError> {
+        Scalar::read_with(text, &AsWritten { groups: true })
+    }
+
+    /// Reads all of `text` as an expression, with the names that `names` knows.
+    pub(crate) fn read_with(
+        text: &str,
+        names: &(dyn Names + Sync),
+    ) -> Result<Scalar, FerrousDBError> {
         parse_within_limits(text, |parser| {
             let expr = parser.parse_expr().map_err(parser_error)?;
             let next = parser.peek_token();
@@ -1188,7 +1359,7 @@ impl Scalar {
                     next.token
                 )));
             }
-            Scalar::from_expr(&expr, &AsWritten { groups: true })
+            Scalar::from_expr(&expr, names)
         })
     }
 }
@@ -1336,7 +1507,8 @@ fn unsupported(expr: &Expr) -> FerrousDBError {
         }
         _ => {
             "Unsupported expression, use values, columns, + - * / % ||, CASE, CAST and the functions \
-             LOWER, UPPER, LENGTH, TRIM, SUBSTR, REPLACE, ABS, COALESCE and NULLIF:"
+             LOWER, UPPER, LENGTH, TRIM, SUBSTR, REPLACE, ABS, COALESCE, NULLIF, HEX, RANDOMBLOB, \
+             JSON_VALID, JSON_TYPE, JSON_EXTRACT and CURRENT_TIMESTAMP:"
         }
     };
     parse_error(format!("{what} {}", cut(&expr.to_string())))

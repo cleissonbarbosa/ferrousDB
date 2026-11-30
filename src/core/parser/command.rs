@@ -1,7 +1,13 @@
 use crate::core::alter::Alteration;
-use crate::core::index::IndexType;
+use crate::core::index::{IndexKey, IndexType};
 use crate::core::query::Select;
-use crate::{core::table::ColumnSchema, DataType};
+use crate::{
+    core::{
+        table::{ColumnSchema, TableConstraint},
+        trigger::Trigger,
+    },
+    DataType,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -22,6 +28,8 @@ pub enum Assignment {
 pub enum Inserted {
     /// A value, where `None` is NULL.
     Value(Option<DataType>),
+    /// An expression without columns that is not always the same, as SQL.
+    Expr(String),
     /// What the column has in a row that leaves it out.
     Default,
 }
@@ -31,6 +39,8 @@ pub enum SQLCommand {
     CreateTable {
         name: String,
         columns: Vec<ColumnSchema>,
+        /// Those that are kept in none of the columns.
+        constraints: Vec<TableConstraint>,
         if_not_exists: bool,
     },
     DropTable {
@@ -46,7 +56,9 @@ pub enum SQLCommand {
         /// `None` to have a name picked.
         name: Option<String>,
         table: String,
-        column: String,
+        keys: Vec<IndexKey>,
+        /// The rows it is of, as SQL.
+        condition: Option<String>,
         index_type: IndexType,
         if_not_exists: bool,
     },
@@ -62,6 +74,14 @@ pub enum SQLCommand {
         if_not_exists: bool,
     },
     DropView {
+        name: String,
+        if_exists: bool,
+    },
+    CreateTrigger {
+        trigger: Trigger,
+        if_not_exists: bool,
+    },
+    DropTrigger {
         name: String,
         if_exists: bool,
     },
@@ -83,6 +103,11 @@ pub enum SQLCommand {
         /// What each column is set to.
         assignments: HashMap<String, Assignment>,
         condition: Option<String>,
+    },
+    /// What `PRAGMA foreign_keys` asks for, which is always so. Without `set`
+    /// it asks whether it is.
+    PragmaForeignKeys {
+        set: bool,
     },
     Begin,
     Commit,

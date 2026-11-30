@@ -7,6 +7,7 @@ use std::fs;
 use common::TempDir;
 use ferrous_db::{
     ColumnSchema, Constraint, DataType, Fault, FerrousDB, FerrousDBError, Index, IndexType,
+    Reference,
 };
 
 fn db_with(statements: &[&str]) -> FerrousDB {
@@ -66,12 +67,7 @@ fn rows_that_break_a_constraint_are_told() {
     set(&mut db, "people", 0, "age", int(-1));
     set(&mut db, "people", 2, "boss", int(9));
     db.indexes.clear();
-    let foreign = |table: &str| {
-        Fault::Broken(Constraint::ForeignKey {
-            ref_table: table.to_string(),
-            ref_column: "id".to_string(),
-        })
-    };
+    let foreign = |table: &str| Fault::Broken(Constraint::ForeignKey(Reference::new(table, "id")));
     let told = |table: &str, column: &str, rows: &[usize], fault| {
         (table.to_string(), column.to_string(), rows.to_vec(), fault)
     };
@@ -102,10 +98,7 @@ fn values_and_definitions_that_make_no_sense_are_told() {
     set(&mut db, "people", 1, "age", Some(DataType::Boolean(true)));
     let people = db.tables.get_mut("people").unwrap();
     people.schema[1].constraints = vec![Constraint::Check("age >".to_string())];
-    people.schema[2].constraints = vec![Constraint::ForeignKey {
-        ref_table: "nothing".to_string(),
-        ref_column: "id".to_string(),
-    }];
+    people.schema[2].constraints = vec![Constraint::ForeignKey(Reference::new("nothing", "id"))];
     people
         .schema
         .push(ColumnSchema::new("id".into(), "INTEGER".into()));

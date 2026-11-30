@@ -38,6 +38,7 @@ pub struct TableInfo {
 pub struct IndexInfo {
     pub name: String,
     pub table: String,
+    /// The column it is on, or all that it is on.
     pub column: String,
 }
 
@@ -60,7 +61,10 @@ pub fn indexes(db: &FerrousDB) -> Vec<IndexInfo> {
         .map(|(name, index)| IndexInfo {
             name: name.clone(),
             table: index.table_name().to_string(),
-            column: index.column_name().to_string(),
+            column: match index.column_name() {
+                Some(column) => column.to_string(),
+                None => index.on_sql(),
+            },
         })
         .collect();
     indexes.sort_by_key(|index| (index.name.to_lowercase(), index.name.clone()));
@@ -138,7 +142,10 @@ pub fn columns(schema: &[ColumnSchema]) -> Vec<Column> {
                 true => Align::Right,
                 false => Align::Left,
             };
-            Column::new(&column.name, &column.data_type, align)
+            Column {
+                generated: column.generated().is_some(),
+                ..Column::new(&column.name, &column.data_type, align)
+            }
         })
         .collect()
 }
@@ -822,6 +829,59 @@ mod tests {
         );
     }
 
+    /// The cells of a column that the database computes are not changed, and
+    /// no statement gives it a value.
+    #[test]
+    fn a_column_the_database_computes_is_left_to_it() {
+        use crate::pending::Overlay;
+        let mut db = db(&[
+            "CREATE TABLE riscos (pontos INTEGER, nivel TEXT GENERATED ALWAYS AS \
+             (CASE WHEN pontos >= 90 THEN 'alto' ELSE 'baixo' END) STORED)",
+            "INSERT INTO riscos (pontos) VALUES (95), (10)",
+        ]);
+        let told = "A coluna nivel é calculada pelo banco: ela não recebe valor.";
+        let changes = changes(&db, "riscos", |pending, stored| {
+            let generated: Vec<bool> = (stored.columns().iter())
+                .map(|column| column.generated)
+                .collect();
+            assert_eq!(generated, [false, true]);
+            let overlay = Overlay::new(StoredRows { ..*stored }, pending);
+            assert!(overlay.can_edit(0) && !overlay.can_edit(1));
+            assert!(!stored.can_edit(0), "only what is edited through");
+
+            let first = RowId::Stored(1);
+            for value in [some("alto"), some(""), None] {
+                let refused = pending.set(stored, first, 1, value);
+                assert_eq!(refused, Err(told.to_string()));
+            }
+            pending
+                .set(stored, RowId::Stored(2), 0, some("90"))
+                .unwrap();
+            let row = pending.insert(stored.columns().len());
+            assert!(pending.set(stored, row, 1, some("alto")).is_err());
+            pending.set(stored, row, 0, some("5")).unwrap();
+        });
+        assert_eq!(
+            changes.sql,
+            [
+                "UPDATE riscos SET pontos = 90 WHERE rowid = 2;",
+                "INSERT INTO riscos (pontos) VALUES (5);",
+            ]
+        );
+        assert_eq!(save(&mut db, &changes.edits), Ok(()));
+        assert_eq!(
+            all(&db, "riscos"),
+            [
+                vec![some("95"), some("alto")],
+                vec![some("90"), some("alto")],
+                vec![some("5"), some("baixo")],
+            ]
+        );
+        // What the engine says to a value for it is told in the same words.
+        let error = db.execute("UPDATE riscos SET nivel = 'alto'").unwrap_err();
+        assert_eq!(explain::message(&error), told);
+    }
+
     #[test]
     fn a_change_that_fails_leaves_everything_as_it_was() {
         let mut db = people();
@@ -1195,6 +1255,34 @@ mod tests {
             panic!("it fails");
         };
         assert_eq!(&sql[failure.at.clone().unwrap()], "nada");
+    }
+
+    /// The end of a trigger is not that of a transaction, so a text with one
+    /// in it is still all or nothing.
+    #[test]
+    fn a_trigger_does_not_undo_what_together_means() {
+        let text = "CREATE TABLE x (a INT); INSERT INTO x VALUES (1);\n\
+                    CREATE TRIGGER IF NOT EXISTS g BEFORE UPDATE ON x FOR EACH ROW\n\
+                    BEGIN\n  UPDATE x SET a = 2;\nEND;";
+        let mut db = db(&[]);
+        let ran = run(&mut db, text, true);
+        assert_eq!(ran.steps.len(), 3);
+        assert!(!db.tables.contains_key("x"), "nothing is kept");
+        assert_eq!(
+            ran.note.as_deref(),
+            Some("Nada foi gravado: o que veio antes do erro foi desfeito.")
+        );
+        let failure = ran.steps[2].result.as_ref().unwrap_err();
+        assert_eq!(
+            failure.message,
+            "O motor não aceita gatilho que não seja AFTER."
+        );
+        let text = text.replace("BEFORE", "AFTER");
+        let ran = run(&mut db, &text, true);
+        assert!(ran.is_fine(), "{:?}", ran.note);
+        assert!(db.triggers.contains_key("g"));
+        // Alone, the word is still the end of a transaction.
+        assert!(script("END")[0].is_of_transaction());
     }
 
     #[test]

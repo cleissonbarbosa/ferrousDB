@@ -36,10 +36,23 @@ pub fn message(err: &FerrousDBError) -> String {
                 "O tipo {name} não existe no FerrousDB. Use INTEGER, REAL, TEXT, BOOLEAN ou BLOB."
             )
         }
-        FerrousDBError::ConstraintViolation(detail) => constraint(detail),
-        FerrousDBError::ParseError(detail) => parse(detail),
-        FerrousDBError::Evaluation(detail) => evaluation(detail),
+        FerrousDBError::ConstraintViolation(detail) => in_trigger(detail, constraint),
+        FerrousDBError::ParseError(detail) => in_trigger(detail, parse),
+        FerrousDBError::Evaluation(detail) => in_trigger(detail, evaluation),
         other => format!("O motor não aceitou o comando: {other}"),
+    }
+}
+
+/// What is told of an error, after the triggers it happened in.
+fn in_trigger(detail: &str, tell: impl Fn(&str) -> String) -> String {
+    let parts = detail
+        .strip_suffix("')")
+        .map(|rest| rest.rsplit_once(" (in trigger '"));
+    match parts.flatten() {
+        Some((detail, trigger)) => {
+            format!("No gatilho {trigger}: {}", in_trigger(detail, tell))
+        }
+        None => tell(detail),
     }
 }
 
@@ -47,7 +60,7 @@ pub fn message(err: &FerrousDBError) -> String {
 pub fn definition_message(err: &FerrousDBError) -> String {
     match err {
         FerrousDBError::TypeMismatch(name) => format!(
-            "Os tipos não combinam em {name}: uma condição compara valores de tipos diferentes, ou uma referência aponta para uma coluna de outro tipo."
+            "Os tipos não combinam em {name}: uma condição compara valores de tipos diferentes, uma referência aponta para uma coluna de outro tipo, ou a expressão de uma coluna calculada dá um valor de outro tipo."
         ),
         other => message(other),
     }
@@ -106,15 +119,18 @@ pub fn problem(problem: &Problem) -> String {
             "{rows} que não {} à condição {condition}",
             is("atende", "atendem")
         ),
-        Fault::Broken(Constraint::ForeignKey {
-            ref_table,
-            ref_column,
-        }) => format!(
-            "{rows} que {} para um valor que não está em {ref_table}.{ref_column}",
-            is("aponta", "apontam")
+        Fault::Broken(Constraint::ForeignKey(to)) => format!(
+            "{rows} que {} para um valor que não está em {}.{}",
+            is("aponta", "apontam"),
+            to.table,
+            to.column
         ),
+        Fault::Broken(Constraint::Generated(expression) | Constraint::Virtual(expression)) => {
+            format!("{rows} com outro valor que o calculado por {expression}")
+        }
         // Every one that is wrong is one that cannot be used.
-        Fault::Broken(constraint @ Constraint::Default(_)) | Fault::Unusable(constraint, _) => {
+        Fault::Broken(constraint @ (Constraint::Default(_) | Constraint::DefaultExpression(_)))
+        | Fault::Unusable(constraint, _) => {
             format!("{} não pode ser verificada", constraint.to_sql())
         }
         Fault::IndexOnNothing(name) => {
@@ -122,6 +138,17 @@ pub fn problem(problem: &Problem) -> String {
         }
         Fault::IndexOutOfDate(name) => format!("O índice {name} não confere com as linhas"),
         Fault::UnreadableView(_) => "Esta view não pode ser lida".to_string(),
+        Fault::BrokenTogether(constraint) => format!(
+            "{rows} que não {} a {}",
+            is("obedece", "obedecem"),
+            constraint.to_sql()
+        ),
+        Fault::UnusableTogether(constraint, _) => {
+            format!("{} não pode ser verificada", constraint.to_sql())
+        }
+        Fault::UnsoundTrigger(name, _) => {
+            format!("O gatilho {name} não pode ser disparado")
+        }
     };
     match problem.rows.first() {
         Some(row) => format!("{text}, a partir da linha {}.", thousands(row + 1)),
@@ -152,6 +179,32 @@ fn between<'a>(text: &'a str, before: &str, after: &str) -> Option<(&'a str, &'a
 
 /// Why an expression has no value.
 fn evaluation(detail: &str) -> String {
+    if let Some((column, reason)) = between(detail, "Column '", "' cannot be generated: ") {
+        let reason = match reason.starts_with("Type mismatch") {
+            true => "O resultado não cabe no tipo dela.".to_string(),
+            false => evaluation(reason),
+        };
+        return format!("A coluna {column} não pôde ser calculada. {reason}");
+    }
+    if let Some((index, reason)) = between(detail, "Index '", "' has no place for a row: ") {
+        return format!(
+            "Há uma linha que não cabe no índice {index}. {}",
+            evaluation(reason)
+        );
+    }
+    if let Some((function, text)) = between(detail, "", " takes JSON, and ") {
+        let text = text.strip_suffix(" is not").unwrap_or(text);
+        return format!("{function} espera um JSON, e {text} não é.");
+    }
+    if let Some((function, text)) = between(detail, "", " found half of a character in ") {
+        return format!("{function} achou meio caractere em {text}.");
+    }
+    if let Some((path, _)) = between(detail, "", " is not a path in JSON") {
+        return format!("{path} não é um caminho em um JSON, como $.nome ou $.lista[0].");
+    }
+    if let Some((count, _)) = between(detail, "RANDOMBLOB cannot make ", " bytes") {
+        return format!("RANDOMBLOB não pode fazer {count} bytes: peça de 1 em diante.");
+    }
     let strip = |end: &str| detail.strip_suffix(end);
     if let Some(division) = strip(" divides by zero") {
         return format!("{division} divide por zero.");
@@ -235,13 +288,30 @@ fn expression(plain: &str) -> Option<String> {
     }
     if let Some((_, expression)) = between(plain, "Unsupported expression, use ", ": ") {
         return Some(format!(
-            "A expressão {expression} não é aceita. Use valores, colunas, + - * / % ||, CASE, CAST e as funções LOWER, UPPER, LENGTH, TRIM, SUBSTR, REPLACE, ABS, COALESCE e NULLIF."
+            "A expressão {expression} não é aceita. Use valores, colunas, + - * / % ||, CASE, CAST e as funções LOWER, UPPER, LENGTH, TRIM, SUBSTR, REPLACE, ABS, COALESCE, NULLIF, HEX, RANDOMBLOB, JSON_VALID, JSON_TYPE, JSON_EXTRACT e CURRENT_TIMESTAMP."
         ));
     }
     if let Some((_, cast)) = between(plain, "Unsupported conversion, use ", ": ") {
         return Some(format!(
             "{cast} não é aceito: converta com CAST(valor AS tipo)."
         ));
+    }
+    if let Some((path, _)) = between(plain, "", " is not a path in JSON") {
+        return Some(format!(
+            "{path} não é um caminho em um JSON, como $.nome ou $.lista[0]."
+        ));
+    }
+    if let Some((what, rest)) = between(plain, "", " cannot use ") {
+        if let Some((function, _)) = between(rest, "", ", which is not the same each time") {
+            let what = match what {
+                "A CHECK" => "Uma condição",
+                "A generated column" => "Uma coluna calculada",
+                _ => "Um índice",
+            };
+            return Some(format!(
+                "{what} não pode usar {function}, que muda a cada vez."
+            ));
+        }
     }
     if let Some((left, right)) = between(plain, "Cannot compare ", " with ") {
         return Some(format!(
@@ -311,8 +381,40 @@ fn parse(detail: &str) -> String {
     if plain.contains("Only single SQL statements") {
         return "Execute um comando por vez: aqui há mais de um, ou nenhum.".to_string();
     }
-    if let Some(message) = view(&plain).or_else(|| expression(&plain)) {
+    let special = view(&plain).or_else(|| trigger(&plain));
+    if let Some(message) = special.or_else(|| expression(&plain)) {
         return message;
+    }
+    if let Some((table, rest)) = between(&plain, "Table '", "' has no constraint called '") {
+        let name = rest.trim_end_matches('\'');
+        return format!("A tabela {table} não tem uma restrição chamada {name}.");
+    }
+    if let Some((_, name)) = between(&plain, "Table ", " has more than one constraint called ") {
+        return format!("Há mais de uma restrição chamada {name}.");
+    }
+    if let Some((what, _)) = between(&plain, "", " without a name in ALTER TABLE") {
+        return format!("{what} precisa de um nome: escreva ADD CONSTRAINT nome antes.");
+    }
+    if let Some((column, _)) = between(&plain, "Column ", " is generated, so its foreign key") {
+        return format!(
+            "A coluna {column} é calculada pelo banco: a referência dela não pode mudar o valor."
+        );
+    }
+    if let Some((table, rest)) = between(&plain, "Table '", "' already has an index on ") {
+        let index = rest.rsplit_once(", '").map_or(rest, |(_, name)| name);
+        let index = index.trim_end_matches('\'');
+        return format!("A tabela {table} já tem um índice igual: {index}.");
+    }
+    if plain == "An index on an expression needs a name" {
+        return "Um índice de uma expressão precisa de um nome.".to_string();
+    }
+    if plain.ends_with(" is the same for every row: name a column")
+        || plain == "The WHERE of an index has to name a column"
+    {
+        return "Um índice precisa citar uma coluna.".to_string();
+    }
+    if plain.contains("foreign keys are always enforced") {
+        return "O motor sempre verifica as referências, e isso não se desliga.".to_string();
     }
     if let Some((table, rest)) = between(&plain, "Table '", "' already has a column '") {
         let column = rest.trim_end_matches('\'');
@@ -320,6 +422,34 @@ fn parse(detail: &str) -> String {
     }
     if let Some((column, _)) = between(&plain, "Column ", " is listed more than once") {
         return format!("A coluna {column} aparece mais de uma vez.");
+    }
+    if let Some((column, _)) = between(&plain, "Column '", "' cannot be generated from itself") {
+        return format!("A coluna {column} não pode ser calculada a partir dela mesma.");
+    }
+    if let Some((column, rest)) = between(&plain, "Column '", "' cannot be generated from '") {
+        let other = rest.split('\'').next().unwrap_or(rest);
+        return format!(
+            "A coluna {column} não pode ser calculada a partir de {other}, que também é calculada."
+        );
+    }
+    if let Some((column, _)) = between(
+        &plain,
+        "Column '",
+        "' is generated and cannot have a DEFAULT",
+    ) {
+        return format!("A coluna {column} é calculada pelo banco e não pode ter DEFAULT.");
+    }
+    if let Some((column, _)) = between(&plain, "Column '", "' has more than one GENERATED") {
+        return format!("A coluna {column} só pode ter uma expressão de GENERATED.");
+    }
+    if let Some((_, rest)) = between(&plain, "", " on column ") {
+        if let Some(column) =
+            rest.strip_suffix(" is not supported: write STORED or VIRTUAL after the expression")
+        {
+            return format!(
+                "Escreva STORED ou VIRTUAL depois da expressão de {column}, para dizer se o valor fica no arquivo."
+            );
+        }
     }
     if plain.ends_with(" needs at least one column") {
         return "A tabela precisa de pelo menos uma coluna.".to_string();
@@ -417,12 +547,73 @@ fn parse(detail: &str) -> String {
         return format!("O LIMIT precisa de um número de linhas, e não de {value}.");
     }
     if let Some((what, _)) = between(&plain, "", " is not supported") {
-        return match what.rsplit_once(" in ") {
-            Some((what, statement)) => format!("O motor não aceita {what} em {statement}."),
-            None => format!("O motor não aceita {what}."),
-        };
+        return format!("O motor não aceita {}.", refused(what));
     }
     format!("O motor não aceitou o comando: {plain}")
+}
+
+/// What the engine says it does not do, without its words around what was
+/// written, which is left as it is.
+fn refused(what: &str) -> String {
+    match what {
+        "A BEFORE trigger" | "A trigger that does not say AFTER" => {
+            return "gatilho que não seja AFTER".to_string()
+        }
+        "An INSTEAD OF trigger" => return "gatilho INSTEAD OF".to_string(),
+        "More than one column in CREATE INDEX USING HASH" => {
+            return "um índice HASH de mais de uma coluna".to_string()
+        }
+        "Anything but a column in CREATE INDEX USING HASH" => {
+            return "um índice HASH do que não é uma coluna".to_string()
+        }
+        "A trigger that is fired by several events" => {
+            return "gatilho de mais de um evento".to_string()
+        }
+        _ => {}
+    }
+    if let Some((clause, column)) = what.rsplit_once(" on column ") {
+        return format!("{clause} na coluna {column}");
+    }
+    if let Some(constraint) = what.strip_suffix(" over several columns") {
+        return format!("{constraint} com mais de uma coluna");
+    }
+    if let Some(name) = what.strip_prefix("A named constraint ") {
+        let name = name.trim_end_matches(" that is not after the columns");
+        return format!("nome em restrição {name} que não venha depois das colunas");
+    }
+    if let Some(name) = what.strip_prefix("A PRIMARY KEY with a name ") {
+        return format!("nome em PRIMARY KEY {name}");
+    }
+    if let Some(statement) = what.strip_suffix(" in a trigger") {
+        return format!("{statement} em um gatilho");
+    }
+    match what.rsplit_once(" in ") {
+        Some((what, statement)) => format!("{what} em {statement}"),
+        None => what.to_string(),
+    }
+}
+
+/// What the engine says about triggers.
+fn trigger(plain: &str) -> Option<String> {
+    if let Some((name, _)) = between(plain, "Trigger '", "' already exists") {
+        return Some(format!("Já existe um gatilho chamado {name}."));
+    }
+    if let Some((name, _)) = between(plain, "Trigger '", "' not found") {
+        return Some(format!("O gatilho {name} não existe."));
+    }
+    if let Some((event, row)) = between(plain, "A trigger on ", " has no ") {
+        return Some(format!("Um gatilho de {event} não tem {row}."));
+    }
+    match plain {
+        "A trigger needs a name" => Some("O gatilho precisa de um nome.".to_string()),
+        "A trigger needs a statement" => {
+            Some("O gatilho precisa de um comando entre BEGIN e END.".to_string())
+        }
+        "A trigger can only INSERT, UPDATE and DELETE" => {
+            Some("Um gatilho só pode ter INSERT, UPDATE e DELETE.".to_string())
+        }
+        _ => None,
+    }
 }
 
 /// What the engine says about views.
@@ -485,6 +676,13 @@ fn unexpected(wanted: &str, found: &str) -> String {
         ")" => format!("Falta fechar um parêntese {place}."),
         "(" => format!("Falta abrir um parêntese {place}."),
         "identifier" => format!("Falta um nome {place}."),
+        "the END of the trigger" => format!("Falta o END do gatilho {place}."),
+        "a ; after a statement of the trigger" => {
+            format!("Falta um ; depois de um comando do gatilho {place}.")
+        }
+        "INSERT, UPDATE or DELETE after AFTER" => {
+            format!("Falta INSERT, UPDATE ou DELETE {place}.")
+        }
         wanted => format!("Falta {wanted} {place}."),
     }
 }
@@ -508,6 +706,12 @@ fn constraint(detail: &str) -> String {
         format!("O valor não atende à condição da tabela: {condition}")
     } else if let Some(reference) = after("FOREIGN KEY constraint failed: ") {
         format!("A mudança quebraria uma referência entre tabelas: {reference}")
+    } else if let Some((column, _)) = between(
+        detail,
+        "Column '",
+        "' is generated and cannot be given a value",
+    ) {
+        crate::pending::computed(column)
     } else if let Some((what, rest)) = between(detail, "", " cannot be dropped: ") {
         let (kind, name) = named(what);
         format!("{kind} {name} não pode ser excluída: {}", reason(rest))
@@ -537,10 +741,22 @@ fn named(what: &str) -> (&'static str, &str) {
 fn reason(detail: &str) -> String {
     if let Some(column) = detail.strip_suffix(" references it") {
         format!("{column} aponta para ela.")
+    } else if let Some((trigger, _)) = between(detail, "trigger '", "' uses it") {
+        format!("o gatilho {trigger} mexe nela.")
+    } else if let Some((trigger, _)) = between(detail, "trigger '", "' uses what it has") {
+        format!("o gatilho {trigger} precisa do que ela tem.")
+    } else if let Some((index, _)) = between(detail, "index '", "' uses what it has") {
+        format!("o índice {index} precisa do que ela tem.")
+    } else if let Some((index, _)) = between(detail, "index '", "' is on it and on others") {
+        format!("o índice {index} é dela e de outras. Exclua antes esse índice.")
+    } else if let Some((constraint, _)) = between(detail, "CONSTRAINT ", " names it") {
+        format!("a restrição {constraint} a cita.")
     } else if let Some((view, _)) = between(detail, "view '", "' uses it") {
         format!("a view {view} é feita dela.")
     } else if let Some((view, _)) = between(detail, "view '", "' uses what it has") {
         format!("a view {view} precisa do que ela tem.")
+    } else if let Some(column) = detail.strip_suffix(" is generated from it") {
+        format!("a coluna {column} é calculada a partir dela.")
     } else if let Some((condition, _)) = between(detail, "CHECK (", ") names it") {
         format!("a condição {condition} a cita.")
     } else if let Some(condition) = detail.strip_prefix("it keeps CHECK (") {
@@ -606,7 +822,10 @@ fn parse_place(sql: &str, detail: &str) -> Option<Range<usize>> {
         .or_else(|| between(&plain, "FROM has two tables called ", ": give"))
         .or_else(|| between(&plain, "Unsupported value ", ": use"))
         .or_else(|| between(&plain, "Unsupported value ", ": it is"))
-        .or_else(|| between(&plain, "the functions LOWER", "NULLIF: ").map(|(_, rest)| (rest, "")))
+        .or_else(|| {
+            between(&plain, "the functions LOWER", "CURRENT_TIMESTAMP: ")
+                .map(|(_, rest)| (rest, ""))
+        })
         .or_else(|| between(&plain, " BY ", " is the same for every row"))
         .or_else(|| between(&plain, "Column '", "' has to be"));
     if let Some((text, _)) = named {
@@ -916,6 +1135,118 @@ mod tests {
         }
     }
 
+    /// What the engine does not do is told whole in the words of the window,
+    /// with none of the engine's own around what was written.
+    #[test]
+    fn what_the_engine_refuses_is_told_without_its_words() {
+        for (sql, told) in [
+            (
+                "CREATE TABLE u (id TEXT COMMENT 'a in b')",
+                "O motor não aceita COMMENT 'a in b' na coluna id.",
+            ),
+            (
+                "CREATE TABLE u (n INT, m INT GENERATED ALWAYS AS IDENTITY)",
+                "O motor não aceita GENERATED ALWAYS AS IDENTITY na coluna m.",
+            ),
+            (
+                "CREATE TABLE u (n INT CONSTRAINT positivo CHECK (n > 0))",
+                "O motor não aceita nome em restrição (CONSTRAINT positivo) que não venha depois das colunas.",
+            ),
+            (
+                "CREATE TABLE u (n INT, CONSTRAINT k PRIMARY KEY (n))",
+                "O motor não aceita nome em PRIMARY KEY (CONSTRAINT k).",
+            ),
+            (
+                "CREATE TABLE u (n INT, m INT, PRIMARY KEY (n, m))",
+                "O motor não aceita PRIMARY KEY (n, m) com mais de uma coluna.",
+            ),
+            (
+                "CREATE TABLE u (n INT REFERENCES t (a) ON DELETE SET DEFAULT)",
+                "O motor não aceita ON DELETE SET DEFAULT.",
+            ),
+            (
+                "CREATE TABLE u (n INT, m INT AS (n) STORED REFERENCES t (a) ON DELETE SET NULL)",
+                "A coluna m é calculada pelo banco: a referência dela não pode mudar o valor.",
+            ),
+            (
+                "CREATE TABLE u (n INT, CONSTRAINT k CHECK (n > 0), CONSTRAINT k UNIQUE (n))",
+                "Há mais de uma restrição chamada k.",
+            ),
+            (
+                "CREATE TABLE u (s TEXT CHECK (s < CURRENT_TIMESTAMP))",
+                "Uma condição não pode usar CURRENT_TIMESTAMP, que muda a cada vez.",
+            ),
+            (
+                "CREATE TABLE u (s TEXT, b BLOB AS (RANDOMBLOB(4)) VIRTUAL)",
+                "Uma coluna calculada não pode usar RANDOMBLOB, que muda a cada vez.",
+            ),
+            (
+                "CREATE TRIGGER g BEFORE UPDATE ON t BEGIN UPDATE t SET a = 1; END",
+                "O motor não aceita gatilho que não seja AFTER.",
+            ),
+            (
+                "CREATE TRIGGER g INSTEAD OF UPDATE ON vista BEGIN UPDATE t SET a = 1; END",
+                "O motor não aceita gatilho INSTEAD OF.",
+            ),
+            (
+                "CREATE TRIGGER g AFTER UPDATE ON t BEGIN SELECT 1; END",
+                "O motor não aceita SELECT em um gatilho.",
+            ),
+            (
+                "CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE t SET b = OLD.b; END",
+                "Um gatilho de INSERT não tem OLD.b.",
+            ),
+            (
+                "CREATE TRIGGER g AFTER INSERT ON t BEGIN END",
+                "O gatilho precisa de um comando entre BEGIN e END.",
+            ),
+            (
+                "CREATE TRIGGER g AFTER UPDATE ON t BEGIN UPDATE t SET a = 1;",
+                "Falta o END do gatilho no fim do comando.",
+            ),
+            ("DROP TRIGGER g", "O gatilho g não existe."),
+            (
+                "CREATE INDEX i ON t USING HASH (a, b)",
+                "O motor não aceita um índice HASH de mais de uma coluna.",
+            ),
+            (
+                "CREATE INDEX ON t (LOWER(b))",
+                "Um índice de uma expressão precisa de um nome.",
+            ),
+            (
+                "CREATE INDEX i ON t ('x')",
+                "Um índice precisa citar uma coluna.",
+            ),
+            (
+                "SELECT JSON_EXTRACT(b, 'x') FROM t",
+                "'x' não é um caminho em um JSON, como $.nome ou $.lista[0].",
+            ),
+            (
+                "SELECT JSON_EXTRACT(b, '$.x') FROM t",
+                "JSON_EXTRACT espera um JSON, e 'x' não é.",
+            ),
+            (
+                "SELECT RANDOMBLOB(0)",
+                "RANDOMBLOB não pode fazer 0 bytes: peça de 1 em diante.",
+            ),
+            (
+                "CREATE INDEX i ON t ((10 / (a - 1)))",
+                "Há uma linha que não cabe no índice i. 10 / 0 divide por zero.",
+            ),
+            (
+                "PRAGMA foreign_keys = OFF",
+                "O motor sempre verifica as referências, e isso não se desliga.",
+            ),
+            (
+                "CREATE INDEX i ON t USING GIN (b)",
+                "O motor não aceita USING GIN em CREATE INDEX.",
+            ),
+        ] {
+            let (message, _) = fail(sql);
+            assert_eq!(message, told, "{sql}");
+        }
+    }
+
     #[test]
     fn problems_are_told_with_their_rows() {
         let mut db = FerrousDB::in_memory();
@@ -930,10 +1261,7 @@ mod tests {
         schema[0].constraints = vec![
             Constraint::NotNull,
             Constraint::Unique,
-            Constraint::ForeignKey {
-                ref_table: "mae".to_string(),
-                ref_column: "id".to_string(),
-            },
+            Constraint::ForeignKey(ferrous_db::Reference::new("mae", "id")),
         ];
         schema[1].constraints = vec![
             Constraint::Check("b > 0".to_string()),
@@ -952,6 +1280,159 @@ mod tests {
                 "CHECK (b >) não pode ser verificada.",
             ]
         );
+
+        // Values that are not what the database would compute.
+        let schema = &mut db.tables.get_mut("t").unwrap().schema;
+        schema[0].constraints.clear();
+        schema[1].constraints = vec![Constraint::Generated("a * 2".to_string())];
+        let told: Vec<String> = (db.check_integrity().problems.iter())
+            .map(problem)
+            .collect();
+        assert_eq!(
+            told,
+            ["3 linhas com outro valor que o calculado por a * 2, a partir da linha 1."]
+        );
+        let schema = &mut db.tables.get_mut("t").unwrap().schema;
+        schema[1].constraints = vec![Constraint::Generated("a *".to_string())];
+        let told: Vec<String> = (db.check_integrity().problems.iter())
+            .map(problem)
+            .collect();
+        assert_eq!(
+            told,
+            ["GENERATED ALWAYS AS (a *) STORED não pode ser verificada."]
+        );
+    }
+
+    /// What the engine says about a column it computes is told in the words
+    /// of the person.
+    #[test]
+    fn what_is_wrong_with_a_computed_column_is_explained() {
+        let mut db = FerrousDB::in_memory();
+        for sql in [
+            "CREATE TABLE t (a INT, b INT, soma INT GENERATED ALWAYS AS (a + b) STORED, \
+             parte INT AS (a / b) STORED)",
+            "INSERT INTO t (a, b) VALUES (4, 2)",
+        ] {
+            db.execute(sql).unwrap();
+        }
+        for (sql, told) in [
+            (
+                "INSERT INTO t (a, soma) VALUES (1, 2)",
+                "A coluna soma é calculada pelo banco: ela não recebe valor.",
+            ),
+            (
+                "UPDATE t SET soma = NULL",
+                "A coluna soma é calculada pelo banco: ela não recebe valor.",
+            ),
+            (
+                "UPDATE t SET b = 0",
+                "A coluna parte não pôde ser calculada. 4 / 0 divide por zero.",
+            ),
+            (
+                "INSERT INTO t (a, b) VALUES (9223372036854775807, 1)",
+                "A coluna soma não pôde ser calculada. O resultado de 9223372036854775807 + 1 é grande demais para um INTEGER.",
+            ),
+            (
+                "ALTER TABLE t DROP COLUMN a",
+                "A coluna t.a não pode ser excluída: a coluna soma é calculada a partir dela.",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN c INT GENERATED ALWAYS AS (c + 1) STORED",
+                "A coluna c não pode ser calculada a partir dela mesma.",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN c INT GENERATED ALWAYS AS (soma + 1) STORED",
+                "A coluna c não pode ser calculada a partir de soma, que também é calculada.",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN c INT DEFAULT 1 GENERATED ALWAYS AS (a) STORED",
+                "A coluna c é calculada pelo banco e não pode ter DEFAULT.",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN c INT AS (a) STORED AS (b) STORED",
+                "A coluna c só pode ter uma expressão de GENERATED.",
+            ),
+            (
+                "CREATE TABLE u (a INT, c INT AS (a + 1))",
+                "Escreva STORED ou VIRTUAL depois da expressão de c, para dizer se o valor fica no arquivo.",
+            ),
+            (
+                "CREATE TABLE u (a INT, c INT GENERATED ALWAYS AS IDENTITY)",
+                "O motor não aceita GENERATED ALWAYS AS IDENTITY na coluna c.",
+            ),
+            (
+                "CREATE TABLE u (a INT, c INT AS (SUM(a)) STORED)",
+                "SUM(a) é calculado sobre um grupo de linhas e não cabe aqui. Use o HAVING.",
+            ),
+        ] {
+            let err = db.execute(sql).unwrap_err();
+            assert_eq!(message(&err), told, "{sql}: {err}");
+        }
+        let err = db
+            .execute("ALTER TABLE t ADD COLUMN c TEXT GENERATED ALWAYS AS (a) STORED")
+            .unwrap_err();
+        let told = definition_message(&err);
+        assert!(
+            told.contains("a expressão de uma coluna calculada"),
+            "{told}"
+        );
+    }
+
+    /// What is told of a statement that a trigger makes fail, and of what
+    /// constraints, indexes and triggers are in the way of.
+    #[test]
+    fn what_a_table_has_in_sql_is_explained() {
+        let mut db = FerrousDB::in_memory();
+        for sql in [
+            "CREATE TABLE t (a INT, b INT, c TEXT, CONSTRAINT par UNIQUE (a, b), CONSTRAINT ordem CHECK (a < b))",
+            "CREATE TABLE u (a INT CHECK (a < 5))",
+            "CREATE INDEX dois ON t (b, c)",
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO u VALUES (NEW.a); END",
+            "INSERT INTO t VALUES (1, 2, 'x')",
+        ] {
+            db.execute(sql).unwrap();
+        }
+        for (sql, told) in [
+            (
+                "INSERT INTO t VALUES (9, 10, 'x')",
+                "No gatilho g: O valor não atende à condição da tabela: a < 5",
+            ),
+            (
+                "INSERT INTO t VALUES (1, 2, 'x')",
+                "O valor de par (a, b) já existe em outra linha, e essa coluna não aceita repetição.",
+            ),
+            (
+                "INSERT INTO t VALUES (3, 2, 'x')",
+                "O valor não atende à condição da tabela: ordem (a < b)",
+            ),
+            (
+                "DROP TABLE u",
+                "A tabela u não pode ser excluída: o gatilho g mexe nela.",
+            ),
+            (
+                "ALTER TABLE t RENAME COLUMN a TO z",
+                "A tabela t não pode mudar assim: o gatilho g precisa do que ela tem.",
+            ),
+            (
+                "ALTER TABLE t DROP COLUMN c",
+                "A coluna t.c não pode ser excluída: o índice dois é dela e de outras. Exclua antes esse índice.",
+            ),
+            (
+                "ALTER TABLE t DROP COLUMN b",
+                "A coluna t.b não pode ser excluída: a restrição par UNIQUE (a, b) a cita.",
+            ),
+            (
+                "CREATE INDEX outro ON t (b, c)",
+                "A tabela t já tem um índice igual: dois.",
+            ),
+            (
+                "CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO u VALUES (1); END",
+                "Já existe um gatilho chamado g.",
+            ),
+        ] {
+            let err = db.execute(sql).expect_err(sql);
+            assert_eq!(message(&err), told, "{sql}: {err}");
+        }
     }
 
     /// No message about a definition is left in the words of the engine.
@@ -1000,7 +1481,11 @@ mod tests {
             ),
             (
                 "ALTER TABLE mae ADD UNIQUE (nome)",
-                "O motor não aceita ADD UNIQUE (nome) em ALTER TABLE.",
+                "UNIQUE (nome) precisa de um nome: escreva ADD CONSTRAINT nome antes.",
+            ),
+            (
+                "ALTER TABLE mae DROP CONSTRAINT k",
+                "A tabela mae não tem uma restrição chamada k.",
             ),
             ("ALTER TABLE mae RENAME TO filha", "Já existe uma tabela chamada filha."),
             (

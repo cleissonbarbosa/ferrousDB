@@ -15,8 +15,8 @@
 //! | 24 | 4 | Sections in the file |
 //! | 28 | 4 | CRC-32 of the 28 bytes before |
 //!
-//! Then come the sections, one for each table, index and view, in this order
-//! and those of a kind by name. Equal databases are therefore equal files. A
+//! Then come the sections, those of a kind after those of the kinds before and
+//! by name. Equal databases are therefore equal files. A
 //! section is its kind (1 byte), how many bytes its contents have (8), the
 //! CRC-32 of the kind, of that number and of the contents (4), and the
 //! contents:
@@ -27,16 +27,39 @@
 //!     3 `BOOLEAN`, 4 `REAL`, 5 `BLOB`), how many constraints and each of them
 //!     (1 byte: 1 `NOT NULL`, 2 `UNIQUE`, 3 `PRIMARY KEY`, 4 `REFERENCES`, with
 //!     the table and the column, 5 `CHECK`, with the condition, 6 `DEFAULT`,
-//!     with the value, which is of the type of the column).
+//!     with the value, which is of the type of the column, 7 `GENERATED`, with
+//!     the expression the values of the column are computed from (text). The
+//!     rows have those values like any others: they are not computed when the
+//!     file is read), 8 `DEFAULT`, with the expression that computes the value
+//!     for each row (text), 9 `GENERATED` that is `VIRTUAL`, with the expression
+//!     (text), 10 `REFERENCES` that does something, with the table and the
+//!     column (texts), and what it does when they are deleted and when they are
+//!     updated (1 byte each: 0 refuses, 1 `CASCADE`, 2 `SET NULL`)).
 //!   - A row: how much greater its id is than that of the row before, or than
-//!     zero (count), and a value for each column.
+//!     zero (count), and a value for each column but the virtual ones, which
+//!     are computed when the file is read.
 //!   - A value: what it is (1 byte) and then the value: 0 `NULL`; 1 an integer,
 //!     as a count, zigzag; 2 a text; 3 false; 4 true; 5 a real, 8 bytes, IEEE
 //!     754; 6 a blob, the count of its bytes and the bytes.
-//! - Index (2): the name, the table and the column (texts), and the kind
-//!   (1 byte: 1 `BTREE`, 2 `HASH`). The entries are made when it is read.
+//! - Index on one column, in ascending order and of all the rows (2): the name,
+//!   the table and the column (texts), and the kind (1 byte: 1 `BTREE`, 2
+//!   `HASH`). The entries are made when it is read.
 //! - View (3): the name (text), how many column names and each of them, and the
 //!   `SELECT` (text).
+//! - Constraints of a table (4): the name of the table (text), how many and each
+//!   of them: its name (text, empty without one) and what it is (1 byte: 1
+//!   `UNIQUE`, with how many columns and the name of each, 2 `CHECK`, with the
+//!   condition, 3 `FOREIGN KEY`, with the column (text) and what it points to, as
+//!   in 10 above). A table without any has no such section.
+//! - Any other index (5): the name and the table (texts), the kind (1 byte, as
+//!   above), how many keys and each of them (1 byte: 0 a column, 1 a column in
+//!   descending order, 2 an expression, 3 an expression in descending order, and
+//!   then the column or the expression, as text), and the condition for the rows
+//!   it is of (text, empty if it is of all).
+//! - Trigger (6): the name and the table (texts), what it is fired by (1 byte: 1
+//!   `INSERT`, 2 `UPDATE`, 3 `DELETE`), how many columns that is of and each of
+//!   them (texts, only of `UPDATE`, none if it is of any), how many statements
+//!   and each of them (texts), and the condition (text, empty without one).
 //!
 //! What a reader does not know, be it a version, a kind or a type, is refused:
 //! to leave it out would be to lose it when the file is written again.
@@ -46,9 +69,14 @@ use std::{collections::HashMap, fmt};
 use super::{
     db::FerrousDB,
     error_handling::FerrousDBError,
-    index::{Index, IndexType},
+    generated::Generated,
+    index::{Index, IndexKey, IndexType, IndexedValue},
     row::{DataType, Real, Row},
-    table::{canonical_type, ColumnSchema, Constraint, Table},
+    table::{
+        canonical_type, Action, ColumnSchema, Constraint, Reference, Table, TableConstraint,
+        TableRule,
+    },
+    trigger::{Trigger, TriggerEvent},
     view::View,
 };
 
@@ -94,14 +122,14 @@ pub(super) fn encode(db: &FerrousDB) -> Result<Vec<u8>, FerrousDBError> {
         sections.push((1, table_contents(name, table)?));
     }
     for (name, index) in by_name(&db.indexes) {
+        let Some(column) = plain_column(index) else {
+            continue;
+        };
         let mut out = Vec::new();
-        for text in [name, index.table_name(), index.column_name()] {
+        for text in [name, index.table_name(), column] {
             put_text(&mut out, text);
         }
-        out.push(match index.index_type() {
-            IndexType::BTree => 1,
-            IndexType::Hash => 2,
-        });
+        out.push(kind_of(index));
         sections.push((2, out));
     }
     for (name, view) in by_name(&db.views) {
@@ -115,10 +143,80 @@ pub(super) fn encode(db: &FerrousDB) -> Result<Vec<u8>, FerrousDBError> {
         sections.push((3, out));
     }
 
+    for (name, table) in by_name(&db.tables) {
+        if table.constraints.is_empty() {
+            continue;
+        }
+        let mut out = Vec::new();
+        put_text(&mut out, name);
+        put_count(&mut out, table.constraints.len() as u64);
+        for constraint in &table.constraints {
+            put_text(&mut out, constraint.name.as_deref().unwrap_or_default());
+            match &constraint.rule {
+                TableRule::Unique(columns) => {
+                    out.push(1);
+                    put_count(&mut out, columns.len() as u64);
+                    for column in columns {
+                        put_text(&mut out, column);
+                    }
+                }
+                TableRule::Check(condition) => {
+                    out.push(2);
+                    put_text(&mut out, condition);
+                }
+                TableRule::ForeignKey(column, to) => {
+                    out.push(3);
+                    put_text(&mut out, column);
+                    put_reference(&mut out, to);
+                }
+            }
+        }
+        sections.push((4, out));
+    }
+    for (name, index) in by_name(&db.indexes) {
+        if plain_column(index).is_some() {
+            continue;
+        }
+        let mut out = Vec::new();
+        put_text(&mut out, name);
+        put_text(&mut out, index.table_name());
+        out.push(kind_of(index));
+        put_count(&mut out, index.keys().len() as u64);
+        for key in index.keys() {
+            let (kind, text) = match &key.on {
+                IndexedValue::Column(name) => (0, name),
+                IndexedValue::Expression(text) => (2, text),
+            };
+            out.push(kind + u8::from(key.descending));
+            put_text(&mut out, text);
+        }
+        put_text(&mut out, index.condition().unwrap_or_default());
+        sections.push((5, out));
+    }
+    for (name, trigger) in by_name(&db.triggers) {
+        let mut out = Vec::new();
+        put_text(&mut out, name);
+        put_text(&mut out, &trigger.table);
+        let (kind, columns) = match &trigger.event {
+            TriggerEvent::Insert => (1, &[][..]),
+            TriggerEvent::Update(columns) => (2, columns.as_slice()),
+            TriggerEvent::Delete => (3, &[][..]),
+        };
+        out.push(kind);
+        for texts in [columns, trigger.body.as_slice()] {
+            put_count(&mut out, texts.len() as u64);
+            for text in texts {
+                put_text(&mut out, text);
+            }
+        }
+        put_text(&mut out, trigger.condition.as_deref().unwrap_or_default());
+        sections.push((6, out));
+    }
+
     let contents: usize = sections.iter().map(|(_, contents)| contents.len()).sum();
     let length = HEADER_BYTES + SECTION_HEADER_BYTES * sections.len() + contents;
     let count = u32::try_from(sections.len())
-        .map_err(|_| wrong("There are too many tables, indexes and views"))?;
+        .map_err(|_| wrong("There are too many tables, indexes, views and triggers"))?;
     let crc = Crc::new();
     let mut out = Vec::with_capacity(length);
     out.extend_from_slice(&MAGIC);
@@ -170,13 +268,16 @@ fn table_contents(name: &str, table: &Table) -> Result<Vec<u8>, FerrousDBError> 
                 Constraint::NotNull => out.push(1),
                 Constraint::Unique => out.push(2),
                 Constraint::PrimaryKey => out.push(3),
-                Constraint::ForeignKey {
-                    ref_table,
-                    ref_column,
-                } => {
+                // Those that do no more than the first ones did are written
+                // as they were.
+                Constraint::ForeignKey(to) if is_plain(to) => {
                     out.push(4);
-                    put_text(&mut out, ref_table);
-                    put_text(&mut out, ref_column);
+                    put_text(&mut out, &to.table);
+                    put_text(&mut out, &to.column);
+                }
+                Constraint::ForeignKey(to) => {
+                    out.push(10);
+                    put_reference(&mut out, to);
                 }
                 Constraint::Check(condition) => {
                     out.push(5);
@@ -189,10 +290,24 @@ fn table_contents(name: &str, table: &Table) -> Result<Vec<u8>, FerrousDBError> 
                     out.push(6);
                     put_value(&mut out, Some(value));
                 }
+                Constraint::Generated(expression) => {
+                    out.push(7);
+                    put_text(&mut out, expression);
+                }
+                Constraint::DefaultExpression(expression) => {
+                    out.push(8);
+                    put_text(&mut out, expression);
+                }
+                Constraint::Virtual(expression) => {
+                    out.push(9);
+                    put_text(&mut out, expression);
+                }
             }
         }
     }
     put_count(&mut out, table.rows.len() as u64);
+    let columns = table.schema.iter();
+    let virtuals: Vec<bool> = columns.map(ColumnSchema::is_virtual).collect();
     let mut before = 0;
     for row in &table.rows {
         let id = id(row.id, name)?;
@@ -204,8 +319,10 @@ fn table_contents(name: &str, table: &Table) -> Result<Vec<u8>, FerrousDBError> 
         }
         put_count(&mut out, id - before);
         before = id;
-        for value in &row.values {
-            put_value(&mut out, value.as_ref());
+        for (value, is_virtual) in row.values.iter().zip(&virtuals) {
+            if !is_virtual {
+                put_value(&mut out, value.as_ref());
+            }
         }
     }
     Ok(out)
@@ -213,6 +330,34 @@ fn table_contents(name: &str, table: &Table) -> Result<Vec<u8>, FerrousDBError> 
 
 fn id(id: i64, table: &str) -> Result<u64, FerrousDBError> {
     u64::try_from(id).map_err(|_| wrong(format!("Table '{table}' has a negative id")))
+}
+
+/// The column that an index is on, if that is all there is to it.
+fn plain_column(index: &Index) -> Option<&str> {
+    index.column_name().filter(|_| !index.keys()[0].descending)
+}
+
+fn kind_of(index: &Index) -> u8 {
+    match index.index_type() {
+        IndexType::BTree => 1,
+        IndexType::Hash => 2,
+    }
+}
+
+fn is_plain(to: &Reference) -> bool {
+    to.on_delete == Action::Refuse && to.on_update == Action::Refuse
+}
+
+fn put_reference(out: &mut Vec<u8>, to: &Reference) {
+    put_text(out, &to.table);
+    put_text(out, &to.column);
+    for action in [to.on_delete, to.on_update] {
+        out.push(match action {
+            Action::Refuse => 0,
+            Action::Cascade => 1,
+            Action::SetNull => 2,
+        });
+    }
 }
 
 fn put_count(out: &mut Vec<u8>, mut count: u64) {
@@ -302,13 +447,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<FerrousDB, Unreadable> {
             2 => {
                 let name = reader.text()?;
                 let (table, column) = (reader.text()?, reader.text()?);
-                let kind = match reader.byte()? {
-                    1 => IndexType::BTree,
-                    2 => IndexType::Hash,
-                    other => {
-                        return damaged(format!("index '{name}' is of no known kind, {other}"))
-                    }
-                };
+                let kind = reader.index_type(&name)?;
                 let index = Index::new(table, column, kind);
                 db.indexes.insert(name, index).is_none()
             }
@@ -324,6 +463,52 @@ pub(super) fn decode(bytes: &[u8]) -> Result<FerrousDB, Unreadable> {
                     query: reader.text()?,
                 };
                 db.views.insert(name, view).is_none()
+            }
+            4 => {
+                let name = reader.text()?;
+                let count = reader.count(2)?;
+                let constraints = (0..count).map(|_| reader.table_constraint());
+                let constraints: Vec<_> = constraints.collect::<Result<_, _>>()?;
+                let Some(table) = db.tables.get_mut(&name) else {
+                    return damaged(format!("there are constraints of no table, '{name}'"));
+                };
+                let first = table.constraints.is_empty();
+                table.constraints = constraints;
+                first && count > 0
+            }
+            5 => {
+                let (name, table) = (reader.text()?, reader.text()?);
+                let kind = reader.index_type(&name)?;
+                let count = reader.count(2)?;
+                let keys = (0..count).map(|_| reader.index_key());
+                let keys: Vec<IndexKey> = keys.collect::<Result<_, _>>()?;
+                let condition = Some(reader.text()?).filter(|text| !text.is_empty());
+                let index = Index::on(table, keys, condition, kind);
+                // There is one way to write each.
+                if index.keys().is_empty() || plain_column(&index).is_some() {
+                    return damaged(format!("index '{name}' is not one of its section"));
+                }
+                db.indexes.insert(name, index).is_none()
+            }
+            6 => {
+                let (name, table) = (reader.text()?, reader.text()?);
+                let kind = reader.byte()?;
+                let columns = reader.texts()?;
+                let trigger = Trigger {
+                    name: name.clone(),
+                    table,
+                    event: match kind {
+                        1 if columns.is_empty() => TriggerEvent::Insert,
+                        2 => TriggerEvent::Update(columns),
+                        3 if columns.is_empty() => TriggerEvent::Delete,
+                        _ => {
+                            return damaged(format!("trigger '{name}' is of no known kind, {kind}"))
+                        }
+                    },
+                    body: reader.texts()?,
+                    condition: Some(reader.text()?).filter(|text| !text.is_empty()),
+                };
+                db.triggers.insert(name, trigger).is_none()
             }
             other => return damaged(format!("section {number} is of no known kind, {other}")),
         };
@@ -461,7 +646,10 @@ impl<'a> Reader<'a> {
                 constraints,
             });
         }
-        let count = self.count(1 + table.schema.len())?;
+        let columns = table.schema.iter();
+        let virtuals: Vec<bool> = columns.map(ColumnSchema::is_virtual).collect();
+        let kept = virtuals.iter().filter(|is_virtual| !**is_virtual).count();
+        let count = self.count(1 + kept)?;
         // They take more room in memory than here, so they are not all asked
         // for at once.
         let mut before: i64 = 0;
@@ -472,11 +660,17 @@ impl<'a> Reader<'a> {
                 return damaged(format!("a row of '{}' has a wrong id", table.name));
             };
             before = id;
-            let values = (0..table.schema.len())
-                .map(|_| self.value())
-                .collect::<Result<_, _>>()?;
+            let values = virtuals.iter().map(|is_virtual| match is_virtual {
+                true => Ok(None),
+                false => self.value(),
+            });
+            let values = values.collect::<Result<_, _>>()?;
             table.rows.push(Row { id, values });
         }
+        Generated::fill_virtual(&mut table).or_else(|err| {
+            let name = &table.name;
+            damaged(format!("a row of '{name}' cannot be computed: {err}"))
+        })?;
         Ok(table)
     }
 
@@ -486,17 +680,83 @@ impl<'a> Reader<'a> {
             1 => Constraint::NotNull,
             2 => Constraint::Unique,
             3 => Constraint::PrimaryKey,
-            4 => Constraint::ForeignKey {
-                ref_table: self.text()?,
-                ref_column: self.text()?,
-            },
+            4 => Constraint::ForeignKey(Reference::new(self.text()?, self.text()?)),
             5 => Constraint::Check(self.text()?),
             6 => match self.value()? {
                 Some(value) if value.get_type() == data_type => Constraint::Default(value),
                 _ => return damaged("a default is not of the type of its column"),
             },
+            7 => Constraint::Generated(self.text()?),
+            8 => Constraint::DefaultExpression(self.text()?),
+            9 => Constraint::Virtual(self.text()?),
+            10 => match self.reference()? {
+                // There is one way to write each.
+                to if is_plain(&to) => return damaged("a foreign key does nothing more"),
+                to => Constraint::ForeignKey(to),
+            },
             other => return damaged(format!("a constraint is of no known kind, {other}")),
         })
+    }
+
+    fn texts(&mut self) -> Result<Vec<String>, Unreadable> {
+        let count = self.count(1)?;
+        (0..count).map(|_| self.text()).collect()
+    }
+
+    fn index_type(&mut self, name: &str) -> Result<IndexType, Unreadable> {
+        match self.byte()? {
+            1 => Ok(IndexType::BTree),
+            2 => Ok(IndexType::Hash),
+            other => damaged(format!("index '{name}' is of no known kind, {other}")),
+        }
+    }
+
+    fn index_key(&mut self) -> Result<IndexKey, Unreadable> {
+        let kind = self.byte()?;
+        let text = self.text()?;
+        Ok(IndexKey {
+            on: match kind {
+                0 | 1 => IndexedValue::Column(text),
+                2 | 3 => IndexedValue::Expression(text),
+                other => return damaged(format!("an index is on what is not known, {other}")),
+            },
+            descending: kind % 2 == 1,
+        })
+    }
+
+    fn reference(&mut self) -> Result<Reference, Unreadable> {
+        Ok(Reference {
+            table: self.text()?,
+            column: self.text()?,
+            on_delete: self.action()?,
+            on_update: self.action()?,
+        })
+    }
+
+    fn action(&mut self) -> Result<Action, Unreadable> {
+        match self.byte()? {
+            0 => Ok(Action::Refuse),
+            1 => Ok(Action::Cascade),
+            2 => Ok(Action::SetNull),
+            other => damaged(format!("a foreign key does what is not known, {other}")),
+        }
+    }
+
+    /// A constraint that is kept in no column.
+    fn table_constraint(&mut self) -> Result<TableConstraint, Unreadable> {
+        // None has no letters.
+        let name = Some(self.text()?).filter(|name| !name.is_empty());
+        let rule = match self.byte()? {
+            1 => {
+                let count = self.count(1)?;
+                let columns = (0..count).map(|_| self.text());
+                TableRule::Unique(columns.collect::<Result<_, _>>()?)
+            }
+            2 => TableRule::Check(self.text()?),
+            3 => TableRule::ForeignKey(self.text()?, self.reference()?),
+            other => return damaged(format!("a constraint is of no known kind, {other}")),
+        };
+        Ok(TableConstraint { name, rule })
     }
 
     fn value(&mut self) -> Result<Option<DataType>, Unreadable> {
@@ -593,8 +853,20 @@ mod tests {
                 "INSERT INTO b VALUES (9223372036854775807, 3, NULL, NULL)",
                 "DELETE FROM b WHERE y = 1",
                 "CREATE TABLE \"empty one\" (a INT)",
+                "CREATE TABLE c (n INT DEFAULT 4, m INT GENERATED ALWAYS AS (n * 2) STORED)",
+                "INSERT INTO c DEFAULT VALUES",
                 "CREATE INDEX by_x ON b (x)",
                 "CREATE INDEX by_t ON a USING HASH (t)",
+                "CREATE TABLE d (k TEXT DEFAULT (LOWER(HEX(RANDOMBLOB(2)))), n INT, v INT AS (n + 1) \
+                 VIRTUAL, up INT REFERENCES a (id) ON DELETE CASCADE ON UPDATE SET NULL, \
+                 UNIQUE (k, n), CONSTRAINT small CHECK (n < 9), CONSTRAINT to_a FOREIGN KEY (up) \
+                 REFERENCES a (id) ON DELETE SET NULL)",
+                "INSERT INTO d (n) VALUES (1), (NULL)",
+                "CREATE INDEX by_several ON d (n DESC, LOWER(k)) WHERE n IS NOT NULL",
+                "CREATE INDEX downwards ON d (v DESC)",
+                "CREATE TRIGGER g AFTER UPDATE OF n, up ON d WHEN NEW.n > OLD.n BEGIN \
+                 UPDATE d SET k = 'x' WHERE n = NEW.n; INSERT INTO c (n) VALUES (1); END",
+                "CREATE TRIGGER h AFTER INSERT ON d BEGIN UPDATE c SET n = 2; END",
                 "CREATE VIEW v (n) AS SELECT COUNT(*) FROM b",
                 "CREATE VIEW u AS SELECT t FROM a",
             ],
@@ -680,6 +952,7 @@ mod tests {
             other.tables.insert(name.to_string(), table.clone());
         }
         other.indexes = db.indexes.clone();
+        other.triggers = db.triggers.clone();
         assert_eq!(encode(&other).unwrap(), encode(&db).unwrap());
     }
 

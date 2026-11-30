@@ -43,8 +43,9 @@ commit `d1c4d81`.
   - `InsertInto` holds `columns: Option<Vec<String>>` and `rows` of `Inserted` instead of
     a map of values.
   - `Update` assigns `Assignment`: a value, where `None` is `NULL`, or an expression.
-  - `CreateTable` gained `if_not_exists`. New variants: `DropTable`, `CreateIndex`,
-    `DropIndex`, `Begin`, `Commit`, `Rollback`.
+  - `CreateTable` gained `if_not_exists` and `constraints`. New variants: `DropTable`,
+    `CreateIndex`, `DropIndex`, `CreateTrigger`, `DropTrigger`, `PragmaForeignKeys`, `Begin`,
+    `Commit`, `Rollback`. `Inserted` has `Expr`, for what is not always the same.
   - The `to_string` method and the `FromStr` and `FromIterator<String>` impls
     are gone.
 - The database file has another format, with a version, checksums and a third of the
@@ -61,6 +62,11 @@ commit `d1c4d81`.
 - `1.5` is read as a `REAL` by `DataType::from_str`. `DataType` has two more variants,
   `Real` and `Blob`.
 - The names of tables that earlier versions stored with their quotes are not looked for.
+- Library: `Constraint::ForeignKey` has a `Reference`, with the table, the column and what
+  happens on delete and on update. `Table` has `constraints`, and `FerrousDB` has `triggers`.
+  `Index::column_name` gives an `Option`, as an index can be on more than a column.
+- In the shell, a blank line inside brackets does not end a statement, and a `CREATE INDEX`
+  without `;` waits for its `WHERE`.
 - The shell is called `ferrousdb`, not `repl`.
 - The GUI of earlier versions, the binary `gui`, is gone, and with it the `druid`
   dependency: neither the library nor the shell links GTK. The desktop program is
@@ -72,7 +78,7 @@ commit `d1c4d81`.
 - Indexes: ordered indexes, of kind `BTREE` (default) or `HASH`, kept up
   to date by every change; the index code supports range scans and ordered
   iteration. `CREATE INDEX [IF NOT EXISTS]
-  [name] ON table [USING ...] (column)`, `DROP INDEX [IF EXISTS]`, and the REPL
+  [name] ON table [USING ...] (...)`, `DROP INDEX [IF EXISTS]`, and the REPL
   command `.indexes`. Only `JOIN` uses the indexes yet.
 - Constraints: `NOT NULL`, `UNIQUE`, `PRIMARY KEY`, `CHECK` and `REFERENCES`, read
   from `CREATE TABLE` and enforced on every change. A change that breaks one
@@ -95,6 +101,47 @@ commit `d1c4d81`.
 - `DEFAULT` in the definition of a column, as a value in `VALUES` and `SET`, and in `INSERT INTO t
   DEFAULT VALUES`. `ADD COLUMN` fills the rows with it. In the library, `Constraint::Default` and
   `ColumnSchema::default_value`.
+- A default that is computed for each row, as in `DEFAULT CURRENT_TIMESTAMP` and
+  `DEFAULT (lower(hex(randomblob(16))))`. It is constraint 8 of the file format, as text. In the
+  library, `Constraint::DefaultExpression`, `ColumnSchema::default_expression` and
+  `has_default`.
+- Functions: `HEX`, `RANDOMBLOB`, `CURRENT_TIMESTAMP`, `JSON_VALID`, `JSON_TYPE` and
+  `JSON_EXTRACT`. `CURRENT_TIMESTAMP` is one time in a statement. `RANDOMBLOB` gets its bytes
+  from the system, through the crate `getrandom`.
+- `STRICT` after the columns of a table, which is what always happens, and
+  `PRAGMA foreign_keys = ON`.
+- Table constraints: `UNIQUE` over several columns, and names for `UNIQUE`, `CHECK` and
+  `FOREIGN KEY`, which errors tell. `ALTER TABLE ... ADD CONSTRAINT` and `DROP CONSTRAINT`. In the
+  file they are sections of kind 4. In the library, `TableConstraint`, `TableRule`,
+  `FerrousDB::create_constrained_table`, `Table::foreign_keys`, `Table::is_key` and
+  `Table::to_sql`.
+- Foreign keys with `ON DELETE` and `ON UPDATE`, `CASCADE` or `SET NULL`. What follows a change
+  is part of its statement, and is followed in turn. They are constraint 10 of the file
+  format. In the library, `Reference` and `Action`. `edit_rows` follows them too, and can
+  change several tables inside a transaction.
+- Indexes on several columns, on expressions, with `DESC` and with `WHERE`. They are kept up to
+  date and saved, in sections of kind 5, and nothing reads them yet. In the library,
+  `IndexKey`, `IndexedValue`, `Index::on`, `find_all`, `keys`, `condition` and `to_sql`, and
+  `FerrousDB::create_index_on`.
+- Triggers: `CREATE TRIGGER ... AFTER INSERT`, `UPDATE [OF ...]` or `DELETE`, for each row, with
+  `WHEN` and a body of `INSERT`, `UPDATE` and `DELETE`, and `DROP TRIGGER`. They are fired when
+  the statement has made all its changes, and are part of it. In the file they are sections
+  of kind 6. In the library, `Trigger`, `TriggerEvent`, `FerrousDB::create_trigger` and
+  `drop_trigger`.
+- Files without any of these are the same as before, byte by byte. An earlier build refuses a
+  file that has one, and leaves it alone.
+- Generated columns: `column type GENERATED ALWAYS AS (expression) STORED`, in `CREATE TABLE`
+  and in `ALTER TABLE`. The database computes the column from other columns of the same row
+  when a row is inserted and when one of those columns changes, and refuses a value given to
+  it. `ADD COLUMN` and `MODIFY COLUMN` compute it for the rows there are. With `VIRTUAL` in the
+  place of `STORED`, the values are not in the file, and are computed when it is opened
+  (constraint 9, `Constraint::Virtual`, `ColumnSchema::is_virtual`).
+  It is constraint 7 of the file format, with the expression as text; files without one are
+  the same as before, and an earlier build refuses a file that has one. In the library,
+  `Constraint::Generated`, `ColumnSchema::generated`, `rename_in_expression` and
+  `columns_in_expression`; `check_integrity` tells a row whose value is not what is computed.
+  In the GUI, the cells of a generated column are not edited, the import does not fill it and
+  the structure editor shows its expression.
 - Types `REAL` (`FLOAT`, `DOUBLE`, `DOUBLE PRECISION`) and `BLOB`, with the literals
   `2.5`, `1e3` and `x'0AFF'`. `INTEGER` and `REAL` are compared without rounding.
 - Every row has an id, which `rowid` reads. It never changes and is not used again.
@@ -150,6 +197,13 @@ commit `d1c4d81`.
 
 ### Fixed
 
+- A change to a table that foreign keys point to copied all of its keys, even if none of them
+  changed. 10,000 updates by key on 10,000 rows of a table that points to itself took 16.9 s, and
+  take 1.6 s.
+- A `CREATE TRIGGER` is refused whole, as `Unsupported SQL command: CREATE TRIGGER`. The shell and
+  the GUI ended it at the first `;` of its body: the statements after that were run by
+  themselves, and its `END` was read as a `COMMIT`. In the GUI, that `END` also made `Tudo ou
+  nada` keep what came before an error.
 - Two sessions on one file no longer undo each other's changes.
 - `UPDATE` and `DELETE` refuse the clauses they used to ignore, such as `LIMIT`,
   `USING`, `FROM` and `RETURNING`, and an `UPDATE` or `DELETE` typed in the REPL
@@ -172,4 +226,11 @@ commit `d1c4d81`.
 - When a database is opened, each index is rebuilt from its table, so an index
   of one table no longer feeds the index of another table with the same name.
 - Columns are read and written together with their constraints.
+- A type with something after its length is refused (`Unsupported column type
+  'VARCHAR(10)[]'`), in a column and in a `CAST`. The array `VARCHAR(10)[]` was
+  stored as `TEXT`, and `INT(11) UNSIGNED` as an `INTEGER` that took negative
+  numbers.
+- GUI: what the engine does not support in a column, a constraint or an index is
+  told in Portuguese alone, as in `O motor não aceita um índice de mais de uma
+  coluna.`, and a text of the statement with ` in ` in it is shown as it was written.
 - Locked dependencies with security advisories were updated.

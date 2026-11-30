@@ -719,3 +719,111 @@ fn the_log_keeps_what_was_written() {
     assert!(log.contains("\"a\":\"a + 1\""), "{log}");
     assert!(log.contains("\"b\":null"), "{log}");
 }
+
+#[test]
+fn bytes_are_written_in_digits() {
+    let mut db = db(&[]);
+    assert_eq!(
+        rows(&db, "SELECT HEX('aé'), hex(x'0AfF'), Hex(''), HEX(NULL)"),
+        ["61C3A9|0AFF||NULL"]
+    );
+    refused(
+        &mut db,
+        &[
+            ("SELECT HEX(1)", "HEX takes TEXT or BLOB, and 1 is INTEGER"),
+            ("SELECT HEX()", "HEX takes 1 value, not 0"),
+        ],
+    );
+}
+
+#[test]
+fn json_is_read_where_it_is_one() {
+    let mut db = db(&[
+        "CREATE TABLE docs (id INT PRIMARY KEY, doc TEXT DEFAULT '{}' CHECK (json_valid(doc) AND \
+         json_type(doc) = 'object'), owner TEXT AS (json_extract(doc, '$.owner')) VIRTUAL, path TEXT)",
+        "INSERT INTO docs (id, doc, path) VALUES (1, '{\"owner\": \"Ann\", \"n\": [1, 2.50, true, null]}', '$.n[1]'), \
+         (2, '{\"owner\": {\"first\": \"Bob\"}}', '$.owner.first'), (3, DEFAULT, '$'), (4, NULL, NULL)",
+    ]);
+    assert_eq!(
+        rows(&db, "SELECT owner FROM docs"),
+        ["Ann", "{\"first\":\"Bob\"}", "NULL", "NULL"]
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT json_extract(doc, path), json_type(doc, path) FROM docs"
+        ),
+        ["2.50|real", "Bob|text", "{}|object", "NULL|NULL"]
+    );
+    // It is text, whatever it is in there.
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT CAST(json_extract(doc, '$.n[0]') AS INTEGER) + 1, json_extract(doc, '$.n[2]'), \
+             json_extract(doc, '$.n[3]'), json_type(doc, '$.n[3]'), json_type(doc, '$.n[#-4]') \
+             FROM docs WHERE id = 1"
+        ),
+        ["2|true|NULL|null|integer"]
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT json_valid('[1]'), json_valid('[1'), json_valid(NULL), NOT json_valid('')"
+        ),
+        ["true|false|NULL|true"]
+    );
+    refused(
+        &mut db,
+        &[
+            (
+                "INSERT INTO docs (id, doc) VALUES (5, '[]')",
+                "CHECK constraint failed: JSON_VALID(doc) AND",
+            ),
+            (
+                "INSERT INTO docs (id, doc) VALUES (5, 'nope')",
+                "Column 'owner' cannot be generated: JSON_EXTRACT takes JSON, and 'nope' is not",
+            ),
+            (
+                "SELECT json_type('nope')",
+                "JSON_TYPE takes JSON, and 'nope' is not",
+            ),
+            (
+                "SELECT json_extract('[\"\\ud800\"]', '$[0]')",
+                "half of a character",
+            ),
+            (
+                "SELECT json_extract(doc, 'owner') FROM docs",
+                "Parse error: 'owner' is not a path in JSON",
+            ),
+            (
+                "SELECT json_extract(path, path) FROM docs WHERE id = 3",
+                "JSON_EXTRACT takes JSON, and '$' is not",
+            ),
+            (
+                "SELECT json_extract('{}', path || 'x') FROM docs WHERE id = 3",
+                "Evaluation error: '$x' is not a path",
+            ),
+            (
+                "SELECT json_extract('{}', '$.a', '$.b')",
+                "JSON_EXTRACT takes 2 values, not 3",
+            ),
+            (
+                "SELECT json_extract('{}')",
+                "JSON_EXTRACT takes 2 values, not 1",
+            ),
+            (
+                "SELECT json_valid(1)",
+                "JSON_VALID takes TEXT, and 1 is INTEGER",
+            ),
+            ("SELECT json_type(x'00')", "JSON_TYPE takes TEXT"),
+            (
+                "SELECT id FROM docs WHERE json_extract(doc, '$.n[0]') = 1",
+                "Cannot compare JSON_EXTRACT(doc, '$.n[0]') with 1",
+            ),
+            (
+                "SELECT id FROM docs WHERE doc -> 'owner' = 'x'",
+                "Unsupported expression",
+            ),
+        ],
+    );
+}

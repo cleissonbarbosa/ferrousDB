@@ -361,12 +361,19 @@ impl TableTab {
         if self.is_too_much(area, "mudar") {
             return;
         }
+        // What the database computes is left as it is.
+        let free: Vec<usize> = (area.left..=area.right)
+            .filter(|column| !self.columns[*column].generated)
+            .collect();
+        if free.is_empty() {
+            return self.tell_computed(area.left);
+        }
         let rows = self.row_ids(db, area.top, area.bottom);
         self.changed();
         let stored = stored_rows(&self.name, &self.columns, db);
         let result = self.pending.step(|pending| {
             for row in rows {
-                for column in area.left..=area.right {
+                for &column in &free {
                     pending.set(&stored, row, column, None)?;
                 }
             }
@@ -374,6 +381,13 @@ impl TableTab {
         });
         if let Err(error) = result {
             self.tell(error, true);
+        }
+    }
+
+    /// Tells that the cells of a column are not changed here.
+    pub fn tell_computed(&mut self, column: usize) {
+        if let Some(column) = self.columns.get(column) {
+            self.tell(crate::pending::computed(&column.name), false);
         }
     }
 
@@ -449,6 +463,11 @@ impl TableTab {
         if self.is_too_much(target, "colar") {
             return;
         }
+        // What the database computes is left as it is, so that whole rows
+        // can be pasted.
+        if (target.left..=target.right).all(|column| self.columns[column].generated) {
+            return self.tell_computed(target.left);
+        }
 
         self.changed();
         let shown = self.overlay(db).row_count();
@@ -481,6 +500,9 @@ impl TableTab {
                     let Some(cell) = cells.get((column - target.left) % width) else {
                         continue;
                     };
+                    if kind.generated {
+                        continue;
+                    }
                     pending
                         .set(&stored, row, column, cell.value(kind))
                         .map_err(|reason| format!("Linha {}: {reason}", numbers[r] + 1))?;

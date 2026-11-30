@@ -27,6 +27,7 @@ const PRIMARY: f32 = 72.0;
 const NOT_NULL: f32 = 104.0;
 const UNIQUE: f32 = 72.0;
 const REFERENCE: f32 = 190.0;
+const GENERATED: f32 = 230.0;
 const CONDITION: f32 = 210.0;
 
 /// A column that can be pointed to: where it is, what it is called and its
@@ -85,21 +86,23 @@ pub fn show(
     events: &mut Vec<Event>,
     view: &mut View,
 ) {
-    let head = header(
-        ui,
-        t,
-        PADDING,
-        &[
-            ("", NUMBER, false),
-            ("Coluna", NAME, false),
-            ("Tipo", KIND, false),
-            ("Chave", PRIMARY, true),
-            ("Obrigatória", NOT_NULL, true),
-            ("Única", UNIQUE, true),
-            ("Aponta para", REFERENCE, false),
-            ("Condição", CONDITION, false),
-        ],
-    );
+    // Only a table that has a column the database computes shows what those
+    // are computed from.
+    let computed = (tab.draft.columns.iter()).any(|column| column.generated.is_some());
+    let mut titles = vec![
+        ("", NUMBER, false),
+        ("Coluna", NAME, false),
+        ("Tipo", KIND, false),
+        ("Chave", PRIMARY, true),
+        ("Obrigatória", NOT_NULL, true),
+        ("Única", UNIQUE, true),
+        ("Aponta para", REFERENCE, false),
+    ];
+    if computed {
+        titles.push(("Calculada de", GENERATED, false));
+    }
+    titles.push(("Condição", CONDITION, false));
+    let head = header(ui, t, PADDING, &titles);
     let id = ui.scope_id().with("columns");
     let selected = tab.selected;
     let has_base = tab.base.is_some();
@@ -134,6 +137,7 @@ pub fn show(
             selected: selected == Some(column.id),
             references: &references[at],
             keys,
+            computed,
             editable,
             events,
         };
@@ -161,6 +165,8 @@ struct Row<'a> {
     selected: bool,
     references: &'a str,
     keys: &'a [Key],
+    /// Whether there is a place for what the columns are computed from.
+    computed: bool,
     editable: bool,
     events: &'a mut Vec<Event>,
 }
@@ -180,6 +186,7 @@ impl Row<'_> {
         let not_null = cells.next(NOT_NULL);
         let unique = cells.next(UNIQUE);
         let reference = cells.next(REFERENCE);
+        let generated = self.computed.then(|| cells.next(GENERATED));
         let condition = cells.rest();
 
         let painter = ui.painter_at(rect);
@@ -212,7 +219,8 @@ impl Row<'_> {
         let line = Stroke::new(1.0, t.line);
         let bottom = painter.round_to_pixel_center(rect.bottom() - 0.5);
         painter.hline(rect.x_range(), bottom, line);
-        for cell in [number, name, kind, primary, not_null, unique, reference] {
+        let lined = [number, name, kind, primary, not_null, unique, reference];
+        for cell in lined.into_iter().chain(generated) {
             let right = painter.round_to_pixel_center(cell.right() - 0.5);
             painter.vline(right, rect.y_range(), line);
         }
@@ -240,6 +248,16 @@ impl Row<'_> {
         let field = self.id.with("name");
         if column.dropped {
             self.show_dropped(ui, column, [name, kind, reference, condition]);
+            if let (Some(cell), Some(expression)) = (generated, &column.generated) {
+                let at = cell.left_center() + vec2(PADDING, 0.0);
+                struck(
+                    &ui.painter_at(cell),
+                    at,
+                    expression,
+                    theme::mono(),
+                    t.danger,
+                );
+            }
             return select.id;
         }
         let of = format!("coluna {}", self.number);
@@ -312,6 +330,22 @@ impl Row<'_> {
         }
 
         self.reference(ui, reference, column, &of);
+        // What it is computed from is seen, and changed with ALTER TABLE.
+        if let (Some(cell), Some(expression)) = (generated, &column.generated) {
+            let response = Field {
+                rect: cell,
+                id: self.id.with("generated"),
+                label: format!("Calculada de, {of}"),
+                hint: "",
+                mono: true,
+                enabled: false,
+                padding: PADDING,
+            }
+            .show(ui, t, &mut expression.clone());
+            response.on_hover_text(format!(
+                "O banco calcula esta coluna: {expression}. Para mudar a expressão, use ALTER TABLE em uma consulta."
+            ));
+        }
         let response = Field {
             rect: condition,
             id: self.id.with("check"),

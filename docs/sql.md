@@ -22,6 +22,7 @@ nothing.
 - [Constraints](#constraints)
 - [Changing a table](#changing-a-table)
 - [Indexes](#indexes)
+- [Triggers](#triggers)
 - [Views](#views)
 - [Transactions](#transactions)
 - [Parser limits](#parser-limits)
@@ -32,18 +33,24 @@ nothing.
 
 | Statement | Form accepted |
 |-----------|---------------|
-| Create a table | `CREATE TABLE [IF NOT EXISTS] name (column definition, ... [, table constraint, ...])` |
+| Create a table | `CREATE TABLE [IF NOT EXISTS] name (column definition, ... [, table constraint, ...]) [STRICT]` |
 | Drop a table | `DROP TABLE [IF EXISTS] name` (`RESTRICT` is accepted; `CASCADE` is not) |
 | Change a table | `ALTER TABLE name change, ...` (see [Changing a table](#changing-a-table)) |
-| Create an index | `CREATE INDEX [IF NOT EXISTS] [name] ON table [USING BTREE \| HASH] (column)` |
+| Create an index | `CREATE INDEX [IF NOT EXISTS] [name] ON table [USING BTREE \| HASH] (key [ASC \| DESC], ...) [WHERE condition]` |
 | Drop an index | `DROP INDEX [IF EXISTS] name` |
 | Create a view | `CREATE VIEW [IF NOT EXISTS] name [(column, ...)] AS SELECT ...` (see [Views](#views)) |
 | Drop a view | `DROP VIEW [IF EXISTS] name` |
+| Create a trigger | `CREATE TRIGGER [IF NOT EXISTS] name AFTER event ON table [FOR EACH ROW] [WHEN condition] BEGIN statement; ... END` (see [Triggers](#triggers)) |
+| Drop a trigger | `DROP TRIGGER [IF EXISTS] name` |
 | Insert | `INSERT INTO table [(column, ...)] VALUES (expression, ...), (expression, ...), ...`, `INSERT INTO table DEFAULT VALUES` |
 | Select | `SELECT [DISTINCT] item, ... [FROM table-or-view [[AS] alias] [JOIN ...]] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` |
 | Update | `UPDATE table SET column = expression, ... [WHERE ...]` |
 | Delete | `DELETE FROM table [WHERE ...]` (`DELETE table WHERE ...` is also read) |
 | Transaction | `BEGIN`, `BEGIN WORK`, `BEGIN TRANSACTION`, `START TRANSACTION`, `COMMIT`, `COMMIT WORK`, `END` (same as `COMMIT`), `ROLLBACK`, `ROLLBACK WORK`, `ROLLBACK TRANSACTION` |
+
+`STRICT` is what always happens here: no column takes values of another type.
+`PRAGMA foreign_keys = ON` is accepted for the same reason, and `PRAGMA foreign_keys`
+gives 1.
 
 Keywords are not case sensitive. Names are (see below). A statement may end with
 `;`; several statements may share a line when each ends with `;`. SQL comments
@@ -51,14 +58,17 @@ Keywords are not case sensitive. Names are (see below). A statement may end with
 
 Refused, with the message in brackets:
 
-- `ALTER INDEX`, `ALTER VIEW`, `TRUNCATE`, `EXPLAIN`, `SET`, `PRAGMA` (`Unsupported SQL command`).
+- `ALTER INDEX`, `ALTER VIEW`, `TRUNCATE`, `EXPLAIN`, `SET` (`Unsupported SQL command`).
+- `PRAGMA` of anything else, and `PRAGMA foreign_keys = OFF`
+  (`PRAGMA foreign_keys = OFF, as foreign keys are always enforced, is not supported`).
 - `CREATE VIEW` with `OR REPLACE`, `MATERIALIZED`, `TEMPORARY` or `WITH CHECK OPTION`.
 - `INSERT ... SELECT` (`INSERT without VALUES, as in INSERT ... SELECT, is not supported`),
   `INSERT OR IGNORE`, `INSERT OR REPLACE`.
-- `CREATE TABLE ... AS SELECT`, `CREATE TABLE ... LIKE`, `OR REPLACE`, `TEMPORARY`.
+- `CREATE TABLE ... AS SELECT`, `CREATE TABLE ... LIKE`, `OR REPLACE`, `TEMPORARY`,
+  `WITHOUT ROWID`.
 - `DROP TABLE a, b` (`DROP with several names is not supported`) and `DROP ... CASCADE`.
-- `CREATE UNIQUE INDEX` (`UNIQUE in CREATE INDEX is not supported`), an index on
-  several columns, `USING GIST` and other index methods.
+- `CREATE UNIQUE INDEX` (`UNIQUE in CREATE INDEX is not supported`), `USING GIST` and
+  other index methods, and `NULLS FIRST` or `LAST` in an index.
 - `SAVEPOINT`, `ROLLBACK TO`, `COMMIT AND CHAIN`.
 
 A `CREATE TABLE` without columns (`CREATE TABLE e;`, `CREATE TABLE d ();`) fails
@@ -123,6 +133,9 @@ id
 - Any other type is refused: `CREATE TABLE f (a DATE)` fails with
   `Unsupported column type 'DATE'`. `NUMBER` and `DECIMAL(10,2)` are refused the same way:
   they promise digits that a floating point number does not keep.
+- Only the length is dropped. A type with something after it is another type, and is
+  refused: the array `VARCHAR(10)[]` fails with `Unsupported column type 'VARCHAR(10)[]'`,
+  and so do `TEXT[]` and `INT(11) UNSIGNED`. The same holds for the type of a `CAST`.
 - `NULL` is allowed in any column that has no `NOT NULL` and no `PRIMARY KEY`.
 - Literals are whole numbers (`10`), numbers with a point or an exponent (`2.5`,
   `.5`, `1e3`), both with an optional minus sign, `'text'`, bytes (`x'0AFF'`, two digits
@@ -188,10 +201,10 @@ SUM(price) | AVG(price) | AVG(rowid)
   in the select list, in `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and aggregates. It
   is given when the row is inserted, never changes and is never given to another row
   of the table, unless a rollback takes the first one back. It is not in `*`, cannot be
-  written and cannot be in a `CHECK`. In a table with a column called `rowid`, the name
-  is that of the column.
+  written and cannot be in a `CHECK` or in the expression of a generated column. In a
+  table with a column called `rowid`, the name is that of the column.
 - `INSERT` may leave columns out of its column list; they get their [default](#constraints) or,
-  without one, `NULL`.
+  without one, `NULL`. A [generated column](#generated-columns) gets what is computed for it.
   `INSERT INTO people (id, name) VALUES (3, 'Cy')` stores `NULL` in `age` and `active`
   (see the first example in [README](../README.md#run-the-repl)).
 - A multi-row `INSERT` is all or nothing: if one row fails, no row of that statement is kept.
@@ -253,6 +266,12 @@ the items of a `SELECT`, in `WHERE`, `ON`, `GROUP BY`, `HAVING`, `ORDER BY` and 
 | `ABS(a)` | A number without its sign |
 | `COALESCE(a, b, ...)` | The first one that is not `NULL`. They have to be of one type; whole numbers become `REAL` among `REAL`s |
 | `NULLIF(a, b)` | `a`, or `NULL` if it is equal to `b` |
+| `HEX(a)` | The bytes of a `TEXT` or a `BLOB` as `TEXT`, two digits each |
+| `RANDOMBLOB(n)` | A `BLOB` of `n` bytes that nobody can tell beforehand, another each time |
+| `CURRENT_TIMESTAMP` | The time of the statement in UTC, as `TEXT`: `2026-11-29 18:05:00`. It is the same for all that the statement does |
+| `JSON_VALID(a)` | Whether a `TEXT` is JSON |
+| `JSON_TYPE(a [, path])` | What the value at a path of a JSON is: `object`, `array`, `text`, `integer`, `real`, `true`, `false` or `null` |
+| `JSON_EXTRACT(a, path)` | The value at a path of a JSON, as `TEXT` |
 | `CASE WHEN condition THEN b ... [ELSE c] END` | What the first condition that is true gives, or `NULL` without one and without `ELSE` |
 | `CASE a WHEN b THEN c ... [ELSE d] END` | The same for `a = b` |
 | `CAST(a AS type)` | The value read as another type |
@@ -270,6 +289,14 @@ the items of a `SELECT`, in `WHERE`, `ON`, `GROUP BY`, `HAVING`, `ORDER BY` and 
 - `CAST` does not round: `CAST(2.5 AS INTEGER)` is an error and `CAST(2.0 AS INTEGER)` is 2.
 - `SET` is computed on the row as it was before the statement, so `SET a = b, b = a` swaps
   two columns. The result has to be of the type of the column.
+- A path in a JSON is `$` and then `.name`, `."a name"`, `[0]` or `[#-1]`, the last element.
+  `JSON_TYPE` and `JSON_EXTRACT` are `NULL` where there is nothing, and fail if the text is
+  not JSON.
+- `JSON_EXTRACT` is always `TEXT`: that of a text, the digits of a number as they are written,
+  `true` or `false`, and JSON without spaces for an array or an object. It is `NULL` for
+  `null`. Use `CAST` for a number. (SQLite gives a value of its own type, and 1 for `true`.)
+- `CURRENT_TIMESTAMP` and `RANDOMBLOB` cannot be in a `CHECK`, in a generated column nor in an
+  index, which have to be the same whenever they are looked at.
 - Refused: other functions (`Unknown function SOUNDEX`), `a::type`, `TRY_CAST`, `^`, `&`, `|`,
   `+a`, and subqueries.
 
@@ -324,6 +351,31 @@ Error: Parse error: + takes INTEGER or REAL, and item is TEXT
 Error: Parse error: ORDER BY 'item' is the same for every row: use a column or a position
 Error: Parse error: Unsupported value "pen": it is the name of a column, and text goes in single quotes
 Error: Evaluation error: 10 / 0 divides by zero
+```
+
+```sql
+CREATE TABLE docs (id INT PRIMARY KEY, doc TEXT NOT NULL CHECK (json_valid(doc) AND json_type(doc) = 'object'));
+INSERT INTO docs VALUES (1, '{"name": "Ann", "tags": ["a", "b"], "age": 30}'), (2, '{"name": null}');
+SELECT id, json_extract(doc, '$.name'), json_type(doc, '$.tags'), json_extract(doc, '$.tags[#-1]') FROM docs;
+SELECT id FROM docs WHERE CAST(json_extract(doc, '$.age') AS INTEGER) > 18;
+INSERT INTO docs VALUES (3, '[]');
+SELECT json_type('nope');
+```
+
+```text
+Table 'docs' created successfully
+2 row(s) inserted into table 'docs'
+id | JSON_EXTRACT(doc, '$.name') | JSON_TYPE(doc, '$.tags') | JSON_EXTRACT(doc, '$.tags[#-1]')
+---+-----------------------------+--------------------------+---------------------------------
+ 1 | Ann                         | array                    | b
+ 2 | NULL                        | NULL                     | NULL
+(2 rows)
+id
+--
+ 1
+(1 row)
+Error: Constraint violation: CHECK constraint failed: JSON_VALID(doc) AND JSON_TYPE(doc) = 'object'
+Error: Evaluation error: JSON_TYPE takes JSON, and 'nope' is not
 ```
 
 ## Conditions (WHERE, CHECK)
@@ -604,11 +656,12 @@ Column constraints, written after the type:
 | `UNIQUE` | No two rows have the same non-`NULL` value. |
 | `PRIMARY KEY` | `UNIQUE` and `NOT NULL` at once. A table has at most one. |
 | `CHECK (condition)` | Every row must satisfy the condition, or make it unknown (see [NULL](#null-and-three-valued-logic)). The condition may name only columns of the table, and it must name at least one. |
-| `DEFAULT value` | What a new row has in the column when the `INSERT` leaves it out. The value is an [expression](#expressions) without columns, computed once, of the type of the column. |
-| `REFERENCES table (column)` | Every non-`NULL` value must be a value of `column` in `table`. The types must be the same. |
+| `DEFAULT value` | What a new row has in the column when the `INSERT` leaves it out. The value is an [expression](#expressions) without columns, of the type of the column. It is computed once, or for each row if it has `CURRENT_TIMESTAMP` or `RANDOMBLOB`. |
+| `GENERATED ALWAYS AS (expression) STORED` or `VIRTUAL` | The database computes the column from other columns of the same row, and nothing else gives it a value (see [Generated columns](#generated-columns)). |
+| `REFERENCES table (column) [ON DELETE action] [ON UPDATE action]` | Every non-`NULL` value must be a value of `column` in `table`. The types must be the same. The actions are of [foreign keys](#foreign-keys). |
 
-All but `NOT NULL` and `DEFAULT` can be written as table constraints too, each for one column:
-`PRIMARY KEY (c)`, `UNIQUE (c)`, `FOREIGN KEY (c) REFERENCES t (d)` and `CHECK (condition)`.
+All but `NOT NULL`, `DEFAULT` and `GENERATED` can be written as [table constraints](#table-constraints) too:
+`PRIMARY KEY (c)`, `UNIQUE (c, ...)`, `FOREIGN KEY (c) REFERENCES t (d)` and `CHECK (condition)`.
 
 ```sql
 CREATE TABLE p (id INT PRIMARY KEY, code TEXT UNIQUE, n INTEGER NOT NULL CHECK (n > 0));
@@ -648,17 +701,17 @@ id | code | n
 
 - A statement that breaks a constraint changes nothing, even when only some of its
   rows break it.
-- A foreign key blocks changes that would leave a child row without its parent:
-  inserting a child with a missing parent, changing or deleting a referenced value,
+- Without actions, a foreign key blocks changes that would leave a child row without its
+  parent: inserting a child with a missing parent, changing or deleting a referenced value,
   and dropping the parent table (`Table 'parent' cannot be dropped: child.pid references it`).
 - A `NULL` in a foreign key column is allowed.
 - The referenced table and column must exist when the table is created
   (`Table 'nope' not found`, `Column 'parent.nope' not found`), and the two columns must have the same type.
-- Refused in a column or table definition: named constraints (`CONSTRAINT k`),
-  `COLLATE`, `GENERATED`, `AUTO_INCREMENT`, `ON DELETE CASCADE` and other
-  referential actions (`NO ACTION` and `RESTRICT` are accepted), `UNIQUE` or
-  `PRIMARY KEY` over several columns, two primary keys in one table, a column
-  listed twice, and a column declared both `NULL` and `NOT NULL`.
+- Refused in a column or table definition: a name (`CONSTRAINT k`) for a constraint inside a
+  column or for a `PRIMARY KEY`, `COLLATE`, `GENERATED ... AS IDENTITY`, a generated column
+  that is neither `STORED` nor `VIRTUAL`, `AUTO_INCREMENT`, `ON DELETE SET DEFAULT`,
+  `PRIMARY KEY` and `FOREIGN KEY` over several columns, two primary keys in one table, a
+  column listed twice, and a column declared both `NULL` and `NOT NULL`.
 - `CREATE TABLE IF NOT EXISTS t ...` on an existing table does nothing and prints
   `Table 't' already exists`.
 
@@ -701,6 +754,191 @@ Error: Type mismatch for column 'n'
 Error: Parse error: Unsupported value m: use a number, 'text' in quotes, x'..' for bytes, true or false
 ```
 
+A default that is not always the same is kept as an expression, and computed for each row
+that needs it. In a statement, `CURRENT_TIMESTAMP` is one time.
+
+```sql
+CREATE TABLE notes (id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(4)))), text TEXT, made TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+INSERT INTO notes (text) VALUES ('one'), ('two');
+SELECT COUNT(DISTINCT id), MIN(LENGTH(id)), COUNT(DISTINCT made) FROM notes;
+.schema
+CREATE TABLE bad (made TEXT CHECK (made <= CURRENT_TIMESTAMP));
+```
+
+```text
+Table 'notes' created successfully
+2 row(s) inserted into table 'notes'
+COUNT(DISTINCT id) | MIN(LENGTH(id)) | COUNT(DISTINCT made)
+-------------------+-----------------+---------------------
+                 2 |               8 |                    1
+(1 row)
+CREATE TABLE notes (id TEXT PRIMARY KEY DEFAULT (LOWER(HEX(RANDOMBLOB(4)))), text TEXT, made TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+Error: Parse error: A CHECK cannot use CURRENT_TIMESTAMP, which is not the same each time
+```
+
+### Table constraints
+
+After the columns, `UNIQUE` can be over several of them, and `UNIQUE`, `CHECK` and
+`FOREIGN KEY` can have a name.
+
+- Several columns are unique together: no two rows have the same values in all of them. Rows
+  with `NULL` in any of them are never the same.
+- The message of an error has the name of the constraint, and what it is about.
+- A foreign key can point to a column that a named `UNIQUE` is about alone.
+- Names are of one table, and no two of its constraints have the same.
+
+```sql
+CREATE TABLE stock (shop TEXT, item TEXT, n INT, CONSTRAINT one_each UNIQUE (shop, item), CONSTRAINT some CHECK (n > 0));
+INSERT INTO stock VALUES ('Rio', 'pen', 1), ('Rio', 'ink', 2), (NULL, 'pen', 1), (NULL, 'pen', 1);
+INSERT INTO stock VALUES ('Rio', 'pen', 5);
+INSERT INTO stock VALUES ('Sao', 'pen', 0);
+ALTER TABLE stock DROP COLUMN item;
+ALTER TABLE stock DROP CONSTRAINT some, ADD CONSTRAINT few CHECK (n < 100);
+.schema
+```
+
+```text
+Table 'stock' created successfully
+4 row(s) inserted into table 'stock'
+Error: Constraint violation: UNIQUE constraint failed: one_each (shop, item)
+Error: Constraint violation: CHECK constraint failed: some (n > 0)
+Error: Constraint violation: Column 'stock.item' cannot be dropped: CONSTRAINT one_each UNIQUE (shop, item) names it
+Table 'stock' altered
+CREATE TABLE stock (shop TEXT, item TEXT, n INTEGER, CONSTRAINT one_each UNIQUE (shop, item), CONSTRAINT few CHECK (n < 100));
+```
+
+### Foreign keys
+
+`ON DELETE` says what happens to a row when the one it points to is deleted, and `ON UPDATE`
+when that one gets another value in the column.
+
+| Action | What happens |
+|--------|--------------|
+| `NO ACTION`, `RESTRICT`, or none | The statement is refused. It is tested when the statement has made all its changes. |
+| `CASCADE` | The row is deleted too, or gets the new value. |
+| `SET NULL` | Its foreign key becomes `NULL`. |
+
+- What follows is part of the statement: it is followed by others in turn, its constraints are
+  checked, and if anything fails nothing changes. Rows that swap their keys take the rows that
+  point to them along.
+- Only the rows the statement names are counted in its message.
+- `SET DEFAULT` is refused. The foreign key of a generated column can only have
+  `ON DELETE CASCADE`.
+
+```sql
+CREATE TABLE teams (id INT PRIMARY KEY, name TEXT);
+CREATE TABLE players (id INT PRIMARY KEY, team INT REFERENCES teams (id) ON DELETE SET NULL ON UPDATE CASCADE);
+CREATE TABLE shirts (number INT, player INT REFERENCES players (id) ON DELETE CASCADE);
+INSERT INTO teams VALUES (1, 'a'), (2, 'b');
+INSERT INTO players VALUES (10, 1), (11, 2);
+INSERT INTO shirts VALUES (7, 10), (9, 11);
+UPDATE teams SET id = 5 WHERE id = 1;
+DELETE FROM teams WHERE id = 2;
+SELECT * FROM players;
+DELETE FROM players WHERE id = 10;
+SELECT * FROM shirts;
+```
+
+```text
+Table 'teams' created successfully
+Table 'players' created successfully
+Table 'shirts' created successfully
+2 row(s) inserted into table 'teams'
+2 row(s) inserted into table 'players'
+2 row(s) inserted into table 'shirts'
+1 row(s) updated in table 'teams'
+1 row(s) deleted from table 'teams'
+id | team
+---+-----
+10 |    5
+11 | NULL
+(2 rows)
+1 row(s) deleted from table 'players'
+number | player
+-------+-------
+     9 |     11
+(1 row)
+```
+
+### Generated columns
+
+`column type GENERATED ALWAYS AS (expression) STORED` makes a column whose values the database
+computes. `column type AS (expression) STORED` is the same. `.schema` writes the first form.
+`VIRTUAL` in the place of `STORED` makes one whose values are not in the file: they are
+computed when it is opened, and are otherwise the same.
+
+- The [expression](#expressions) names columns of the same row, without the name of the
+  table. It cannot name the column itself, another generated column or `rowid`, and it has
+  no aggregates and no subqueries. One that names no column is the same value in every row.
+- The expression has to be of the type of the column, as in `SET column = expression`: a
+  whole number is kept by a `REAL` column, and `NULL` by any. Other types are refused when
+  the table is created (`Type mismatch for column 'b'`).
+- The column is computed when a row is inserted, and again when an `UPDATE` sets a column
+  that the expression names. It is computed before the constraints are checked.
+- The values are kept in the rows and, if it is `STORED`, in the file. Those are not computed
+  again when the database is opened. The integrity check of the library (`FerrousDB::check_integrity`) and
+  of the GUI tells a row that has another value, and `UPDATE t SET column = DEFAULT`
+  computes it again.
+- Giving it a value is refused, in `INSERT` and in `UPDATE`, even when the value is `NULL`
+  (`Column 'risk_level' is generated and cannot be given a value`). The word `DEFAULT` is
+  accepted in its place and stands for what is computed.
+- `INSERT INTO t VALUES (...)` without a list of columns has a value for every column of the
+  table, so `DEFAULT` is written for a generated one.
+- If the expression has no value for a row, as in a division by zero, the statement fails
+  and changes nothing (`Column 'per_point' cannot be generated: 100 / 0 divides by zero`).
+- It can have `NOT NULL`, `UNIQUE`, `PRIMARY KEY`, `CHECK` and `REFERENCES`, be pointed to by
+  a foreign key and have an index. All of them are about the computed value.
+- Refused: an expression with neither `STORED` nor `VIRTUAL` after it, which some databases
+  read as one and others as the other; a `DEFAULT` on the same column; two `GENERATED`
+  on one column; `GENERATED ... AS IDENTITY`.
+
+```sql
+CREATE TABLE r (id INT PRIMARY KEY, risk_score INT, risk_level VARCHAR(10) GENERATED ALWAYS AS (CASE WHEN risk_score >= 90 THEN 'critical' WHEN risk_score >= 70 THEN 'high' WHEN risk_score >= 40 THEN 'medium' ELSE 'low' END) STORED);
+INSERT INTO r (id, risk_score) VALUES (1, 95), (2, 70), (3, 40), (4, 0);
+INSERT INTO r VALUES (5, NULL, DEFAULT);
+SELECT * FROM r;
+INSERT INTO r VALUES (6, 50, 'high');
+UPDATE r SET risk_level = 'low';
+ALTER TABLE r ADD COLUMN per_point INT AS (100 / risk_score) STORED;
+UPDATE r SET risk_score = 75 WHERE id = 4;
+ALTER TABLE r DROP COLUMN risk_score;
+ALTER TABLE r RENAME COLUMN risk_score TO score, ADD COLUMN twice INT AS (score * 2) STORED;
+SELECT * FROM r WHERE id >= 4;
+.schema r
+CREATE TABLE bad (a INT, b INT GENERATED ALWAYS AS (a + 1));
+CREATE TABLE bad (a INT, b TEXT GENERATED ALWAYS AS (a + 1) STORED);
+CREATE TABLE bad (a INT, b INT AS (a) STORED, c INT AS (b) STORED);
+```
+
+```text
+Table 'r' created successfully
+4 row(s) inserted into table 'r'
+Data inserted into table 'r' successfully
+id | risk_score | risk_level
+---+------------+-----------
+ 1 |         95 | critical
+ 2 |         70 | high
+ 3 |         40 | medium
+ 4 |          0 | low
+ 5 |       NULL | low
+(5 rows)
+Error: Constraint violation: Column 'risk_level' is generated and cannot be given a value
+Error: Constraint violation: Column 'risk_level' is generated and cannot be given a value
+Error: Evaluation error: Column 'per_point' cannot be generated: 100 / 0 divides by zero
+1 row(s) updated in table 'r'
+Error: Constraint violation: Column 'r.risk_score' cannot be dropped: risk_level is generated from it
+Table 'r' altered
+id | score | risk_level | twice
+---+-------+------------+------
+ 4 |    75 | high       |   150
+ 5 |  NULL | low        |  NULL
+(2 rows)
+CREATE TABLE r (id INTEGER PRIMARY KEY, score INTEGER, risk_level TEXT GENERATED ALWAYS AS (CASE WHEN score >= 90 THEN 'critical' WHEN score >= 70 THEN 'high' WHEN score >= 40 THEN 'medium' ELSE 'low' END) STORED, twice INTEGER GENERATED ALWAYS AS (score * 2) STORED);
+Error: Parse error: GENERATED ALWAYS AS (a + 1) on column b is not supported: write STORED or VIRTUAL after the expression
+Error: Type mismatch for column 'b'
+Error: Parse error: Column 'c' cannot be generated from 'b', which is generated too
+```
+
 ## Changing a table
 
 ```text
@@ -711,15 +949,18 @@ ALTER TABLE name change, ...
 |--------|--------------|
 | `RENAME TO name` | Gives the table another name. |
 | `RENAME [COLUMN] name TO name` | Gives a column another name. |
-| `ADD [COLUMN] definition [FIRST \| AFTER column]` | Adds a column, at the end unless a place is given. The rows get its `DEFAULT` or, without one, `NULL`. |
-| `DROP [COLUMN] name` | Removes a column, with its values, its index and the conditions that name it alone. |
+| `ADD [COLUMN] definition [FIRST \| AFTER column]` | Adds a column, at the end unless a place is given. The rows get its `DEFAULT` or, without one, `NULL`. A [generated column](#generated-columns) is computed for them. |
+| `DROP [COLUMN] name` | Removes a column, with its values, the indexes on it alone and the constraints that name it alone. |
 | `MODIFY [COLUMN] definition [FIRST \| AFTER column]` | Gives the column of that name the type and the constraints written, in place of those it has. |
+| `ADD CONSTRAINT name constraint`, `ADD UNIQUE (column, column, ...)` | Adds a [table constraint](#table-constraints). One without a name that is about one column is part of that column, and is for `MODIFY`. |
+| `DROP CONSTRAINT name` | Removes the table constraint of that name. |
 
 - The changes are made one after the other, each seeing the names the ones before
   it gave, and all of them or none. What they leave is checked at the end.
 - `MODIFY` takes the whole definition. A constraint that is not written is gone,
   which is how one is removed: `MODIFY COLUMN age INT` leaves `age` with no constraint.
-- Foreign keys, conditions and indexes follow the new name of a table or a column.
+- Foreign keys, conditions, the expressions of generated columns and indexes follow the
+  new name of a table or a column.
 - `MODIFY` to another type converts the values: any value but a blob to `TEXT`, a text or
   a `REAL` that is a whole number to `INTEGER`, a text that is a number or a whole number
   to `REAL`, and `true` or `false` to `BOOLEAN`. If one value cannot be converted without
@@ -727,13 +968,24 @@ ALTER TABLE name change, ...
 - What is new is tested on the rows there are. So `ADD COLUMN x INT NOT NULL` fails
   if the table has rows, and `ADD COLUMN x INT NOT NULL DEFAULT 0` does not. The `DEFAULT` that
   `MODIFY` gives a column is for the rows to come: those there are keep what they have.
-- A column cannot be dropped while a foreign key points to it, or while a condition
-  names it together with another column. Nor can it lose its `UNIQUE` or
-  `PRIMARY KEY`, or change type, while the foreign key of another table points to it.
-- No change is made that would leave a view that cannot be read (see [Views](#views)).
-- Refused: any other change, such as `ADD CONSTRAINT`, `DROP CONSTRAINT`,
-  `ALTER COLUMN` and `CHANGE COLUMN`, and `IF EXISTS`, `IF NOT EXISTS`, `ONLY` and
-  `CASCADE`. `MODIFY COLUMN` adds and removes constraints.
+- A generated column is computed again for every row when `MODIFY` gives it another
+  definition, and when a column its expression names is given another type. If the
+  expression is not of the type of the column anymore, or a row cannot be computed or
+  breaks a constraint with its new value, nothing changes.
+- `MODIFY` without `GENERATED` makes a generated column one like the others, with the
+  values it has. `MODIFY` with `GENERATED` on a column that was not generated replaces
+  its values by what is computed.
+- A column cannot be dropped while a foreign key points to it, while a constraint or an index
+  names it together with another column, or while a generated column is made from it
+  (`Column 'r.risk_score' cannot be dropped: risk_level is generated from it`), unless that
+  one is dropped or given another expression in the same statement. Nor can it lose its
+  `UNIQUE` or `PRIMARY KEY`, or change type, while the foreign key of another table points
+  to it.
+- No change is made that would leave a view that cannot be read (see [Views](#views)) or a
+  trigger that cannot be fired, nor one that gives another name to a column a trigger names.
+- Refused: any other change, such as `ALTER COLUMN` and `CHANGE COLUMN`, and `IF EXISTS`,
+  `IF NOT EXISTS`, `ONLY` and `CASCADE`. `MODIFY COLUMN` adds and removes the constraints of
+  a column.
 
 ```sql
 CREATE TABLE t (id INT PRIMARY KEY, n TEXT, CHECK (n <> 'x'));
@@ -768,30 +1020,131 @@ CREATE TABLE t (a INT, b TEXT);
 CREATE INDEX ON t (a);
 CREATE INDEX byb ON t USING HASH (b);
 CREATE INDEX ON t (a, b);
+CREATE INDEX recent ON t (a DESC) WHERE b IS NOT NULL;
+CREATE INDEX lower_b ON t (lower(b), (a + 1) DESC);
+CREATE INDEX same ON t (a, b);
+CREATE INDEX ON t (upper(b));
 .indexes
-.schema
 ```
 
 ```text
 Table 't' created successfully
 Index 't_a' created on t.a
 Index 'byb' created on t.b
-Error: Parse error: An index on several columns is not supported
+Index 't_a_b' created on t (a, b)
+Index 'recent' created on t (a DESC) WHERE b IS NOT NULL
+Index 'lower_b' created on t (LOWER(b), (a + 1) DESC)
+Error: Parse error: Table 't' already has an index on (a, b), 't_a_b'
+Error: Parse error: An index on an expression needs a name
 byb on t (b)
+lower_b on t (LOWER(b), (a + 1) DESC)
+recent on t (a DESC) WHERE b IS NOT NULL
 t_a on t (a)
-CREATE TABLE t (a INTEGER, b TEXT);
+t_a_b on t (a, b)
 ```
 
-- `USING BTREE` is the default. `USING HASH` is accepted and keeps equality only.
-- Without a name the index is called `<table>_<column>`.
-- A column has at most one index. A second `CREATE INDEX` on the same column fails with
-  `Column a of table 't' already has an index, 't_a'`.
+- An index is on one key or more. A key is a column or an [expression](#expressions) on
+  columns of the row, in ascending order or, with `DESC`, in descending. What is not a call
+  needs brackets, as in `((a + 1))`.
+- With `WHERE`, it is only of the rows that the [condition](#conditions-where-check) is true for.
+- `USING BTREE` is the default. `USING HASH` is of one column, and keeps equality only.
+- Without a name the index is called `<table>_<column>`, with all its columns. One on an
+  expression needs a name.
+- A table does not have two indexes on the same. A second `CREATE INDEX` on the same column
+  fails with `Column a of table 't' already has an index, 't_a'`.
+- A row that an expression of an index has no value for is refused, as in a division by zero
+  (`Index 'i' has no place for a row: 100 / 0 divides by zero`).
+- An index cannot name `rowid`, nor use `CURRENT_TIMESTAMP` or `RANDOMBLOB`.
 - `CREATE INDEX IF NOT EXISTS name ...` prints `Index 'name' already exists` when it exists.
 - `DROP TABLE` drops the table's indexes too.
 - `INSERT`, `UPDATE` and `DELETE` keep the indexes up to date. **Only [`JOIN`](#join) uses them
-  yet**, to find the rows of the table it joins: `WHERE` and `ORDER BY` never read an index. The
-  result is the same with and without one. An index is not a constraint either.
+  yet**, to find the rows of the table it joins, and only those on one column and of all the
+  rows: `WHERE` and `ORDER BY` never read an index. The result is the same with and without
+  one. An index is not a constraint either.
 - `DROP INDEX nope` fails with `Index on 'nope' not found`. The wording says "on" although the name given is the index's name.
+
+## Triggers
+
+A trigger has statements that are run for each row that another statement inserts, updates or
+deletes in a table.
+
+```text
+CREATE TRIGGER [IF NOT EXISTS] name
+AFTER INSERT | DELETE | UPDATE [OF column, ...] ON table
+[FOR EACH ROW]
+[WHEN condition]
+BEGIN
+  statement;
+  ...
+END
+```
+
+```sql
+CREATE TABLE items (id INT PRIMARY KEY, price INT, version INT DEFAULT 1);
+CREATE TABLE log (id INT, was INT, is_now INT);
+CREATE TRIGGER next_version AFTER UPDATE ON items FOR EACH ROW WHEN NEW.version = OLD.version
+BEGIN
+  UPDATE items SET version = OLD.version + 1 WHERE id = NEW.id;
+END;
+CREATE TRIGGER logged AFTER UPDATE OF price ON items BEGIN INSERT INTO log VALUES (NEW.id, OLD.price, NEW.price); END;
+INSERT INTO items (id, price) VALUES (1, 10), (2, 20);
+UPDATE items SET price = price + 1;
+UPDATE items SET price = 5 WHERE id = 1;
+SELECT * FROM items;
+SELECT * FROM log;
+CREATE TRIGGER small AFTER INSERT ON log WHEN NEW.is_now < 0 BEGIN INSERT INTO log VALUES (1 / 0, 0, 0); END;
+UPDATE items SET price = -1 WHERE id = 2;
+DROP TABLE log;
+CREATE TRIGGER bad BEFORE INSERT ON items BEGIN DELETE FROM log; END;
+```
+
+```text
+Table 'items' created successfully
+Table 'log' created successfully
+Trigger 'next_version' created
+Trigger 'logged' created
+2 row(s) inserted into table 'items'
+2 row(s) updated in table 'items'
+1 row(s) updated in table 'items'
+id | price | version
+---+-------+--------
+ 1 |     5 |       3
+ 2 |    21 |       2
+(2 rows)
+id | was | is_now
+---+-----+-------
+ 1 |  10 |     11
+ 2 |  20 |     21
+ 1 |  11 |      5
+(3 rows)
+Trigger 'small' created
+Error: Evaluation error: 1 / 0 divides by zero (in trigger 'small') (in trigger 'logged')
+Error: Constraint violation: Table 'log' cannot be dropped: trigger 'logged' uses it
+Error: Parse error: A BEFORE trigger is not supported
+```
+
+- `NEW.column` and `OLD.column` are what the row has after and before the statement. An
+  `INSERT` has no `OLD`, and a `DELETE` no `NEW`. In the `WHEN` there are no other columns.
+- The statements are `INSERT`, `UPDATE` and `DELETE`, each ended by `;`.
+- Triggers are fired when the statement has made all its changes, those of foreign keys
+  included, and its constraints were checked. So the statements of a trigger see all the rows
+  as they were left. (SQLite fires them after each row.)
+- Those of one row are fired in the order of their names. Rows that a foreign key changes fire
+  them too.
+- A trigger is not fired by what it does itself, directly or through others. Triggers fire
+  one another up to 16 deep.
+- `UPDATE OF a` is fired when the statement sets `a`, also to the value that it had.
+- What a trigger does is part of the statement. If it fails, nothing of the statement is left,
+  and the message ends with the name of the trigger.
+- What a trigger names has to be there, and of types that make sense, when it is created. A
+  table it uses cannot be dropped or renamed afterwards, nor a column of it dropped, renamed or
+  changed to a type that it cannot work with. The triggers of a table go with it.
+- Each row a trigger is fired for runs its statements, and a `WHERE` reads every row of the
+  table. One that finds its row with `WHERE id = NEW.id` takes a time that grows with the
+  square of the rows: 1.5 s for 10,000 of 10,000 rows, in a test.
+- Refused: `BEFORE`, `INSTEAD OF`, `FOR EACH STATEMENT`, several events, `TEMPORARY`,
+  `OR REPLACE`, `SELECT` (and so `RAISE`) in the body, and parameters. A trigger is refused
+  whole: the statements between its `BEGIN` and its `END;` are not run by themselves.
 
 ## Views
 
@@ -902,12 +1255,14 @@ Warning: the transaction was not committed, so it was rolled back
 | `Type mismatch for column 'x'` | A value does not fit the column's type. |
 | `Constraint violation: PRIMARY KEY / UNIQUE / CHECK / NOT NULL / FOREIGN KEY constraint failed: ...` | A constraint rejected the statement. |
 | `Constraint violation: Column 't.c' cannot be dropped: ...` / `... cannot be changed: ...` | Something else of the database needs the column as it is. |
+| `Constraint violation: Column 'c' is generated and cannot be given a value` | An `INSERT` or an `UPDATE` has a value for a generated column. |
 | `Constraint violation: Table 'x' cannot be dropped: t.c references it` | A foreign key of another table still points at the table. |
 | `Constraint violation: ... view 'v' uses it` / `... uses what it has` | A view needs what the statement would take away. |
 | `View 'x' not found` / `View 'x' already exists` | Unknown or duplicate view. |
 | `'x' is a view, not a table` / `'x' is a table, not a view` | The statement is for the other one. |
 | `Unsupported column type 'T'` | The type is not INTEGER, REAL, TEXT, BOOLEAN or BLOB (or a synonym). |
-| `Evaluation error: ...` | Something in an expression has no value, such as `1 / 0`. |
+| `Evaluation error: ...` | Something in an expression has no value, such as `1 / 0`. `Column 'c' cannot be generated: ...` is the expression of a generated column, and `Index 'i' has no place for a row: ...` that of an index. |
+| `... (in trigger 'g')` | The error is of a statement of that trigger. |
 | `Parse error: ...` | The SQL is not accepted. The rest of the message says why, or quotes the SQL parser. |
 | `IO error: ...` | The file could not be read or written. |
 | `Database '...' is already open in another session` | Another process has the file open. |
@@ -922,8 +1277,8 @@ Dot commands (also `exit` and `quit` without the dot):
 |---------|------|
 | `.help` | Prints the list of commands and the rule below. |
 | `.tables` | Lists the tables and the views, one per line. |
-| `.schema [TABLE]` | Prints the statement that creates every table and view, or one of them. |
-| `.indexes [TABLE]` | Lists the indexes as `name on table (column)`. |
+| `.schema [TABLE]` | Prints the statement that creates every table, view and trigger, or one table with its triggers, or one view. |
+| `.indexes [TABLE]` | Lists the indexes as `name on table (column)`, with all their keys and their `WHERE`. |
 | `.read FILE` | Runs the statements in the file. Errors name the file and the lines. |
 | `.exit`, `.quit`, `exit`, `quit` | Leaves the REPL. |
 
@@ -936,7 +1291,7 @@ Error: cannot read 'missing.sql': No such file or directory (os error 2)
 A statement ends with `;`. Several statements on one line are run in order.
 
 - A statement that is whole on one line runs without a `;`, unless it is an
-  `UPDATE` or `DELETE`. A `SELECT` with columns or aggregates is not whole before its `FROM`;
+  `UPDATE`, a `DELETE` or a `CREATE INDEX`, whose `WHERE` may be on the next line. A `SELECT` with columns or aggregates is not whole before its `FROM`;
   `SELECT 1 + 1` is.
 - A statement that goes on over several lines runs at a blank line, at a `;`, or when
   the next statement starts.
@@ -945,4 +1300,8 @@ A statement ends with `;`. Several statements on one line are run in order.
   `SELECT` runs the delete at that moment. A program that writes one to a pipe and
   waits for the answer has to write the `;`.
 - A blank line inside a quoted text is part of the text.
+- A blank line inside brackets ends nothing, unless the line after it starts another statement
+  with `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP` or `ALTER`.
+- A `CREATE TRIGGER` ends after the `END;` of its body. Until then, semicolons, blank lines
+  and lines that look like other statements or commands are part of it.
 - In a file given to `.read`, and in `--command`, the text is complete, so blank lines end nothing.

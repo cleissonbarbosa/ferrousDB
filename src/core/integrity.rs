@@ -10,10 +10,14 @@ use super::{
     condition::Condition,
     constraints::check_foreign_key,
     db::FerrousDB,
+    defaults,
     error_handling::FerrousDBError,
-    index::Index,
+    generated::Generated,
+    index::Reader,
     row::{DataType, Row},
-    table::{canonical_type, ColumnSchema, Constraint, Table},
+    table::{
+        canonical_type, ColumnSchema, Constraint, Reference, Table, TableConstraint, TableRule,
+    },
 };
 
 /// Rows of each problem that are told. The others are only counted.
@@ -51,12 +55,18 @@ pub enum Fault {
     Broken(Constraint),
     /// The constraint cannot be tested, for a reason.
     Unusable(Constraint, String),
+    /// Rows do not satisfy a constraint that is of no column alone.
+    BrokenTogether(TableConstraint),
+    /// One of those cannot be tested, for a reason.
+    UnusableTogether(TableConstraint, String),
     /// The index of this name is on something that is not there.
     IndexOnNothing(String),
     /// The index of this name does not say what the rows say.
     IndexOutOfDate(String),
     /// The view cannot be read, for a reason. It is told as a table.
     UnreadableView(String),
+    /// The trigger of this name cannot be fired, for a reason.
+    UnsoundTrigger(String, String),
 }
 
 /// What was looked at, and what was found.
@@ -66,6 +76,7 @@ pub struct Integrity {
     pub rows: usize,
     pub indexes: usize,
     pub views: usize,
+    pub triggers: usize,
     pub problems: Vec<Problem>,
 }
 
@@ -79,6 +90,7 @@ impl FerrousDB {
             rows: self.tables.values().map(|table| table.rows.len()).sum(),
             indexes: self.indexes.len(),
             views: self.views.len(),
+            triggers: self.triggers.len(),
             problems: Vec::new(),
         };
         let mut names: Vec<&String> = self.tables.keys().collect();
@@ -104,27 +116,42 @@ impl FerrousDB {
                 });
             }
         }
+        let mut names: Vec<&String> = self.triggers.keys().collect();
+        names.sort();
+        for name in names {
+            if let (Some(fault), Some(trigger)) =
+                (self.fault_of_trigger(name), self.triggers.get(name))
+            {
+                found.problems.push(Problem {
+                    table: Some(trigger.table.clone()),
+                    column: None,
+                    fault: Fault::UnsoundTrigger(name.clone(), fault.to_string()),
+                    rows: Vec::new(),
+                    count: 0,
+                });
+            }
+        }
         found
     }
 
     fn check_index(&self, name: &str) -> Option<Problem> {
         let index = self.indexes.get(name)?;
-        let (table, column) = (index.table_name(), index.column_name());
+        let table = index.table_name();
         let problem = |fault| Problem {
             table: Some(table.to_string()),
-            column: Some(column.to_string()),
+            column: index.column_name().map(String::from),
             fault,
             rows: Vec::new(),
             count: 0,
         };
         let on = self.tables.get(table);
-        let on = on.filter(|table| table.schema.iter().any(|one| one.name == column));
+        let on = on.filter(|table| Reader::of(index, table).is_ok());
         let Some(on) = on else {
             return Some(problem(Fault::IndexOnNothing(name.to_string())));
         };
-        let mut fresh = Index::new(table.to_string(), column.to_string(), *index.index_type());
-        fresh.rebuild(on);
-        (fresh != *index).then(|| problem(Fault::IndexOutOfDate(name.to_string())))
+        let mut fresh = index.emptied();
+        let made = fresh.try_rebuild(on);
+        (made.is_err() || fresh != *index).then(|| problem(Fault::IndexOutOfDate(name.to_string())))
     }
 }
 
@@ -207,6 +234,81 @@ fn check_table(tables: &HashMap<String, Table>, name: &str, problems: &mut Vec<P
             }
         }
     }
+    check_constraints(tables, table, problems);
+}
+
+/// What is wrong with the constraints that are kept in no column.
+fn check_constraints(tables: &HashMap<String, Table>, table: &Table, problems: &mut Vec<Problem>) {
+    for constraint in &table.constraints {
+        let found = match &constraint.rule {
+            TableRule::Unique(columns) => {
+                let positions = columns.iter().map(|column| table.position(column));
+                match positions.collect::<Option<Vec<usize>>>() {
+                    Some(positions) if !positions.is_empty() => {
+                        let mut seen: HashSet<Vec<&DataType>> = HashSet::new();
+                        // A row is wrong if one before it has the same.
+                        let repeated: Vec<bool> = (table.rows.iter())
+                            .map(|row| {
+                                let key = positions.iter().map(|at| row.get(*at));
+                                let key = key.collect::<Option<Vec<&DataType>>>();
+                                key.is_some_and(|key| !seen.insert(key))
+                            })
+                            .collect();
+                        let mut repeated = repeated.into_iter();
+                        Ok(in_rows(table, |_| repeated.next().unwrap_or_default()))
+                    }
+                    _ => Err("a column of it is not there".to_string()),
+                }
+            }
+            TableRule::Check(text) => broken_check(table, text),
+            TableRule::ForeignKey(column, to) => broken_reference(tables, table, column, to),
+        };
+        let problem = |fault, (rows, count): Rows| Problem {
+            table: Some(table.name.clone()),
+            column: None,
+            fault,
+            rows,
+            count,
+        };
+        match found {
+            Ok(None) => {}
+            Ok(Some(rows)) => {
+                problems.push(problem(Fault::BrokenTogether(constraint.clone()), rows));
+            }
+            Err(reason) => {
+                let fault = Fault::UnusableTogether(constraint.clone(), reason);
+                problems.push(problem(fault, (Vec::new(), 0)));
+            }
+        }
+    }
+}
+
+/// The rows that the condition of a CHECK is false for.
+fn broken_check(table: &Table, text: &str) -> Result<Option<Rows>, String> {
+    let condition = Condition::parse(table, text).map_err(|err| err.to_string())?;
+    // One that has no value for a row is not one the row satisfies.
+    Ok(in_rows(table, |row| {
+        condition.is_false(row).unwrap_or(true)
+    }))
+}
+
+/// The rows whose foreign key points to nothing.
+fn broken_reference(
+    tables: &HashMap<String, Table>,
+    table: &Table,
+    column: &str,
+    to: &Reference,
+) -> Result<Option<Rows>, String> {
+    check_foreign_key(tables, table, column, to).map_err(|err| err.to_string())?;
+    let parent = tables.get(&to.table).unwrap_or(table);
+    let (key, column) = (parent.position(&to.column), table.position(column));
+    let keys: HashSet<&DataType> = (parent.rows.iter())
+        .filter_map(|row| row.get(key?))
+        .collect();
+    Ok(in_rows(table, |row| {
+        let value = column.and_then(|column| row.get(column));
+        value.is_some_and(|value| !keys.contains(value))
+    }))
 }
 
 /// The first rows and how many.
@@ -254,32 +356,27 @@ fn broken_rows(
                 wrong
             })
         }
-        Constraint::ForeignKey {
-            ref_table,
-            ref_column,
-        } => {
-            check_foreign_key(tables, table, column, ref_table, ref_column)
-                .map_err(|err| err.to_string())?;
-            let parent = tables.get(ref_table).unwrap_or(table);
-            let key = parent.position(ref_column);
-            let keys: HashSet<&DataType> = (parent.rows.iter())
-                .filter_map(|row| row.get(key?))
-                .collect();
-            in_rows(table, |row| {
-                let value = row.get(position);
-                value.is_some_and(|value| !keys.contains(value))
-            })
-        }
+        Constraint::ForeignKey(to) => broken_reference(tables, table, &column.name, to)?,
         Constraint::Default(value) => {
             if canonical_type(&column.data_type) != Some(value.get_type()) {
                 return Err(FerrousDBError::TypeMismatch(column.name.clone()).to_string());
             }
             None
         }
-        Constraint::Check(text) => {
-            let condition = Condition::parse(table, text).map_err(|err| err.to_string())?;
-            // One that has no value for a row is not one the row satisfies.
-            in_rows(table, |row| condition.is_false(row).unwrap_or(true))
+        Constraint::DefaultExpression(_) => {
+            defaults::Computed::of(column).map_err(|err| err.to_string())?;
+            None
         }
+        Constraint::Generated(_) | Constraint::Virtual(_) => {
+            let computed = Generated::column(table, position).map_err(|err| err.to_string())?;
+            // A row it cannot be computed for does not have what it should.
+            computed.and_then(|computed| {
+                in_rows(table, |row| {
+                    let value = computed.value(row);
+                    value.map_or(true, |value| value.as_ref() != row.get(position))
+                })
+            })
+        }
+        Constraint::Check(text) => broken_check(table, text)?,
     })
 }

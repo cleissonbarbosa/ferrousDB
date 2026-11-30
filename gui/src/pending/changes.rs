@@ -114,7 +114,8 @@ impl Pending {
         changes
     }
 
-    /// The same changes, as the engine takes them.
+    /// The same changes, as the engine takes them. None is of a column that
+    /// the database computes, which [`Pending::set`] takes no value for.
     pub fn row_edits(&self, columns: &[Column]) -> RowEdits {
         let value = |c: usize, value: &Value| value.as_ref().map(|text| data(&columns[c], text));
         RowEdits {

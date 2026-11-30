@@ -813,6 +813,63 @@ fn a_text_of_many_lines_has_a_window_of_its_own() {
     assert_eq!(cell(&mut window, 0, 1).as_deref(), Some(""));
 }
 
+/// A window with a table that has a column the database computes.
+fn risks() -> Window {
+    let mut db = FerrousDB::in_memory();
+    for statement in [
+        "CREATE TABLE riscos (id INTEGER PRIMARY KEY, pontos INTEGER, nivel TEXT GENERATED ALWAYS AS \
+         (CASE WHEN pontos >= 90 THEN 'alto' ELSE 'baixo' END) STORED)",
+        "INSERT INTO riscos (id, pontos) VALUES (1, 95), (2, 10)",
+    ] {
+        db.execute(statement).unwrap();
+    }
+    let mut app = App::new(None);
+    app.show_database(Path::new("/dados/riscos.ferrous"), db);
+    show(app, Theme::Light)
+}
+
+#[test]
+fn a_cell_the_database_computes_is_seen_and_not_changed() {
+    let told = "A coluna nivel é calculada pelo banco: ela não recebe valor.";
+    let mut window = risks();
+    assert_eq!(column(&mut window, 2), ["alto", "baixo"]);
+    // Typing over it, and taking its value away, are told and change nothing.
+    focus_cell(&mut window, 0, 2);
+    type_text(&mut window, "x");
+    assert!(!grid(&mut window).is_editing());
+    assert_eq!(note(&mut window).as_deref(), Some(told));
+    press(&mut window, Key::ArrowDown);
+    press(&mut window, Key::Delete);
+    assert_eq!(note(&mut window).as_deref(), Some(told));
+    assert!(pending_sql(&mut window).is_empty());
+    // It opens to be read.
+    press(&mut window, Key::Enter);
+    assert!(!grid(&mut window).is_editing());
+    assert_eq!(focused(&window).as_deref(), Some("nivel, linha 2"));
+    assert!(window.query_by_label("Aplicar").is_none());
+    press(&mut window, Key::Escape);
+
+    // What is pasted over whole rows leaves it out, in the rows there are and
+    // in the new ones.
+    focus_cell(&mut window, 1, 0);
+    paste(&mut window, "2\t91\tqualquer\n3\t5\talto\n");
+    assert_eq!(
+        pending_sql(&mut window),
+        [
+            "UPDATE riscos SET pontos = 91 WHERE id = 2;",
+            "INSERT INTO riscos (id, pontos) VALUES (3, 5);",
+        ]
+    );
+    focus_cell(&mut window, 0, 2);
+    paste(&mut window, "baixo");
+    assert_eq!(note(&mut window).as_deref(), Some(told));
+    assert_eq!(pending_sql(&mut window).len(), 2);
+    // Written, the database computes it.
+    ctrl(&mut window, Key::S);
+    assert!(pending_sql(&mut window).is_empty());
+    assert_eq!(column(&mut window, 2), ["alto", "alto", "baixo"]);
+}
+
 #[test]
 fn a_text_the_column_does_not_take_is_explained() {
     let mut window = small();

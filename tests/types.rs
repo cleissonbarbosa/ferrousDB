@@ -393,6 +393,51 @@ fn a_change_of_type_that_would_lose_something_is_refused() {
     );
 }
 
+/// What is written after the length of a type says what the column holds, so
+/// it is not dropped with the length: an array of texts is not a text, and an
+/// unsigned number is never negative.
+#[test]
+fn a_type_with_something_after_its_length_is_refused() {
+    let mut db = db(&[
+        "CREATE TABLE t (a TEXT, n INTEGER)",
+        "INSERT INTO t VALUES ('5', -5)",
+    ]);
+    for declared in [
+        "VARCHAR(100)[]",
+        "CHAR(3)[][]",
+        "VARCHAR(3)[5]",
+        "INT(11) UNSIGNED",
+        "BIGINT(20) UNSIGNED",
+    ] {
+        let words = format!("Unsupported column type '{declared}'");
+        for sql in [
+            format!("CREATE TABLE x (a {declared})"),
+            format!("ALTER TABLE t ADD COLUMN b {declared}"),
+            format!("ALTER TABLE t MODIFY COLUMN a {declared}"),
+            format!("SELECT a FROM t WHERE CAST(a AS {declared}) = a"),
+            format!("DELETE FROM t WHERE CAST(n AS {declared}) = n"),
+        ] {
+            refused(&mut db, &[(&sql, &words)]);
+        }
+    }
+    // The length alone is still read and dropped.
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE y (a VARCHAR(100), b CHAR (3), n INT(11), r FLOAT(10), z BLOB(8))",
+            "INSERT INTO y VALUES ('longer than three', 'four', -5, 2.5, x'00')",
+        ],
+    );
+    let types: Vec<&str> = (db.tables["y"].schema.iter())
+        .map(|column| column.data_type.as_str())
+        .collect();
+    assert_eq!(types, ["TEXT", "TEXT", "INTEGER", "REAL", "BLOB"]);
+    assert_eq!(
+        rows(&db, "SELECT a FROM t WHERE CAST(a AS VARCHAR(10)) = a"),
+        ["5"]
+    );
+}
+
 // ------------------------------------------------------------------- blobs
 
 #[test]

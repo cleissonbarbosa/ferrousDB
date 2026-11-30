@@ -670,6 +670,21 @@ fn deep_statements(n: usize) -> Vec<String> {
         wrap("CREATE TABLE u (a INT CHECK (a = ", "(1 - ", "a", ")") + "))",
         chain("CREATE TABLE u (a INT", "[]") + ")",
         chain("CREATE TABLE u (a INT DEFAULT 1", " + 1") + ")",
+        chain(
+            "CREATE TABLE u (a INT, b INT GENERATED ALWAYS AS (a",
+            " + 1",
+        ) + ") STORED)",
+        chain(
+            "CREATE TABLE u (a INT, b INT AS (a) STORED",
+            " AS (a) STORED",
+        ) + ")",
+        wrap("CREATE TABLE u (a INT, b INT AS (", "(1 - ", "a", ")") + ") STORED)",
+        wrap(
+            "CREATE TABLE u (a INT, b INT AS (",
+            "CASE WHEN a > 1 THEN 1 ELSE ",
+            "a",
+            " END",
+        ) + ") STORED)",
         chain("CREATE TABLE u (a INT CHECK (a = 1", " OR a = 2") + "))",
         chain("CREATE TABLE u (a INT CHECK (a = 1)", " CHECK (a = 1)") + ")",
         wrap("SELECT * FROM t WHERE ", "(", "a = 1", ")"),

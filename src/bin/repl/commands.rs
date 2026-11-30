@@ -1,19 +1,21 @@
 //! The commands that start with a dot, and what they print.
 
-use ferrous_db::{sql_name, FerrousDB, FerrousDBError, Table};
+use ferrous_db::{FerrousDB, FerrousDBError, Table, Trigger};
 
 pub const HELP: &str = "\
 .exit             Leave (also .quit, exit, quit, or the end of the input)
 .help             Show this help
 .indexes [TABLE]  List the indexes, or those of one table
 .read FILE        Run the statements in a file
-.schema [TABLE]   Show how the tables and views, or one of them, were created
+.schema [TABLE]   Show how the tables, views and triggers, or one table or view,
+                  were created
 .tables           List the tables and the views
 
 A statement ends with ';'. One that is whole on a single line also runs without
-it. An UPDATE or DELETE, or a statement that goes on for more lines, waits for a
-';', a blank line or the start of the next statement. A blank line inside a
-quoted text is part of the text. In a file run by .read, blank lines end nothing.
+it. An UPDATE, DELETE or CREATE INDEX, or a statement that goes on for more lines,
+waits for a ';', a blank line or the start of the next statement. A blank line
+inside brackets or a quoted text ends nothing, and none does in a file run by
+.read.
 ";
 
 #[derive(Debug, PartialEq)]
@@ -94,7 +96,8 @@ pub fn tables(db: &FerrousDB) -> String {
     lines(names.into_iter().map(str::to_string))
 }
 
-/// The statements that create the tables and then the views, or the one named.
+/// The statements that create the tables, then the views and then the
+/// triggers, or the view or the table named, with its triggers.
 pub fn schema(db: &FerrousDB, only: Option<&str>) -> Result<String, FerrousDBError> {
     if let Some(view) = only.and_then(|name| db.views.get(name)) {
         return Ok(view.to_sql() + ";\n");
@@ -110,7 +113,12 @@ pub fn schema(db: &FerrousDB, only: Option<&str>) -> Result<String, FerrousDBErr
     };
     views.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     let views = views.into_iter().map(|view| view.to_sql() + ";");
-    Ok(lines(tables.into_iter().map(create_table).chain(views)))
+    let is_shown = |trigger: &&Trigger| only.is_none_or(|name| name == trigger.table);
+    let mut triggers: Vec<&Trigger> = db.triggers.values().filter(is_shown).collect();
+    triggers.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    let triggers = triggers.into_iter().map(|trigger| trigger.to_sql() + ";");
+    let tables = tables.into_iter().map(create_table);
+    Ok(lines(tables.chain(views).chain(triggers)))
 }
 
 /// The indexes, one per line, or those of the table named.
@@ -123,8 +131,8 @@ pub fn indexes(db: &FerrousDB, only: Option<&str>) -> Result<String, FerrousDBEr
         .iter()
         .filter(|(_, index)| only.is_none_or(|name| name == index.table_name()))
         .map(|(name, index)| {
-            let (table, column) = (index.table_name(), index.column_name());
-            format!("{} on {} ({})", name, table, column)
+            let on = index.on_sql();
+            format!("{name} on {} {on}", index.table_name())
         })
         .collect();
     found.sort_unstable();
@@ -142,10 +150,5 @@ fn lines(items: impl Iterator<Item = String>) -> String {
 }
 
 fn create_table(table: &Table) -> String {
-    let columns: Vec<String> = table.schema.iter().map(|column| column.to_sql()).collect();
-    format!(
-        "CREATE TABLE {} ({});",
-        sql_name(&table.name),
-        columns.join(", ")
-    )
+    table.to_sql() + ";"
 }

@@ -12,12 +12,16 @@ use std::{
 };
 
 use super::{
-    constraints::{check_rows, ReferencedKeys},
+    changes::{self, Done},
+    clock,
+    constraints::check_rows,
     db::{fitted, fitted_row, FerrousDB},
+    defaults::Defaults,
     error_handling::FerrousDBError,
+    generated::{Changed, Generated},
     row::DataType,
     table::Table,
-    undo::Scope,
+    undo::Attempt,
 };
 
 /// Changes to the rows of one table.
@@ -27,7 +31,8 @@ pub struct RowEdits {
     /// Ids of the rows to delete.
     pub deletes: Vec<i64>,
     /// Rows to add at the end: the value of each column, where `None` is NULL.
-    /// A column that is left out has its default.
+    /// A column that is left out has its default. A generated column has to
+    /// be left out, and is computed.
     pub inserts: Vec<HashMap<String, Option<DataType>>>,
 }
 
@@ -36,7 +41,8 @@ pub struct RowEdits {
 pub struct RowUpdate {
     /// Id of the row.
     pub row: i64,
-    /// The new value of each column, where `None` is NULL.
+    /// The new value of each column, where `None` is NULL. None of them is a
+    /// generated column: those that are made from these are computed again.
     pub values: HashMap<String, Option<DataType>>,
 }
 
@@ -88,85 +94,126 @@ impl FerrousDB {
     /// Makes all the changes to the rows of the tables, or none of them, and
     /// saves once.
     ///
-    /// Constraints are checked when all the changes are made. A table can be
-    /// listed once. Changes to more than one table are a transaction of their
-    /// own, so they cannot be part of another.
+    /// Constraints are checked when all the changes are made, those of the rows
+    /// whose foreign keys follow them included. Triggers are fired after that.
+    /// A table can be listed once.
     pub fn edit_rows(&mut self, edits: &[(&str, &RowEdits)]) -> Result<(), EditError> {
+        let _running = clock::start();
         let mut fault = Fault::default();
-        let result = match edits {
-            [] => Ok(()),
-            [(table, _)] => self.apply(Scope::Table(table), |db| {
-                db.edit_in_place(edits, &mut fault)
-            }),
-            _ => self.transaction(|db| db.edit_in_place(edits, &mut fault)),
-        };
+        let result = self.attempt(|attempt| attempt.edit(edits, &mut fault));
         result.map_err(|error| EditError {
             table: fault.table,
             row: fault.row,
             error,
         })
     }
+}
 
-    fn edit_in_place(
+/// Rows that had the same columns written, by their ids.
+struct Group {
+    table: String,
+    columns: HashSet<String>,
+    rows: Vec<(i64, EditedRow)>,
+}
+
+impl Attempt<'_> {
+    fn edit(
         &mut self,
         edits: &[(&str, &RowEdits)],
         fault: &mut Fault,
     ) -> Result<(), FerrousDBError> {
         let mut seen = HashSet::new();
-        let mut keys = Vec::new();
-        let mut written = Vec::new();
-        for (name, _) in edits {
+        let mut plans = Vec::with_capacity(edits.len());
+        for (name, edits) in edits {
             fault.table = Some(name.to_string());
             if !seen.insert(*name) {
                 return Err(mistake(format!("Table '{name}' is listed more than once")));
             }
-            keys.push(ReferencedKeys::before(&self.tables, name));
-        }
-        for (name, edits) in edits {
-            fault.table = Some(name.to_string());
-            let table = self
-                .tables
-                .get_mut(*name)
+            let table = (self.db.tables.get(*name))
                 .ok_or_else(|| FerrousDBError::TableNotFound(name.to_string()))?;
-            let planned = plan(table, edits, fault)?;
+            plans.push((*name, plan(table, edits, fault)?));
             fault.row = None;
-            written.push(change(table, planned)?);
-            for index in self.indexes.values_mut() {
-                if index.table_name() == *name {
-                    index.rebuild(table);
-                }
-            }
         }
-        for ((name, _), groups) in edits.iter().zip(&written) {
+
+        let mut done = Done::default();
+        let mut groups = Vec::new();
+        let mut moved = Vec::new();
+        let mut doomed = Vec::new();
+        let mut added = Vec::new();
+        for (name, planned) in plans {
             fault.table = Some(name.to_string());
-            for (columns, rows) in groups {
-                self.check_written(name, columns, rows, fault)?;
+            for (columns, rows) in planned.updates {
+                let table = self.db.table(name)?;
+                let of_row = |(position, _, row): &(usize, NewValues, EditedRow)| {
+                    (table.rows[*position].id, *row)
+                };
+                groups.push(Group {
+                    table: name.to_string(),
+                    columns: named(table, &columns),
+                    rows: rows.iter().map(of_row).collect(),
+                });
+                let generated = |at: &usize| table.schema[*at].generated().is_some();
+                let set: Vec<usize> = columns.into_iter().filter(|at| !generated(at)).collect();
+                let (positions, values): (Vec<usize>, Vec<NewValues>) = (rows.into_iter())
+                    .map(|(position, values, _)| (position, values))
+                    .unzip();
+                let new = changes::NewValues::Each(values);
+                moved.extend(self.write_rows(name, &positions, &new, &set, &mut done)?);
+                // They are checked here, to tell which one is at fault.
+                done.forget_last_written();
             }
+            if !planned.deletes.is_empty() {
+                doomed.push((name, planned.deletes));
+            }
+            added.push((name, planned.inserts));
         }
-        for ((name, _), keys) in edits.iter().zip(keys) {
+        moved.extend(self.take_rows(doomed, &mut done)?);
+        self.follow(moved, &mut done)?;
+        for (name, inserts) in added {
+            if inserts.is_empty() {
+                continue;
+            }
             fault.table = Some(name.to_string());
-            keys.check_after(&self.tables, name)?;
+            let table = self.db.table(name)?;
+            let mut alike: BTreeMap<BTreeSet<usize>, Vec<(i64, EditedRow)>> = BTreeMap::new();
+            for (at, values) in inserts.iter().enumerate() {
+                let given = values.iter().enumerate();
+                let given = given.filter(|(_, value)| value.is_some());
+                let columns = given.map(|(column, _)| column).collect();
+                let rows = alike.entry(columns).or_default();
+                rows.push((table.next_id + at as i64, EditedRow::Insert(at)));
+            }
+            groups.extend(alike.into_iter().map(|(columns, rows)| Group {
+                table: name.to_string(),
+                columns: named(table, &columns),
+                rows,
+            }));
+            self.add_rows(name, inserts, &mut done)?;
+            done.forget_last_written();
         }
-        Ok(())
+
+        for group in &groups {
+            fault.table = Some(group.table.clone());
+            self.check_group(group, fault)?;
+        }
+        self.check_each(&done, &mut |table| fault.table = Some(table.to_string()))?;
+        fault.table = None;
+        self.finish(done.checked())
     }
 
     /// Checks rows that had the same columns written.
-    fn check_written(
-        &self,
-        table: &str,
-        columns: &BTreeSet<usize>,
-        rows: &[(usize, EditedRow)],
-        fault: &mut Fault,
-    ) -> Result<(), FerrousDBError> {
-        let schema = &self.table(table)?.schema;
-        let written: HashSet<&str> = (columns.iter())
-            .map(|column| schema[*column].name.as_str())
+    fn check_group(&self, group: &Group, fault: &mut Fault) -> Result<(), FerrousDBError> {
+        let table = self.db.table(&group.table)?;
+        // Some may be gone with the rows they pointed to.
+        let rows: Vec<(usize, EditedRow)> = (group.rows.iter())
+            .filter_map(|(id, row)| Some((table.row_with_id(*id)?, *row)))
             .collect();
+        let columns = group.columns.iter().map(String::as_str).collect();
         let check = |rows: &[(usize, EditedRow)]| {
             let positions: Vec<usize> = rows.iter().map(|(position, _)| *position).collect();
-            check_rows(&self.tables, table, &positions, &written)
+            check_rows(&self.db.tables, &group.table, &positions, &columns)
         };
-        let error = match check(rows) {
+        let error = match check(&rows) {
             Ok(()) => return Ok(()),
             Err(error @ FerrousDBError::ConstraintViolation(_)) => error,
             // Not the fault of a row.
@@ -190,13 +237,20 @@ impl FerrousDB {
     }
 }
 
+/// The names of the columns at some positions.
+fn named(table: &Table, columns: &BTreeSet<usize>) -> HashSet<String> {
+    let names = columns.iter().map(|column| &table.schema[*column].name);
+    names.cloned().collect()
+}
+
 /// The new values of a row, each with the position of its column.
-type NewValues = Vec<(usize, Option<DataType>)>;
+type NewValues = changes::RowValues;
 
 /// What to do to the rows, by their positions.
 struct Planned {
-    /// For each update, the row and its new values.
-    updates: Vec<(usize, NewValues)>,
+    /// For each update, the row and its new values, in the order of the rows.
+    /// Those that write the same columns are together.
+    updates: BTreeMap<BTreeSet<usize>, Vec<(usize, NewValues, EditedRow)>>,
     /// In ascending order.
     deletes: Vec<usize>,
     inserts: Vec<Vec<Option<DataType>>>,
@@ -212,6 +266,8 @@ fn plan(table: &Table, edits: &RowEdits, fault: &mut Fault) -> Result<Planned, F
             ))
         })
     };
+    let generated = Generated::of(table)?;
+    let defaults = Defaults::of(table)?;
     let mut changed = HashSet::new();
     let mut deletes = Vec::with_capacity(edits.deletes.len());
     for &id in &edits.deletes {
@@ -223,7 +279,7 @@ fn plan(table: &Table, edits: &RowEdits, fault: &mut Fault) -> Result<Planned, F
         }
     }
     deletes.sort_unstable();
-    let mut updates = Vec::with_capacity(edits.updates.len());
+    let mut updates: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (at, update) in edits.updates.iter().enumerate() {
         fault.row = Some(EditedRow::Update(at));
         let row = find(update.row)?;
@@ -237,65 +293,37 @@ fn plan(table: &Table, edits: &RowEdits, fault: &mut Fault) -> Result<Planned, F
         for (column, value) in &update.values {
             values.push(fitted(table, column, value.clone())?);
         }
-        updates.push((row, values));
+        if !generated.is_empty() {
+            let written: Vec<usize> = values.iter().map(|(column, _)| *column).collect();
+            let mut made = Vec::new();
+            for one in generated.following(&written, &[]) {
+                let changed = Changed {
+                    row: &table.rows[row],
+                    new: &values,
+                };
+                made.push((one.position(), one.value(changed)?));
+            }
+            values.append(&mut made);
+        }
+        let columns: BTreeSet<usize> = values.iter().map(|(column, _)| *column).collect();
+        let rows = updates.entry(columns).or_default();
+        rows.push((row, values, EditedRow::Update(at)));
+    }
+    for rows in updates.values_mut() {
+        rows.sort_unstable_by_key(|(row, _, _)| *row);
     }
     let mut inserts = Vec::with_capacity(edits.inserts.len());
     for (at, values) in edits.inserts.iter().enumerate() {
         fault.row = Some(EditedRow::Insert(at));
-        inserts.push(fitted_row(table, values.clone())?);
+        let mut values = fitted_row(table, &defaults, values.clone())?;
+        generated.fill(&mut values)?;
+        inserts.push(values);
     }
     Ok(Planned {
         updates,
         deletes,
         inserts,
     })
-}
-
-/// The rows written, by the columns that were given a value in them, with the
-/// positions they have now.
-type Written = BTreeMap<BTreeSet<usize>, Vec<(usize, EditedRow)>>;
-
-/// Changes the rows, without checking anything.
-fn change(table: &mut Table, planned: Planned) -> Result<Written, FerrousDBError> {
-    let mut written = Written::new();
-    let Planned {
-        updates,
-        deletes,
-        inserts,
-    } = planned;
-
-    for (at, (row, values)) in updates.into_iter().enumerate() {
-        let given = values.iter().filter(|(_, value)| value.is_some());
-        let columns = given.map(|(column, _)| *column).collect();
-        table.rows[row].values.resize(table.schema.len(), None);
-        for (column, value) in values {
-            table.rows[row].values[column] = value;
-        }
-        // The rows before it that are deleted bring it forward.
-        let position = row - deletes.partition_point(|&deleted| deleted < row);
-        let rows = written.entry(columns).or_default();
-        rows.push((position, EditedRow::Update(at)));
-    }
-
-    let mut position = 0;
-    let mut next = deletes.into_iter().peekable();
-    table.rows.retain(|_| {
-        let keep = next.next_if_eq(&position).is_none();
-        position += 1;
-        keep
-    });
-
-    for (at, values) in inserts.into_iter().enumerate() {
-        let given = values
-            .iter()
-            .enumerate()
-            .filter(|(_, value)| value.is_some());
-        let columns = given.map(|(column, _)| column).collect();
-        let rows = written.entry(columns).or_default();
-        rows.push((table.rows.len(), EditedRow::Insert(at)));
-        table.add_row(values)?;
-    }
-    Ok(written)
 }
 
 fn mistake(message: String) -> FerrousDBError {

@@ -72,7 +72,9 @@ pub(crate) fn parse_with_values<T: Send>(
     parse_tokens(sql, |tokens| params::bind(tokens, values), read)
 }
 
-fn parse_tokens<T: Send>(
+/// Like [`parse_within_limits`], after `change` had the tokens of `sql`. What it
+/// puts there does not count as part of its length.
+pub(crate) fn parse_tokens<T: Send>(
     sql: &str,
     change: impl FnOnce(Vec<TokenWithLocation>) -> Result<Vec<TokenWithLocation>, FerrousDBError>,
     read: impl FnOnce(&mut Parser) -> Result<T, FerrousDBError> + Send,

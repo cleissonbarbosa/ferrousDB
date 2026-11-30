@@ -9,6 +9,7 @@ use std::{
 
 use super::{
     alter::Alteration,
+    index::Index,
     log_rotation::{rotate_if_full, MAX_LOG_BYTES},
     permissions::keep_as_private,
     view::View,
@@ -16,6 +17,7 @@ use super::{
 use crate::core::{
     parser::command::{Assignment, Inserted, SQLCommand},
     query::Select,
+    table::Table,
 };
 
 pub struct WriteAheadLog {
@@ -58,23 +60,32 @@ impl WriteAheadLog {
     /// Appends one already parsed statement to the log.
     pub fn log(&mut self, command: &SQLCommand) -> io::Result<()> {
         let entry = match command {
-            SQLCommand::CreateTable { name, columns, .. } => {
-                LogEntry::Command(format!("CREATE TABLE {} ({:?})", name, columns))
+            SQLCommand::CreateTable {
+                name,
+                columns,
+                constraints,
+                ..
+            } => {
+                let mut table = Table::new(name.clone(), columns.clone());
+                table.constraints.clone_from(constraints);
+                LogEntry::Command(table.to_sql())
             }
             SQLCommand::DropTable { name, .. } => LogEntry::Command(format!("DROP TABLE {}", name)),
             SQLCommand::CreateIndex {
                 name,
                 table,
-                column,
+                keys,
+                condition,
                 index_type,
                 ..
-            } => LogEntry::Command(format!(
-                "CREATE INDEX {} ON {} USING {:?} ({})",
-                name.as_deref().unwrap_or_default(),
-                table,
-                index_type,
-                column
-            )),
+            } => {
+                let index = Index::on(table.clone(), keys.clone(), condition.clone(), *index_type);
+                LogEntry::Command(index.to_sql(name.as_deref().unwrap_or_default()))
+            }
+            SQLCommand::CreateTrigger { trigger, .. } => LogEntry::Command(trigger.to_sql()),
+            SQLCommand::DropTrigger { name, .. } => {
+                LogEntry::Command(format!("DROP TRIGGER {}", name))
+            }
             SQLCommand::AlterTable { table, changes } => {
                 let changes: Vec<String> = changes.iter().map(Alteration::to_string).collect();
                 LogEntry::Command(format!("ALTER TABLE {} {}", table, changes.join(", ")))
@@ -115,6 +126,9 @@ impl WriteAheadLog {
                     .collect(),
                 condition: condition.clone(),
             },
+            SQLCommand::PragmaForeignKeys { .. } => {
+                LogEntry::Command("PRAGMA foreign_keys".to_string())
+            }
             SQLCommand::Begin => LogEntry::Command("BEGIN".to_string()),
             SQLCommand::Commit => LogEntry::Command("COMMIT".to_string()),
             SQLCommand::Rollback => LogEntry::Command("ROLLBACK".to_string()),
@@ -162,6 +176,7 @@ fn value_text(value: &Inserted) -> String {
     match value {
         Inserted::Value(Some(value)) => value.to_sql(),
         Inserted::Value(None) => "NULL".to_string(),
+        Inserted::Expr(text) => text.clone(),
         Inserted::Default => "DEFAULT".to_string(),
     }
 }

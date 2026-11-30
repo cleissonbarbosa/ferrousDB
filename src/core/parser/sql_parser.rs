@@ -2,14 +2,16 @@ use crate::{core::error_handling::FerrousDBError, core::parser::command::SQLComm
 use sqlparser::ast::{Expr, Statement, UnaryOperator, Value};
 
 use super::statements::{self, Words};
+use super::triggers;
 use crate::core::condition::Condition;
-use crate::core::constraints::columns_from_sql;
+use crate::core::constraints::table_from_sql;
 use crate::core::names;
 use crate::core::params;
-use crate::core::parser::limits::{parse_with_values, parser_error};
+use crate::core::parser::limits::{parse_tokens, parse_with_values, parser_error};
 use crate::core::query::Select;
 use crate::core::row::{hex, Real};
-use sqlparser::{parser::Parser, tokenizer::Token};
+use crate::core::trigger::{bind_row, RowValues};
+use sqlparser::{keywords::Keyword, parser::Parser, tokenizer::Token};
 
 pub fn parse_sql(sql: &str) -> Result<SQLCommand, FerrousDBError> {
     parse_sql_with(sql, &[])
@@ -25,12 +27,42 @@ pub fn parse_sql_with(
     })
 }
 
+/// Reads a statement of a trigger, where `value` gives what `NEW.a`, with true,
+/// and `OLD.a` are.
+pub(crate) fn parse_sql_for_row(
+    sql: &str,
+    value: &RowValues,
+) -> Result<SQLCommand, FerrousDBError> {
+    parse_tokens(
+        sql,
+        |tokens| bind_row(tokens, value),
+        |parser| read_command(parser, sql, false),
+    )
+}
+
 fn read_command(
     parser: &mut Parser,
     sql: &str,
     has_parameters: bool,
 ) -> Result<SQLCommand, FerrousDBError> {
     let words = Words::ahead_of(parser);
+    let no_parameters = || {
+        FerrousDBError::ParseError(
+            "Parameters are for SELECT, INSERT, UPDATE and DELETE".to_string(),
+        )
+    };
+    match words.trigger_verb() {
+        Some(_) if has_parameters => return Err(no_parameters()),
+        Some(Keyword::CREATE) => return triggers::create(parser),
+        Some(_) => return triggers::drop(parser),
+        None => {}
+    }
+    if words.is_pragma() {
+        if has_parameters {
+            return Err(no_parameters());
+        }
+        return statements::pragma(parser);
+    }
     let ast = parser.parse_statements().map_err(parser_error)?;
     // The parser takes END for the end of a block and leaves the rest unread,
     // even if it is the WHERE of a DELETE.
@@ -56,18 +88,17 @@ fn read_command(
             | Statement::Delete(_)
     );
     if has_parameters && !takes_parameters {
-        return Err(FerrousDBError::ParseError(
-            "Parameters are for SELECT, INSERT, UPDATE and DELETE".to_string(),
-        ));
+        return Err(no_parameters());
     }
 
     match &ast[0] {
         Statement::CreateTable(create_table) => {
             let table_name = names::plain(&create_table.name);
-            let column_names = columns_from_sql(create_table, sql)?;
+            let (columns, constraints) = table_from_sql(create_table, sql)?;
             Ok(SQLCommand::CreateTable {
                 name: table_name,
-                columns: column_names,
+                columns,
+                constraints,
                 if_not_exists: create_table.if_not_exists,
             })
         }
@@ -174,7 +205,7 @@ fn where_text(selection: Option<&Expr>) -> Result<Option<String>, FerrousDBError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::index::IndexType;
+    use crate::core::index::{IndexKey, IndexType, IndexedValue};
     use crate::core::parser::command::{Assignment, Inserted};
     use crate::core::query::{Key, OrderBy, SelectItem, Term};
     use std::collections::HashMap;
@@ -520,10 +551,26 @@ mod tests {
         let index = |name: Option<&str>, index_type, if_not_exists| SQLCommand::CreateIndex {
             name: name.map(str::to_string),
             table: "t".to_string(),
-            column: "a".to_string(),
+            keys: vec![IndexKey::column("a")],
+            condition: None,
             index_type,
             if_not_exists,
         };
+        let others = |keys: &[(IndexedValue, bool)], condition: Option<&str>| {
+            let keys = keys.iter().cloned();
+            SQLCommand::CreateIndex {
+                name: Some("x".to_string()),
+                table: "t".to_string(),
+                keys: keys
+                    .map(|(on, descending)| IndexKey { on, descending })
+                    .collect(),
+                condition: condition.map(String::from),
+                index_type: IndexType::BTree,
+                if_not_exists: false,
+            }
+        };
+        let column = |name: &str| IndexedValue::Column(name.to_string());
+        let computed = |text: &str| IndexedValue::Expression(text.to_string());
         let drop_table = |if_exists| SQLCommand::DropTable {
             name: "x".to_string(),
             if_exists,
@@ -549,6 +596,24 @@ mod tests {
                 "CREATE INDEX x ON t USING BTREE (a)",
                 index(Some("x"), IndexType::BTree, false),
             ),
+            (
+                "CREATE INDEX x ON t (a, \"b c\" DESC, (d) ASC)",
+                others(
+                    &[
+                        (column("a"), false),
+                        (column("b c"), true),
+                        (column("d"), false),
+                    ],
+                    None,
+                ),
+            ),
+            (
+                "CREATE INDEX x ON t (lower(a) DESC, (a+1)) WHERE (a>1) AND b IS NULL",
+                others(
+                    &[(computed("LOWER(a)"), true), (computed("a + 1"), false)],
+                    Some("a > 1 AND b IS NULL"),
+                ),
+            ),
             ("DROP INDEX x", drop_index(false)),
             ("DROP INDEX IF EXISTS x", drop_index(true)),
             ("DROP TABLE x RESTRICT", drop_table(false)),
@@ -559,13 +624,25 @@ mod tests {
 
         for (sql, expected) in [
             ("CREATE UNIQUE INDEX x ON t (a)", "UNIQUE"),
-            ("CREATE INDEX x ON t (a, b)", "several columns"),
-            ("CREATE INDEX x ON t (lower(a))", "anything but a column"),
-            ("CREATE INDEX x ON t (a + 1)", "anything but a column"),
-            ("CREATE INDEX x ON t (t.a)", "anything but a column"),
-            ("CREATE INDEX x ON t ('a')", "anything but a column"),
-            ("CREATE INDEX x ON t (a) WHERE a > 1", "WHERE"),
-            ("CREATE INDEX x ON t (a DESC)", "DESC"),
+            (
+                "CREATE INDEX x ON t USING HASH (a, b)",
+                "More than one column",
+            ),
+            (
+                "CREATE INDEX x ON t USING HASH (lower(a))",
+                "Anything but a column",
+            ),
+            ("CREATE INDEX x ON t USING HASH (a DESC)", "DESC"),
+            (
+                "CREATE INDEX x ON t (soundex(a))",
+                "Unknown function soundex",
+            ),
+            ("CREATE INDEX x ON t (COUNT(a))", "aggregate"),
+            ("CREATE INDEX x ON t ((SELECT 1))", "Subqueries"),
+            ("CREATE INDEX x ON t (t.a)", "without its table"),
+            ("CREATE INDEX x ON t ()", ")"),
+            ("CREATE INDEX x ON t (a) WHERE t.a > 1", "without its table"),
+            ("CREATE INDEX x ON t (a) WHERE EXISTS (SELECT 1)", "EXISTS"),
             ("CREATE INDEX x ON t (a NULLS FIRST)", "NULLS FIRST"),
             ("CREATE INDEX x ON t USING gin (a)", "USING gin"),
             ("CREATE INDEX x ON t (a) INCLUDE (b)", "INCLUDE"),

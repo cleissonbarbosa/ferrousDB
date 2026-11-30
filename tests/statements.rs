@@ -282,6 +282,19 @@ fn the_rows_of_an_insert_can_reference_one_another_in_any_order() {
     );
 }
 
+#[test]
+fn the_word_trigger_is_a_name_like_any_other() {
+    let mut db = FerrousDB::in_memory();
+    for sql in [
+        "CREATE TABLE trigger (begin INT)",
+        "INSERT INTO trigger VALUES (1)",
+        "CREATE INDEX trigger ON trigger (begin)",
+        "DROP TABLE trigger",
+    ] {
+        db.execute_sql(sql).unwrap();
+    }
+}
+
 /// Each of these was once carried out as if the clause were not there.
 #[test]
 fn clauses_that_cannot_be_honoured_are_refused() {

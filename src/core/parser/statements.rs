@@ -13,21 +13,27 @@ use std::collections::{HashMap, HashSet};
 use sqlparser::{
     ast::{
         self, AlterTableOperation, AssignmentTarget, ColumnDef, ColumnOptionDef, CreateIndex,
-        CreateTableOptions, Delete, Expr, FromTable, Ident, Insert, MySQLColumnPosition,
-        ObjectName, ObjectType, OrderByExpr, Query, SetExpr, Statement, TableFactor,
-        TableWithJoins, Values, ViewColumnDef,
+        CreateTableOptions, Delete, Expr, FromTable, Insert, MySQLColumnPosition, ObjectName,
+        ObjectType, OrderByExpr, Query, SetExpr, Statement, TableFactor, TableWithJoins, Values,
+        ViewColumnDef,
     },
     keywords::Keyword,
     parser::Parser,
     tokenizer::Token,
 };
 
-use super::command::{Assignment, Inserted, SQLCommand};
+use super::{
+    command::{Assignment, Inserted, SQLCommand},
+    limits::parser_error,
+    statement_end::StatementEnd,
+};
 use crate::core::{
     alter::{Alteration, Place},
-    constraints::{column_from_definition, refuse_forgotten_words},
+    condition::Condition,
+    constraints::{column_from_definition, constraint_to_add, refuse_forgotten_words},
     error_handling::FerrousDBError,
-    index::IndexType,
+    generated,
+    index::{IndexKey, IndexType, IndexedValue},
     names,
     query::Select,
     scalar::{NoNames, Scalar, Unqualified},
@@ -51,6 +57,27 @@ impl Words {
                 .take_while(|token| matches!(token, Token::Word(_) | Token::Period))
                 .collect(),
         )
+    }
+
+    /// What a statement about a trigger starts with. The SQL parser reads only
+    /// those of other databases.
+    pub(super) fn trigger_verb(&self) -> Option<Keyword> {
+        let mut end = StatementEnd::default();
+        for token in &self.0 {
+            match token {
+                Token::Word(word) if word.quote_style.is_none() => end.word(&word.value),
+                _ => end.other(),
+            }
+        }
+        match (self.keyword(0), self.keyword(1)) {
+            _ if end.is_trigger() => Some(Keyword::CREATE),
+            (Keyword::DROP, Keyword::TRIGGER) => Some(Keyword::DROP),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_pragma(&self) -> bool {
+        self.keyword(0) == Keyword::PRAGMA
     }
 
     /// The keyword at `position`, if there is a word there without quotes.
@@ -230,7 +257,7 @@ pub(super) fn assignments(
             true => Assignment::Default,
             false => {
                 let scalar = Scalar::from_expr(written, &Unqualified)?;
-                match scalar.is_constant() {
+                match scalar.is_constant() && scalar.volatile().is_none() {
                     true => Assignment::Value(scalar.constant()?),
                     false => Assignment::Expr(scalar.to_sql()?),
                 }
@@ -346,7 +373,6 @@ pub(super) fn create_index(
             (!include.is_empty(), "INCLUDE"),
             (nulls_distinct.is_some(), "NULLS DISTINCT"),
             (!with.is_empty(), "WITH"),
-            (predicate.is_some(), "WHERE"),
         ],
     )?;
     let index_type = match using {
@@ -355,32 +381,53 @@ pub(super) fn create_index(
         Some(method) if method.value.eq_ignore_ascii_case("hash") => IndexType::Hash,
         Some(method) => return Err(unsupported(format!("USING {} in CREATE INDEX", method))),
     };
-    let [OrderByExpr {
+    let keys: Vec<IndexKey> = columns.iter().map(index_key).collect::<Result<_, _>>()?;
+    if index_type == IndexType::Hash {
+        let is_plain = |key: &IndexKey| matches!(key.on, IndexedValue::Column(_));
+        refuse(
+            "CREATE INDEX USING HASH",
+            &[
+                (keys.len() > 1, "More than one column"),
+                (!keys.iter().all(is_plain), "Anything but a column"),
+                (keys.iter().any(|key| key.descending), "DESC"),
+            ],
+        )?;
+    }
+    let condition = match predicate {
+        Some(expr) => Some(Condition::unqualified(expr)?.to_sql()?),
+        None => None,
+    };
+    Ok(SQLCommand::CreateIndex {
+        name: name.as_ref().map(names::plain),
+        table: names::plain(table_name),
+        keys,
+        condition,
+        index_type,
+        if_not_exists: *if_not_exists,
+    })
+}
+
+fn index_key(written: &OrderByExpr) -> Result<IndexKey, FerrousDBError> {
+    let OrderByExpr {
         expr,
         asc,
         nulls_first,
         with_fill,
-    }] = columns.as_slice()
-    else {
-        return Err(unsupported("An index on several columns"));
-    };
-    let Expr::Identifier(Ident { value: column, .. }) = expr else {
-        return Err(unsupported("An index on anything but a column"));
-    };
+    } = written;
     refuse(
         "CREATE INDEX",
         &[
-            (*asc == Some(false), "DESC"),
             (nulls_first.is_some(), "NULLS FIRST or LAST"),
             (with_fill.is_some(), "WITH FILL"),
         ],
     )?;
-    Ok(SQLCommand::CreateIndex {
-        name: name.as_ref().map(names::plain),
-        table: names::plain(table_name),
-        column: column.clone(),
-        index_type,
-        if_not_exists: *if_not_exists,
+    let on = match Scalar::from_expr(expr, &Unqualified)? {
+        Scalar::Column(column) => IndexedValue::Column(column.name),
+        expression => IndexedValue::Expression(generated::written(&expression)?),
+    };
+    Ok(IndexKey {
+        on,
+        descending: *asc == Some(false),
     })
 }
 
@@ -568,6 +615,20 @@ fn alteration(operation: &AlterTableOperation) -> Result<Alteration, FerrousDBEr
                 place: column_position.as_ref().map(place),
             })
         }
+        AlterTableOperation::AddConstraint(constraint) => {
+            Ok(Alteration::AddConstraint(constraint_to_add(constraint)?))
+        }
+        AlterTableOperation::DropConstraint {
+            if_exists,
+            name,
+            cascade,
+        } => {
+            refuse(
+                "ALTER TABLE",
+                &[(*if_exists, "IF EXISTS"), (*cascade, "CASCADE")],
+            )?;
+            Ok(Alteration::DropConstraint(name.value.clone()))
+        }
         other => Err(unsupported(format!("{} in ALTER TABLE", other))),
     }
 }
@@ -615,15 +676,59 @@ pub(super) fn transaction(statement: &Statement) -> Result<SQLCommand, FerrousDB
     }
 }
 
+/// Reads a `PRAGMA`. The SQL parser takes only numbers and texts for the value
+/// of one, and the word `ON` is neither.
+pub(super) fn pragma(parser: &mut Parser) -> Result<SQLCommand, FerrousDBError> {
+    parser.next_token();
+    let name = parser.parse_object_name(false).map_err(parser_error)?;
+    if !names::plain(&name).eq_ignore_ascii_case("foreign_keys") {
+        return Err(unsupported(format!("PRAGMA {name}")));
+    }
+    let value = match parser.next_token().token {
+        Token::Eq => Some(parser.next_token().token),
+        Token::LParen => {
+            let value = parser.next_token().token;
+            match parser.expect_token(&Token::RParen) {
+                Ok(()) => Some(value),
+                Err(err) => return Err(parser_error(err)),
+            }
+        }
+        Token::SemiColon | Token::EOF => None,
+        other => return Err(error(format!("Unexpected {other} after PRAGMA {name}"))),
+    };
+    while parser.consume_token(&Token::SemiColon) {}
+    let next = parser.peek_token();
+    if next.token != Token::EOF {
+        return Err(error(format!(
+            "Unexpected {} after PRAGMA {name}",
+            next.token
+        )));
+    }
+    let is_on = match &value {
+        None => return Ok(SQLCommand::PragmaForeignKeys { set: false }),
+        Some(Token::Word(word)) => &word.value,
+        Some(Token::Number(digits, _)) => digits,
+        Some(Token::SingleQuotedString(text)) => text,
+        Some(other) => return Err(unsupported(format!("PRAGMA {name} = {other}"))),
+    };
+    match is_on.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(SQLCommand::PragmaForeignKeys { set: true }),
+        _ => Err(unsupported(format!(
+            "PRAGMA {name} = {is_on}, as foreign keys are always enforced,"
+        ))),
+    }
+}
+
 /// A value as written in the SQL text.
 fn value(written: &Expr) -> Result<Inserted, FerrousDBError> {
-    match is_default(written) {
-        true => Ok(Inserted::Default),
-        false => {
-            let value = Scalar::from_expr(written, &NoNames)?.constant()?;
-            Ok(Inserted::Value(value))
-        }
+    if is_default(written) {
+        return Ok(Inserted::Default);
     }
+    let scalar = Scalar::from_expr(written, &NoNames)?;
+    Ok(match scalar.volatile() {
+        Some(_) => Inserted::Expr(scalar.to_sql()?),
+        None => Inserted::Value(scalar.constant()?),
+    })
 }
 
 /// Whether it is the word DEFAULT, which a column is never called without
