@@ -17,7 +17,9 @@ use std::{
 };
 
 use common::{child, integers, listen, rounds, run, say, seed, text, values, Rng, TempDir};
-use ferrous_db::{ColumnSchema, Constraint, DataType, FerrousDB, FerrousDBError, IndexType};
+use ferrous_db::{
+    ColumnSchema, Constraint, DataType, FerrousDB, FerrousDBError, IndexType, Reference,
+};
 
 /// Variable with the directory a child process works in.
 const DIR: &str = "FERROUS_TEST_DIR";
@@ -210,10 +212,7 @@ fn sample(path: &Path) -> FerrousDB {
         ],
     )
     .unwrap();
-    let reference = Constraint::ForeignKey {
-        ref_table: "users".to_string(),
-        ref_column: "id".to_string(),
-    };
+    let reference = Constraint::ForeignKey(Reference::new("users", "id"));
     db.create_table(
         "posts",
         vec![ColumnSchema::with_constraints(

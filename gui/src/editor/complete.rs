@@ -160,9 +160,27 @@ const CHANGES: &[&[&str]] = &[
 /// Where a column of a table that is changed can go.
 const PLACES: &[&[&str]] = &[&["FIRST"], &["AFTER"]];
 
-const FUNCTIONS: [&str; 15] = [
-    "COUNT", "SUM", "AVG", "MIN", "MAX", "LOWER", "UPPER", "LENGTH", "TRIM", "SUBSTR", "REPLACE",
-    "ABS", "COALESCE", "NULLIF", "CAST",
+const FUNCTIONS: [&str; 20] = [
+    "COUNT",
+    "SUM",
+    "AVG",
+    "MIN",
+    "MAX",
+    "LOWER",
+    "UPPER",
+    "LENGTH",
+    "TRIM",
+    "SUBSTR",
+    "REPLACE",
+    "ABS",
+    "COALESCE",
+    "NULLIF",
+    "CAST",
+    "HEX",
+    "JSON_EXTRACT",
+    "JSON_TYPE",
+    "JSON_VALID",
+    "RANDOMBLOB",
 ];
 
 /// What can be written at `cursor`, a position in characters. With `asked`,

@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::collections::HashMap;
+
 use common::{run_all, text, values, TempDir};
 use ferrous_db::{
     params, Alteration, ColumnSchema, Constraint, DataType, FerrousDB, FerrousDBError, Real,
@@ -424,4 +426,256 @@ fn the_library_uses_it_too() {
     let err = db.edit_rows(&[("u", &edits)]).unwrap_err();
     assert!(err.to_string().contains("UNIQUE"), "{err}");
     assert!(db == before);
+}
+
+// ------------------------------------------------- computed for each row
+
+const IDS: &str =
+    "CREATE TABLE ids (id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))), \
+     n INT, made TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, changed TEXT DEFAULT current_timestamp, \
+     raw BLOB DEFAULT (randomblob(4)), CHECK (changed >= made))";
+
+fn only(db: &FerrousDB, sql: &str) -> Vec<String> {
+    rows(db, sql)
+}
+
+#[test]
+fn one_that_is_not_the_same_is_computed_for_each_row() {
+    let mut db = db(&[
+        IDS,
+        "INSERT INTO ids (n) VALUES (1), (2), (3)",
+        "INSERT INTO ids DEFAULT VALUES",
+        "INSERT INTO ids VALUES (DEFAULT, 5, DEFAULT, DEFAULT, NULL)",
+        "INSERT INTO ids VALUES (LOWER(HEX(randomblob(2))), 6, CURRENT_TIMESTAMP, 'z', randomblob(1))",
+    ]);
+    let ids = only(&db, "SELECT DISTINCT id FROM ids WHERE LENGTH(id) = 32");
+    assert_eq!(ids.len(), 5);
+    assert!(ids
+        .iter()
+        .flat_map(|id| id.chars())
+        .all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(only(&db, "SELECT COUNT(DISTINCT raw) FROM ids"), ["5"]);
+    // A statement has one time.
+    assert_eq!(
+        only(&db, "SELECT COUNT(*) FROM ids WHERE made = changed"),
+        ["5"]
+    );
+    assert_eq!(
+        only(
+            &db,
+            "SELECT COUNT(*) FROM ids WHERE made <= CURRENT_TIMESTAMP AND LENGTH(made) = 19"
+        ),
+        ["6"]
+    );
+    assert_eq!(
+        only(&db, "SELECT raw IS NULL FROM ids WHERE n = 5"),
+        ["true"]
+    );
+
+    run_all(
+        &mut db,
+        &[
+            "UPDATE ids SET id = DEFAULT, raw = DEFAULT, changed = DEFAULT",
+            "UPDATE ids SET n = 0, raw = randomblob(8) WHERE n IS NOT NULL",
+            "ALTER TABLE ids ADD COLUMN other BLOB NOT NULL UNIQUE DEFAULT (randomblob(9))",
+        ],
+    );
+    assert_eq!(
+        only(
+            &db,
+            "SELECT COUNT(DISTINCT id), COUNT(DISTINCT raw) FROM ids"
+        ),
+        ["6|6"]
+    );
+    assert_eq!(
+        only(&db, "SELECT COUNT(*) FROM ids WHERE LENGTH(id) = 32"),
+        ["6"]
+    );
+    assert_eq!(only(&db, "SELECT COUNT(DISTINCT other) FROM ids"), ["6"]);
+}
+
+#[test]
+fn the_library_computes_them_too() {
+    let mut db = db(&[IDS]);
+    db.insert_many(
+        "ids",
+        vec![
+            values(&[("n", DataType::Integer(1))]),
+            values(&[("n", DataType::Integer(2))]),
+        ],
+    )
+    .unwrap();
+    let edits = RowEdits {
+        inserts: vec![
+            HashMap::from([("n".to_string(), Some(DataType::Integer(3)))]),
+            HashMap::from([("raw".to_string(), None)]),
+        ],
+        ..RowEdits::default()
+    };
+    db.edit_rows(&[("ids", &edits)]).unwrap();
+    assert_eq!(only(&db, "SELECT COUNT(DISTINCT id) FROM ids"), ["4"]);
+    assert_eq!(
+        only(&db, "SELECT COUNT(*) FROM ids WHERE raw IS NULL"),
+        ["1"]
+    );
+    db.execute_with(
+        "INSERT INTO ids (n, changed) VALUES (?, CURRENT_TIMESTAMP)",
+        params![9],
+    )
+    .unwrap();
+    assert_eq!(
+        only(&db, "SELECT made = changed FROM ids WHERE n = 9"),
+        ["true"]
+    );
+
+    let column = &db.tables["ids"].schema[0];
+    assert!(column.has_default() && column.default_value().is_none());
+    assert_eq!(
+        column.default_expression(),
+        Some("LOWER(HEX(RANDOMBLOB(16)))")
+    );
+    // What is always the same is kept as the value it is, and NULL is no default.
+    let written = |text: &str| vec![Constraint::DefaultExpression(text.to_string())];
+    let column = |name: &str, kind: &str, text: &str| {
+        ColumnSchema::with_constraints(name.to_string(), kind.to_string(), written(text))
+    };
+    db.create_table(
+        "t",
+        vec![
+            column("a", "INT", "1 + 1"),
+            column("b", "TEXT", "NULLIF('x', 'x')"),
+            column("c", "BLOB", "randomblob( 2 )"),
+        ],
+    )
+    .unwrap();
+    let kept: Vec<String> = db.tables["t"]
+        .schema
+        .iter()
+        .map(ColumnSchema::to_sql)
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            "a INTEGER DEFAULT 2",
+            "b TEXT",
+            "c BLOB DEFAULT (RANDOMBLOB(2))"
+        ]
+    );
+}
+
+#[test]
+fn one_that_cannot_be_is_refused() {
+    let mut db = db(&["CREATE TABLE t (a INT)", "INSERT INTO t VALUES (1)"]);
+    refused(
+        &mut db,
+        &[
+            (
+                "CREATE TABLE u (a INT DEFAULT CURRENT_TIMESTAMP)",
+                "Type mismatch for column 'a'",
+            ),
+            (
+                "CREATE TABLE u (a TEXT DEFAULT (randomblob(4)))",
+                "Type mismatch for column 'a'",
+            ),
+            (
+                "CREATE TABLE u (a BLOB DEFAULT (randomblob('x')))",
+                "RANDOMBLOB takes INTEGER",
+            ),
+            (
+                "CREATE TABLE u (a BLOB DEFAULT (randomblob(b)), b INT)",
+                "Unsupported value b",
+            ),
+            (
+                "CREATE TABLE u (a TEXT DEFAULT CURRENT_TIMESTAMP DEFAULT 'x')",
+                "more than one DEFAULT",
+            ),
+            (
+                "CREATE TABLE u (a TEXT DEFAULT CURRENT_TIMESTAMP, CHECK (a < CURRENT_TIMESTAMP))",
+                "A CHECK cannot use CURRENT_TIMESTAMP",
+            ),
+            (
+                "CREATE TABLE u (a TEXT, b TEXT AS (a) STORED DEFAULT CURRENT_TIMESTAMP)",
+                "cannot have a DEFAULT",
+            ),
+            (
+                "CREATE TABLE u (a TEXT DEFAULT CURRENT_TIMESTAMP())",
+                "Unsupported call",
+            ),
+            (
+                "CREATE TABLE u (a TEXT DEFAULT CURRENT_DATE)",
+                "Unknown function CURRENT_DATE",
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN b INT NOT NULL DEFAULT (CAST(CURRENT_TIMESTAMP AS INT))",
+                "cannot be read as INTEGER",
+            ),
+            (
+                "INSERT INTO t VALUES (CURRENT_TIMESTAMP)",
+                "Type mismatch for column 'a'",
+            ),
+            (
+                "INSERT INTO t VALUES (randomblob(0))",
+                "RANDOMBLOB cannot make 0 bytes",
+            ),
+            ("SELECT randomblob(-1)", "RANDOMBLOB cannot make -1 bytes"),
+            (
+                "SELECT randomblob(999999999999)",
+                "more than 268435456 bytes",
+            ),
+            ("SELECT randomblob(1, 2)", "RANDOMBLOB takes 1 value, not 2"),
+            (
+                "SELECT a FROM t ORDER BY CURRENT_TIMESTAMP",
+                "the same for every row",
+            ),
+        ],
+    );
+    assert_eq!(only(&db, "SELECT a FROM t ORDER BY randomblob(4)"), ["1"]);
+    assert_eq!(
+        only(&db, "SELECT CURRENT_TIMESTAMP = CURRENT_TIMESTAMP"),
+        ["true"]
+    );
+    // One that fails is only computed for the rows that need it.
+    run_all(
+        &mut db,
+        &[
+            "CREATE TABLE u (a INT, b INT DEFAULT (CAST(CURRENT_TIMESTAMP AS INT)))",
+            "INSERT INTO u VALUES (1, 2)",
+        ],
+    );
+    refused(
+        &mut db,
+        &[("INSERT INTO u (a) VALUES (1)", "cannot be read as INTEGER")],
+    );
+}
+
+#[test]
+fn one_that_is_computed_is_kept_in_the_file() {
+    let dir = TempDir::new();
+    let mut db = FerrousDB::open(dir.db_file()).unwrap();
+    run_all(&mut db, &[IDS, "INSERT INTO ids (n) VALUES (1)"]);
+    let saved = db.to_bytes().unwrap();
+    drop(db);
+    let mut db = FerrousDB::open(dir.db_file()).unwrap();
+    assert_eq!(db.to_bytes().unwrap(), saved);
+    let kept = b"\x08\x11CURRENT_TIMESTAMP";
+    assert!(saved.windows(kept.len()).any(|window| window == kept));
+    run_all(&mut db, &["INSERT INTO ids (n) VALUES (2)"]);
+    assert_eq!(only(&db, "SELECT COUNT(DISTINCT id) FROM ids"), ["2"]);
+    assert!(db.check_integrity().problems.is_empty());
+    for column in &db.tables["ids"].schema {
+        assert_eq!(column.to_sql().parse::<ColumnSchema>().unwrap(), *column);
+    }
+}
+
+#[test]
+fn the_time_is_that_of_the_statement_in_a_view_too() {
+    let db = db(&[
+        IDS,
+        "INSERT INTO ids (n) VALUES (1), (2)",
+        "CREATE VIEW now AS SELECT n, CURRENT_TIMESTAMP AS at FROM ids WHERE made <= CURRENT_TIMESTAMP",
+    ]);
+    assert_eq!(
+        only(&db, "SELECT COUNT(DISTINCT at), COUNT(*) FROM now"),
+        ["1|2"]
+    );
 }

@@ -1,21 +1,83 @@
-use std::collections::BTreeMap;
-use std::ops::{Bound, RangeBounds};
+//! Indexes: where the rows of a table are, by what they have in some columns.
+//!
+//! An index has one key or more. A key is a column or an expression, and may
+//! go from the highest value to the lowest. With a condition, the index is
+//! only of the rows that it is true for.
+//!
+//! Expressions and conditions are kept as SQL text. Whatever changes rows
+//! reads them against the table once, as a [`Reader`], and asks it where each
+//! row goes.
 
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap},
+    ops::{Bound, RangeBounds},
+};
+
+use super::{
+    condition::{self, Condition},
+    constraints::not_the_same,
+    error_handling::FerrousDBError,
+    generated,
+    names::sql_name,
+    row::{Row, Slot},
+    scalar::{Column, Scalar},
+};
 use crate::{DataType, Table};
 
-/// Finds the rows of a table by the value of one column.
+/// Finds the rows of a table by what they have in one column or more.
 ///
-/// Rows are known by their position in the table. A row with no value in the
-/// column is not in the index, so what the index lists can be fewer rows than
-/// the table has.
+/// Rows are known by their position in the table. With a single key, a row
+/// that has no value for it is not in the index; with several, it is. Nor are
+/// those that the condition of the index is not true for. So what the index
+/// lists can be fewer rows than the table has.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Index {
     table_name: String,
-    column_name: String,
+    keys: Vec<IndexKey>,
+    /// The rows it is of, as SQL. All of them without it.
+    condition: Option<String>,
     index_type: IndexType,
     /// The rows holding each value: never an empty list, always in ascending
     /// order and without repeats.
-    entries: BTreeMap<DataType, Vec<usize>>,
+    entries: Entries,
+}
+
+/// What the rows are in the order of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexKey {
+    pub on: IndexedValue,
+    /// Whether the highest value comes first.
+    pub descending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexedValue {
+    Column(String),
+    /// An expression on the columns of the row, as SQL.
+    Expression(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Entries {
+    /// Of one key, in ascending order.
+    One(BTreeMap<DataType, Vec<usize>>),
+    Several(BTreeMap<Vec<Field>, Vec<usize>>),
+}
+
+/// One of several values, in the order of its key. NULL is lower than any
+/// other.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Field {
+    Ascending(Option<DataType>),
+    Descending(Reverse<Option<DataType>>),
+}
+
+/// Where a row is in an index.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Place {
+    One(DataType),
+    Several(Vec<Field>),
 }
 
 /// What an index is asked to answer.
@@ -31,39 +93,105 @@ pub enum IndexType {
     Hash,
 }
 
-impl Index {
-    pub fn new(table_name: String, column_name: String, index_type: IndexType) -> Self {
-        Index {
-            table_name,
-            column_name,
-            index_type,
-            entries: BTreeMap::new(),
+impl IndexKey {
+    /// A column, in ascending order.
+    pub fn column(name: impl Into<String>) -> Self {
+        IndexKey {
+            on: IndexedValue::Column(name.into()),
+            descending: false,
         }
     }
 
-    /// Adds a row. Rows added in ascending order, as new rows are, cost
-    /// O(log values).
-    pub fn insert(&mut self, value: DataType, row_index: usize) {
-        add_row(self.entries.entry(value).or_default(), row_index);
-    }
-
-    /// The rows holding `value`, in ascending order.
-    pub fn find(&self, value: &DataType) -> Option<&Vec<usize>> {
-        self.entries.get(value)
-    }
-
-    /// Takes a row out. The row is found in O(log rows), but the rows after it
-    /// in the list of `value` then move down one place, so to take thousands
-    /// of rows off one value a single [`Index::rebuild`] is much faster.
-    pub fn remove(&mut self, value: &DataType, row_index: usize) {
-        let Some(rows) = self.entries.get_mut(value) else {
-            return;
+    /// The key as it has to be written in a `CREATE INDEX`.
+    pub fn to_sql(&self) -> String {
+        let on = match &self.on {
+            IndexedValue::Column(name) => sql_name(name),
+            // Only a call can do without brackets.
+            IndexedValue::Expression(text) => match Scalar::read(text) {
+                Ok(Scalar::Call(..)) => text.clone(),
+                _ => format!("({text})"),
+            },
         };
-        if let Ok(position) = rows.binary_search(&row_index) {
-            rows.remove(position);
+        match self.descending {
+            true => on + " DESC",
+            false => on,
         }
-        if rows.is_empty() {
-            self.entries.remove(value);
+    }
+}
+
+impl Index {
+    /// An index on one column, of all the rows.
+    pub fn new(table_name: String, column_name: String, index_type: IndexType) -> Self {
+        let keys = vec![IndexKey::column(column_name)];
+        Index::on(table_name, keys, None, index_type)
+    }
+
+    /// An index on some keys, of the rows that a condition is true for or,
+    /// without one, of them all.
+    pub fn on(
+        table_name: String,
+        keys: Vec<IndexKey>,
+        condition: Option<String>,
+        index_type: IndexType,
+    ) -> Self {
+        Index {
+            entries: match keys.as_slice() {
+                [_] => Entries::One(BTreeMap::new()),
+                _ => Entries::Several(BTreeMap::new()),
+            },
+            table_name,
+            keys,
+            condition,
+            index_type,
+        }
+    }
+
+    /// The index without any rows.
+    pub fn emptied(&self) -> Self {
+        Index::on(
+            self.table_name.clone(),
+            self.keys.clone(),
+            self.condition.clone(),
+            self.index_type,
+        )
+    }
+
+    /// Adds a row to an index on one key. Rows added in ascending order, as
+    /// new rows are, cost O(log values).
+    pub fn insert(&mut self, value: DataType, row_index: usize) {
+        self.add(Place::One(value), row_index);
+    }
+
+    /// The rows holding `value`, in ascending order, if the index is on one
+    /// key.
+    pub fn find(&self, value: &DataType) -> Option<&Vec<usize>> {
+        match &self.entries {
+            Entries::One(entries) => entries.get(value),
+            Entries::Several(_) => None,
+        }
+    }
+
+    /// The rows holding `values`, one for each key, in ascending order. `None`
+    /// among them is NULL.
+    pub fn find_all(&self, values: &[Option<DataType>]) -> Option<&Vec<usize>> {
+        match (&self.entries, values) {
+            (Entries::One(entries), [value]) => entries.get(value.as_ref()?),
+            (Entries::Several(entries), values) if values.len() == self.keys.len() => {
+                let fields = self.keys.iter().zip(values.iter().cloned());
+                let fields: Vec<Field> = fields.map(|(key, value)| Field::of(key, value)).collect();
+                entries.get(&fields)
+            }
+            _ => None,
+        }
+    }
+
+    /// Takes a row out of an index on one key. The row is found in O(log
+    /// rows), but the rows after it in the list of `value` then move down one
+    /// place, so to take thousands of rows off one value a single
+    /// [`Index::rebuild`] is much faster.
+    pub fn remove(&mut self, value: &DataType, row_index: usize) {
+        if let Entries::One(entries) = &mut self.entries {
+            take_row(entries, value, row_index);
         }
     }
 
@@ -76,14 +204,88 @@ impl Index {
         self.insert(new_value, row_index);
     }
 
+    pub(crate) fn add(&mut self, place: Place, row_index: usize) {
+        match (&mut self.entries, place) {
+            (Entries::One(entries), Place::One(value)) => {
+                add_row(entries.entry(value).or_default(), row_index);
+            }
+            (Entries::Several(entries), Place::Several(fields)) => {
+                add_row(entries.entry(fields).or_default(), row_index);
+            }
+            // A place is of the index it was asked for.
+            _ => {}
+        }
+    }
+
+    pub(crate) fn take(&mut self, place: &Place, row_index: usize) {
+        match (&mut self.entries, place) {
+            (Entries::One(entries), Place::One(value)) => take_row(entries, value, row_index),
+            (Entries::Several(entries), Place::Several(fields)) => {
+                take_row(entries, fields, row_index);
+            }
+            _ => {}
+        }
+    }
+
+    /// Moves a row from one place to another, at the cost of
+    /// [`Index::remove`]. `None` is that of a row that is not in the index.
+    pub(crate) fn move_row(&mut self, old: Option<Place>, new: Option<Place>, row_index: usize) {
+        if old == new {
+            return;
+        }
+        if let Some(old) = old {
+            self.take(&old, row_index);
+        }
+        if let Some(new) = new {
+            self.add(new, row_index);
+        }
+    }
+
+    /// Takes out the rows at some positions, in ascending order, which were
+    /// deleted. Those after them move up.
+    pub(crate) fn rows_deleted(&mut self, deleted: &[usize]) {
+        let keep = |rows: &mut Vec<usize>| {
+            rows.retain_mut(|row| match deleted.binary_search(row) {
+                Ok(_) => false,
+                Err(before) => {
+                    *row -= before;
+                    true
+                }
+            });
+            !rows.is_empty()
+        };
+        match &mut self.entries {
+            Entries::One(entries) => entries.retain(|_, rows| keep(rows)),
+            Entries::Several(entries) => entries.retain(|_, rows| keep(rows)),
+        }
+    }
+
     /// Name of the table the index belongs to.
     pub fn table_name(&self) -> &str {
         &self.table_name
     }
 
-    /// Name of the column the index is on.
-    pub fn column_name(&self) -> &str {
-        &self.column_name
+    /// Name of the column the index is on, if it is on one alone and of all
+    /// the rows.
+    pub fn column_name(&self) -> Option<&str> {
+        match (self.keys.as_slice(), &self.condition) {
+            ([key], None) => match &key.on {
+                IndexedValue::Column(name) => Some(name),
+                IndexedValue::Expression(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// What the rows are in the order of.
+    pub fn keys(&self) -> &[IndexKey] {
+        &self.keys
+    }
+
+    /// The condition that is true for the rows it is of, if it is not of them
+    /// all.
+    pub fn condition(&self) -> Option<&str> {
+        self.condition.as_deref()
     }
 
     /// Whether it answers about order or only about equality.
@@ -91,41 +293,129 @@ impl Index {
         &self.index_type
     }
 
-    /// Follows the column it is on to other names. The rows do not change.
-    pub(crate) fn rename(&mut self, table_name: &str, column_name: &str) {
+    /// What it is on, as it is written in a `CREATE INDEX` after the name of
+    /// the table: the keys and the condition.
+    pub fn on_sql(&self) -> String {
+        let keys: Vec<String> = self.keys.iter().map(IndexKey::to_sql).collect();
+        let condition = match &self.condition {
+            Some(condition) => format!(" WHERE {condition}"),
+            None => String::new(),
+        };
+        format!("({}){condition}", keys.join(", "))
+    }
+
+    /// The statement that creates it under a name.
+    pub fn to_sql(&self, name: &str) -> String {
+        let method = match self.index_type {
+            IndexType::BTree => "",
+            IndexType::Hash => " USING HASH",
+        };
+        format!(
+            "CREATE INDEX {} ON {}{method} {}",
+            sql_name(name),
+            sql_name(&self.table_name),
+            self.on_sql()
+        )
+    }
+
+    /// The columns it names, in its keys and in its condition.
+    pub fn columns(&self) -> Vec<String> {
+        let keys = self.keys.iter().flat_map(|key| match &key.on {
+            IndexedValue::Column(name) => vec![name.clone()],
+            IndexedValue::Expression(text) => generated::columns_in_expression(text),
+        });
+        let condition = self.condition.iter();
+        let condition = condition.flat_map(|text| condition::columns_in_condition(text));
+        let mut columns: Vec<String> = keys.chain(condition).collect();
+        columns.sort_unstable();
+        columns.dedup();
+        columns
+    }
+
+    /// Follows the table and the columns it is on to other names. The rows do
+    /// not change.
+    pub(crate) fn rename(
+        &mut self,
+        table_name: &str,
+        names: &HashMap<String, String>,
+    ) -> Result<(), FerrousDBError> {
         self.table_name = table_name.to_string();
-        self.column_name = column_name.to_string();
+        for key in &mut self.keys {
+            match &mut key.on {
+                IndexedValue::Column(name) => {
+                    if let Some(new) = names.get(name) {
+                        name.clone_from(new);
+                    }
+                }
+                IndexedValue::Expression(text) => {
+                    *text = generated::rename_in_expression(text, names)?;
+                }
+            }
+        }
+        if let Some(text) = &mut self.condition {
+            *text = condition::rename_in_condition(text, names)?;
+        }
+        Ok(())
     }
 
     /// Builds the entries again from the rows of `table`, for when rows
-    /// changed position.
+    /// changed position. There are none if it is on nothing that the table
+    /// has.
     pub fn rebuild(&mut self, table: &Table) {
-        self.entries.clear();
-        let Some(column) = table.position(&self.column_name) else {
-            return;
-        };
+        // It is told when the integrity of the database is checked.
+        let _ = self.try_rebuild(table);
+    }
+
+    /// The same, but fails if a row has no place in it, as when its expression
+    /// has no value for the row. It has no rows then.
+    pub(crate) fn try_rebuild(&mut self, table: &Table) -> Result<(), FerrousDBError> {
+        self.clear();
+        let reader = Reader::of(self, table)?;
+        let filled = self.fill(&reader, table);
+        if filled.is_err() {
+            self.clear();
+        }
+        filled
+    }
+
+    fn clear(&mut self) {
+        match &mut self.entries {
+            Entries::One(entries) => entries.clear(),
+            Entries::Several(entries) => entries.clear(),
+        }
+    }
+
+    fn fill(&mut self, reader: &Reader, table: &Table) -> Result<(), FerrousDBError> {
+        if let (Entries::One(entries), Some(column)) = (&mut self.entries, reader.only_column()) {
+            for (row_index, row) in table.rows.iter().enumerate() {
+                let Some(value) = row.get(column) else {
+                    continue;
+                };
+                // Only the first row with a value needs a copy of it.
+                match entries.get_mut(value) {
+                    Some(rows) => add_row(rows, row_index),
+                    None => add_row(entries.entry(value.clone()).or_default(), row_index),
+                }
+            }
+            return Ok(());
+        }
         for (row_index, row) in table.rows.iter().enumerate() {
-            let Some(value) = row.get(column) else {
-                continue;
-            };
-            // Only the first row with a value needs a copy of it.
-            match self.entries.get_mut(value) {
-                Some(rows) => add_row(rows, row_index),
-                None => self.insert(value.clone(), row_index),
+            if let Some(place) = reader.place(row)? {
+                self.add(place, row_index);
             }
         }
+        Ok(())
     }
 
     /// Whether any row holds `value`: what UNIQUE asks of a new row.
     pub fn contains(&self, value: &DataType) -> bool {
-        self.entries.contains_key(value)
+        self.find(value).is_some()
     }
 
     /// Whether a row other than `row_index` holds `value`: what UNIQUE asks of
     /// a row that is changing, which may keep the value it has.
     pub fn contains_besides(&self, value: &DataType, row_index: usize) -> bool {
-        self.entries
-            .get(value)
+        self.find(value)
             .is_some_and(|rows| rows.iter().any(|&row| row != row_index))
     }
 
@@ -137,14 +427,15 @@ impl Index {
     /// values. An open end reaches into the types that sort after the bound's
     /// own, which a column never mixes.
     ///
-    /// `None` if this is a hash index.
+    /// `None` if this is a hash index, or one on several keys.
     pub fn range(
         &self,
         bounds: impl RangeBounds<DataType>,
     ) -> Option<impl DoubleEndedIterator<Item = (&DataType, &[usize])>> {
-        if self.index_type == IndexType::Hash {
-            return None;
-        }
+        let entries = match &self.entries {
+            Entries::One(entries) if self.index_type == IndexType::BTree => entries,
+            _ => return None,
+        };
         // `BTreeMap::range` panics on bounds that cross.
         let within = match (bounds.start_bound(), bounds.end_bound()) {
             (Bound::Included(start), Bound::Included(end)) if start > end => None,
@@ -155,7 +446,7 @@ impl Index {
             {
                 None
             }
-            limits => Some(self.entries.range::<DataType, _>(limits)),
+            limits => Some(entries.range::<DataType, _>(limits)),
         };
         Some(
             within
@@ -168,10 +459,151 @@ impl Index {
     /// Every value and the rows holding it, from the lowest value to the
     /// highest. See [`Index::range`].
     ///
-    /// `None` if this is a hash index.
+    /// `None` if this is a hash index, or one on several keys.
     pub fn iter_ordered(&self) -> Option<impl DoubleEndedIterator<Item = (&DataType, &[usize])>> {
         self.range(..)
     }
+}
+
+impl Field {
+    fn of(key: &IndexKey, value: Option<DataType>) -> Self {
+        match key.descending {
+            false => Field::Ascending(value),
+            true => Field::Descending(Reverse(value)),
+        }
+    }
+}
+
+/// An index on a table, ready to tell where its rows go.
+pub(crate) struct Reader {
+    keys: Vec<(IndexKey, KeyReader)>,
+    condition: Option<Condition>,
+    /// Where the columns it names are.
+    columns: Vec<usize>,
+}
+
+enum KeyReader {
+    Column(usize),
+    Expression(Scalar),
+}
+
+impl Reader {
+    /// Reads what an index is on. Fails if the table does not have that.
+    pub(crate) fn of(index: &Index, table: &Table) -> Result<Self, FerrousDBError> {
+        let mut columns = Vec::new();
+        let mut keys = Vec::with_capacity(index.keys.len());
+        for key in &index.keys {
+            let reader = match &key.on {
+                IndexedValue::Column(name) => {
+                    let position = table.position(name);
+                    let position =
+                        position.ok_or_else(|| FerrousDBError::ColumnNotFound(name.clone()))?;
+                    columns.push(position);
+                    KeyReader::Column(position)
+                }
+                IndexedValue::Expression(text) => {
+                    let mut expression = Scalar::read(text)?;
+                    expression.bind(table)?;
+                    let mut named = Vec::new();
+                    expression.visit(&mut |scalar| {
+                        if let Scalar::Column(column) = scalar {
+                            named.push(column);
+                        }
+                    });
+                    let fault = match expression.volatile() {
+                        _ if expression.has_aggregate() => Some(FerrousDBError::ParseError(
+                            "An index is not on groups of rows".to_string(),
+                        )),
+                        Some(function) => Some(not_the_same("An index", function)),
+                        None if named.is_empty() => Some(FerrousDBError::ParseError(format!(
+                            "An index on {text} is the same for every row: name a column"
+                        ))),
+                        None => None,
+                    };
+                    if let Some(fault) = fault {
+                        return Err(fault);
+                    }
+                    add_columns(&mut columns, named)?;
+                    KeyReader::Expression(expression)
+                }
+            };
+            keys.push((key.clone(), reader));
+        }
+        let condition = match &index.condition {
+            Some(text) => {
+                let condition = Condition::parse(table, text)?;
+                if let Some(function) = condition.volatile() {
+                    return Err(not_the_same("The WHERE of an index", function));
+                }
+                let mut named = Vec::new();
+                condition.each_column(&mut |column| named.push(column));
+                if named.is_empty() {
+                    return Err(FerrousDBError::ParseError(
+                        "The WHERE of an index has to name a column".to_string(),
+                    ));
+                }
+                add_columns(&mut columns, named)?;
+                Some(condition)
+            }
+            None => None,
+        };
+        columns.sort_unstable();
+        columns.dedup();
+        Ok(Reader {
+            keys,
+            condition,
+            columns,
+        })
+    }
+
+    /// Whether the place of a row depends on one of the columns at `written`.
+    pub(crate) fn is_on(&self, written: &[usize]) -> bool {
+        self.columns.iter().any(|column| written.contains(column))
+    }
+
+    /// The column it is on, if that is all it is on.
+    fn only_column(&self) -> Option<usize> {
+        match (self.keys.as_slice(), &self.condition) {
+            ([(_, KeyReader::Column(position))], None) => Some(*position),
+            _ => None,
+        }
+    }
+
+    /// Where a row goes, unless it is not in the index. Fails if an expression
+    /// has no value for it.
+    pub(crate) fn place(&self, row: &Row) -> Result<Option<Place>, FerrousDBError> {
+        if let Some(condition) = &self.condition {
+            if !condition.matches(row)? {
+                return Ok(None);
+            }
+        }
+        let value = |reader: &KeyReader| match reader {
+            KeyReader::Column(position) => Ok(row.get(*position).cloned()),
+            KeyReader::Expression(expression) => {
+                let value = expression.eval(row)?;
+                Ok::<_, FerrousDBError>(value.map(|value| value.into_owned()))
+            }
+        };
+        if let [(_, reader)] = self.keys.as_slice() {
+            return Ok(value(reader)?.map(Place::One));
+        }
+        let fields = (self.keys.iter()).map(|(key, reader)| Ok(Field::of(key, value(reader)?)));
+        fields
+            .collect::<Result<_, FerrousDBError>>()
+            .map(|fields| Some(Place::Several(fields)))
+    }
+}
+
+/// Adds where the columns that an index names are. The id of a row is not one
+/// of its values.
+fn add_columns(columns: &mut Vec<usize>, named: Vec<&Column>) -> Result<(), FerrousDBError> {
+    for column in named {
+        match column.slot {
+            Some(Slot::Column(position)) => columns.push(position),
+            _ => return Err(column.not_found()),
+        }
+    }
+    Ok(())
 }
 
 /// Adds a row to the rows holding a value, keeping them in order.
@@ -180,6 +612,18 @@ fn add_row(rows: &mut Vec<usize>, row_index: usize) {
         rows.push(row_index);
     } else if let Err(position) = rows.binary_search(&row_index) {
         rows.insert(position, row_index);
+    }
+}
+
+fn take_row<K: Ord>(entries: &mut BTreeMap<K, Vec<usize>>, key: &K, row_index: usize) {
+    let Some(rows) = entries.get_mut(key) else {
+        return;
+    };
+    if let Ok(position) = rows.binary_search(&row_index) {
+        rows.remove(position);
+    }
+    if rows.is_empty() {
+        entries.remove(key);
     }
 }
 
@@ -220,7 +664,10 @@ mod tests {
 
     /// Checks what the rest of the index counts on.
     fn assert_well_formed(index: &Index) {
-        for (value, rows) in &index.entries {
+        let Entries::One(entries) = &index.entries else {
+            panic!("{index:?} is on several keys");
+        };
+        for (value, rows) in entries {
             assert!(!rows.is_empty(), "no rows for {:?}", value);
             assert!(rows.is_sorted_by(|a, b| a < b), "{:?}: {:?}", value, rows);
         }
@@ -355,7 +802,7 @@ mod tests {
 
         index.rebuild(&table);
 
-        assert_eq!(index.column_name(), "c");
+        assert_eq!(index.column_name(), Some("c"));
         assert_eq!(index.table_name(), "t");
         assert_eq!(
             rows(index.iter_ordered()),

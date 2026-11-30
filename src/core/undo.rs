@@ -9,9 +9,10 @@ use std::{collections::HashMap, mem};
 
 use super::{
     db::FerrousDB,
-    index::Index,
+    index::{Index, Reader},
     row::Row,
-    table::{ColumnSchema, Table},
+    table::{ColumnSchema, Table, TableConstraint},
+    trigger::Trigger,
     view::View,
 };
 
@@ -24,25 +25,33 @@ pub(super) enum Scope<'a> {
     Rows(&'a str, &'a [usize]),
     /// The table and its indexes, including whether they exist.
     Table(&'a str),
-    /// The same, with the table maybe under another name, and the columns of
-    /// all the other tables.
+    /// The same, with the table maybe under another name, and the columns and
+    /// constraints of all the other tables.
     Definition {
         table: &'a str,
         renamed: Option<&'a str>,
     },
     /// The views.
     Views,
+    /// The triggers.
+    Triggers,
 }
 
 /// A statement being run. Unless it is kept, everything it did is undone when
 /// it is dropped, be it because of an error or of a panic.
+///
+/// A statement can change rows in several steps, such as those of the rows that
+/// point to the ones it deletes and those of the triggers. Each of them says
+/// what it is about to change, and they are undone from the last to the first.
 pub(super) struct Attempt<'a> {
     pub(super) db: &'a mut FerrousDB,
-    /// `None` once there is nothing to undo.
-    before: Option<Before>,
+    /// What was there before each step.
+    before: Vec<Before>,
+    /// The triggers whose statements are being run, each inside the one before.
+    pub(super) firing: Vec<String>,
 }
 
-/// What was there before the statement.
+/// What was there before a step.
 enum Before {
     Rows {
         table: String,
@@ -52,141 +61,180 @@ enum Before {
         /// The rows that were in place of those that can change.
         rows: Vec<(usize, Row)>,
     },
-    Table {
-        name: String,
-        table: Option<Table>,
-        indexes: HashMap<String, Index>,
-        /// Another name the table can be under, which none was.
-        renamed: Option<String>,
-        /// The columns of the other tables, if they can change.
-        columns: HashMap<String, Vec<ColumnSchema>>,
-    },
+    Table(Box<TableBefore>),
     Views(HashMap<String, View>),
+    Triggers(HashMap<String, Trigger>),
 }
 
+struct TableBefore {
+    name: String,
+    table: Option<Table>,
+    indexes: HashMap<String, Index>,
+    triggers: HashMap<String, Trigger>,
+    /// Another name the table can be under, which none was.
+    renamed: Option<String>,
+    /// The columns and the constraints of the other tables, if they can change.
+    others: HashMap<String, Definition>,
+}
+
+type Definition = (Vec<ColumnSchema>, Vec<TableConstraint>);
+
 impl<'a> Attempt<'a> {
-    pub(super) fn new(db: &'a mut FerrousDB, scope: Scope<'_>) -> Self {
-        let before = match scope {
+    pub(super) fn new(db: &'a mut FerrousDB) -> Self {
+        Attempt {
+            db,
+            before: Vec::new(),
+            firing: Vec::new(),
+        }
+    }
+
+    /// Keeps what a step that is about to be made can change.
+    pub(super) fn about_to_change(&mut self, scope: Scope<'_>) {
+        let before = Before::of(self.db, scope);
+        self.before.push(before);
+    }
+
+    /// Whether the statement left anything different from how it was. It can
+    /// be that it did not, when a step takes back what another did.
+    pub(super) fn changed(&self) -> bool {
+        self.before.iter().any(|before| before.changed(self.db))
+    }
+
+    /// Makes what the statement did final.
+    pub(super) fn keep(mut self) {
+        self.before.clear();
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        while let Some(before) = self.before.pop() {
+            before.restore(self.db);
+        }
+    }
+}
+
+impl Before {
+    fn of(db: &FerrousDB, scope: Scope<'_>) -> Self {
+        match scope {
             Scope::NewRows(table) => Before::rows(db, table, &[]),
             Scope::Rows(table, positions) => Before::rows(db, table, positions),
             Scope::Table(name) => Before::table(db, name, None, HashMap::new()),
             Scope::Definition { table, renamed } => {
                 let renamed = renamed.filter(|renamed| !db.tables.contains_key(*renamed));
                 let others = db.tables.iter().filter(|(name, _)| *name != table);
-                let columns = others
-                    .map(|(name, other)| (name.clone(), other.schema.clone()))
-                    .collect();
-                Before::table(db, table, renamed, columns)
+                let definition = |other: &Table| (other.schema.clone(), other.constraints.clone());
+                let others = others.map(|(name, other)| (name.clone(), definition(other)));
+                Before::table(db, table, renamed, others.collect())
             }
             Scope::Views => Before::Views(db.views.clone()),
-        };
-        Attempt {
-            db,
-            before: Some(before),
+            Scope::Triggers => Before::Triggers(db.triggers.clone()),
         }
     }
 
-    /// Whether the statement left anything different from how it was.
-    pub(super) fn changed(&self) -> bool {
-        match &self.before {
-            None => false,
-            Some(Before::Views(views)) => self.db.views != *views,
-            Some(Before::Rows {
+    /// Whether anything is different now.
+    fn changed(&self, db: &FerrousDB) -> bool {
+        match self {
+            Before::Views(views) => db.views != *views,
+            Before::Triggers(triggers) => db.triggers != *triggers,
+            Before::Rows {
                 table, count, rows, ..
-            }) => {
-                let now = rows_of(self.db, table);
+            } => {
+                let now = rows_of(db, table);
                 now.len() != *count
                     || rows
                         .iter()
                         .any(|(position, row)| now.get(*position) != Some(row))
             }
-            Some(Before::Table {
-                name,
-                table,
-                indexes,
-                renamed,
-                columns,
-            }) => {
-                let is_there = |name: &String| self.db.tables.contains_key(name);
-                let now = || indexes_of_either(self.db, name, renamed.as_deref());
+            Before::Table(before) => {
+                let TableBefore {
+                    name,
+                    table,
+                    indexes,
+                    triggers,
+                    renamed,
+                    others,
+                } = &**before;
+                let is_there = |name: &String| db.tables.contains_key(name);
+                let now = || indexes_of_either(db, name, renamed.as_deref());
                 now().count() != indexes.len()
                     || now().any(|(key, index)| indexes.get(key) != Some(index))
-                    || self.db.tables.get(name) != table.as_ref()
+                    || triggers_of(db, name) != *triggers
+                    || db.tables.get(name) != table.as_ref()
                     || renamed.as_ref().is_some_and(is_there)
-                    || columns.iter().any(|(name, before)| {
-                        let other = self.db.tables.get(name);
-                        other.map(|other| &other.schema) != Some(before)
+                    || others.iter().any(|(name, (schema, constraints))| {
+                        let other = db.tables.get(name);
+                        !other.is_some_and(|other| {
+                            other.schema == *schema && other.constraints == *constraints
+                        })
                     })
             }
         }
     }
 
-    /// Makes what the statement did final.
-    pub(super) fn keep(mut self) {
-        self.before = None;
-    }
-}
-
-impl Drop for Attempt<'_> {
-    fn drop(&mut self) {
-        match self.before.take() {
-            None => {}
-            Some(Before::Views(views)) => self.db.views = views,
-            Some(Before::Rows {
+    /// Puts back what was there.
+    fn restore(self, db: &mut FerrousDB) {
+        match self {
+            Before::Views(views) => db.views = views,
+            Before::Triggers(triggers) => db.triggers = triggers,
+            Before::Rows {
                 table,
                 count,
                 next_id,
                 rows,
-            }) => {
-                restore_rows(self.db, &table, count, rows);
-                if let Some(table) = self.db.tables.get_mut(&table) {
+            } => {
+                restore_rows(db, &table, count, rows);
+                if let Some(table) = db.tables.get_mut(&table) {
                     table.next_id = next_id;
                 }
             }
-            Some(Before::Table {
-                name,
-                table,
-                indexes,
-                renamed,
-                columns,
-            }) => {
-                self.db
-                    .indexes
+            Before::Table(before) => {
+                let TableBefore {
+                    name,
+                    table,
+                    indexes,
+                    triggers,
+                    renamed,
+                    others,
+                } = *before;
+                db.indexes
                     .retain(|_, index| !is_on_either(index, &name, renamed.as_deref()));
-                self.db.indexes.extend(indexes);
+                db.indexes.extend(indexes);
+                db.triggers.retain(|_, trigger| trigger.table != name);
+                db.triggers.extend(triggers);
                 if let Some(renamed) = renamed {
-                    self.db.tables.remove(&renamed);
+                    db.tables.remove(&renamed);
                 }
                 match table {
-                    Some(table) => self.db.tables.insert(name, table),
-                    None => self.db.tables.remove(&name),
+                    Some(table) => db.tables.insert(name, table),
+                    None => db.tables.remove(&name),
                 };
-                for (name, columns) in columns {
-                    if let Some(other) = self.db.tables.get_mut(&name) {
-                        other.schema = columns;
+                for (name, (schema, constraints)) in others {
+                    if let Some(other) = db.tables.get_mut(&name) {
+                        other.schema = schema;
+                        other.constraints = constraints;
                     }
                 }
             }
         }
     }
-}
 
-impl Before {
     fn table(
         db: &FerrousDB,
         name: &str,
         renamed: Option<&str>,
-        columns: HashMap<String, Vec<ColumnSchema>>,
+        others: HashMap<String, Definition>,
     ) -> Self {
-        Before::Table {
+        Before::Table(Box::new(TableBefore {
             name: name.to_string(),
             table: db.tables.get(name).cloned(),
             indexes: indexes_of_either(db, name, renamed)
                 .map(|(key, index)| (key.clone(), index.clone()))
                 .collect(),
+            triggers: triggers_of(db, name),
             renamed: renamed.map(String::from),
-            columns,
-        }
+            others,
+        }))
     }
 
     fn rows(db: &FerrousDB, table: &str, positions: &[usize]) -> Self {
@@ -216,14 +264,15 @@ fn restore_rows(db: &mut FerrousDB, name: &str, count: usize, rows: Vec<(usize, 
 
     if table.rows.len() > count {
         for index in indexes {
-            let Some(column) = table.position(index.column_name()) else {
+            let Ok(reader) = Reader::of(index, table) else {
                 continue;
             };
             // From the last row, so that the list of the rows of a value only
             // ever loses its end.
             for (position, row) in table.rows.iter().enumerate().skip(count).rev() {
-                if let Some(value) = row.get(column) {
-                    index.remove(value, position);
+                // One that has no place never got one.
+                if let Ok(Some(place)) = reader.place(row) {
+                    index.take(&place, position);
                 }
             }
         }
@@ -251,6 +300,14 @@ fn restore_rows(db: &mut FerrousDB, name: &str, count: usize, rows: Vec<(usize, 
 
 fn rows_of<'a>(db: &'a FerrousDB, table: &str) -> &'a [Row] {
     db.tables.get(table).map_or(&[], |table| &table.rows)
+}
+
+/// The triggers of `table`, with the names they have.
+fn triggers_of(db: &FerrousDB, table: &str) -> HashMap<String, Trigger> {
+    let triggers = db.triggers.iter();
+    let triggers = triggers.filter(|(_, trigger)| trigger.table == table);
+    let triggers = triggers.map(|(name, trigger)| (name.clone(), trigger.clone()));
+    triggers.collect()
 }
 
 /// The indexes of `table`, with the names they have.
@@ -281,7 +338,7 @@ fn indexes_of_either<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DataType, FerrousDBError, IndexType};
+    use crate::{DataType, FerrousDBError, IndexType, TriggerEvent};
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     /// Tables `t` and `other`, with the same ten rows and an index on `n`.
@@ -428,7 +485,8 @@ mod tests {
             table.schema.pop();
             db.tables.insert("new".to_string(), table);
             let mut index = db.indexes.remove("t_n").unwrap();
-            index.rename("new", "m");
+            let names = HashMap::from([("n".to_string(), "m".to_string())]);
+            index.rename("new", &names).unwrap();
             db.indexes.insert("t_n".to_string(), index);
             db.tables.get_mut("other").unwrap().schema.clear();
         };
@@ -450,6 +508,74 @@ mod tests {
     }
 
     #[test]
+    fn triggers_come_back_or_go_away() {
+        let trigger = |name: &str, table: &str| {
+            let trigger = Trigger {
+                name: name.to_string(),
+                table: table.to_string(),
+                event: TriggerEvent::Delete,
+                condition: None,
+                body: vec!["UPDATE t SET n = 1".to_string()],
+            };
+            (name.to_string(), trigger)
+        };
+        undone(
+            || Scope::Triggers,
+            |db| {
+                db.triggers
+                    .extend([trigger("g", "t"), trigger("h", "other")])
+            },
+        );
+        // Those of a table are part of it.
+        undone(
+            || Scope::Table("t"),
+            |db| {
+                db.triggers.extend([trigger("g", "t")]);
+                db.tables.remove("t");
+                db.indexes.remove("t_n");
+            },
+        );
+    }
+
+    /// A statement is undone from its last step to its first.
+    #[test]
+    fn steps_are_undone_in_order() {
+        let mut db = db();
+        let before = db.clone();
+        let result: Result<(), _> = db.attempt(|attempt| {
+            for step in 0..3 {
+                attempt.about_to_change(Scope::Rows("t", &[2, 5]));
+                let table = attempt.db.tables.get_mut("t").unwrap();
+                table.rows[2] = row(3, step);
+                table.rows[5] = row(6, step * 10);
+                attempt.db.indexes.get_mut("t_n").unwrap().rebuild(table);
+            }
+            attempt.about_to_change(Scope::Rows("t", &[0, 2]));
+            let table = attempt.db.tables.get_mut("t").unwrap();
+            table.rows.remove(2);
+            table.rows.remove(0);
+            attempt.db.indexes.get_mut("t_n").unwrap().rebuild(table);
+            for id in 11..14 {
+                attempt.about_to_change(Scope::NewRows("t"));
+                let table = attempt.db.tables.get_mut("t").unwrap();
+                table.next_id = id + 1;
+                table.rows.push(row(id, 7));
+            }
+            attempt.about_to_change(Scope::Rows("other", &[0]));
+            attempt.db.tables.get_mut("other").unwrap().rows.remove(0);
+            attempt.about_to_change(Scope::Rows("t", &[8, 10]));
+            let table = attempt.db.tables.get_mut("t").unwrap();
+            table.rows.remove(10);
+            table.rows.remove(8);
+            assert!(attempt.changed());
+            Err(FerrousDBError::RecoveryError("failed".to_string()))
+        });
+        assert!(result.is_err());
+        // The other table was left out of its index, which is made again.
+        assert!(db == before);
+    }
+
+    #[test]
     fn a_change_is_told_from_none() {
         let mut db = db();
         for scope in [
@@ -467,12 +593,15 @@ mod tests {
                 renamed: Some("other"),
             },
         ] {
-            assert!(!Attempt::new(&mut db, scope).changed());
+            let mut attempt = Attempt::new(&mut db);
+            attempt.about_to_change(scope);
+            assert!(!attempt.changed());
         }
 
         let changed = |scope, change: fn(&mut FerrousDB)| {
             let mut db = self::db();
-            let attempt = Attempt::new(&mut db, scope);
+            let mut attempt = Attempt::new(&mut db);
+            attempt.about_to_change(scope);
             change(attempt.db);
             attempt.changed()
         };
@@ -502,7 +631,8 @@ mod tests {
             db.tables.get_mut("other").unwrap().schema.clear();
         }));
         assert!(changed(definition(), |db| {
-            db.indexes.get_mut("t_n").unwrap().rename("new", "n");
+            let index = db.indexes.get_mut("t_n").unwrap();
+            index.rename("new", &HashMap::new()).unwrap();
         }));
     }
 }

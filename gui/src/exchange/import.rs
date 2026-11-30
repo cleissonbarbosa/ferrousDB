@@ -262,7 +262,7 @@ impl Plan {
                     ));
                 }
                 let is_needed = |column: &&ColumnSchema| {
-                    column.default_value().is_none()
+                    !column.has_default()
                         && column.generated().is_none()
                         && (column.constraints.iter())
                             .any(|one| matches!(one, Constraint::NotNull | Constraint::PrimaryKey))

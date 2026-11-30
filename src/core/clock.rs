@@ -1,0 +1,156 @@
+//! What time it is for a statement.
+//!
+//! All that a statement computes is of one moment, however long it takes: a
+//! row that is inserted with two columns of `CURRENT_TIMESTAMP` has the same
+//! in both, and so have the rows its triggers write.
+
+use std::{
+    cell::Cell,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+thread_local! {
+    /// The moment of the statement this thread is running, if it is running
+    /// one.
+    static MOMENT: Cell<Option<SystemTime>> = const { Cell::new(None) };
+}
+
+/// A statement being run. Until it is dropped, the time is that of its start.
+#[must_use]
+pub(super) struct Running {
+    /// Whether it is not part of another one.
+    outermost: bool,
+}
+
+/// Starts a statement, or a part of the one that is being run.
+pub(super) fn start() -> Running {
+    let outermost = MOMENT.get().is_none();
+    if outermost {
+        MOMENT.set(Some(SystemTime::now()));
+    }
+    Running { outermost }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if self.outermost {
+            MOMENT.set(None);
+        }
+    }
+}
+
+/// The time of the statement, in UTC, as `2026-11-29 18:05:00`.
+pub(super) fn now() -> String {
+    let moment = MOMENT.get().unwrap_or_else(SystemTime::now);
+    let seconds = match moment.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_secs()).unwrap_or(i64::MAX),
+        // A part of a second before it is in the second before.
+        Err(before) => {
+            let before = before.duration();
+            let whole = i64::try_from(before.as_secs()).unwrap_or(i64::MAX);
+            -whole - i64::from(before.subsec_nanos() > 0)
+        }
+    };
+    written(seconds)
+}
+
+/// A number of seconds since the start of 1970 as a date and a time.
+fn written(seconds: i64) -> String {
+    const DAY: i64 = 24 * 60 * 60;
+    let (year, month, day) = date(seconds.div_euclid(DAY));
+    let second = seconds.rem_euclid(DAY);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        second / 3600,
+        second / 60 % 60,
+        second % 60
+    )
+}
+
+/// The year, the month and the day that comes a number of days after the first
+/// of 1970, in the calendar of today.
+///
+/// Years are counted from March, so that the day a leap year adds is the last
+/// one. The calendar repeats itself every 400 of them.
+fn date(days: i64) -> (i64, i64, i64) {
+    const CYCLE: i64 = 146_097;
+    let days = days + 719_468;
+    let day_of_cycle = days.rem_euclid(CYCLE);
+    let year_of_cycle = (day_of_cycle - day_of_cycle / 1_460 + day_of_cycle / 36_524
+        - day_of_cycle / (CYCLE - 1))
+        / 365;
+    let day_of_year =
+        day_of_cycle - (365 * year_of_cycle + year_of_cycle / 4 - year_of_cycle / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = match month_from_march {
+        0..=9 => month_from_march + 3,
+        _ => month_from_march - 9,
+    };
+    let year = days.div_euclid(CYCLE) * 400 + year_of_cycle + i64::from(month <= 2);
+    (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seconds_are_dates_in_the_calendar() {
+        for (seconds, expected) in [
+            (0, "1970-01-01 00:00:00"),
+            (-1, "1969-12-31 23:59:59"),
+            (86_399, "1970-01-01 23:59:59"),
+            (951_782_400, "2000-02-29 00:00:00"),
+            (951_868_800, "2000-03-01 00:00:00"),
+            (1_709_210_096, "2024-02-29 12:34:56"),
+            (1_735_689_599, "2024-12-31 23:59:59"),
+            (4_107_542_399, "2100-02-28 23:59:59"),
+            (4_107_542_400, "2100-03-01 00:00:00"),
+            (-2_203_891_200, "1900-03-01 00:00:00"),
+            (253_402_300_799, "9999-12-31 23:59:59"),
+        ] {
+            assert_eq!(written(seconds), expected, "{seconds}");
+        }
+    }
+
+    /// Every day follows the one before it.
+    #[test]
+    fn no_day_is_left_out() {
+        let mut before = date(-1_000_000);
+        for days in -999_999..1_000_000 {
+            let (year, month, day) = date(days);
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let length = |month| match month {
+                2 => 28 + i64::from(leap),
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            };
+            let follows = match before {
+                _ if day > 1 => (year, month, day - 1),
+                _ if month > 1 => (year, month - 1, length(month - 1)),
+                _ => (year - 1, 12, 31),
+            };
+            assert_eq!(before, follows, "{days}");
+            before = (year, month, day);
+        }
+    }
+
+    #[test]
+    fn a_statement_has_one_time() {
+        MOMENT.set(Some(UNIX_EPOCH));
+        {
+            let _part = start();
+            assert_eq!(now(), "1970-01-01 00:00:00");
+        }
+        // What is inside another statement does not end it.
+        assert_eq!(now(), "1970-01-01 00:00:00");
+        MOMENT.set(None);
+        {
+            let _statement = start();
+            assert!(MOMENT.get().is_some());
+            assert!(now().as_str() > "2024");
+        }
+        assert!(MOMENT.get().is_none());
+    }
+}

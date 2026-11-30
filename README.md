@@ -13,24 +13,25 @@ in memory and saved to one file. It is three things:
 ## Features
 
 - **Tables:** `CREATE`, `ALTER` and `DROP TABLE`, with `NOT NULL`, `UNIQUE`,
-  `PRIMARY KEY`, `CHECK` and `REFERENCES`. The types are `INTEGER`, `REAL`, `TEXT`,
-  `BOOLEAN` and `BLOB`.
+  `PRIMARY KEY`, `CHECK`, `DEFAULT` and `REFERENCES` (with `CASCADE` and `SET NULL`). The types
+  are `INTEGER`, `REAL`, `TEXT`, `BOOLEAN` and `BLOB`.
+- **Triggers:** `AFTER INSERT`, `UPDATE` or `DELETE`, for each row.
 - **Views:** `CREATE` and `DROP VIEW`. They are read-only.
 - **Data:** `INSERT` of one or many rows, `UPDATE`, `DELETE`, `NULL`, and generated columns
-  (`GENERATED ALWAYS AS (...) STORED`).
+  (`GENERATED ALWAYS AS (...)`, `STORED` or `VIRTUAL`).
 - **Queries:** `JOIN`, `LEFT JOIN` and `CROSS JOIN`, `WHERE`, `DISTINCT`, `GROUP BY`, `HAVING`,
   `ORDER BY`, `LIMIT`, `OFFSET`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `rowid`.
 - **Expressions:** arithmetic, `||`, `LIKE`, `IN`, `BETWEEN`, `CASE`, `CAST` and functions such
-  as `LOWER`, `LENGTH` and `COALESCE`, in queries, in `VALUES` and in `SET`.
+  as `LOWER`, `LENGTH`, `COALESCE` and `JSON_EXTRACT`, in queries, in `VALUES` and in `SET`.
 - **Transactions:** `BEGIN`, `COMMIT` and `ROLLBACK`.
 - **Library:** statement parameters, batch row edits, integrity check and copy of the database.
 - **GUI:** grid to sort, filter and edit rows, with changes reviewed as SQL before they
   are written; SQL editor; schema editor and diagram; views; import and export of CSV,
   JSON and SQL.
 
-Not supported: `RIGHT`, `FULL` and `NATURAL JOIN`, subqueries, triggers, `UNION`, `WITH`,
-savepoints, `ON DELETE CASCADE` and similar actions, `VIRTUAL` generated columns, and exact
-decimal types. Each is refused with an error.
+Not supported: `RIGHT`, `FULL` and `NATURAL JOIN`, subqueries, `UNION`, `WITH`, savepoints,
+`BEFORE` and `INSTEAD OF` triggers, keys of several columns, and exact decimal types. Each is
+refused with an error.
 
 ## Install
 

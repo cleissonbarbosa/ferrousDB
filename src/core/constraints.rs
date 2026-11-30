@@ -9,9 +9,9 @@
 use std::collections::{HashMap, HashSet};
 
 use sqlparser::ast::{
-    helpers::stmt_create_table::CreateTableBuilder, ColumnDef, ColumnOption, CreateTable,
+    self, helpers::stmt_create_table::CreateTableBuilder, ColumnDef, ColumnOption, CreateTable,
     GeneratedAs, GeneratedExpressionMode, HiveFormat, Ident, KeyOrIndexDisplay, ObjectName,
-    ReferentialAction, Statement, TableConstraint,
+    ReferentialAction, Statement,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::{Parser, ParserError};
@@ -19,22 +19,27 @@ use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
 use super::{
     condition::Condition,
+    defaults,
     error_handling::FerrousDBError,
     generated::{self, Generated},
     names,
     parser::limits::{parse_within_limits, parser_error},
     row::Row,
     scalar::{NoNames, Scalar, Unqualified},
-    table::{canonical_type, ColumnSchema, Constraint, Table},
+    table::{
+        canonical_type, Action, ColumnSchema, Constraint, ForeignKey, Reference, Table,
+        TableConstraint, TableRule,
+    },
 };
 use crate::DataType;
 
-/// The columns of a `CREATE TABLE`, with their constraints. Anything written
-/// in `sql`, the text of the statement, that they cannot hold is an error.
-pub(crate) fn columns_from_sql(
+/// The columns of a `CREATE TABLE`, with their constraints, and those that are
+/// kept in none of them. Anything written in `sql`, the text of the statement,
+/// that they cannot hold is an error.
+pub(crate) fn table_from_sql(
     create_table: &CreateTable,
     sql: &str,
-) -> Result<Vec<ColumnSchema>, FerrousDBError> {
+) -> Result<(Vec<ColumnSchema>, Vec<TableConstraint>), FerrousDBError> {
     for (written, clause) in [
         (create_table.or_replace, "OR REPLACE"),
         (create_table.temporary, "TEMPORARY"),
@@ -52,14 +57,17 @@ pub(crate) fn columns_from_sql(
         .iter()
         .map(column_from_definition)
         .collect::<Result<Vec<_>, _>>()?;
+    let mut constraints = Vec::new();
     for constraint in &create_table.constraints {
-        let (column, constraint) = table_constraint(constraint)?;
-        columns
-            .iter_mut()
-            .find(|candidate| candidate.name == column)
-            .ok_or(FerrousDBError::ColumnNotFound(column))?
-            .constraints
-            .push(constraint);
+        match table_constraint(constraint)? {
+            Written::OfColumn(column, constraint) => columns
+                .iter_mut()
+                .find(|candidate| candidate.name == column)
+                .ok_or(FerrousDBError::ColumnNotFound(column))?
+                .constraints
+                .push(constraint),
+            Written::OfTable(constraint) => constraints.push(constraint),
+        }
     }
 
     // The statement has room for dozens of other options, so it is compared
@@ -69,6 +77,8 @@ pub(crate) fn columns_from_sql(
         .constraints(create_table.constraints.clone())
         .if_not_exists(create_table.if_not_exists)
         .hive_formats(Some(HiveFormat::default()))
+        // What always happens here: no column takes values of another type.
+        .strict(create_table.strict)
         .build();
     if !matches!(without_options, Statement::CreateTable(plain) if plain == *create_table) {
         return Err(unsupported(
@@ -79,7 +89,7 @@ pub(crate) fn columns_from_sql(
         let statements = parser.parse_statements()?;
         Ok(statements.iter().map(Statement::to_string).collect())
     })?;
-    Ok(columns)
+    Ok((columns, constraints))
 }
 
 /// Reads one column as written in a `CREATE TABLE`, such as
@@ -176,27 +186,44 @@ pub(crate) fn check_schema(
         check_one_default(column)?;
         for constraint in &column.constraints {
             match constraint {
-                Constraint::NotNull | Constraint::Unique | Constraint::Generated(_) => {}
+                Constraint::NotNull | Constraint::Unique => {}
+                Constraint::Generated(_) | Constraint::Virtual(_) => {}
                 Constraint::Default(value) => {
                     if canonical_type(&column.data_type) != Some(value.get_type()) {
                         return Err(FerrousDBError::TypeMismatch(column.name.clone()));
                     }
                 }
-                Constraint::PrimaryKey => primary_keys += 1,
-                Constraint::ForeignKey {
-                    ref_table,
-                    ref_column,
-                } => check_foreign_key(tables, table, column, ref_table, ref_column)?,
-                Constraint::Check(text) => {
-                    let condition = Condition::parse(table, text)?;
-                    first_column(&condition)?;
-                    // The id of a row is not one of its values.
-                    let columns = condition.columns();
-                    if let Some(name) = columns.iter().find(|name| table.position(name).is_none()) {
-                        return Err(FerrousDBError::ColumnNotFound(name.to_string()));
-                    }
+                Constraint::DefaultExpression(_) => {
+                    defaults::Computed::of(column)?;
                 }
+                Constraint::PrimaryKey => primary_keys += 1,
+                Constraint::ForeignKey(to) => {
+                    check_foreign_key(tables, table, &column.name, to)?;
+                }
+                Constraint::Check(text) => check_check(table, text)?,
             }
+        }
+    }
+    let mut names = HashSet::new();
+    for constraint in &table.constraints {
+        match &constraint.name {
+            Some(name) if name.is_empty() => {
+                return Err(FerrousDBError::ParseError(
+                    "A constraint needs a name after CONSTRAINT".to_string(),
+                ))
+            }
+            Some(name) if !names.insert(name) => {
+                return Err(FerrousDBError::ParseError(format!(
+                    "Table {} has more than one constraint called {name}",
+                    table.name
+                )))
+            }
+            _ => {}
+        }
+        match &constraint.rule {
+            TableRule::Unique(columns) => check_listed(table, "UNIQUE", columns)?,
+            TableRule::Check(text) => check_check(table, text)?,
+            TableRule::ForeignKey(column, to) => check_foreign_key(tables, table, column, to)?,
         }
     }
     if primary_keys > 1 {
@@ -204,6 +231,40 @@ pub(crate) fn check_schema(
             "Table {} has more than one PRIMARY KEY",
             table.name
         )));
+    }
+    Ok(())
+}
+
+/// Checks that the condition of a CHECK makes sense for the rows of a table.
+fn check_check(table: &Table, text: &str) -> Result<(), FerrousDBError> {
+    let condition = Condition::parse(table, text)?;
+    first_column(&condition)?;
+    if let Some(function) = condition.volatile() {
+        return Err(not_the_same("A CHECK", function));
+    }
+    // The id of a row is not one of its values.
+    let columns = condition.columns();
+    match columns.iter().find(|name| table.position(name).is_none()) {
+        Some(name) => Err(FerrousDBError::ColumnNotFound(name.to_string())),
+        None => Ok(()),
+    }
+}
+
+/// Checks a list of columns of a table.
+fn check_listed(table: &Table, what: &str, columns: &[String]) -> Result<(), FerrousDBError> {
+    if columns.is_empty() {
+        return Err(FerrousDBError::ParseError(format!("{what} needs a column")));
+    }
+    let mut seen = HashSet::new();
+    for column in columns {
+        if table.position(column).is_none() {
+            return Err(FerrousDBError::ColumnNotFound(column.clone()));
+        }
+        if !seen.insert(column) {
+            return Err(FerrousDBError::ParseError(format!(
+                "Column {column} is listed more than once in {what}"
+            )));
+        }
     }
     Ok(())
 }
@@ -237,7 +298,86 @@ pub(crate) fn check_rows(
             check_constraint(tables, table, &rows, &column.name, constraint, written)?;
         }
     }
+    for constraint in &table.constraints {
+        let written = match &constraint.rule {
+            TableRule::Unique(columns) => {
+                (columns.iter()).any(|column| written.contains(column.as_str()))
+            }
+            TableRule::ForeignKey(column, _) => written.contains(column.as_str()),
+            TableRule::Check(_) => true,
+        };
+        check_table_constraint(tables, table, &rows, constraint, written)?;
+    }
     Ok(())
+}
+
+/// Checks a constraint that is kept in no column, as [`check_constraint`] does.
+/// With `written`, one of the columns it is about has other values.
+pub(crate) fn check_table_constraint(
+    tables: &HashMap<String, Table>,
+    table: &Table,
+    rows: &[&Row],
+    constraint: &TableConstraint,
+    written: bool,
+) -> Result<(), FerrousDBError> {
+    let position = |column: &String| {
+        let position = table.position(column);
+        position.ok_or_else(|| FerrousDBError::ColumnNotFound(column.clone()))
+    };
+    let (kind, holds) = match &constraint.rule {
+        _ if !written => return Ok(()),
+        TableRule::Unique(columns) => {
+            let columns: Vec<usize> = columns.iter().map(position).collect::<Result<_, _>>()?;
+            ("UNIQUE", all_unique_together(table, rows, &columns))
+        }
+        TableRule::Check(text) => ("CHECK", check_holds(table, text, rows)?),
+        TableRule::ForeignKey(column, to) => {
+            let column = position(column)?;
+            ("FOREIGN KEY", is_found(tables, to, rows, column)?)
+        }
+    };
+    match holds {
+        true => Ok(()),
+        false => Err(violation(kind, constraint.told())),
+    }
+}
+
+/// Checks that all the rows of a table have what a foreign key points to.
+pub(crate) fn check_key(
+    tables: &HashMap<String, Table>,
+    table: &Table,
+    key: ForeignKey,
+) -> Result<(), FerrousDBError> {
+    let column = table
+        .position(key.column)
+        .ok_or_else(|| FerrousDBError::ColumnNotFound(key.column.to_string()))?;
+    let rows: Vec<&Row> = table.rows.iter().collect();
+    match is_found(tables, key.to, &rows, column)? {
+        true => Ok(()),
+        false => Err(violation(
+            "FOREIGN KEY",
+            format!(
+                "{} references {}.{}",
+                key.column, key.to.table, key.to.column
+            ),
+        )),
+    }
+}
+
+/// Whether what the rows have in `column` is where a foreign key points to.
+fn is_found(
+    tables: &HashMap<String, Table>,
+    to: &Reference,
+    rows: &[&Row],
+    column: usize,
+) -> Result<bool, FerrousDBError> {
+    let parent = tables
+        .get(&to.table)
+        .ok_or_else(|| FerrousDBError::TableNotFound(to.table.clone()))?;
+    let key = parent
+        .position(&to.column)
+        .ok_or_else(|| FerrousDBError::ColumnNotFound(format!("{}.{}", to.table, to.column)))?;
+    Ok(all_found(parent, key, rows, column))
 }
 
 /// Checks a constraint of the column called `name` on some rows of its table.
@@ -270,23 +410,12 @@ pub(crate) fn check_constraint(
                 return Err(violation("UNIQUE", name));
             }
         }
-        Constraint::ForeignKey {
-            ref_table,
-            ref_column,
-        } => {
-            if written {
-                let parent = tables
-                    .get(ref_table)
-                    .ok_or_else(|| FerrousDBError::TableNotFound(ref_table.clone()))?;
-                let ref_position = parent.position(ref_column).ok_or_else(|| {
-                    FerrousDBError::ColumnNotFound(format!("{}.{}", ref_table, ref_column))
-                })?;
-                if !all_found(parent, ref_position, rows, column) {
-                    return Err(violation(
-                        "FOREIGN KEY",
-                        format!("{} references {}.{}", name, ref_table, ref_column),
-                    ));
-                }
+        Constraint::ForeignKey(to) => {
+            if written && !is_found(tables, to, rows, column)? {
+                return Err(violation(
+                    "FOREIGN KEY",
+                    format!("{} references {}.{}", name, to.table, to.column),
+                ));
             }
         }
         Constraint::Check(text) => {
@@ -295,16 +424,21 @@ pub(crate) fn check_constraint(
             }
         }
         // It says what rows get, and they may have anything else.
-        Constraint::Default(_) => {}
+        Constraint::Default(_) | Constraint::DefaultExpression(_) => {}
         // What the rows have was computed before they came here.
-        Constraint::Generated(_) => {}
+        Constraint::Generated(_) | Constraint::Virtual(_) => {}
     }
     Ok(())
 }
 
 fn check_one_default(column: &ColumnSchema) -> Result<(), FerrousDBError> {
     let constraints = column.constraints.iter();
-    let defaults = constraints.filter(|one| matches!(one, Constraint::Default(_)));
+    let defaults = constraints.filter(|one| {
+        matches!(
+            one,
+            Constraint::Default(_) | Constraint::DefaultExpression(_)
+        )
+    });
     match defaults.count() {
         0 | 1 => Ok(()),
         _ => Err(FerrousDBError::ParseError(format!(
@@ -314,83 +448,59 @@ fn check_one_default(column: &ColumnSchema) -> Result<(), FerrousDBError> {
     }
 }
 
-/// The values of each column of a table that foreign keys point to, as they
-/// were before a statement. Columns nothing points to are left out.
-pub(crate) struct ReferencedKeys(HashMap<String, HashSet<DataType>>);
-
-impl ReferencedKeys {
-    /// Remembers the keys of `table_name`, to be checked after the statement.
-    pub(crate) fn before(tables: &HashMap<String, Table>, table_name: &str) -> Self {
-        let mut keys = HashMap::new();
-        if let Some(table) = tables.get(table_name) {
-            for (_, _, ref_column) in references_to(tables, table_name) {
-                if let Some(position) = table.position(ref_column) {
-                    keys.entry(ref_column.to_string())
-                        .or_insert_with(|| values_of(&table.rows, position).cloned().collect());
-                }
+/// Fails if a row of any table still points to one of the keys that rows of
+/// `table_name` had in `column` and lost, and none has now.
+pub(crate) fn check_lost(
+    tables: &HashMap<String, Table>,
+    table_name: &str,
+    column: &str,
+    lost: &HashSet<DataType>,
+) -> Result<(), FerrousDBError> {
+    let mut lost: HashSet<&DataType> = lost.iter().collect();
+    if let Some(table) = tables.get(table_name) {
+        if let Some(position) = table.position(column) {
+            for value in values_of(&table.rows, position) {
+                lost.remove(value);
             }
         }
-        ReferencedKeys(keys)
     }
-
-    /// Fails if a row of any table still points to a key of `table_name` that
-    /// the statement deleted or replaced.
-    pub(crate) fn check_after(
-        mut self,
-        tables: &HashMap<String, Table>,
-        table_name: &str,
-    ) -> Result<(), FerrousDBError> {
-        if let Some(table) = tables.get(table_name) {
-            for (column, keys) in &mut self.0 {
-                let Some(position) = table.position(column) else {
-                    continue;
-                };
-                for value in values_of(&table.rows, position) {
-                    keys.remove(value);
-                }
-            }
-        }
-        for (child, column, ref_column) in references_to(tables, table_name) {
-            let Some(removed) = self.0.get(ref_column).filter(|keys| !keys.is_empty()) else {
-                continue;
-            };
-            let Some(position) = child.position(&column.name) else {
-                continue;
-            };
-            if values_of(&child.rows, position).any(|value| removed.contains(value)) {
-                return Err(violation(
-                    "FOREIGN KEY",
-                    format!(
-                        "{}.{} references {}.{}",
-                        child.name, column.name, table_name, ref_column
-                    ),
-                ));
-            }
-        }
-        Ok(())
+    if lost.is_empty() {
+        return Ok(());
     }
+    for (child, key) in references_to(tables, table_name) {
+        let position = child.position(key.column);
+        let Some(position) = position.filter(|_| key.to.column == column) else {
+            continue;
+        };
+        if values_of(&child.rows, position).any(|value| lost.contains(value)) {
+            return Err(violation(
+                "FOREIGN KEY",
+                format!(
+                    "{}.{} references {}.{}",
+                    child.name, key.column, table_name, column
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
-/// Every foreign key that points to `table_name`, as the table and column it
-/// is declared on and the column it points to.
+/// Every foreign key that points to `table_name`, with the table it is of.
 pub(crate) fn references_to<'a>(
     tables: &'a HashMap<String, Table>,
     table_name: &'a str,
-) -> impl Iterator<Item = (&'a Table, &'a ColumnSchema, &'a str)> {
-    tables.values().flat_map(move |child| {
-        child.schema.iter().flat_map(move |column| {
-            column
-                .constraints
-                .iter()
-                .filter_map(move |constraint| match constraint {
-                    Constraint::ForeignKey {
-                        ref_table,
-                        ref_column,
-                    } if ref_table == table_name => Some((child, column, ref_column.as_str())),
-                    _ => None,
-                })
-        })
-    })
+) -> impl Iterator<Item = (&'a Table, ForeignKey<'a>)> {
+    let tables = tables.values();
+    let keys = tables.flat_map(|child| child.foreign_keys().map(move |key| (child, key)));
+    keys.filter(move |(_, key)| key.to.table == table_name)
+}
+
+/// Says that what has to be the same whenever it is looked at uses something
+/// that is not.
+pub(crate) fn not_the_same(what: &str, function: &str) -> FerrousDBError {
+    FerrousDBError::ParseError(format!(
+        "{what} cannot use {function}, which is not the same each time"
+    ))
 }
 
 /// Whether the condition of a CHECK is true or unknown for every row in
@@ -435,6 +545,31 @@ fn all_unique(table: &Table, rows: &[&Row], column: usize) -> bool {
     })
 }
 
+/// The same for the values that the rows have in several columns. One that has
+/// NULL in any of them is like no other.
+fn all_unique_together(table: &Table, rows: &[&Row], columns: &[usize]) -> bool {
+    fn key<'a>(row: &'a Row, columns: &'a [usize]) -> Option<Vec<&'a DataType>> {
+        columns.iter().map(|column| row.get(*column)).collect()
+    }
+    let mut times_seen: HashMap<Vec<&DataType>, usize> = (rows.iter())
+        .filter_map(|row| Some((key(row, columns)?, 0)))
+        .collect();
+    // Few rows of the table have the first value of one of those.
+    let firsts: HashSet<&DataType> = times_seen.keys().map(|key| key[0]).collect();
+    let alike = (table.rows.iter()).filter(|row| {
+        let first = row.get(columns[0]);
+        first.is_some_and(|first| firsts.contains(first))
+    });
+    let mut keys = alike.filter_map(|row| key(row, columns));
+    keys.all(|key| match times_seen.get_mut(&key) {
+        Some(times) => {
+            *times += 1;
+            *times == 1
+        }
+        None => true,
+    })
+}
+
 /// Whether every value that `rows` have in `column` is in `ref_column` of
 /// `parent`.
 fn all_found(parent: &Table, ref_column: usize, rows: &[&Row], column: usize) -> bool {
@@ -459,11 +594,14 @@ fn unsupported(what: impl std::fmt::Display) -> FerrousDBError {
 pub(crate) fn check_foreign_key(
     tables: &HashMap<String, Table>,
     table: &Table,
-    column: &ColumnSchema,
-    ref_table: &str,
-    ref_column: &str,
+    column: &str,
+    to: &Reference,
 ) -> Result<(), FerrousDBError> {
-    let parent = if ref_table == table.name {
+    let (ref_table, ref_column) = (&to.table, &to.column);
+    let column = (table.schema.iter())
+        .find(|candidate| candidate.name == column)
+        .ok_or_else(|| FerrousDBError::ColumnNotFound(column.to_string()))?;
+    let parent = if *ref_table == table.name {
         table
     } else {
         tables
@@ -473,19 +611,26 @@ pub(crate) fn check_foreign_key(
     let target = parent
         .schema
         .iter()
-        .find(|candidate| candidate.name == ref_column)
+        .find(|candidate| candidate.name == *ref_column)
         .ok_or_else(|| FerrousDBError::ColumnNotFound(format!("{}.{}", ref_table, ref_column)))?;
     if canonical_type(&target.data_type) != canonical_type(&column.data_type) {
         return Err(FerrousDBError::TypeMismatch(column.name.clone()));
     }
-    let is_key = target
-        .constraints
-        .iter()
-        .any(|constraint| matches!(constraint, Constraint::Unique | Constraint::PrimaryKey));
-    if !is_key {
+    if !parent.is_key(ref_column) {
         return Err(FerrousDBError::ParseError(format!(
             "Column {} cannot reference {}.{}, which is neither UNIQUE nor PRIMARY KEY",
             column.name, ref_table, ref_column
+        )));
+    }
+    // What it computes is never given a value.
+    let changes = [
+        to.on_delete == Action::SetNull,
+        to.on_update != Action::Refuse,
+    ];
+    if column.generated().is_some() && changes.contains(&true) {
+        return Err(FerrousDBError::ParseError(format!(
+            "Column {} is generated, so its foreign key cannot give it a value",
+            column.name
         )));
     }
     Ok(())
@@ -503,7 +648,11 @@ pub(crate) fn column_from_definition(
     let mut nullable = false;
     let mut has_default = false;
     for option in &definition.options {
-        refuse_name(option.name.as_ref())?;
+        if let Some(name) = &option.name {
+            return Err(unsupported(format!(
+                "A named constraint (CONSTRAINT {name}) that is not after the columns"
+            )));
+        }
         match &option.option {
             ColumnOption::Null => nullable = true,
             ColumnOption::NotNull => constraints.push(Constraint::NotNull),
@@ -521,16 +670,13 @@ pub(crate) fn column_from_definition(
                 on_delete,
                 on_update,
                 characteristics: None,
-            } => constraints.push(foreign_key(
-                foreign_table,
-                referred_columns,
-                *on_delete,
-                *on_update,
-            )?),
+            } => {
+                let to = reference(foreign_table, referred_columns, *on_delete, *on_update)?;
+                constraints.push(Constraint::ForeignKey(to));
+            }
             ColumnOption::Default(written) => {
-                let value = Scalar::from_expr(written, &NoNames)?.constant()?;
-                // NULL is what there is without one.
-                constraints.extend(value.map(Constraint::Default));
+                let expression = Scalar::from_expr(written, &NoNames)?;
+                constraints.extend(defaults::constraint(expression)?);
                 has_default = true;
             }
             // With GENERATED ALWAYS before it or without, it is the same.
@@ -544,6 +690,16 @@ pub(crate) fn column_from_definition(
                 let expression = Scalar::from_expr(written, &Unqualified)?;
                 constraints.push(Constraint::Generated(generated::written(&expression)?));
             }
+            ColumnOption::Generated {
+                generated_as: GeneratedAs::Always,
+                sequence_options: None,
+                generation_expr: Some(written),
+                generation_expr_mode: Some(GeneratedExpressionMode::Virtual),
+                generated_keyword: _,
+            } => {
+                let expression = Scalar::from_expr(written, &Unqualified)?;
+                constraints.push(Constraint::Virtual(generated::written(&expression)?));
+            }
             // Without a word after it, some take it for VIRTUAL and others
             // for STORED.
             other @ ColumnOption::Generated {
@@ -554,7 +710,8 @@ pub(crate) fn column_from_definition(
                 generated_keyword: _,
             } => {
                 return Err(FerrousDBError::ParseError(format!(
-                    "{other} on column {name} is not supported: write STORED after the expression"
+                    "{other} on column {name} is not supported: write STORED or VIRTUAL after the \
+                     expression"
                 )))
             }
             ColumnOption::Check(condition) => {
@@ -586,10 +743,37 @@ pub(crate) fn column_from_definition(
     Ok(column)
 }
 
-/// A constraint written after the columns, with the column it is kept in.
-fn table_constraint(constraint: &TableConstraint) -> Result<(String, Constraint), FerrousDBError> {
+/// A constraint written after the columns.
+enum Written {
+    /// With the column it is kept in.
+    OfColumn(String, Constraint),
+    OfTable(TableConstraint),
+}
+
+/// A constraint as written in `ALTER TABLE ... ADD`. Those that are kept in a
+/// column are part of its definition.
+pub(crate) fn constraint_to_add(
+    constraint: &ast::TableConstraint,
+) -> Result<TableConstraint, FerrousDBError> {
+    match table_constraint(constraint)? {
+        Written::OfTable(constraint) => Ok(constraint),
+        Written::OfColumn(column, _) => Err(unsupported(format!(
+            "{constraint} without a name in ALTER TABLE, as MODIFY COLUMN {column} does it,"
+        ))),
+    }
+}
+
+/// One without a name that is about a single column is the same as if it were
+/// written in that column.
+fn table_constraint(constraint: &ast::TableConstraint) -> Result<Written, FerrousDBError> {
+    let of_table = |name: &Ident, rule| {
+        Written::OfTable(TableConstraint {
+            name: Some(name.value.clone()),
+            rule,
+        })
+    };
     match constraint {
-        TableConstraint::Unique {
+        ast::TableConstraint::Unique {
             name,
             index_name: None,
             index_type_display: KeyOrIndexDisplay::None,
@@ -598,10 +782,17 @@ fn table_constraint(constraint: &TableConstraint) -> Result<(String, Constraint)
             index_options,
             characteristics: None,
         } if index_options.is_empty() => {
-            refuse_name(name.as_ref())?;
-            Ok((single_column("UNIQUE", columns)?, Constraint::Unique))
+            let names: Vec<String> = columns.iter().map(|column| column.value.clone()).collect();
+            Ok(match (name, names.as_slice()) {
+                (Some(name), _) => of_table(name, TableRule::Unique(names)),
+                (None, [column]) => Written::OfColumn(column.clone(), Constraint::Unique),
+                (None, _) => Written::OfTable(TableConstraint {
+                    name: None,
+                    rule: TableRule::Unique(names),
+                }),
+            })
         }
-        TableConstraint::PrimaryKey {
+        ast::TableConstraint::PrimaryKey {
             name,
             index_name: None,
             index_type: None,
@@ -609,13 +800,15 @@ fn table_constraint(constraint: &TableConstraint) -> Result<(String, Constraint)
             index_options,
             characteristics: None,
         } if index_options.is_empty() => {
-            refuse_name(name.as_ref())?;
-            Ok((
-                single_column("PRIMARY KEY", columns)?,
-                Constraint::PrimaryKey,
-            ))
+            if let Some(name) = name {
+                return Err(unsupported(format!(
+                    "A PRIMARY KEY with a name (CONSTRAINT {name})"
+                )));
+            }
+            let column = single_column("PRIMARY KEY", columns)?;
+            Ok(Written::OfColumn(column, Constraint::PrimaryKey))
         }
-        TableConstraint::ForeignKey {
+        ast::TableConstraint::ForeignKey {
             name,
             columns,
             foreign_table,
@@ -624,32 +817,25 @@ fn table_constraint(constraint: &TableConstraint) -> Result<(String, Constraint)
             on_update,
             characteristics: None,
         } => {
-            refuse_name(name.as_ref())?;
-            Ok((
-                single_column("FOREIGN KEY", columns)?,
-                foreign_key(foreign_table, referred_columns, *on_delete, *on_update)?,
-            ))
+            let column = single_column("FOREIGN KEY", columns)?;
+            let to = reference(foreign_table, referred_columns, *on_delete, *on_update)?;
+            Ok(match name {
+                Some(name) => of_table(name, TableRule::ForeignKey(column, to)),
+                None => Written::OfColumn(column, Constraint::ForeignKey(to)),
+            })
         }
-        TableConstraint::Check { name, expr } => {
-            refuse_name(name.as_ref())?;
+        ast::TableConstraint::Check { name, expr } => {
             // A CHECK is tested on whole rows, so it means the same wherever
             // it is kept.
             let condition = Condition::unqualified(expr)?;
             let column = first_column(&condition)?.to_string();
-            Ok((column, Constraint::Check(condition.to_sql()?)))
+            let text = condition.to_sql()?;
+            Ok(match name {
+                Some(name) => of_table(name, TableRule::Check(text)),
+                None => Written::OfColumn(column, Constraint::Check(text)),
+            })
         }
         other => Err(unsupported(other)),
-    }
-}
-
-/// The name of a constraint has nowhere to be kept.
-fn refuse_name(name: Option<&Ident>) -> Result<(), FerrousDBError> {
-    match name {
-        Some(name) => Err(unsupported(format!(
-            "A named constraint (CONSTRAINT {})",
-            name
-        ))),
-        None => Ok(()),
     }
 }
 
@@ -664,12 +850,12 @@ fn single_column(constraint: &str, columns: &[Ident]) -> Result<String, FerrousD
     }
 }
 
-fn foreign_key(
+fn reference(
     table: &ObjectName,
     columns: &[Ident],
     on_delete: Option<ReferentialAction>,
     on_update: Option<ReferentialAction>,
-) -> Result<Constraint, FerrousDBError> {
+) -> Result<Reference, FerrousDBError> {
     let [column] = columns else {
         return Err(FerrousDBError::ParseError(format!(
             "REFERENCES {} ({}) has to name exactly one column",
@@ -677,16 +863,22 @@ fn foreign_key(
             listed(columns)
         )));
     };
-    for (event, action) in [("DELETE", on_delete), ("UPDATE", on_update)] {
-        match action {
-            // Both refuse the statement, which is what always happens here.
-            None | Some(ReferentialAction::Restrict | ReferentialAction::NoAction) => {}
-            Some(action) => return Err(unsupported(format!("ON {} {}", event, action))),
+    let action = |event: &str, written: Option<ReferentialAction>| match written {
+        // Both refuse the statement once it has made all its changes.
+        None | Some(ReferentialAction::Restrict | ReferentialAction::NoAction) => {
+            Ok(Action::Refuse)
         }
-    }
-    Ok(Constraint::ForeignKey {
-        ref_table: names::plain(table),
-        ref_column: column.value.clone(),
+        Some(ReferentialAction::Cascade) => Ok(Action::Cascade),
+        Some(ReferentialAction::SetNull) => Ok(Action::SetNull),
+        Some(other @ ReferentialAction::SetDefault) => {
+            Err(unsupported(format!("ON {event} {other}")))
+        }
+    };
+    Ok(Reference {
+        table: names::plain(table),
+        column: column.value.clone(),
+        on_delete: action("DELETE", on_delete)?,
+        on_update: action("UPDATE", on_update)?,
     })
 }
 
@@ -714,10 +906,7 @@ mod tests {
     }
 
     fn foreign_key_to(ref_table: &str, ref_column: &str) -> Constraint {
-        Constraint::ForeignKey {
-            ref_table: ref_table.to_string(),
-            ref_column: ref_column.to_string(),
-        }
+        Constraint::ForeignKey(Reference::new(ref_table, ref_column))
     }
 
     fn values(pairs: &[(&str, i64)]) -> HashMap<String, DataType> {
@@ -842,11 +1031,7 @@ mod tests {
     fn keys_that_are_still_pointed_to_cannot_go() {
         // The second row of `c` pointed nowhere already.
         let before = tables(vec![
-            table(
-                "p",
-                vec![column("id", vec![Constraint::Unique])],
-                &[&[("id", 1)], &[("id", 2)], &[("id", 2)]],
-            ),
+            table("p", vec![column("id", vec![Constraint::Unique])], &[]),
             table(
                 "c",
                 vec![column("p", vec![foreign_key_to("p", "id")])],
@@ -860,7 +1045,8 @@ mod tests {
             for id in ids {
                 table.add_row(vec![Some(DataType::Integer(*id))]).unwrap();
             }
-            message(ReferencedKeys::before(&before, "p").check_after(&after, "p"))
+            let lost = HashSet::from([1, 2].map(DataType::Integer));
+            message(check_lost(&after, "p", "id", &lost))
         };
         let failed = "Constraint violation: FOREIGN KEY constraint failed: c.p references p.id";
 
@@ -868,8 +1054,11 @@ mod tests {
         assert_eq!(after(&[2, 9]), "ok");
         assert_eq!(after(&[1]), failed);
         assert_eq!(after(&[]), failed);
-        // Nothing points to `c`, so it has no keys to keep.
-        assert!(ReferencedKeys::before(&before, "c").0.is_empty());
+        let lost = HashSet::from([DataType::Integer(2)]);
+        // Nothing points to `c`, nor to other columns of `p`.
+        for (table, column) in [("c", "p"), ("p", "other"), ("gone", "id")] {
+            assert_eq!(message(check_lost(&before, table, column, &lost)), "ok");
+        }
     }
 
     #[test]
@@ -895,9 +1084,8 @@ mod tests {
         let started = std::time::Instant::now();
         check_rows(&tables, "c", &positions, &HashSet::from(["a"])).unwrap();
         check_rows(&tables, "p", &positions, &HashSet::from(["id"])).unwrap();
-        ReferencedKeys::before(&tables, "p")
-            .check_after(&tables, "p")
-            .unwrap();
+        let lost = (0..ROWS).map(DataType::Integer).collect();
+        check_lost(&tables, "p", "id", &lost).unwrap();
         // One pass takes a fraction of a second, even without optimizations;
         // a pass per row would be 2.5 billion comparisons for each check.
         assert!(started.elapsed() < std::time::Duration::from_secs(20));

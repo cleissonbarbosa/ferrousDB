@@ -828,7 +828,7 @@ fn key(clause: &str, expr: &ast::Expr, scope: &Scope) -> Result<Key, FerrousDBEr
         expr => {
             let scalar = Scalar::from_expr(expr, &Groups(scope))?;
             // It would be read and make no difference.
-            if scalar.is_constant() {
+            if scalar.is_constant() && !scalar.is_random() {
                 return Err(parse_error(format!(
                     "{clause} {} is the same for every row: use a column or a position",
                     scalar.brief()

@@ -4,28 +4,25 @@
 //! tables and no rows, so what it would refuse is told while the person is
 //! still writing. What depends on the rows is only found when they are there.
 
-use ferrous_db::{FerrousDB, Index, Table};
+use ferrous_db::{FerrousDB, Table};
 
 use super::Draft;
 use crate::explain;
 
-/// A database with the tables and views of another one, without rows.
+/// A database with what is defined in another one, without rows.
 pub fn without_rows(db: &FerrousDB) -> FerrousDB {
     let mut empty = FerrousDB::in_memory();
     for (name, table) in &db.tables {
-        let table = Table::new(table.name.clone(), table.schema.clone());
-        empty.tables.insert(name.clone(), table);
+        let mut without = Table::new(table.name.clone(), table.schema.clone());
+        without.constraints.clone_from(&table.constraints);
+        empty.tables.insert(name.clone(), without);
     }
     for (name, index) in &db.indexes {
-        let index = Index::new(
-            index.table_name().to_string(),
-            index.column_name().to_string(),
-            *index.index_type(),
-        );
-        empty.indexes.insert(name.clone(), index);
+        empty.indexes.insert(name.clone(), index.emptied());
     }
-    // The views that use a table limit what can be done to it.
+    // The views and the triggers that use a table limit what can be done to it.
     empty.views.clone_from(&db.views);
+    empty.triggers.clone_from(&db.triggers);
     empty
 }
 

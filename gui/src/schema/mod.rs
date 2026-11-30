@@ -7,8 +7,8 @@ pub mod trial;
 use std::collections::{HashMap, HashSet};
 
 use ferrous_db::{
-    rename_in_condition, rename_in_expression, ColumnSchema, Constraint, DataType, FerrousDB,
-    IndexType,
+    rename_in_condition, rename_in_expression, Action, ColumnSchema, Constraint, FerrousDB,
+    IndexType, TableConstraint, Trigger,
 };
 
 use crate::pending::ValueKind;
@@ -18,8 +18,24 @@ use crate::pending::ValueKind;
 pub struct Definition {
     pub name: String,
     pub columns: Vec<ColumnSchema>,
-    /// In the order of their names.
+    /// Those that are kept in none of the columns. They are only shown.
+    pub constraints: Vec<TableConstraint>,
+    /// Those on one column, in the order of their names.
     pub indexes: Vec<IndexDef>,
+    /// The other ones, in the order of their names. They are only shown.
+    pub other_indexes: Vec<OtherIndex>,
+    /// In the order of their names. They are only shown.
+    pub triggers: Vec<Trigger>,
+}
+
+/// An index on more than a column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherIndex {
+    pub name: String,
+    /// What it is on, as it is written in SQL.
+    pub on: String,
+    /// The statement that creates it.
+    pub sql: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,19 +49,37 @@ pub struct IndexDef {
 impl Definition {
     pub fn of(db: &FerrousDB, name: &str) -> Option<Self> {
         let table = db.tables.get(name)?;
-        let mut indexes: Vec<IndexDef> = (db.indexes.iter())
-            .filter(|(_, index)| index.table_name() == name)
-            .map(|(key, index)| IndexDef {
-                name: key.clone(),
-                column: index.column_name().to_string(),
-                hash: *index.index_type() == IndexType::Hash,
-            })
-            .collect();
+        let mut indexes = Vec::new();
+        let mut other_indexes = Vec::new();
+        for (key, index) in &db.indexes {
+            if index.table_name() != name {
+                continue;
+            }
+            match index.column_name() {
+                Some(column) if !index.keys()[0].descending => indexes.push(IndexDef {
+                    name: key.clone(),
+                    column: column.to_string(),
+                    hash: *index.index_type() == IndexType::Hash,
+                }),
+                _ => other_indexes.push(OtherIndex {
+                    name: key.clone(),
+                    on: index.on_sql(),
+                    sql: index.to_sql(key),
+                }),
+            }
+        }
         indexes.sort_by(|a, b| a.name.cmp(&b.name));
+        other_indexes.sort_by(|a, b| a.name.cmp(&b.name));
+        let triggers = db.triggers.values().filter(|one| one.table == name);
+        let mut triggers: Vec<Trigger> = triggers.cloned().collect();
+        triggers.sort_by(|a, b| a.name.cmp(&b.name));
         Some(Definition {
             name: name.to_string(),
             columns: table.schema.clone(),
+            constraints: table.constraints.clone(),
             indexes,
+            other_indexes,
+            triggers,
         })
     }
 }
@@ -63,21 +97,12 @@ pub struct Use {
 pub fn uses_of(db: &FerrousDB, name: &str) -> Vec<Use> {
     let mut uses = Vec::new();
     for (table, other) in db.tables.iter().filter(|(table, _)| *table != name) {
-        for column in &other.schema {
-            for constraint in &column.constraints {
-                match constraint {
-                    Constraint::ForeignKey {
-                        ref_table,
-                        ref_column,
-                    } if ref_table == name => uses.push(Use {
-                        table: table.clone(),
-                        column: column.name.clone(),
-                        to: ref_column.clone(),
-                    }),
-                    _ => {}
-                }
-            }
-        }
+        let keys = other.foreign_keys().filter(|key| key.to.table == name);
+        uses.extend(keys.map(|key| Use {
+            table: table.clone(),
+            column: key.column.to_string(),
+            to: key.to.column.clone(),
+        }));
     }
     uses.sort_by(|a, b| (&a.table, &a.column).cmp(&(&b.table, &b.column)));
     uses
@@ -110,12 +135,18 @@ pub struct ColumnDraft {
     pub not_null: bool,
     pub unique: bool,
     pub references: Vec<Reference>,
-    /// What rows that leave it out have in it, which is kept as it is.
-    pub default: Option<DataType>,
+    /// What each of the stored ones does when the row it points to is deleted
+    /// and when it gets another key, which is kept as it is.
+    actions: Vec<(Reference, Action, Action)>,
+    /// What rows that leave it out have in it, which is kept as it is: a value,
+    /// or an expression that computes it for each of them.
+    pub default: Option<Constraint>,
     /// The expression its values are computed from, if the database computes
     /// them. It is kept as it is, but for the names of columns, which it
     /// follows.
     pub generated: Option<String>,
+    /// Whether what is computed is not in the file, which is kept too.
+    pub is_virtual: bool,
     /// The conditions it has, as they are stored.
     checks: Vec<String>,
     /// The conditions as they are written in the field.
@@ -134,6 +165,15 @@ impl ColumnDraft {
         } else {
             vec![written.to_string()]
         }
+    }
+
+    /// What one of its references does when the row it points to is deleted and
+    /// when it gets another key.
+    pub fn actions_of(&self, reference: &Reference) -> (Action, Action) {
+        let found = self.actions.iter().find(|(to, ..)| to == reference);
+        found.map_or_else(Default::default, |(_, on_delete, on_update)| {
+            (*on_delete, *on_update)
+        })
     }
 
     /// Whether a foreign key can point to it.
@@ -231,24 +271,23 @@ impl Draft {
                         _ => None,
                     })
                     .collect();
-                let references = (column.constraints.iter())
+                let actions: Vec<(Reference, Action, Action)> = (column.constraints.iter())
                     .filter_map(|constraint| match constraint {
-                        Constraint::ForeignKey {
-                            ref_table,
-                            ref_column,
-                        } => {
-                            let own = id_of(ref_column).filter(|_| *ref_table == definition.name);
-                            Some(own.map_or_else(
+                        Constraint::ForeignKey(to) => {
+                            let own = id_of(&to.column).filter(|_| to.table == definition.name);
+                            let reference = own.map_or_else(
                                 || Reference::Other {
-                                    table: ref_table.clone(),
-                                    column: ref_column.clone(),
+                                    table: to.table.clone(),
+                                    column: to.column.clone(),
                                 },
                                 Reference::Own,
-                            ))
+                            );
+                            Some((reference, to.on_delete, to.on_update))
                         }
                         _ => None,
                     })
                     .collect();
+                let references = actions.iter().map(|(to, ..)| to.clone()).collect();
                 ColumnDraft {
                     id: at as u64 + 1,
                     origin: Some(at),
@@ -259,8 +298,17 @@ impl Draft {
                     not_null: has(&Constraint::NotNull),
                     unique: has(&Constraint::Unique),
                     references,
-                    default: column.default_value().cloned(),
+                    actions,
+                    default: (column.constraints.iter())
+                        .find(|one| {
+                            matches!(
+                                one,
+                                Constraint::Default(_) | Constraint::DefaultExpression(_)
+                            )
+                        })
+                        .cloned(),
                     generated: column.generated().map(String::from),
+                    is_virtual: column.is_virtual(),
                     check: joined(&checks),
                     checks,
                     dropped: false,
@@ -331,6 +379,8 @@ impl Draft {
                 unique: false,
                 references: Vec::new(),
                 default: None,
+                actions: Vec::new(),
+                is_virtual: false,
                 generated: None,
                 checks: Vec::new(),
                 check: String::new(),

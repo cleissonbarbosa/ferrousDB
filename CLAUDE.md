@@ -55,7 +55,7 @@ cargo run -- some.ferrous
 
 ## Engine architecture (`src/core/`)
 
-`FerrousDB` (`db.rs`) is three public maps: `tables`, `indexes` and `views`. Its path, lock and open transaction are not part of the saved data.
+`FerrousDB` (`db.rs`) is four public maps: `tables`, `indexes`, `views` and `triggers`. Its path, lock and open transaction are not part of the saved data.
 
 ### From SQL to a change
 
@@ -70,7 +70,9 @@ cargo run -- some.ferrous
 
 `scalar.rs` has the expressions with a value (operators, functions, `CAST`); `condition.rs` has `WHERE`, `ON`, `CHECK` and `HAVING`, with three-valued logic. Both are read in two steps: `from_expr` looks at how it is written, and `bind` at the columns and types of what it is about (a `Table`, or the `Sources` of a join). Only then can one be computed.
 
-Conditions travel as SQL text: `SQLCommand::Update` and `DeleteFrom` hold `condition: Option<String>`, `Constraint::Check` holds a `String`, and a `View` keeps its `SELECT` as text. They are parsed again against the table when run (`Condition::parse`). So `Condition::to_sql` and the `Display` of `Select` must write text that reads back as the same value; tests check that.
+Conditions travel as SQL text: `SQLCommand::Update` and `DeleteFrom` hold `condition: Option<String>`, `Constraint::Check` holds a `String`, an `Index` its expressions and its `WHERE`, a `Trigger` its statements, and a `View` its `SELECT`. They are parsed again against the table when run (`Condition::parse`). So `Condition::to_sql` and the `Display` of `Select` must write text that reads back as the same value; tests check that.
+
+`CURRENT_TIMESTAMP` and `RANDOMBLOB` are *volatile* (`Scalar::volatile`): they are never computed while a statement is parsed, and are refused in what has to be the same whenever it is looked at (`CHECK`, generated columns, indexes). `clock.rs` gives a statement one time: whatever runs statements starts it.
 
 `SELECT`: `query.rs` reads it and runs it, `join.rs` puts together the rows of the tables in `FROM` (`Sources`, `Joined`), and `aggregate.rs` has `COUNT`, `SUM` and the like. `FerrousDB::select` is in `view.rs`, where `sources()` gives each table of the `FROM`, or what a view shows, as a `Table`. Which clauses are read and which are refused changes often: `docs/sql.md` says, not this file.
 
@@ -78,17 +80,18 @@ Conditions travel as SQL text: `SQLCommand::Update` and `DeleteFrom` hold `condi
 
 The rule: a statement that fails changes nothing, in memory or in the file.
 
-- Every change goes through `FerrousDB::apply(Scope, closure)` in `db.rs`. `undo::Attempt` keeps only what the `Scope` says the statement can change, and puts it back when dropped, after an error or a panic, unless it is kept. The closure must change nothing outside its scope. The `*_in_place` methods are what runs inside.
-- Constraints (`constraints.rs`) are checked after the change, on the tables as the statement leaves them, and rely on the `Attempt` to undo it.
+- Every change goes through `FerrousDB::apply(Scope, closure)` in `db.rs`. `undo::Attempt` keeps only what the `Scope` says the statement can change, and puts it back when dropped, after an error or a panic, unless it is kept. The closure must change nothing outside its scope.
+- Rows are changed by `changes.rs`, through `FerrousDB::attempt`, in steps that each say what they are about to change (`Attempt::about_to_change`) and are undone in reverse: the changes asked for, the rows whose foreign keys follow them (`CASCADE`, `SET NULL`), the checks, and the triggers (`trigger.rs`), whose statements are made in the same way. The `planned_*` methods of `db.rs` find out what a statement does without changing anything. A new way of changing rows goes through here, or it skips foreign keys and triggers.
+- Constraints (`constraints.rs`) are checked after the change, on the tables as the statement leaves them, and rely on the `Attempt` to undo it. Those with a name or about several columns are in `Table::constraints`; the others are in their column. `Table::foreign_keys` has those of both places.
 - On success outside a transaction, `save()` writes the **whole file** again: a temporary file, fsync, a rename over the database, fsync of the directory (`replace_file`). In a transaction (`transaction.rs`) nothing is written until `COMMIT`; `BEGIN` keeps a copy of the contents for `ROLLBACK`.
 - Other ways in, with the same guarantee: `alter.rs` (`ALTER TABLE`, through a `Plan`), `edits.rs` (`edit_rows`: many rows by id, all or nothing, which the GUI saves with), `definitions.rs` (indexes, `DROP TABLE`) and `view.rs`.
 
 ### Storage
 
-- `file.rs` is the file format, version 1: a header and one section per table, index and view, each with a CRC-32. The module documentation is the specification, so change them together. Equal databases give equal bytes. Files from before format 1 are refused; there is no migration.
+- `file.rs` is the file format, version 1: a header and one section per table, index, view, trigger and set of table constraints, each with a CRC-32. What is new gets a new kind of section or constraint, so that files without it stay the same byte by byte. The module documentation is the specification, so change them together. Equal databases give equal bytes. Files from before format 1 are refused; there is no migration.
 - `lock.rs`: the lock is the operating system's, on `<database>.lock`, which is never removed. One session per file.
 - `write_ahead_log.rs` is, despite its name, an append-only log of statements as JSON lines, moved aside at 4 MiB by `log_rotation.rs`. Nothing reads it back; durability comes from the rewrite of the file.
-- Indexes (`index.rs`, `bptree.rs`) are kept up to date by every change and rebuilt when a database is opened. **Only `JOIN` uses them**, to look up the rows that go with one (`Finder` in `join.rs`); `WHERE` reads every row. An index is found by its table and column, not by its name (`definitions.rs`).
+- Indexes (`index.rs`, `bptree.rs`) are kept up to date by every change and rebuilt when a database is opened. An `index::Reader` tells where a row goes in one. **Only `JOIN` uses them**, to look up the rows that go with one (`Finder` in `join.rs`), and only those on one column and of all the rows; `WHERE` reads every row. An index is found by its table and what it is on, not by its name (`definitions.rs`).
 - A `Row` is an `id` and `values` in the order of the schema. An id never changes and is not used again.
 
 ## Shell (`src/bin/repl/`)
@@ -101,6 +104,7 @@ The rule: a statement that fails changes nothing, in memory or in the file.
 - `engine.rs` is the bridge to `ferrous_db`: it wraps engine calls in `guard` (a panic becomes an error) and `explain.rs` words the errors.
 - The window never waits for the engine. `Session.db` is an `Option<Arc<FerrousDB>>`: work that changes the database takes it to another thread (`job::Job`) and gives it back with the answer. `app/work.rs` has the one piece of `Work` in progress and what is `Queued` behind it.
 - Edits in the grid are not written as they are made. `pending/` keeps them as an overlay on the stored rows, turns them into SQL for review (`app/review.rs`), and they are written with `FerrousDB::edit_rows`.
+- The structure editor writes whole columns again (`schema/sql.rs`), so whatever a column can have has to be carried by `ColumnDraft`, with a field or without one. What is of no column alone is only shown.
 - `grid/` draws only the rows on screen, from a `RowSource`.
 - `theme.rs`: neutrals carry the interface, and color only ever means state.
 

@@ -91,24 +91,18 @@ impl Diagram {
                 let has = |one: &Constraint| column.constraints.contains(one);
                 let primary = has(&Constraint::PrimaryKey);
                 let mut foreign = false;
-                for constraint in &column.constraints {
-                    let Constraint::ForeignKey {
-                        ref_table,
-                        ref_column,
-                    } = constraint
-                    else {
-                        continue;
-                    };
+                let keys = db.tables[*name].foreign_keys();
+                for key in keys.filter(|key| key.column == column.name) {
                     foreign = true;
-                    let Some(&parent) = position.get(ref_table.as_str()) else {
+                    let Some(&parent) = position.get(key.to.table.as_str()) else {
                         continue;
                     };
-                    let to = &db.tables[ref_table].schema;
-                    if let Some(to) = to.iter().position(|one| one.name == *ref_column) {
+                    let to = &db.tables[&key.to.table].schema;
+                    if let Some(to) = to.iter().position(|one| one.name == key.to.column) {
                         diagram.links.push(Link {
                             from: (table, at),
                             to: (parent, to),
-                            many: !primary && !has(&Constraint::Unique),
+                            many: !db.tables[*name].is_key(&column.name),
                         });
                     }
                 }

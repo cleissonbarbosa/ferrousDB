@@ -282,36 +282,9 @@ fn the_rows_of_an_insert_can_reference_one_another_in_any_order() {
     );
 }
 
-/// Whatever the SQL parser makes of them, or of the statements inside them.
 #[test]
-fn triggers_are_refused_by_their_name() {
-    let mut db = db_with(&["CREATE TABLE t (a INT)", "INSERT INTO t VALUES (1)"]);
-    let create = "Unsupported SQL command: CREATE TRIGGER";
-    refused(
-        &mut db,
-        &[
-            (
-                "CREATE TRIGGER IF NOT EXISTS g AFTER UPDATE ON t BEGIN UPDATE t SET a = 2; END;",
-                create,
-            ),
-            (
-                "create temporary trigger g after update on t begin delete from t; end",
-                create,
-            ),
-            (
-                "CREATE TRIGGER g AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f()",
-                create,
-            ),
-            ("CREATE OR REPLACE TRIGGER \"g\" BEFORE INSERT ON t", create),
-            ("CREATE CONSTRAINT TRIGGER g", create),
-            ("CREATE TRIGGER", create),
-            (
-                "DROP TRIGGER IF EXISTS g",
-                "Unsupported SQL command: DROP TRIGGER",
-            ),
-        ],
-    );
-    // The word is a name like any other.
+fn the_word_trigger_is_a_name_like_any_other() {
+    let mut db = FerrousDB::in_memory();
     for sql in [
         "CREATE TABLE trigger (begin INT)",
         "INSERT INTO trigger VALUES (1)",

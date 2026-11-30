@@ -2,21 +2,52 @@
 
 use std::collections::HashSet;
 
-use ferrous_db::{columns_in_condition, sql_name, Alteration, ColumnSchema, Constraint, Place};
+use ferrous_db::{
+    columns_in_condition, sql_name, Alteration, ColumnSchema, Constraint, Place, TableConstraint,
+};
 
 use super::{expression_with_names, with_names, ColumnDraft, Definition, Diff, Draft, Reference};
 
 /// Longest statement that is written on one line.
 const LINE: usize = 72;
 
-/// The statements that make a table as it is stored.
+/// The statements that make a table as it is stored, with all there is on it.
 pub fn definition(definition: &Definition) -> Vec<String> {
-    let mut statements = vec![create_table(&definition.name, &definition.columns)];
-    statements.extend(
-        (definition.indexes.iter())
-            .map(|index| create_index(&index.name, &definition.name, &index.column, index.hash)),
-    );
+    let mut statements = vec![table(definition)];
+    statements.extend(indexes(definition));
+    statements.extend(triggers(definition));
     statements
+}
+
+/// The statement that makes a table alone.
+pub fn table(definition: &Definition) -> String {
+    let constraints = definition.constraints.iter();
+    let constraints: Vec<String> = constraints.map(TableConstraint::to_sql).collect();
+    create_table(&definition.name, &definition.columns, &constraints)
+}
+
+/// The statements that make the indexes of a table.
+pub fn indexes(definition: &Definition) -> Vec<String> {
+    let plain = definition.indexes.iter();
+    let plain = plain.map(|index| {
+        let (name, column) = (&index.name, &index.column);
+        create_index(name, &definition.name, column, index.hash)
+    });
+    let others = definition.other_indexes.iter();
+    plain
+        .chain(others.map(|index| format!("{};", index.sql)))
+        .collect()
+}
+
+/// The statements that make the triggers of a table. They come after its rows,
+/// or they would be fired by them.
+pub fn triggers(definition: &Definition) -> Vec<String> {
+    (definition.triggers.iter())
+        .map(|trigger| {
+            let body = trigger.body.join(";\n    ");
+            format!("{}\nBEGIN\n    {body};\nEND;", trigger.header())
+        })
+        .collect()
 }
 
 /// The statements that lead from `base`, or from nothing, to the draft. None
@@ -27,7 +58,7 @@ pub fn statements(base: Option<&Definition>, draft: &Draft) -> Vec<String> {
             let columns: Vec<ColumnSchema> = (draft.kept())
                 .map(|column| schema_of(draft, column, &draft.name))
                 .collect();
-            let mut statements = vec![create_table(&draft.name, &columns)];
+            let mut statements = vec![create_table(&draft.name, &columns, &[])];
             statements.extend(new_indexes(draft));
             statements
         }
@@ -73,10 +104,12 @@ fn create_index(name: &str, table: &str, column: &str, hash: bool) -> String {
     )
 }
 
-fn create_table(name: &str, columns: &[ColumnSchema]) -> String {
-    let columns: Vec<String> = columns.iter().map(ColumnSchema::to_sql).collect();
+/// `constraints` are those that are kept in none of the columns, as SQL.
+pub fn create_table(name: &str, columns: &[ColumnSchema], constraints: &[String]) -> String {
+    let columns = columns.iter().map(ColumnSchema::to_sql);
+    let parts: Vec<String> = columns.chain(constraints.iter().cloned()).collect();
     let name = sql_name(name);
-    format!("CREATE TABLE {name} (\n    {}\n);", columns.join(",\n    "))
+    format!("CREATE TABLE {name} (\n    {}\n);", parts.join(",\n    "))
 }
 
 fn alter_table(name: &str, changes: &[Alteration]) -> String {
@@ -102,12 +135,13 @@ fn schema_of(draft: &Draft, column: &ColumnDraft, table: &str) -> ColumnSchema {
             constraints.push(constraint);
         }
     }
-    if let Some(value) = &column.default {
-        constraints.push(Constraint::Default(value.clone()));
-    }
+    constraints.extend(column.default.clone());
     if let Some(expression) = &column.generated {
         let expression = expression_with_names(expression, &names);
-        constraints.push(Constraint::Generated(expression));
+        constraints.push(match column.is_virtual {
+            true => Constraint::Virtual(expression),
+            false => Constraint::Generated(expression),
+        });
     }
     for condition in column.conditions() {
         constraints.push(Constraint::Check(with_names(&condition, &names)));
@@ -120,10 +154,13 @@ fn schema_of(draft: &Draft, column: &ColumnDraft, table: &str) -> ColumnSchema {
             }
             Reference::Other { table, column } => (table.clone(), column.clone()),
         };
-        constraints.push(Constraint::ForeignKey {
-            ref_table,
-            ref_column,
-        });
+        let (on_delete, on_update) = column.actions_of(reference);
+        constraints.push(Constraint::ForeignKey(ferrous_db::Reference {
+            table: ref_table,
+            column: ref_column,
+            on_delete,
+            on_update,
+        }));
     }
     ColumnSchema::with_constraints(
         column.name.clone(),
@@ -313,6 +350,59 @@ mod tests {
                 "texto TEXT NOT NULL DEFAULT 'it''s'"
             ]
         );
+    }
+
+    /// Nothing of what the form has no field for is lost when it writes a
+    /// column again.
+    #[test]
+    fn what_has_no_field_is_kept_whatever_changes() {
+        let mut db = db(&[
+            "CREATE TABLE p (id INT PRIMARY KEY)",
+            "CREATE TABLE t (id TEXT PRIMARY KEY DEFAULT (LOWER(HEX(RANDOMBLOB(4)))), n INT, \
+             feito TEXT DEFAULT CURRENT_TIMESTAMP, dobro INT AS (n * 2) VIRTUAL, \
+             pai INT REFERENCES p (id) ON DELETE SET NULL ON UPDATE CASCADE, \
+             CONSTRAINT par UNIQUE (id, n), CONSTRAINT chave FOREIGN KEY (n) REFERENCES p (id) ON DELETE CASCADE)",
+            "CREATE INDEX dois ON t (id, n DESC) WHERE n > 1",
+            "CREATE INDEX baixo ON t (feito DESC)",
+            "CREATE TRIGGER g AFTER DELETE ON t WHEN OLD.n > 1 BEGIN DELETE FROM p WHERE id = OLD.n; END",
+            "INSERT INTO p VALUES (1)",
+            "INSERT INTO t (n, pai) VALUES (1, 1)",
+        ]);
+        let before = Definition::of(&db, "t").unwrap();
+        let written = changed(&db, "t", |draft| {
+            for column in &mut draft.columns {
+                column.not_null = true;
+            }
+        });
+        for statement in &written {
+            db.execute(statement.trim_end_matches(';')).unwrap();
+        }
+        let after = Definition::of(&db, "t").unwrap();
+        for (one, other) in before.columns.iter().zip(&after.columns) {
+            let mut other = other.clone();
+            other.constraints.retain(|one| *one != Constraint::NotNull);
+            let sorted = |column: &ColumnSchema| {
+                let constraints = column.constraints.iter();
+                let mut constraints: Vec<String> = constraints.map(Constraint::to_sql).collect();
+                constraints.sort();
+                constraints
+            };
+            assert_eq!(sorted(one), sorted(&other), "{}", one.name);
+            assert!(after
+                .columns
+                .iter()
+                .all(|column| column.constraints.contains(&Constraint::NotNull)));
+        }
+        assert_eq!(before.constraints, after.constraints);
+        assert_eq!(before.other_indexes, after.other_indexes);
+        assert_eq!(before.triggers, after.triggers);
+
+        // What is shown of it makes it again.
+        let mut copy = self::db(&["CREATE TABLE p (id INT PRIMARY KEY)"]);
+        for statement in definition(&after) {
+            copy.execute(&statement).unwrap();
+        }
+        assert_eq!(Definition::of(&copy, "t"), Some(after));
     }
 
     /// What a column is computed from is kept through the other changes, and
@@ -699,7 +789,10 @@ mod tests {
         described(&Definition {
             name: draft.name.clone(),
             columns,
+            constraints: Vec::new(),
             indexes,
+            other_indexes: Vec::new(),
+            triggers: Vec::new(),
         })
     }
 

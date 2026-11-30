@@ -2,10 +2,12 @@ use std::collections::HashMap;
 
 use super::{
     constraints::column_from_text,
+    defaults,
     error_handling::FerrousDBError,
     generated,
     names::sql_name,
     row::{DataType, Real, Row, Slot, ROW_ID},
+    scalar::CURRENT_TIMESTAMP,
 };
 
 /// The name stored for a column type, accepting the usual SQL spellings
@@ -34,22 +36,90 @@ pub(crate) fn canonical_type(declared: &str) -> Option<&'static str> {
     }
 }
 
+/// What a foreign key points to, and what happens to the rows that have one
+/// when what they point to changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reference {
+    pub table: String,
+    pub column: String,
+    /// When the row it points to is deleted.
+    pub on_delete: Action,
+    /// When the row it points to is given another value in the column.
+    pub on_update: Action,
+}
+
+/// What happens to a row whose foreign key would point to nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Action {
+    /// The statement is refused.
+    #[default]
+    Refuse,
+    /// The row is deleted, or given the new value.
+    Cascade,
+    /// Its foreign key becomes NULL.
+    SetNull,
+}
+
+impl Reference {
+    /// One that refuses the statements that would leave it without its row.
+    pub fn new(table: impl Into<String>, column: impl Into<String>) -> Self {
+        Reference {
+            table: table.into(),
+            column: column.into(),
+            on_delete: Action::default(),
+            on_update: Action::default(),
+        }
+    }
+
+    /// It as it is written after the table and the column it points to.
+    fn actions(&self) -> String {
+        let events = [("DELETE", self.on_delete), ("UPDATE", self.on_update)];
+        let written = events.map(|(event, action)| match action {
+            Action::Refuse => String::new(),
+            Action::Cascade => format!(" ON {event} CASCADE"),
+            Action::SetNull => format!(" ON {event} SET NULL"),
+        });
+        written.concat()
+    }
+
+    /// It as it has to be written in a statement, with its names in quotes
+    /// when they need them.
+    pub fn to_sql(&self) -> String {
+        format!(
+            "REFERENCES {} ({}){}",
+            sql_name(&self.table),
+            sql_name(&self.column),
+            self.actions()
+        )
+    }
+}
+
+impl std::fmt::Display for Reference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Reference { table, column, .. } = self;
+        write!(f, "REFERENCES {table} ({column}){}", self.actions())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Constraint {
     NotNull,
     Unique,
     PrimaryKey,
-    ForeignKey {
-        ref_table: String,
-        ref_column: String,
-    },
+    ForeignKey(Reference),
     Check(String), // Expression to check
     /// What a row that leaves the column out has in it.
     Default(DataType),
+    /// The expression that computes it for each row, as SQL, when it is not
+    /// always the same: `LOWER(HEX(RANDOMBLOB(16)))`. It names no columns.
+    DefaultExpression(String),
     /// The expression that the values of the column are computed from, as
     /// SQL. It names other columns of the same row, and the column is never
     /// given a value.
     Generated(String),
+    /// The same for a column whose values are not in the file: they are
+    /// computed again when it is read.
+    Virtual(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,17 +134,74 @@ impl Constraint {
     /// in quotes when they need them.
     pub fn to_sql(&self) -> String {
         match self {
-            Constraint::ForeignKey {
-                ref_table,
-                ref_column,
-            } => format!(
-                "REFERENCES {} ({})",
-                sql_name(ref_table),
-                sql_name(ref_column)
-            ),
+            Constraint::ForeignKey(to) => to.to_sql(),
             other => other.to_string(),
         }
     }
+}
+
+/// A constraint of a table that is not kept in one of its columns, because it
+/// has a name or is about several of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableConstraint {
+    pub name: Option<String>,
+    pub rule: TableRule,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableRule {
+    /// No two rows have the same values in all these columns. Those that have
+    /// NULL in one of them are never the same.
+    Unique(Vec<String>),
+    /// The condition, as SQL.
+    Check(String),
+    /// The column, and what it points to.
+    ForeignKey(String, Reference),
+}
+
+impl TableConstraint {
+    /// The constraint as it has to be written in a `CREATE TABLE`, with its
+    /// names in quotes when they need them.
+    pub fn to_sql(&self) -> String {
+        let name = match &self.name {
+            Some(name) => format!("CONSTRAINT {} ", sql_name(name)),
+            None => String::new(),
+        };
+        let rule = match &self.rule {
+            TableRule::Unique(columns) => {
+                let columns: Vec<String> = columns.iter().map(|name| sql_name(name)).collect();
+                format!("UNIQUE ({})", columns.join(", "))
+            }
+            TableRule::Check(condition) => format!("CHECK ({condition})"),
+            TableRule::ForeignKey(column, to) => {
+                format!("FOREIGN KEY ({}) {}", sql_name(column), to.to_sql())
+            }
+        };
+        name + &rule
+    }
+
+    /// What is told of it when a row breaks it: what it is about, after its
+    /// name if it has one.
+    pub(crate) fn told(&self) -> String {
+        let about = match &self.rule {
+            TableRule::Unique(columns) => columns.join(", "),
+            TableRule::Check(condition) => condition.clone(),
+            TableRule::ForeignKey(column, to) => {
+                format!("{column} references {}.{}", to.table, to.column)
+            }
+        };
+        match &self.name {
+            Some(name) => format!("{name} ({about})"),
+            None => about,
+        }
+    }
+}
+
+/// A foreign key of a table, wherever it is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForeignKey<'a> {
+    pub column: &'a str,
+    pub to: &'a Reference,
 }
 
 /// Writes the constraint the way it is written in a `CREATE TABLE`.
@@ -84,14 +211,19 @@ impl std::fmt::Display for Constraint {
             Constraint::NotNull => write!(f, "NOT NULL"),
             Constraint::Unique => write!(f, "UNIQUE"),
             Constraint::PrimaryKey => write!(f, "PRIMARY KEY"),
-            Constraint::ForeignKey {
-                ref_table,
-                ref_column,
-            } => write!(f, "REFERENCES {} ({})", ref_table, ref_column),
+            Constraint::ForeignKey(to) => write!(f, "{to}"),
             Constraint::Check(condition) => write!(f, "CHECK ({})", condition),
             Constraint::Default(value) => write!(f, "DEFAULT {}", value.to_sql()),
+            // It needs brackets unless it is a word.
+            Constraint::DefaultExpression(text) => match text.as_str() {
+                CURRENT_TIMESTAMP => write!(f, "DEFAULT {text}"),
+                _ => write!(f, "DEFAULT ({text})"),
+            },
             Constraint::Generated(expression) => {
                 write!(f, "GENERATED ALWAYS AS ({}) STORED", expression)
+            }
+            Constraint::Virtual(expression) => {
+                write!(f, "GENERATED ALWAYS AS ({}) VIRTUAL", expression)
             }
         }
     }
@@ -124,7 +256,8 @@ impl ColumnSchema {
         }
     }
 
-    /// What a row that leaves the column out has in it, unless it is NULL.
+    /// What a row that leaves the column out has in it, unless it is NULL or is
+    /// computed for each row.
     pub fn default_value(&self) -> Option<&DataType> {
         self.constraints
             .iter()
@@ -134,14 +267,38 @@ impl ColumnSchema {
             })
     }
 
+    /// The expression that computes, for each row that leaves the column out,
+    /// what it has in it, if that is not always the same.
+    pub fn default_expression(&self) -> Option<&str> {
+        self.constraints
+            .iter()
+            .find_map(|constraint| match constraint {
+                Constraint::DefaultExpression(expression) => Some(expression.as_str()),
+                _ => None,
+            })
+    }
+
+    /// Whether a row that leaves the column out has something in it.
+    pub fn has_default(&self) -> bool {
+        self.default_value().is_some() || self.default_expression().is_some()
+    }
+
     /// The expression its values are computed from, if it is generated.
     pub fn generated(&self) -> Option<&str> {
         self.constraints
             .iter()
             .find_map(|constraint| match constraint {
-                Constraint::Generated(expression) => Some(expression.as_str()),
+                Constraint::Generated(expression) | Constraint::Virtual(expression) => {
+                    Some(expression.as_str())
+                }
                 _ => None,
             })
+    }
+
+    /// Whether its values are computed and not in the file.
+    pub fn is_virtual(&self) -> bool {
+        let mut constraints = self.constraints.iter();
+        constraints.any(|constraint| matches!(constraint, Constraint::Virtual(_)))
     }
 
     /// The column with the one spelling its type is stored in, with a default
@@ -151,18 +308,31 @@ impl ColumnSchema {
         let data_type = canonical_type(&self.data_type)
             .ok_or_else(|| FerrousDBError::UnsupportedType(self.data_type.clone()))?;
         self.data_type = data_type.to_string();
-        for constraint in &mut self.constraints {
-            match constraint {
-                Constraint::Default(value) => {
-                    *value = kept_as(data_type, value.clone())
+        let mut constraints = Vec::with_capacity(self.constraints.len());
+        for constraint in self.constraints {
+            // It may come out as a value, or as NULL, which is no default.
+            let constraint = match constraint {
+                Constraint::DefaultExpression(text) => defaults::canonical(&text)?,
+                constraint => Some(constraint),
+            };
+            constraints.extend(match constraint {
+                Some(Constraint::Default(value)) => {
+                    let value = kept_as(data_type, value)
                         .ok_or_else(|| FerrousDBError::TypeMismatch(self.name.clone()))?;
+                    Some(Constraint::Default(value))
                 }
-                Constraint::Generated(expression) => {
-                    *expression = generated::canonical(expression)?;
+                Some(Constraint::Generated(expression)) => {
+                    let expression = generated::canonical(&expression)?;
+                    Some(Constraint::Generated(expression))
                 }
-                _ => {}
-            }
+                Some(Constraint::Virtual(expression)) => {
+                    let expression = generated::canonical(&expression)?;
+                    Some(Constraint::Virtual(expression))
+                }
+                constraint => constraint,
+            });
         }
+        self.constraints = constraints;
         Ok(self)
     }
 
@@ -205,6 +375,8 @@ pub struct Table {
     pub name: String,
     /// The columns of the table.
     pub schema: Vec<ColumnSchema>,
+    /// The constraints that are not kept in one of the columns.
+    pub constraints: Vec<TableConstraint>,
     /// The rows of the table, in the order of their ids.
     pub rows: Vec<Row>,
     /// The id of the next row that is added. Ids are not used again, unless
@@ -219,10 +391,72 @@ impl Table {
         Table {
             name,
             schema,
+            constraints: Vec::new(),
             rows: Vec::new(),
             next_id: 1,
             is_view: false,
         }
+    }
+
+    /// The foreign keys of the table, those of its columns first.
+    pub fn foreign_keys(&self) -> impl Iterator<Item = ForeignKey<'_>> {
+        let columns = self.schema.iter().flat_map(|column| {
+            let constraints = column.constraints.iter();
+            constraints.filter_map(|constraint| match constraint {
+                Constraint::ForeignKey(to) => Some(ForeignKey {
+                    column: &column.name,
+                    to,
+                }),
+                _ => None,
+            })
+        });
+        let others = self.constraints.iter();
+        columns.chain(others.filter_map(|constraint| match &constraint.rule {
+            TableRule::ForeignKey(column, to) => Some(ForeignKey { column, to }),
+            _ => None,
+        }))
+    }
+
+    /// What all the foreign keys of the table point to.
+    pub(crate) fn references_mut(&mut self) -> impl Iterator<Item = &mut Reference> {
+        let columns = self.schema.iter_mut();
+        let columns = columns.flat_map(|column| &mut column.constraints);
+        let columns = columns.filter_map(|constraint| match constraint {
+            Constraint::ForeignKey(to) => Some(to),
+            _ => None,
+        });
+        let others = self.constraints.iter_mut();
+        columns.chain(others.filter_map(|constraint| match &mut constraint.rule {
+            TableRule::ForeignKey(_, to) => Some(to),
+            _ => None,
+        }))
+    }
+
+    /// Whether no two rows have the same value in the column, so that a
+    /// foreign key can point to it.
+    pub fn is_key(&self, column: &str) -> bool {
+        let of_column = self.schema.iter().any(|one| {
+            let is_key =
+                |one: &Constraint| matches!(one, Constraint::Unique | Constraint::PrimaryKey);
+            one.name == column && one.constraints.iter().any(is_key)
+        });
+        of_column
+            || (self.constraints.iter()).any(|constraint| match &constraint.rule {
+                TableRule::Unique(columns) => columns.len() == 1 && columns[0] == column,
+                _ => false,
+            })
+    }
+
+    /// The statement that creates the table.
+    pub fn to_sql(&self) -> String {
+        let columns = self.schema.iter().map(ColumnSchema::to_sql);
+        let constraints = self.constraints.iter().map(TableConstraint::to_sql);
+        let parts: Vec<String> = columns.chain(constraints).collect();
+        format!(
+            "CREATE TABLE {} ({})",
+            sql_name(&self.name),
+            parts.join(", ")
+        )
     }
 
     /// Where the column is in the schema, and its values in the rows.
@@ -258,14 +492,6 @@ impl Table {
             Slot::Column(position) => canonical_type(&self.schema.get(position)?.data_type),
             Slot::RowId => Some("INTEGER"),
         }
-    }
-
-    /// The values of a row that leaves all the columns out.
-    pub(crate) fn defaults(&self) -> Vec<Option<DataType>> {
-        let columns = self.schema.iter();
-        columns
-            .map(|column| column.default_value().cloned())
-            .collect()
     }
 
     /// The position of the row with this id.
@@ -343,10 +569,7 @@ mod tests {
 
     #[test]
     fn a_column_is_read_with_its_constraints_and_written_back() {
-        let foreign_key = Constraint::ForeignKey {
-            ref_table: "teams".to_string(),
-            ref_column: "id".to_string(),
-        };
+        let foreign_key = Constraint::ForeignKey(Reference::new("teams", "id"));
         let check = Constraint::Check("age >= 18 AND age <> 99".to_string());
         for (text, expected) in [
             ("nome TEXT", column("nome", "TEXT", vec![])),
@@ -378,6 +601,32 @@ mod tests {
                     ],
                 ),
             ),
+            (
+                "twice INTEGER GENERATED ALWAYS AS (age * 2) VIRTUAL",
+                column(
+                    "twice",
+                    "INTEGER",
+                    vec![Constraint::Virtual("age * 2".to_string())],
+                ),
+            ),
+            (
+                "at TEXT DEFAULT CURRENT_TIMESTAMP",
+                column(
+                    "at",
+                    "TEXT",
+                    vec![Constraint::DefaultExpression(
+                        "CURRENT_TIMESTAMP".to_string(),
+                    )],
+                ),
+            ),
+            (
+                "key BLOB DEFAULT (RANDOMBLOB(16))",
+                column(
+                    "key",
+                    "BLOB",
+                    vec![Constraint::DefaultExpression("RANDOMBLOB(16)".to_string())],
+                ),
+            ),
         ] {
             assert_eq!(text.parse::<ColumnSchema>().unwrap(), expected);
             assert_eq!(expected.to_string(), text);
@@ -400,7 +649,6 @@ mod tests {
             "nome TEXT DEFAULT outro",
             "nome TEXT DEFAULT 'x' DEFAULT 'y'",
             "nome TEXT GENERATED ALWAYS AS (outro)",
-            "nome TEXT GENERATED ALWAYS AS (outro) VIRTUAL",
             "nome TEXT GENERATED ALWAYS AS (outro) STORED DEFAULT 'x'",
             "nome TEXT AS (outro) STORED AS (outro) STORED",
             "nome TEXT GENERATED ALWAYS AS (COUNT(*)) STORED",

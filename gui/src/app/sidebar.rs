@@ -258,7 +258,11 @@ fn sections(session: &Session, saved: &[SavedQuery], filter: &str) -> Vec<Sectio
                         column: index.column.clone(),
                     },
                     name: index.name.clone(),
-                    note: format!("{}.{}", index.table, index.column),
+                    // What it is on can be as long as a statement.
+                    note: match index.column.starts_with('(') {
+                        true => index.table.clone(),
+                        false => format!("{}.{}", index.table, index.column),
+                    },
                     on: false,
                 })
                 .collect(),

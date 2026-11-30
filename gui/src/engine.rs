@@ -38,6 +38,7 @@ pub struct TableInfo {
 pub struct IndexInfo {
     pub name: String,
     pub table: String,
+    /// The column it is on, or all that it is on.
     pub column: String,
 }
 
@@ -60,7 +61,10 @@ pub fn indexes(db: &FerrousDB) -> Vec<IndexInfo> {
         .map(|(name, index)| IndexInfo {
             name: name.clone(),
             table: index.table_name().to_string(),
-            column: index.column_name().to_string(),
+            column: match index.column_name() {
+                Some(column) => column.to_string(),
+                None => index.on_sql(),
+            },
         })
         .collect();
     indexes.sort_by_key(|index| (index.name.to_lowercase(), index.name.clone()));
@@ -1258,7 +1262,7 @@ mod tests {
     #[test]
     fn a_trigger_does_not_undo_what_together_means() {
         let text = "CREATE TABLE x (a INT); INSERT INTO x VALUES (1);\n\
-                    CREATE TRIGGER IF NOT EXISTS g AFTER UPDATE ON x FOR EACH ROW\n\
+                    CREATE TRIGGER IF NOT EXISTS g BEFORE UPDATE ON x FOR EACH ROW\n\
                     BEGIN\n  UPDATE x SET a = 2;\nEND;";
         let mut db = db(&[]);
         let ran = run(&mut db, text, true);
@@ -1271,8 +1275,12 @@ mod tests {
         let failure = ran.steps[2].result.as_ref().unwrap_err();
         assert_eq!(
             failure.message,
-            "O motor não tem gatilhos: o comando CREATE TRIGGER não é aceito."
+            "O motor não aceita gatilho que não seja AFTER."
         );
+        let text = text.replace("BEFORE", "AFTER");
+        let ran = run(&mut db, &text, true);
+        assert!(ran.is_fine(), "{:?}", ran.note);
+        assert!(db.triggers.contains_key("g"));
         // Alone, the word is still the end of a transaction.
         assert!(script("END")[0].is_of_transaction());
     }

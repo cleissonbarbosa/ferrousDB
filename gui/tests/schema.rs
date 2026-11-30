@@ -961,3 +961,38 @@ fn the_diagram_follows_the_tables() {
     settle(&mut empty);
     empty.get_by_label("O diagrama aparece quando houver tabelas.");
 }
+
+/// What has no field is shown, and nothing that is changed takes it away.
+#[test]
+fn what_is_defined_in_sql_is_shown_and_kept() {
+    let mut db = FerrousDB::in_memory();
+    for statement in [
+        "CREATE TABLE recursos (id TEXT PRIMARY KEY DEFAULT (LOWER(HEX(RANDOMBLOB(16)))), dono TEXT AS (UPPER(id)) VIRTUAL, pai TEXT, versao INTEGER DEFAULT 1, CONSTRAINT pai_existe FOREIGN KEY (pai) REFERENCES recursos (id) ON DELETE SET NULL ON UPDATE CASCADE, UNIQUE (pai, versao))",
+        "CREATE INDEX por_pai ON recursos (pai, versao DESC) WHERE versao > 1",
+        "CREATE TRIGGER nova_versao AFTER UPDATE ON recursos WHEN NEW.versao = OLD.versao BEGIN UPDATE recursos SET versao = OLD.versao + 1 WHERE id = NEW.id; END",
+        "INSERT INTO recursos (id) VALUES ('a')",
+    ] {
+        db.execute(statement).unwrap();
+    }
+    let mut window = window_with(db, Theme::Light, vec2(1360.0, 820.0));
+    session(&mut window).open_structure("recursos");
+    settle(&mut window);
+    let shown = [
+        "CONSTRAINT pai_existe FOREIGN KEY (pai) REFERENCES recursos (id) ON DELETE SET NULL ON UPDATE CASCADE",
+        "UNIQUE (pai, versao)",
+        "INDEX por_pai (pai, versao DESC) WHERE versao > 1",
+        "TRIGGER nova_versao AFTER UPDATE ON recursos FOR EACH ROW WHEN NEW.versao = OLD.versao",
+    ];
+    for text in shown {
+        window.get_by_label(text);
+    }
+    if let Ok(path) = std::env::var("FERROUS_SHOW") {
+        window.render().unwrap().save(path).unwrap();
+    }
+
+    write(&mut window, "Nome da tabela", "coisas");
+    assert!(
+        problem(&mut window).is_some_and(|told| told.contains("o gatilho nova_versao")),
+        "what a trigger needs is told"
+    );
+}

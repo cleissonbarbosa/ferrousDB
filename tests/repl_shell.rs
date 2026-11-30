@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ferrous_db::{Constraint, FerrousDB, IndexType};
+use ferrous_db::{Constraint, FerrousDB, IndexType, Reference};
 
 /// A directory of its own for one test, removed when dropped.
 struct TempDir(PathBuf);
@@ -392,6 +392,68 @@ fn a_blank_line_ends_an_unfinished_statement() {
     }
 }
 
+/// A list of columns is often written in groups.
+#[test]
+fn a_blank_line_inside_brackets_ends_nothing() {
+    let dir = TempDir::new();
+    let session = run(
+        &dir,
+        "CREATE TABLE t (\n    -- the key\n    a TEXT PRIMARY KEY,\n\n    start TEXT,\n\n   \n    \
+         \"end\" TEXT\n\n) STRICT;\nINSERT INTO t VALUES (\n\n'1', 'x',\n\n'y');\n",
+    );
+    session.assert_ok();
+    assert_eq!(session.errors(), 0, "{}", session.stdout);
+    assert_eq!(dir.column("t", "start"), ["x"]);
+    assert_eq!(dir.column("t", "end"), ["y"]);
+
+    // What follows a list that was left open is still run.
+    for next in [
+        "INSERT INTO t (a) VALUES ('2')",
+        ".tables\nINSERT INTO t (a) VALUES ('2');",
+        "  insert into t (a)\nvalues ('2');",
+    ] {
+        let dir = TempDir::new();
+        let session = run(
+            &dir,
+            format!("CREATE TABLE t (a TEXT);\nCREATE TABLE u (\n  a INT,\n\n{next}\n"),
+        );
+        session.assert_ok();
+        assert_eq!(session.errors(), 1, "{next}: {}", session.stdout);
+        assert_eq!(dir.column("t", "a"), ["2"], "{next}");
+    }
+}
+
+#[test]
+fn an_index_waits_for_its_where() {
+    let dir = dir_with_rows();
+    let session = run(
+        &dir,
+        "CREATE INDEX first ON t (a)\n.indexes\nCREATE INDEX second ON t (a)\nWHERE a > 1;\n.indexes\n",
+    );
+    session.assert_contains("first on t (a)");
+    // Never as an index of all the rows.
+    assert!(
+        !session.stdout.contains("second on t (a)\n"),
+        "{}",
+        session.stdout
+    );
+}
+
+#[test]
+fn foreign_keys_are_on_and_stay_on() {
+    let dir = TempDir::new();
+    let session = run(
+        &dir,
+        "PRAGMA foreign_keys = ON\nPRAGMA foreign_keys;\nPRAGMA foreign_keys = OFF;\n\
+         CREATE TABLE t (a INT)\npragma FOREIGN_KEYS(1);\n",
+    );
+    session.assert_ok();
+    assert_eq!(session.errors(), 1, "{}", session.stdout);
+    session.assert_contains("Foreign keys are always enforced");
+    session.assert_contains("foreign_keys = OFF, as foreign keys are always enforced, is not");
+    session.assert_contains("foreign_keys\n------------\n           1\n(1 row)");
+}
+
 #[test]
 fn what_is_left_at_the_end_of_the_input_is_run() {
     for (rest, errors, rows) in [
@@ -462,21 +524,46 @@ fn quoted_text_is_never_read_as_sql() {
     assert_eq!(stored[3..], expected);
 }
 
-/// Nothing inside a trigger is run, and its end ends no transaction.
+/// Nothing inside a trigger is run by itself, and its end ends no transaction.
 #[test]
-fn a_trigger_is_refused_whole() {
-    let refused = "Unsupported SQL command: CREATE TRIGGER";
-    for trigger in [
-        "CREATE TRIGGER g AFTER UPDATE ON t BEGIN UPDATE t SET a = 9; END;",
-        "CREATE TRIGGER IF NOT EXISTS g\nAFTER UPDATE ON t\nFOR EACH ROW\nWHEN NEW.a = OLD.a\n\
-         BEGIN\n    UPDATE t\n    SET\n        a = 9,\n        b = 'x'\n    WHERE a = NEW.a;\nEND;",
+fn a_trigger_is_taken_whole() {
+    let created = "Trigger 'g' created";
+    for (trigger, told) in [
+        (
+            "CREATE TRIGGER g AFTER UPDATE ON t BEGIN UPDATE t SET a = 9; END;",
+            created,
+        ),
+        (
+            "CREATE TRIGGER IF NOT EXISTS g\nAFTER UPDATE ON t\nFOR EACH ROW\nWHEN NEW.a = OLD.a\n\
+             BEGIN\n    UPDATE t\n    SET\n        a = 9,\n        b = 'x'\n\n    WHERE a = NEW.a;\nEND;",
+            created,
+        ),
+        (
+            "CREATE TRIGGER g AFTER\nUPDATE ON t\nBEGIN\n\nINSERT INTO t (a) VALUES (9);\n\n\
+             UPDATE t SET b = CASE WHEN NEW.a > 1 THEN 'END;'\nELSE 'x' END;\nEND\n;",
+            created,
+        ),
         // What is inside looks like something else to run.
-        "CREATE TRIGGER g AFTER\nUPDATE ON t\nBEGIN\n\nDELETE FROM t;\n\n.tables\nexit\n\
-         INSERT INTO t (a) VALUES (9);\nEND;",
-        "CREATE TRIGGER g BEFORE INSERT ON t\nBEGIN\nSELECT CASE WHEN a > 1 THEN 'END;'\nELSE 'x'\n\
-         END;\nUPDATE t SET a = 9;\nEND\n;",
-        "create temp trigger g\ninsert on t begin delete from t; end;",
+        (
+            "CREATE TRIGGER g AFTER\nUPDATE ON t\nBEGIN\n\nUPDATE t SET a = 9;\n\n.tables\nexit\n\
+             INSERT INTO t (a) VALUES (9);\nEND;",
+            ". in a trigger is not supported",
+        ),
+        (
+            "CREATE TRIGGER g AFTER INSERT ON t\nBEGIN\nSELECT CASE WHEN a > 1 THEN 'END;'\nELSE 'x'\n\
+             END;\nUPDATE t SET a = 9;\nEND\n;",
+            "SELECT in a trigger is not supported",
+        ),
+        (
+            "CREATE TRIGGER g BEFORE INSERT ON t\nBEGIN\nUPDATE t SET a = 9;\nEND\n;",
+            "A BEFORE trigger is not supported",
+        ),
+        (
+            "create temp trigger g\ninsert on t begin update t set a = 9; end;",
+            "temp in CREATE TRIGGER is not supported",
+        ),
     ] {
+        let errors = usize::from(told != created);
         let after = "INSERT INTO t (a) VALUES (4)";
         let text = format!("{trigger}\n{after};\n");
         let in_transaction = format!("BEGIN;\n{trigger}\nROLLBACK;\n{after};\n");
@@ -485,17 +572,17 @@ fn a_trigger_is_refused_whole() {
             fs::write(dir.file("script.sql"), &text).unwrap();
             let session = run(&dir, input);
             session.assert_ok();
-            assert_eq!(session.errors(), 1, "{input}: {}", session.stdout);
-            session.assert_contains(refused);
+            assert_eq!(session.errors(), errors, "{input}: {}", session.stdout);
+            session.assert_contains(told);
             session.assert_lacks("Transaction committed");
             assert_eq!(dir.column("t", "a"), ["1", "2", "3", "4"], "{input}");
         }
         // Nothing goes on after the first error.
         let dir = dir_with_rows();
         let session = run_with(dir.path(), &["-c", &text], "");
-        assert_eq!(session.status.code(), Some(1));
-        assert!(session.stderr.contains(refused), "{}", session.stderr);
-        assert_eq!(dir.column("t", "a"), ["1", "2", "3"], "{trigger}");
+        assert_eq!(session.status.code(), Some(errors as i32));
+        let rows = ["1", "2", "3", "4"];
+        assert_eq!(dir.column("t", "a"), rows[..4 - errors], "{trigger}");
     }
 }
 
@@ -503,15 +590,15 @@ fn a_trigger_is_refused_whole() {
 fn a_trigger_that_is_not_ended_runs_nothing() {
     for rest in [
         "CREATE TRIGGER g AFTER UPDATE ON t BEGIN DELETE FROM t;",
-        "CREATE TRIGGER g AFTER UPDATE ON t\nBEGIN\nDELETE FROM t;\n\nDELETE FROM t;\nEND",
-        "CREATE TRIGGER g AFTER UPDATE ON t\nBEGIN\nDELETE FROM t;\n\nSELECT a FROM t;\n",
+        "CREATE TRIGGER g AFTER UPDATE ON t\nBEGIN\nDELETE FROM t;\n\nDELETE FROM t\nEN",
+        "CREATE TRIGGER g AFTER UPDATE ON t\nBEGIN\nDELETE FROM t;\n\nUPDATE t SET a = 1;\n",
         "CREATE TRIGGER g AFTER",
     ] {
         let dir = dir_with_rows();
         let session = run(&dir, rest);
         session.assert_ok();
         assert_eq!(session.errors(), 1, "{rest}: {}", session.stdout);
-        session.assert_contains("Unsupported SQL command: CREATE TRIGGER");
+        session.assert_contains("found: ");
         assert_eq!(dir.column("t", "a"), ["1", "2", "3"], "{rest}");
     }
 }
@@ -531,7 +618,7 @@ fn what_is_no_trigger_ends_where_it_did() {
     session.assert_ok();
     session.assert_contains("Transaction committed");
     assert_eq!(session.errors(), 5, "{}", session.stdout);
-    session.assert_contains("Unsupported SQL command: DROP TRIGGER");
+    session.assert_contains("Trigger 'g' not found");
     assert_eq!(
         dir.column("t", "a"),
         ["1", "2", "3", "4", "5", "6", "7", "8"]
@@ -759,10 +846,7 @@ fn schema_and_indexes_show_what_the_library_created() {
     columns[1].constraints = vec![
         Constraint::Unique,
         Constraint::Check("b <> ''".to_string()),
-        Constraint::ForeignKey {
-            ref_table: "strict".to_string(),
-            ref_column: "b".to_string(),
-        },
+        Constraint::ForeignKey(Reference::new("strict", "b")),
     ];
     db.create_table("strict", columns).unwrap();
     for (table, column) in [("t", "b"), ("t", "a"), ("strict", "a")] {
@@ -992,7 +1076,7 @@ fn errors_in_a_file_say_where_and_do_not_hide_what_follows() {
          SELEC\n  1\n;\n\
          .bogus\n\
          INSERT INTO t (a) VALUES (5);\n\
-         CREATE TRIGGER x AFTER INSERT ON t\n\
+         CREATE TRIGGER x BEFORE INSERT ON t\n\
          BEGIN\n\
            DELETE FROM t;\n\
          END;\n\
@@ -1009,7 +1093,7 @@ fn errors_in_a_file_say_where_and_do_not_hide_what_follows() {
     // The DELETE and the END are part of the trigger, which is refused as a
     // whole.
     session.assert_contains(
-        "Error: Parse error: Unsupported SQL command: CREATE TRIGGER (bad.sql, lines 7 to 10)\n",
+        "Error: Parse error: A BEFORE trigger is not supported (bad.sql, lines 7 to 10)\n",
     );
     session.assert_lacks("no transaction");
     session.assert_contains(" (bad.sql, line 11)\n");

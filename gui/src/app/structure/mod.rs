@@ -5,10 +5,10 @@ mod columns;
 mod indexes;
 
 use egui::{
-    accesskit::Role, pos2, vec2, Align, Align2, Button, Frame, Id, Layout, Margin, Panel, Rect,
-    RichText, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
+    accesskit::Role, pos2, vec2, Align, Align2, Button, Frame, Id, Label, Layout, Margin, Panel,
+    Rect, RichText, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
 };
-use ferrous_db::FerrousDB;
+use ferrous_db::{sql_name, FerrousDB, TableConstraint};
 
 use self::cells::{written, Event, Field, PADDING, SIDE};
 use super::{
@@ -72,6 +72,7 @@ pub fn show(
                 &mut view,
             );
             indexes::show(ui, t, tab, focus, editable, &mut events, &mut view);
+            in_sql(ui, t, tab);
             if !is_new {
                 uses(ui, t, tab, &mut view);
             }
@@ -326,6 +327,34 @@ fn section(ui: &mut Ui, title: &str, note: &str, t: &Tokens) -> Rect {
         t.muted,
     );
     rect
+}
+
+/// What the table has that can only be changed in SQL: the constraints that are
+/// of no column alone, the indexes on more than one, and the triggers.
+fn in_sql(ui: &mut Ui, t: &Tokens, tab: &StructureTab) {
+    let Some(base) = &tab.base else {
+        return;
+    };
+    let constraints = base.constraints.iter().map(TableConstraint::to_sql);
+    let indexes = base.other_indexes.iter();
+    let indexes = indexes.map(|index| format!("INDEX {} {}", sql_name(&index.name), index.on));
+    let triggers = base.triggers.iter().map(|trigger| {
+        let header = trigger.header();
+        header.trim_start_matches("CREATE ").to_string()
+    });
+    let lines: Vec<String> = constraints.chain(indexes).chain(triggers).collect();
+    if lines.is_empty() {
+        return;
+    }
+    section(ui, "Definido em SQL", "Para mudar, use uma consulta.", t);
+    for line in lines {
+        ui.horizontal(|ui| {
+            ui.set_min_height(26.0);
+            ui.add_space(SIDE);
+            let text = RichText::new(line).font(theme::mono()).color(t.ink);
+            ui.add(Label::new(text).extend());
+        });
+    }
 }
 
 /// What points to the table.

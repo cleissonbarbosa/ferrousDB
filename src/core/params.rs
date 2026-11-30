@@ -210,7 +210,7 @@ pub(crate) fn bind(
 
 /// A token for a value that the parser takes for a value and nothing else, and
 /// that no text is read as.
-fn token_of(value: Option<&DataType>) -> Token {
+pub(crate) fn token_of(value: Option<&DataType>) -> Token {
     match value {
         None => Token::Placeholder(NULL.to_string()),
         Some(DataType::Boolean(true)) => Token::Placeholder(TRUE.to_string()),

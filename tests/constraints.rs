@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use ferrous_db::{ColumnSchema, Constraint, DataType, FerrousDB, FerrousDBError, Table};
+use ferrous_db::{ColumnSchema, Constraint, DataType, FerrousDB, FerrousDBError, Reference, Table};
 
 /// A directory of its own for one test, removed when dropped.
 struct TempDir(PathBuf);
@@ -97,10 +97,7 @@ fn constraints_of(db: &FerrousDB, table: &str) -> Vec<(String, Vec<Constraint>)>
 }
 
 fn foreign_key(ref_table: &str, ref_column: &str) -> Constraint {
-    Constraint::ForeignKey {
-        ref_table: ref_table.to_string(),
-        ref_column: ref_column.to_string(),
-    }
+    Constraint::ForeignKey(Reference::new(ref_table, ref_column))
 }
 
 fn check(text: &str) -> Constraint {
@@ -168,14 +165,11 @@ fn create_table_refuses_what_it_cannot_keep() {
         ("(a INT AUTO_INCREMENT)", "AUTO_INCREMENT"),
         ("(a TEXT COLLATE nocase)", "COLLATE"),
         ("(a INT COMMENT 'x')", "COMMENT"),
-        ("(a INT, b INT GENERATED ALWAYS AS (a) VIRTUAL)", "VIRTUAL"),
         ("(a INT CONSTRAINT positive CHECK (a > 0))", "positive"),
-        ("(a INT, CONSTRAINT one_a UNIQUE (a))", "one_a"),
         ("(a INT, CONSTRAINT k PRIMARY KEY (a))", "CONSTRAINT k"),
         ("(a INT UNIQUE DEFERRABLE)", "DEFERRABLE"),
         ("(a INT, UNIQUE (a) NOT ENFORCED)", "NOT ENFORCED"),
         ("(a INT, b INT, PRIMARY KEY (a, b))", "(a, b)"),
-        ("(a INT, b INT, UNIQUE (a, b))", "(a, b)"),
         ("(a INT, UNIQUE KEY name (a))", "name"),
         ("(a INT, INDEX (a))", "INDEX"),
         (
@@ -185,22 +179,22 @@ fn create_table_refuses_what_it_cannot_keep() {
         ("(a INT REFERENCES p)", "REFERENCES p"),
         ("(a INT REFERENCES p (id, plain))", "id, plain"),
         (
-            "(a INT REFERENCES p (id) ON DELETE CASCADE)",
-            "ON DELETE CASCADE",
+            "(a INT REFERENCES p (id) ON UPDATE SET DEFAULT)",
+            "ON UPDATE SET DEFAULT",
         ),
         (
-            "(a INT REFERENCES p (id) ON DELETE SET NULL)",
-            "ON DELETE SET NULL",
+            "(a INT, b INT AS (a) STORED REFERENCES p (id) ON DELETE SET NULL)",
+            "Column b is generated, so its foreign key cannot give it a value",
         ),
         (
-            "(a INT REFERENCES p (id) ON UPDATE CASCADE)",
-            "ON UPDATE CASCADE",
+            "(a INT, b INT AS (a) STORED REFERENCES p (id) ON UPDATE CASCADE)",
+            "Column b is generated, so its foreign key cannot give it a value",
         ),
         (
             "(a INT, FOREIGN KEY (a) REFERENCES p (id) ON DELETE SET DEFAULT)",
             "ON DELETE SET DEFAULT",
         ),
-        ("(a INT) STRICT", "after the columns"),
+        ("(a INT) STRICT, WITHOUT ROWID", "found: ,"),
         ("(a INT) WITHOUT ROWID", "after the columns"),
         ("(a INT) ENGINE=InnoDB", "after the columns"),
         ("(a INT) PARTITION BY a", "after the columns"),

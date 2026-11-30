@@ -268,7 +268,8 @@ impl<'s> Finder<'s> {
         let source = &sources.sources[at];
         let schema = &source.table.schema;
         for (left, position) in &pairs {
-            let is_of = |index: &&&'s Index| index.column_name() == schema[*position].name;
+            let name = schema[*position].name.as_str();
+            let is_of = |index: &&&'s Index| index.column_name() == Some(name);
             if let Some(index) = source.indexes.iter().find(is_of) {
                 return Finder::Index(*left, index);
             }

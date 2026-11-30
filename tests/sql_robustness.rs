@@ -787,7 +787,8 @@ fn broken_promise(db: &FerrousDB) -> Option<String> {
             return Some(format!("index {} is on no table", name));
         };
         for (position, row) in table.rows.iter().enumerate() {
-            if let Some(value) = table.value(row, index.column_name()) {
+            let column = index.column_name().unwrap_or_default();
+            if let Some(value) = table.value(row, column) {
                 let found = index.find(value);
                 if !found.is_some_and(|positions| positions.contains(&position)) {
                     return Some(format!("index {} has no row {}", name, position));
@@ -816,18 +817,15 @@ fn is_satisfied(db: &FerrousDB, table: &Table, column: &str, constraint: &Constr
         Constraint::NotNull => all_present,
         Constraint::Unique => all_distinct,
         Constraint::PrimaryKey => all_present && all_distinct,
-        Constraint::ForeignKey {
-            ref_table,
-            ref_column,
-        } => db.tables.get(ref_table).is_some_and(|referenced| {
+        Constraint::ForeignKey(to) => db.tables.get(&to.table).is_some_and(|referenced| {
             present.iter().all(|value| {
                 let mut keys = referenced.rows.iter();
-                keys.any(|row| referenced.value(row, ref_column) == Some(value))
+                keys.any(|row| referenced.value(row, &to.column) == Some(value))
             })
         }),
-        Constraint::Default(_) => true,
+        Constraint::Default(_) | Constraint::DefaultExpression(_) => true,
         // What a query computes from each row is what the row has.
-        Constraint::Generated(expression) => {
+        Constraint::Generated(expression) | Constraint::Virtual(expression) => {
             let name = ferrous_db::sql_name(&table.name);
             let computed = db.query(&format!("SELECT {expression} FROM {name}"));
             let same = |(computed, kept): (&Option<DataType>, &Option<&DataType>)| {
@@ -1715,7 +1713,7 @@ fn a_create_table_that_cannot_be_honoured_is_refused() {
         "CREATE TABLE d (a INT REFERENCES missing (a))",
         "CREATE TABLE d (a INT CHECK (missing > 0))",
         "CREATE TABLE d (a INT CHECK (a LIKE 'x'))",
-        "CREATE TABLE d (a INT) STRICT",
+        "CREATE TABLE d (a INT) WITHOUT ROWID",
         "CREATE TABLE d (a INT) PARTITION BY (a)",
     ]);
 }

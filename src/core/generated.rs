@@ -6,6 +6,10 @@
 //! table and computes the column before the constraints are checked. Nothing
 //! else gives it a value.
 //!
+//! One that is [`Constraint::Virtual`] is the same but in the file, which does
+//! not have its values. They are computed when it is read, which is the same
+//! as whenever a row is: they are only made from what is in the row.
+//!
 //! An expression names plain columns of its own row. None names another
 //! generated column, so they are computed in any order.
 
@@ -13,6 +17,7 @@ use std::{borrow::Cow, collections::HashMap};
 
 use super::{
     condition,
+    constraints::not_the_same,
     error_handling::FerrousDBError,
     names,
     row::{DataType, Row, Slot},
@@ -104,6 +109,21 @@ impl Generated {
     /// Whether the column at a position is one of them.
     pub(crate) fn has(&self, position: usize) -> bool {
         self.0.iter().any(|one| one.position == position)
+    }
+
+    /// Computes those that are not in the file for the rows that were read
+    /// from it.
+    pub(crate) fn fill_virtual(table: &mut Table) -> Result<(), FerrousDBError> {
+        let is_virtual = |one: &Computed| table.schema[one.position].is_virtual();
+        let mut generated = Generated::of(table)?;
+        generated.0.retain(is_virtual);
+        if generated.is_empty() {
+            return Ok(());
+        }
+        for row in &mut table.rows {
+            generated.fill(&mut row.values)?;
+        }
+        Ok(())
     }
 
     /// Computes them all for a row that is new, of values in the order of the
@@ -239,10 +259,11 @@ pub(crate) fn refuse_value(column: &ColumnSchema) -> Result<(), FerrousDBError> 
 /// second one, or a default.
 pub(crate) fn check_alone(column: &ColumnSchema) -> Result<(), FerrousDBError> {
     let constraints = column.constraints.iter();
-    let expressions = constraints.filter(|one| matches!(one, Constraint::Generated(_)));
+    let expressions =
+        constraints.filter(|one| matches!(one, Constraint::Generated(_) | Constraint::Virtual(_)));
     match expressions.count() {
         0 => Ok(()),
-        1 if column.default_value().is_some() => Err(with_default(&column.name)),
+        1 if column.has_default() => Err(with_default(&column.name)),
         1 => Ok(()),
         _ => Err(mistake(format!(
             "Column '{}' has more than one GENERATED",
@@ -260,6 +281,9 @@ pub(crate) fn with_default(column: &str) -> FerrousDBError {
 /// Reads the text of an expression that a column is generated from.
 fn read(text: &str) -> Result<Scalar, FerrousDBError> {
     let expression = Scalar::read(text)?;
+    if let Some(function) = expression.volatile() {
+        return Err(not_the_same("A generated column", function));
+    }
     match expression.has_aggregate() {
         true => Err(mistake(format!(
             "A column cannot be generated from the rows of a group, as in \"{text}\""

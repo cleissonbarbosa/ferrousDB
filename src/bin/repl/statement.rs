@@ -220,9 +220,13 @@ pub enum Readiness {
 /// Classifies a statement with nothing left open.
 pub fn readiness(statement: &str) -> Readiness {
     match parse_sql(statement) {
-        Ok(SQLCommand::DeleteFrom { .. } | SQLCommand::Update { .. }) => {
-            Readiness::CompleteUnlessNarrowed
-        }
+        // The WHERE of an index is as much a part of it: without it, the index
+        // is of all the rows.
+        Ok(
+            SQLCommand::DeleteFrom { .. }
+            | SQLCommand::Update { .. }
+            | SQLCommand::CreateIndex { .. },
+        ) => Readiness::CompleteUnlessNarrowed,
         // `CREATE TABLE t` is accepted, but the columns are usually on the
         // lines that follow.
         Ok(SQLCommand::CreateTable { columns, .. }) if columns.is_empty() => Readiness::Unfinished,
@@ -286,8 +290,29 @@ pub fn starting_word(text: &str) -> Option<Keyword> {
             | Keyword::COMMIT
             | Keyword::END
             | Keyword::ROLLBACK
+            | Keyword::PRAGMA
     )
     .then_some(keyword)
+}
+
+/// Whether `line`, after a blank one, starts a statement and not the next item
+/// of what `unfinished` has in brackets that are still open.
+///
+/// Columns are called `start` and `end` often enough, so only the words that
+/// nobody calls one by are taken for the start of a statement.
+pub fn leaves_brackets_open(unfinished: &str, line: &str) -> bool {
+    match starting_word(line) {
+        Some(
+            word @ (Keyword::SELECT
+            | Keyword::INSERT
+            | Keyword::UPDATE
+            | Keyword::DELETE
+            | Keyword::CREATE
+            | Keyword::DROP
+            | Keyword::ALTER),
+        ) => !goes_on_with(unfinished, line, word),
+        _ => false,
+    }
 }
 
 /// Whether `line`, which starts with `word`, can carry on `unfinished`.

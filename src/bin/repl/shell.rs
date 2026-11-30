@@ -112,6 +112,12 @@ impl Source {
         self.lossy = false;
     }
 
+    /// Whether the last line so far is blank.
+    fn is_left_blank(&self) -> bool {
+        let last = self.text.rsplit('\n').next();
+        last.is_some_and(|line| line.trim().is_empty())
+    }
+
     /// Whether `line` cannot be part of the waiting statement.
     fn is_ended_by(&self, line: &str) -> bool {
         let next = || statement::starting_word(line);
@@ -120,6 +126,9 @@ impl Source {
             State::Unfinished if self.mode != Mode::Script => {
                 commands::is_command(line)
                     || next().is_some_and(|word| !statement::goes_on_with(&self.text, line, word))
+            }
+            State::Parenthesized if self.mode != Mode::Script && self.is_left_blank() => {
+                commands::is_command(line) || statement::leaves_brackets_open(&self.text, line)
             }
             _ => false,
         }
@@ -284,6 +293,12 @@ impl Shell {
             if source.is_interactive() {
                 self.out
                     .line("(inside the body of a trigger: end it with 'END;')")?;
+            }
+        } else if source.state == State::Parenthesized && blank {
+            // Long lists, such as the columns of a table, have blank lines.
+            if source.is_interactive() {
+                self.out
+                    .line("(inside brackets: close them, then end with ';')")?;
             }
         } else if blank && source.mode != Mode::Script {
             return self.run_waiting(source);
