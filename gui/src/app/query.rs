@@ -11,7 +11,10 @@ use super::{
     command::Command,
     session::QueryTab,
     table_tab::Copied,
-    widgets::{focus_ring, keycap, list_key, message, moved, primary, toolbar, ListKey},
+    widgets::{
+        focus_ring, icon_button, keycap, labeled_icon_button, list_key, message, moved,
+        primary_icon, toolbar, Icon, ListKey,
+    },
 };
 use crate::{
     editor::{self, complete::Catalog},
@@ -21,8 +24,8 @@ use crate::{
     theme::{self, Tokens},
 };
 
-/// Room the buttons at the right need.
-const SAVE_AND_HISTORY: f32 = 230.0;
+/// Room the icon buttons at the right need.
+const SAVE_AND_HISTORY: f32 = 84.0;
 /// Results laid out before and after the one that is shown.
 const AROUND: usize = 60;
 /// Least height left for the editor.
@@ -58,12 +61,13 @@ pub fn show(
     let t = Tokens::of(ui);
     let mut view = View::default();
     toolbar(ui, t, |ui| {
-        if primary(ui, t, Command::Run.name(), can.run).clicked() {
+        if primary_icon(ui, t, Icon::Play, Command::Run.name(), can.run).clicked() {
             view.command = Some(Command::Run);
         }
         let several = tab.editor.statement_count() > 1;
-        let all = egui::Button::new(Command::RunAll.name());
-        if several && ui.add_enabled(can.run, all).clicked() {
+        if several
+            && labeled_icon_button(ui, t, Icon::PlayAll, Command::RunAll.name(), can.run).clicked()
+        {
             view.command = Some(Command::RunAll);
         }
         if several {
@@ -83,12 +87,29 @@ pub fn show(
             return;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Histórico").clicked() {
+            if icon_button(
+                ui,
+                t,
+                Icon::History,
+                "Histórico",
+                "Histórico de consultas (Ctrl+H)",
+                true,
+            )
+            .clicked()
+            {
                 view.command = Some(Command::History);
             }
-            let save = egui::Button::new(Command::SaveQuery.name());
             let some = !tab.editor.text.trim().is_empty();
-            if ui.add_enabled(some, save).clicked() {
+            if icon_button(
+                ui,
+                t,
+                Icon::Save,
+                Command::SaveQuery.name(),
+                "Salvar consulta (Ctrl+S)",
+                some,
+            )
+            .clicked()
+            {
                 view.command = Some(Command::SaveQuery);
             }
         });
@@ -213,9 +234,8 @@ fn results(
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.label(RichText::new(told).font(theme::body()).color(t.muted));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let size = vec2(0.0, 24.0);
-                            let export = egui::Button::new("Exportar…").min_size(size);
-                            if ui.add(export).clicked() {
+                            if labeled_icon_button(ui, t, Icon::Export, "Exportar…", true).clicked()
+                            {
                                 view.command = Some(Command::Export);
                             }
                         });

@@ -1,15 +1,19 @@
 //! What is shown when no database is open.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 use egui::{
-    accesskit::Role, pos2, vec2, Align2, CornerRadius, Frame, Id, Margin, Painter, Rect, RichText,
-    Sense, Stroke, StrokeKind, Ui, WidgetInfo,
+    accesskit::Role, pos2, vec2, Align2, Color32, ColorImage, CornerRadius, Frame, Id, Margin,
+    Painter, Rect, RichText, Sense, Stroke, StrokeKind, TextureFilter, TextureHandle,
+    TextureOptions, Ui, WidgetInfo,
 };
 
 use super::{
     command::Command,
-    widgets::{keycap, list_key, moved, pill, primary, ListKey},
+    widgets::{keycap, list_key, moved, paint_icon, pill, primary, Icon, ListKey},
 };
 use crate::{
     files,
@@ -28,6 +32,7 @@ pub struct StartState {
     missing: Option<Vec<PathBuf>>,
     pub id: Option<Id>,
     focused: bool,
+    logo: Option<TextureHandle>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,11 +71,20 @@ pub fn show(
             ui.set_max_width(WIDTH.min(ui.available_width()));
             ui.spacing_mut().item_spacing.y = 0.0;
 
-            // Brand header: geometric emblem + title + subtitle.
+            // Brand header: project icon + title + subtitle.
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
-                let (emblem_rect, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
-                paint_emblem(ui.painter(), t, emblem_rect);
+                let logo = state.logo.get_or_insert_with(|| {
+                    ui.ctx().load_texture(
+                        "ferrousdb-logo",
+                        logo_image().clone(),
+                        TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear)),
+                    )
+                });
+                let (emblem_rect, _) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                ui.painter()
+                    .image(logo.id(), emblem_rect, uv, Color32::WHITE);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal(|ui| {
@@ -193,41 +207,15 @@ fn empty_drop_card(ui: &mut Ui, t: &Tokens) {
         });
 }
 
-fn paint_emblem(painter: &Painter, t: &Tokens, rect: Rect) {
-    painter.rect_filled(rect, 9.0, t.accent);
-    // Minimal geometric database cylinder mark in `on_accent`.
-    let cx = rect.center().x;
-    let cy = rect.center().y;
-    let rx = 10.5;
-    let stroke = Stroke::new(1.8, t.on_accent);
-    // Top ellipse approximation + side walls + two horizontal bands.
-    let top_y = cy - 7.5;
-    let mid_y = cy;
-    let bot_y = cy + 7.5;
-    let arc_top = [
-        pos2(cx - rx, top_y),
-        pos2(cx - rx * 0.6, top_y - 3.0),
-        pos2(cx, top_y - 3.8),
-        pos2(cx + rx * 0.6, top_y - 3.0),
-        pos2(cx + rx, top_y),
-        pos2(cx + rx * 0.6, top_y + 3.0),
-        pos2(cx, top_y + 3.8),
-        pos2(cx - rx * 0.6, top_y + 3.0),
-        pos2(cx - rx, top_y),
-    ];
-    painter.add(egui::Shape::line(arc_top.to_vec(), stroke));
-    painter.line_segment([pos2(cx - rx, top_y), pos2(cx - rx, bot_y)], stroke);
-    painter.line_segment([pos2(cx + rx, top_y), pos2(cx + rx, bot_y)], stroke);
-    for y in [mid_y, bot_y] {
-        let curve = [
-            pos2(cx - rx, y),
-            pos2(cx - rx * 0.6, y + 2.8),
-            pos2(cx, y + 3.6),
-            pos2(cx + rx * 0.6, y + 2.8),
-            pos2(cx + rx, y),
-        ];
-        painter.add(egui::Shape::line(curve.to_vec(), stroke));
-    }
+fn logo_image() -> &'static ColorImage {
+    static IMAGE: OnceLock<ColorImage> = OnceLock::new();
+    IMAGE.get_or_init(|| {
+        let icon = eframe::icon_data::from_png_bytes(include_bytes!(
+            "../../assets/icon/ferrousdb-256.png"
+        ))
+        .expect("the icon is a PNG file");
+        ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba)
+    })
 }
 
 fn paint_db_icon(painter: &Painter, rect: Rect, color: egui::Color32) {
@@ -376,27 +364,19 @@ fn list(
 }
 
 fn forget_button(ui: &Ui, t: &Tokens, row: Rect, id: Id, name: &str) -> bool {
-    let rect = Rect::from_min_max(
-        pos2(row.right() - 82.0, row.top() + 13.0),
-        row.max - vec2(10.0, 13.0),
-    );
+    let rect = Rect::from_center_size(pos2(row.right() - 22.0, row.center().y), vec2(26.0, 26.0));
     let response = ui.interact(rect, id, Sense::CLICK);
     let label = format!("Remover {name} da lista");
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
     if response.hovered() {
-        ui.painter().rect_filled(rect, 4.0, t.danger_fill);
+        ui.painter().rect_filled(rect, 5.0, t.danger_fill);
     }
     let color = if response.hovered() {
         t.danger
     } else {
         t.muted
     };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "Remover",
-        theme::small(),
-        color,
-    );
+    paint_icon(ui.painter(), rect.center(), Icon::Close, color);
+    let response = response.on_hover_text("Remover da lista");
     response.clicked()
 }

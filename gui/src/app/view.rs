@@ -217,8 +217,17 @@ impl App {
                     stripe,
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    close = ui.button("Dispensar").clicked();
-                    ui.add_space(14.0);
+                    close = widgets::icon_button_borderless(
+                        ui,
+                        t,
+                        widgets::Icon::Close,
+                        "Dispensar",
+                        "Dispensar",
+                        true,
+                        vec2(24.0, 24.0),
+                    )
+                    .clicked();
+                    ui.add_space(10.0);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         let text = RichText::new(&notice.text).color(ink);
                         let label = ui.add(egui::Label::new(text).wrap());
@@ -330,23 +339,24 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                // Quick one-click theme toggle button.
+                // Quick one-click Sun/Moon theme toggle icon button.
                 let is_dark = ui.visuals().dark_mode;
-                let toggle_label = if is_dark { "Escuro" } else { "Claro" };
-                let toggle = ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(toggle_label)
-                                .font(crate::theme::tiny())
-                                .color(t.muted),
-                        )
-                        .fill(t.badge_fill)
-                        .stroke(egui::Stroke::NONE)
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .min_size(vec2(0.0, 20.0)),
-                    )
-                    .on_hover_text("Alternar tema claro e escuro");
-                if toggle.clicked() {
+                let (icon, tip) = if is_dark {
+                    (widgets::Icon::Moon, "Alternar para tema claro")
+                } else {
+                    (widgets::Icon::Sun, "Alternar para tema escuro")
+                };
+                if widgets::icon_button_borderless(
+                    ui,
+                    t,
+                    icon,
+                    "Alternar tema",
+                    tip,
+                    true,
+                    vec2(24.0, 22.0),
+                )
+                .clicked()
+                {
                     let next = if is_dark {
                         crate::settings::ThemeChoice::Light
                     } else {

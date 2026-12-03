@@ -4,7 +4,7 @@ use egui::{accesskit::Role, pos2, vec2, Id, Rect, Sense, Stroke, Ui, WidgetInfo}
 
 use super::{
     session::Session,
-    widgets::{focus_ring, list_key, moved, pill, ListKey},
+    widgets::{focus_ring, list_key, moved, paint_icon, pill, Icon, ListKey},
 };
 use crate::{
     format::{count, thousands},
@@ -14,7 +14,7 @@ use crate::{
 const HEIGHT: f32 = 38.0;
 const CLOSE: f32 = 20.0;
 const ADD: f32 = 34.0;
-const MORE: f32 = 62.0;
+const MORE: f32 = 34.0;
 
 #[derive(Default)]
 pub struct TabsState {
@@ -279,19 +279,15 @@ fn more_tabs(
         || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response))
     {
         ui.painter()
-            .rect_filled(rect.shrink2(vec2(0.0, 1.0)), 0.0, t.selection);
+            .rect_filled(rect.shrink2(vec2(0.0, 1.0)), 0.0, t.hover);
     }
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "Mais",
-        theme::body(),
-        t.ink,
-    );
+    let color = if response.hovered() { t.ink } else { t.muted };
+    paint_icon(ui.painter(), rect.center(), Icon::ChevronDown, color);
     let x = ui.painter().round_to_pixel_center(rect.left());
     ui.painter()
         .vline(x, rect.y_range(), Stroke::new(1.0, t.line));
     focus_ring(ui, t, &response, rect);
+    let response = response.on_hover_text("Mais abas");
     let mut action = None;
     egui::Popup::menu(&response).show(|ui| {
         egui::ScrollArea::vertical()

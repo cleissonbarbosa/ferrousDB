@@ -14,7 +14,7 @@ use self::cells::{written, Event, Field, PADDING, SIDE};
 use super::{
     command::Command,
     structure_tab::{Focus, StructureTab},
-    widgets::{focus_ring, message, primary, toolbar},
+    widgets::{focus_ring, icon_button, labeled_icon_button, message, primary, toolbar, Icon},
 };
 use crate::{
     editor,
@@ -110,23 +110,44 @@ fn take(tab: &mut StructureTab, before: &Draft, events: Vec<Event>) {
 
 fn tools(ui: &mut Ui, t: &Tokens, tab: &StructureTab, editable: bool, view: &mut View) {
     toolbar(ui, t, |ui| {
-        let mut button = |ui: &mut Ui, label: &str, enabled: bool, command: Command| {
-            if ui
-                .add_enabled(editable && enabled, Button::new(label))
-                .clicked()
-            {
-                view.command = Some(command);
-            }
-        };
-        button(ui, "Nova coluna", true, Command::InsertRow);
-        let label = delete_label(tab.selected_is_dropped());
-        button(ui, label, tab.selected.is_some(), Command::DeleteRow);
+        if labeled_icon_button(ui, t, Icon::Plus, "Nova coluna", editable).clicked() {
+            view.command = Some(Command::InsertRow);
+        }
+        let dropped = tab.selected_is_dropped();
+        let label = delete_label(dropped);
+        let del_icon = if dropped { Icon::Undo } else { Icon::Trash };
+        if labeled_icon_button(ui, t, del_icon, label, editable && tab.selected.is_some()).clicked()
+        {
+            view.command = Some(Command::DeleteRow);
+        }
         let (up, down) = (tab.can_move(true), tab.can_move(false));
-        button(ui, "Subir", up, Command::MoveUp);
-        button(ui, "Descer", down, Command::MoveDown);
-        if tab.base.is_some() && ui.available_width() > 110.0 {
+        if icon_button(
+            ui,
+            t,
+            Icon::ArrowUp,
+            "Subir",
+            "Mover coluna para cima (Alt+↑)",
+            editable && up,
+        )
+        .clicked()
+        {
+            view.command = Some(Command::MoveUp);
+        }
+        if icon_button(
+            ui,
+            t,
+            Icon::ArrowDown,
+            "Descer",
+            "Mover coluna para baixo (Alt+↓)",
+            editable && down,
+        )
+        .clicked()
+        {
+            view.command = Some(Command::MoveDown);
+        }
+        if tab.base.is_some() && ui.available_width() > 120.0 {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Ver linhas").clicked() {
+                if labeled_icon_button(ui, t, Icon::Table, "Ver linhas", true).clicked() {
                     view.command = Some(Command::Structure);
                 }
             });
@@ -214,8 +235,9 @@ fn script(ui: &mut Ui, t: &Tokens, tab: &StructureTab, busy: bool, view: &mut Vi
                             view.command = Some(Command::Discard);
                         }
                     }
-                    let copy = Button::new("Copiar SQL");
-                    if ui.add_enabled(!text.is_empty(), copy).clicked() {
+                    if labeled_icon_button(ui, t, Icon::Copy, "Copiar SQL", !text.is_empty())
+                        .clicked()
+                    {
                         ui.ctx().copy_text(text.clone());
                     }
                 });

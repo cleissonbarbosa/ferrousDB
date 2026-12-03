@@ -139,6 +139,460 @@ pub fn keycap(ui: &mut Ui, t: &Tokens, text: &str) {
         .galley(rect.center() - galley.size() / 2.0, galley, t.muted);
 }
 
+/// Crisp 14×14 geometric vector icons drawn directly with `egui::Painter`
+/// (zero font-glyph fallback dependency across platforms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Plus,
+    Minus,
+    Close,
+    ArrowUp,
+    ArrowDown,
+    ChevronDown,
+    Play,
+    PlayAll,
+    Save,
+    History,
+    Trash,
+    Undo,
+    Fit,
+    Layout,
+    Copy,
+    Table,
+    Export,
+    Sun,
+    Moon,
+}
+
+/// Paints `icon` centered inside a 14×14 box around `c` with `color`.
+pub fn paint_icon(painter: &egui::Painter, c: egui::Pos2, icon: Icon, color: egui::Color32) {
+    let s = Stroke::new(1.5, color);
+    let thin = Stroke::new(1.3, color);
+    match icon {
+        Icon::Plus => {
+            painter.line_segment([c - vec2(4.5, 0.0), c + vec2(4.5, 0.0)], s);
+            painter.line_segment([c - vec2(0.0, 4.5), c + vec2(0.0, 4.5)], s);
+        }
+        Icon::Minus => {
+            painter.line_segment([c - vec2(4.5, 0.0), c + vec2(4.5, 0.0)], s);
+        }
+        Icon::Close => {
+            for (x, y) in [(3.8, 3.8), (3.8, -3.8)] {
+                let d = vec2(x, y);
+                painter.line_segment([c - d, c + d], s);
+            }
+        }
+        Icon::ArrowUp => {
+            painter.line_segment([c + vec2(0.0, 4.5), c - vec2(0.0, 4.5)], s);
+            painter.add(egui::Shape::line(
+                vec![
+                    c + vec2(-3.5, -1.0),
+                    c + vec2(0.0, -4.5),
+                    c + vec2(3.5, -1.0),
+                ],
+                s,
+            ));
+        }
+        Icon::ArrowDown => {
+            painter.line_segment([c - vec2(0.0, 4.5), c + vec2(0.0, 4.5)], s);
+            painter.add(egui::Shape::line(
+                vec![c + vec2(-3.5, 1.0), c + vec2(0.0, 4.5), c + vec2(3.5, 1.0)],
+                s,
+            ));
+        }
+        Icon::ChevronDown => {
+            painter.add(egui::Shape::line(
+                vec![
+                    c + vec2(-4.0, -1.8),
+                    c + vec2(0.0, 2.2),
+                    c + vec2(4.0, -1.8),
+                ],
+                s,
+            ));
+        }
+        Icon::Play => {
+            let pts = vec![
+                c + vec2(-3.0, -4.5),
+                c + vec2(4.5, 0.0),
+                c + vec2(-3.0, 4.5),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        Icon::PlayAll => {
+            for dx in [-4.5, 0.5] {
+                let pts = vec![
+                    c + vec2(dx, -4.0),
+                    c + vec2(dx + 4.5, 0.0),
+                    c + vec2(dx, 4.0),
+                ];
+                painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+            }
+        }
+        Icon::Save => {
+            // Minimal floppy / save outline.
+            let r = Rect::from_center_size(c, vec2(11.0, 11.0));
+            let pts = vec![
+                r.left_top(),
+                egui::pos2(r.right() - 3.0, r.top()),
+                egui::pos2(r.right(), r.top() + 3.0),
+                r.right_bottom(),
+                r.left_bottom(),
+            ];
+            painter.add(egui::Shape::closed_line(pts, thin));
+            let inner = Rect::from_min_max(
+                egui::pos2(r.left() + 2.5, r.top() + 5.5),
+                egui::pos2(r.right() - 2.5, r.bottom()),
+            );
+            painter.rect_stroke(inner, 0.0, thin, StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    egui::pos2(r.left() + 3.0, r.top() + 2.5),
+                    egui::pos2(r.right() - 4.0, r.top() + 2.5),
+                ],
+                thin,
+            );
+        }
+        Icon::History => {
+            // Clock circle with hands.
+            painter.circle_stroke(c, 5.5, thin);
+            painter.line_segment([c, c + vec2(0.0, -3.2)], thin);
+            painter.line_segment([c, c + vec2(2.6, 1.4)], thin);
+        }
+        Icon::Trash => {
+            // Minimal trash bin.
+            painter.line_segment([c + vec2(-5.0, -3.5), c + vec2(5.0, -3.5)], thin);
+            painter.line_segment([c + vec2(-2.0, -5.5), c + vec2(2.0, -5.5)], thin);
+            let body = Rect::from_min_max(c + vec2(-3.8, -3.5), c + vec2(3.8, 5.0));
+            painter.rect_stroke(body, 1.0, thin, StrokeKind::Inside);
+            painter.line_segment([c + vec2(-1.4, -1.2), c + vec2(-1.4, 3.0)], thin);
+            painter.line_segment([c + vec2(1.4, -1.2), c + vec2(1.4, 3.0)], thin);
+        }
+        Icon::Undo => {
+            // Curved-back arrow.
+            painter.add(egui::Shape::line(
+                vec![
+                    c + vec2(-1.5, -4.5),
+                    c + vec2(-5.0, -1.5),
+                    c + vec2(-1.5, 1.5),
+                ],
+                thin,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    c + vec2(-4.5, -1.5),
+                    c + vec2(2.5, -1.5),
+                    c + vec2(4.5, 0.5),
+                    c + vec2(4.5, 2.5),
+                    c + vec2(2.5, 4.5),
+                    c + vec2(-2.0, 4.5),
+                ],
+                thin,
+            ));
+        }
+        Icon::Fit => {
+            // Four corner viewframe brackets.
+            let d = 5.0;
+            let k = 2.5;
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let corner = c + vec2(sx * d, sy * d);
+                painter.add(egui::Shape::line(
+                    vec![
+                        corner + vec2(-sx * k, 0.0),
+                        corner,
+                        corner + vec2(0.0, -sy * k),
+                    ],
+                    thin,
+                ));
+            }
+        }
+        Icon::Layout => {
+            // Two linked nodes representing ER auto-layout.
+            let a = Rect::from_min_size(c + vec2(-6.0, -5.0), vec2(5.0, 4.5));
+            let b = Rect::from_min_size(c + vec2(1.0, 0.5), vec2(5.0, 4.5));
+            painter.rect_stroke(a, 1.0, thin, StrokeKind::Inside);
+            painter.rect_stroke(b, 1.0, thin, StrokeKind::Inside);
+            painter.line_segment(
+                [a.right_center(), egui::pos2(b.center().x, a.center().y)],
+                thin,
+            );
+            painter.line_segment(
+                [egui::pos2(b.center().x, a.center().y), b.center_top()],
+                thin,
+            );
+        }
+        Icon::Copy => {
+            let back = Rect::from_min_size(c + vec2(-5.0, -5.0), vec2(7.0, 8.0));
+            let front = Rect::from_min_size(c + vec2(-2.0, -2.0), vec2(7.0, 8.0));
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(back.left(), back.bottom() - 2.0),
+                    back.left_top(),
+                    egui::pos2(back.right(), back.top()),
+                    egui::pos2(back.right(), back.top() + 2.5),
+                ],
+                thin,
+            ));
+            painter.rect_stroke(front, 1.5, thin, StrokeKind::Inside);
+        }
+        Icon::Table => {
+            let r = Rect::from_center_size(c, vec2(12.0, 10.0));
+            painter.rect_stroke(r, 1.5, thin, StrokeKind::Inside);
+            painter.hline(r.x_range(), r.top() + 3.5, thin);
+            painter.vline(r.left() + 4.5, r.top() + 3.5..=r.bottom(), thin);
+        }
+        Icon::Export => {
+            // Tray with upward/outward arrow.
+            painter.add(egui::Shape::line(
+                vec![
+                    c + vec2(-5.0, 1.5),
+                    c + vec2(-5.0, 5.0),
+                    c + vec2(5.0, 5.0),
+                    c + vec2(5.0, 1.5),
+                ],
+                thin,
+            ));
+            painter.line_segment([c + vec2(0.0, 2.0), c + vec2(0.0, -5.0)], thin);
+            painter.add(egui::Shape::line(
+                vec![
+                    c + vec2(-3.0, -2.0),
+                    c + vec2(0.0, -5.0),
+                    c + vec2(3.0, -2.0),
+                ],
+                thin,
+            ));
+        }
+        Icon::Sun => {
+            painter.circle_stroke(c, 2.8, thin);
+            for i in 0..8 {
+                let a = std::f32::consts::FRAC_PI_4 * i as f32;
+                let dir = vec2(a.cos(), a.sin());
+                painter.line_segment([c + dir * 4.4, c + dir * 6.0], thin);
+            }
+        }
+        Icon::Moon => {
+            // Crescent moon formed by two intersecting circles with the cutout facing up-right.
+            let r1 = 5.2_f32;
+            let r2 = 4.4_f32;
+            let offset = vec2(3.0, -3.0);
+            let d = offset.length();
+            let theta = offset.y.atan2(offset.x);
+            let a1 = ((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).acos();
+            let start1 = theta + a1;
+            let end1 = theta - a1 + std::f32::consts::TAU;
+            let mut pts: Vec<egui::Pos2> = (0..=14)
+                .map(|i| {
+                    let a = start1 + (end1 - start1) * (i as f32 / 14.0);
+                    c + vec2(r1 * a.cos(), r1 * a.sin())
+                })
+                .collect();
+            let p_end = *pts.last().unwrap() - (c + offset);
+            let p_start = pts[0] - (c + offset);
+            let mut ang_b = p_end.y.atan2(p_end.x);
+            let ang_a = p_start.y.atan2(p_start.x);
+            if ang_b < ang_a {
+                ang_b += std::f32::consts::TAU;
+            }
+            for i in 1..10 {
+                let a = ang_b + (ang_a - ang_b) * (i as f32 / 10.0);
+                pts.push(c + offset + vec2(r2 * a.cos(), r2 * a.sin()));
+            }
+            painter.add(egui::Shape::closed_line(pts, thin));
+        }
+    }
+}
+
+/// Square bordered icon button (`28×28`) with accessible label, focus ring, and tooltip.
+pub fn icon_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    icon: Icon,
+    label: &str,
+    tooltip: &str,
+    enabled: bool,
+) -> Response {
+    icon_button_sized(ui, t, icon, label, tooltip, enabled, vec2(28.0, 28.0), true)
+}
+
+/// Compact borderless icon button (for status bar, dismiss buttons, find close, etc.).
+pub fn icon_button_borderless(
+    ui: &mut Ui,
+    t: &Tokens,
+    icon: Icon,
+    label: &str,
+    tooltip: &str,
+    enabled: bool,
+    size: egui::Vec2,
+) -> Response {
+    icon_button_sized(ui, t, icon, label, tooltip, enabled, size, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn icon_button_sized(
+    ui: &mut Ui,
+    t: &Tokens,
+    icon: Icon,
+    label: &str,
+    tooltip: &str,
+    enabled: bool,
+    size: egui::Vec2,
+    bordered: bool,
+) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    let hovered = enabled && response.hovered();
+    let down = enabled && response.is_pointer_button_down_on();
+    if down {
+        ui.painter().rect_filled(rect, 5.0, t.selection);
+    } else if hovered {
+        ui.painter().rect_filled(rect, 5.0, t.hover);
+    } else if bordered {
+        ui.painter().rect_filled(rect, 5.0, t.surface);
+    }
+    if bordered {
+        let border_color = if down {
+            t.accent
+        } else if hovered {
+            t.muted
+        } else {
+            t.line
+        };
+        ui.painter().rect_stroke(
+            rect,
+            5.0,
+            Stroke::new(1.0, border_color),
+            StrokeKind::Inside,
+        );
+    }
+    let fg = if !enabled {
+        t.muted.gamma_multiply(0.5)
+    } else if hovered || down || bordered {
+        t.ink
+    } else {
+        t.muted
+    };
+    paint_icon(ui.painter(), rect.center(), icon, fg);
+    focus_ring(ui, t, &response, rect);
+    if !tooltip.is_empty() {
+        response.on_hover_text(tooltip)
+    } else {
+        response
+    }
+}
+
+/// Secondary button with a crisp leading geometric icon and accessible text label.
+pub fn labeled_icon_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    icon: Icon,
+    label: &str,
+    enabled: bool,
+) -> Response {
+    let fg_text = if enabled {
+        t.ink
+    } else {
+        t.muted.gamma_multiply(0.55)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), theme::body(), fg_text);
+    let size = vec2(10.0 + 14.0 + 7.0 + galley.size().x + 12.0, 28.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    let hovered = enabled && response.hovered();
+    let down = enabled && response.is_pointer_button_down_on();
+    let fill = if down {
+        t.selection
+    } else if hovered {
+        t.hover
+    } else {
+        t.surface
+    };
+    let border = if down {
+        t.accent
+    } else if hovered {
+        t.muted
+    } else {
+        t.line
+    };
+    ui.painter().rect_filled(rect, 5.0, fill);
+    ui.painter()
+        .rect_stroke(rect, 5.0, Stroke::new(1.0, border), StrokeKind::Inside);
+    let icon_color = if !enabled {
+        t.muted.gamma_multiply(0.5)
+    } else if hovered || down {
+        t.ink
+    } else {
+        t.muted
+    };
+    paint_icon(
+        ui.painter(),
+        egui::pos2(rect.left() + 17.0, rect.center().y),
+        icon,
+        icon_color,
+    );
+    ui.painter().galley(
+        egui::pos2(rect.left() + 31.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg_text,
+    );
+    focus_ring(ui, t, &response, rect);
+    response
+}
+
+/// Primary accent button with a crisp leading geometric icon.
+pub fn primary_icon(ui: &mut Ui, t: &Tokens, icon: Icon, label: &str, enabled: bool) -> Response {
+    let fg = if enabled {
+        t.on_accent
+    } else {
+        t.on_accent.gamma_multiply(0.6)
+    };
+    let fill = if enabled {
+        t.accent
+    } else {
+        t.accent.gamma_multiply(0.55)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), theme::strong(), fg);
+    let size = vec2(11.0 + 13.0 + 7.0 + galley.size().x + 13.0, 28.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    let bg = if enabled && response.hovered() {
+        fill.lerp_to_gamma(t.ink, 0.12)
+    } else {
+        fill
+    };
+    ui.painter().rect_filled(rect, 5.0, bg);
+    paint_icon(
+        ui.painter(),
+        egui::pos2(rect.left() + 17.0, rect.center().y),
+        icon,
+        fg,
+    );
+    ui.painter().galley(
+        egui::pos2(rect.left() + 31.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
+    focus_ring(ui, t, &response, rect);
+    response
+}
+
 /// A box that is on or off, in a cell. Returns whether it was changed.
 pub fn bare_check(ui: &mut Ui, t: &Tokens, cell: Rect, id: Id, on: &mut bool, label: &str) -> bool {
     let response = ui.interact(cell, id, Sense::click());

@@ -6,6 +6,7 @@ use egui::{
     accesskit::Role, Align, Align2, Frame, Key, Layout, Margin, Panel, RichText, Ui, WidgetInfo,
 };
 
+use super::widgets::{icon_button, icon_button_borderless, Icon};
 use crate::{
     format::thousands,
     grid::{CellPos, RowSource},
@@ -241,20 +242,37 @@ pub fn bar(
                     action = Some(Action::Close);
                 }
                 let some = matches.is_some_and(|cells| !cells.is_empty());
-                if ui
-                    .add_enabled(some, egui::Button::new("Anterior"))
-                    .clicked()
+                if icon_button(
+                    ui,
+                    t,
+                    Icon::ArrowUp,
+                    "Anterior",
+                    "Anterior (Shift+Enter)",
+                    some,
+                )
+                .clicked()
                 {
                     action = Some(Action::Previous);
                 }
-                if ui.add_enabled(some, egui::Button::new("Próxima")).clicked() {
+                if icon_button(ui, t, Icon::ArrowDown, "Próxima", "Próxima (Enter)", some).clicked()
+                {
                     action = Some(Action::Next);
                 }
                 if wide {
                     ui.label(RichText::new(count(find, matches, cursor)).color(t.muted));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Fechar").clicked() {
+                    if icon_button_borderless(
+                        ui,
+                        t,
+                        Icon::Close,
+                        "Fechar",
+                        "Fechar (Esc)",
+                        true,
+                        egui::vec2(26.0, 26.0),
+                    )
+                    .clicked()
+                    {
                         action = Some(Action::Close);
                     }
                     if wide {

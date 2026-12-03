@@ -10,7 +10,7 @@ use super::{
     command::Command,
     find, review,
     table_tab::{Copied, TableTab},
-    widgets::{message, toolbar},
+    widgets::{icon_button, labeled_icon_button, message, toolbar, Icon},
 };
 use crate::{
     format::{count, thousands},
@@ -174,18 +174,21 @@ fn tools(
             }
             ui.label(RichText::new("Só leitura").color(t.muted));
         } else {
-            let insert = egui::Button::new(Command::InsertRow.name());
-            if ui.add_enabled(editable, insert).clicked() {
+            if labeled_icon_button(ui, t, Icon::Plus, Command::InsertRow.name(), editable).clicked()
+            {
                 view.command = Some(Command::InsertRow);
             }
-            let label = delete_label(tab.row_is_deleted(db, row));
-            let delete = egui::Button::new(label);
-            if ui.add_enabled(editable && rows > 0, delete).clicked() {
+            let deleted = tab.row_is_deleted(db, row);
+            let label = delete_label(deleted);
+            let del_icon = if deleted { Icon::Undo } else { Icon::Trash };
+            if labeled_icon_button(ui, t, del_icon, label, editable && rows > 0).clicked() {
                 view.command = Some(Command::DeleteRow);
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if !tab.applied().filter.is_empty() && ui.button("Limpar").clicked() {
+            if !tab.applied().filter.is_empty()
+                && icon_button(ui, t, Icon::Close, "Limpar", "Limpar filtro", true).clicked()
+            {
                 view.command = Some(Command::ClearFilter);
             }
             filter(ui, t, tab);

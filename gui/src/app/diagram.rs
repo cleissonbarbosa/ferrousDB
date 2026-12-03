@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 
 use egui::{
     accesskit::Role, pos2, vec2, Align, Align2, Color32, CursorIcon, EventFilter, FontFamily,
-    FontId, Id, Key, Layout, Modifiers, Painter, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
-    Ui, Vec2, WidgetInfo,
+    FontId, Id, Key, Layout, Modifiers, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
+    WidgetInfo,
 };
 use ferrous_db::FerrousDB;
 
-use super::widgets::{message, toolbar};
+use super::widgets::{icon_button, labeled_icon_button, message, pill, toolbar, Icon};
 use crate::{
     format::count,
     schema::diagram::{arrange, Diagram, Link, Spot, TableBox},
@@ -283,28 +283,59 @@ pub fn show(ui: &mut Ui, tab: &mut DiagramTab, places: &mut Places) -> Option<Ac
     let mut zoom = None;
     tab.settle(ui, t, places);
     toolbar(ui, t, |ui| {
-        if ui.button("Ajustar à janela").clicked() {
+        if labeled_icon_button(ui, t, Icon::Fit, "Ajustar à janela", true)
+            .on_hover_text("Ajustar à janela (0)")
+            .clicked()
+        {
             tab.fit = true;
         }
-        if ui.button("Reorganizar").clicked() {
+        if labeled_icon_button(ui, t, Icon::Layout, "Reorganizar", true)
+            .on_hover_text("Reorganizar tabelas automaticamente")
+            .clicked()
+        {
             places.clear();
             tab.places = arrange(&tab.sizes, &tab.diagram.links);
             tab.fit = true;
         }
-        if ui.available_width() < 250.0 {
+        if ui.available_width() < 140.0 {
             return;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let larger = ui.add_enabled(tab.zoom < LARGEST, egui::Button::new("Aumentar"));
-            if larger.clicked() {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if icon_button(
+                ui,
+                t,
+                Icon::Plus,
+                "Aumentar",
+                "Aumentar zoom (+)",
+                tab.zoom < LARGEST,
+            )
+            .clicked()
+            {
                 zoom = Some(step(tab.zoom + 0.1, true));
             }
-            let smaller = ui.add_enabled(tab.zoom > SMALLEST, egui::Button::new("Diminuir"));
-            if smaller.clicked() {
+            let percent = format!("{:.0}%", tab.zoom * 100.0);
+            let (badge, _) = ui.allocate_exact_size(vec2(48.0, 24.0), Sense::hover());
+            pill(
+                ui.painter(),
+                badge,
+                &percent,
+                theme::small(),
+                t.muted,
+                t.badge_fill,
+            );
+            if icon_button(
+                ui,
+                t,
+                Icon::Minus,
+                "Diminuir",
+                "Diminuir zoom (-)",
+                tab.zoom > SMALLEST,
+            )
+            .clicked()
+            {
                 zoom = Some(step(tab.zoom - 0.1, false));
             }
-            let percent = format!("{:.0}%", tab.zoom * 100.0);
-            ui.label(RichText::new(percent).color(t.muted));
         });
     });
 
