@@ -1,0 +1,15 @@
+CREATE TABLE src (a INTEGER, b TEXT)
+;
+INSERT INTO src VALUES (1, 'x'), (2, 'y')
+;
+CREATE TABLE names (a VARCHAR(10))
+;
+INSERT INTO names VALUES ('a longer text than ten')
+;
+SELECT a FROM names
+;
+CREATE TABLE chars (a CHARACTER(20))
+;
+CREATE TABLE nchars (a NVARCHAR(5))
+;
+CREATE TABLE clobs (a CLOB)

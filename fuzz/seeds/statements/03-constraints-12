@@ -1,0 +1,13 @@
+PRAGMA foreign_keys = ON
+;
+CREATE TABLE parent (id INTEGER PRIMARY KEY)
+;
+CREATE TABLE child (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES parent (id) ON UPDATE CASCADE)
+;
+INSERT INTO parent VALUES (1)
+;
+INSERT INTO child VALUES (1, 1)
+;
+UPDATE parent SET id = 5
+;
+SELECT id, parent FROM child

@@ -4,12 +4,13 @@
 //! taken from it: a change to the tables that would leave a view that cannot
 //! be read is refused.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
 
 use super::{
     clock,
     db::FerrousDB,
     error_handling::FerrousDBError,
+    explain::{self, Step, Words},
     join::{Source, Sources},
     names::sql_name,
     parser::{command::SQLCommand, sql_parser::parse_sql},
@@ -143,9 +144,17 @@ impl FerrousDB {
         self.reading(select, true, 0)?.run()
     }
 
+    /// The steps that a `SELECT` takes to read what it reads, as the rows of
+    /// `EXPLAIN QUERY PLAN`.
+    pub(super) fn explain(&self, select: &Select) -> Result<ResultSet, FerrousDBError> {
+        let _running = clock::start();
+        let reading = self.reading(select, true, 0)?;
+        Ok(explain::result(reading.explain(&Words(self))?))
+    }
+
     /// Makes a `SELECT` ready to be run. `rows` and `depth` are as in
     /// [`FerrousDB::relation`].
-    fn reading(
+    pub(super) fn reading(
         &self,
         select: &Select,
         rows: bool,
@@ -156,10 +165,11 @@ impl FerrousDB {
         for (at, relation) in select.relations().enumerate() {
             let name = &relation.table;
             let mut indexes = Vec::new();
+            let mut rows_known = false;
             let table = match self.tables.get(name) {
                 Some(table) if rows => {
-                    let all = self.indexes.values();
-                    indexes.extend(all.filter(|index| index.table_name() == name));
+                    indexes = self.indexes_on(name);
+                    rows_known = true;
                     Cow::Borrowed(table)
                 }
                 Some(table) => Cow::Owned(without_rows(table)),
@@ -171,6 +181,7 @@ impl FerrousDB {
             };
             sources.push(Source {
                 qualifier: relation.qualifier().to_string(),
+                rows_known,
                 table,
                 indexes,
             });
@@ -291,7 +302,7 @@ impl FerrousDB {
 }
 
 /// A `SELECT` that is ready to be run, with what it reads.
-struct Reading<'a> {
+pub(super) struct Reading<'a> {
     prepared: Prepared,
     /// Those that are views have no rows yet.
     sources: Sources<'a>,
@@ -300,9 +311,14 @@ struct Reading<'a> {
 }
 
 impl Reading<'_> {
+    /// The width of the result, including expansions of `*`.
+    pub(super) fn width(&self) -> usize {
+        self.prepared.columns(&self.sources).len()
+    }
+
     /// Runs the `SELECT`. A view is asked for no more than it needs of it, but
     /// for what may fail: it fails if the view does.
-    fn run(self) -> Result<ResultSet, FerrousDBError> {
+    pub(super) fn run(self) -> Result<ResultSet, FerrousDBError> {
         let Reading {
             prepared,
             mut sources,
@@ -313,6 +329,22 @@ impl Reading<'_> {
             sources.fill(at, view.run()?.rows)?;
         }
         prepared.run(sources)
+    }
+
+    /// The steps it takes. No view is read: a view is asked for nothing that
+    /// the rows of another view would tell.
+    fn explain(self, words: &Words) -> Result<Vec<Step>, FerrousDBError> {
+        let Reading {
+            mut prepared,
+            sources,
+            views,
+        } = self;
+        let mut steps = HashMap::new();
+        for (at, mut view) in views {
+            view.give_only(&prepared, &sources, at);
+            steps.insert(at, view.explain(words)?);
+        }
+        prepared.explain(&sources, words, steps)
     }
 
     /// Gives no more of the result than what `reader`, which has it at `at` of

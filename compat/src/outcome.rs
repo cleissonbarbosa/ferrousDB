@@ -83,8 +83,7 @@ impl Value {
     }
 }
 
-/// As SQL writes it: `NULL`, `2`, `2.5`, `'text'`, `X'00FF'`. A long text is
-/// cut.
+/// SQL-style diagnostics with control characters escaped. A long text is cut.
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const LONGEST: usize = 40;
@@ -94,11 +93,20 @@ impl fmt::Display for Value {
             // `{:?}` keeps the point of a whole number: 2.0, not 2.
             Value::Real(number) => write!(f, "{number:?}"),
             Value::Text(text) => {
-                let mut shown: String = text.chars().take(LONGEST).collect();
-                if shown.len() < text.len() {
-                    shown.push('…');
+                f.write_str("'")?;
+                let mut chars = text.chars();
+                for ch in chars.by_ref().take(LONGEST) {
+                    match ch {
+                        '\'' => f.write_str("''")?,
+                        '\\' => f.write_str("\\\\")?,
+                        ch if ch.is_control() => write!(f, "{}", ch.escape_debug())?,
+                        ch => write!(f, "{ch}")?,
+                    }
                 }
-                write!(f, "'{}'", shown.replace('\'', "''"))
+                if !chars.as_str().is_empty() {
+                    f.write_str("…")?;
+                }
+                f.write_str("'")
             }
             Value::Blob(bytes) => {
                 f.write_str("X'")?;
@@ -270,7 +278,7 @@ fn run_prepared(statement: &mut rusqlite::Statement<'_>, sql: &str) -> Outcome {
 
 /// Whether `sql` starts as a statement that changes rows.
 fn changes_rows(sql: &str) -> bool {
-    let first = sql.split_whitespace().next().unwrap_or("");
+    let first = crate::split::first_word(sql);
     ["INSERT", "UPDATE", "DELETE", "REPLACE"]
         .iter()
         .any(|word| first.eq_ignore_ascii_case(word))

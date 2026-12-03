@@ -1,18 +1,21 @@
 //! `ferrous-compat`: FerrousDB next to SQLite, from the command line.
 
-use std::{collections::BTreeMap, env, fs, path::PathBuf, process::ExitCode};
+use std::{collections::BTreeMap, env, fs, path::PathBuf, process::ExitCode, time::Duration};
 
 use ferrous_compat::{
     bench,
     compare::{Kind, Pair},
-    import, split,
+    import, random, split,
 };
 
 const USAGE: &str = "\
 Usage:
-  ferrous-compat run SCRIPT.sql
+  ferrous-compat run [--twin] SCRIPT.sql
       Runs each statement of a SQLite script in SQLite and in FerrousDB, and
-      lists those that are not the same.
+      lists those that are not the same. With --twin, as the random runs do:
+      foreign keys on in both, with savepoints around ordinary statements in
+      SQLite. What FerrousDB refuses is undone there, so a reproduction that
+      `random` prints shows the same again.
   ferrous-compat import DATABASE.sqlite [NEW.ferrous]
       Copies a SQLite database into a new FerrousDB file, or only tries to
       when no file is given, and lists what FerrousDB refused.
@@ -20,6 +23,12 @@ Usage:
       Times the same work in both, on files in DIRECTORY (the temporary
       directory if none is given). Build with --release. --full adds 100,000
       orders to 1,000 and 10,000.
+  ferrous-compat random [SEED] [EPISODES] [--length N] [--show]
+      Runs random statements in both, EPISODES runs of N statements from
+      empty databases (100 of 150 unless told), and prints each kind of
+      difference once, cut down to the fewest statements that show it.
+      --show prints every statement, and how the two compare. Build with
+      --release for long runs.
 
 Exit status: 0 when everything is the same, 1 when something is not, 2 when
 the work could not be done.";
@@ -29,9 +38,11 @@ fn main() -> ExitCode {
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let result = match arguments.as_slice() {
         ["run", script] => run(script),
+        ["run", "--twin", script] => run_twin(script),
         ["import", source] => import(source, None),
         ["import", source, target] => import(source, Some(target)),
         ["bench", rest @ ..] => bench(rest),
+        ["random", rest @ ..] => random(rest),
         ["help" | "-h" | "--help"] => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -88,6 +99,53 @@ fn run(script: &str) -> Result<bool, String> {
     Ok(kinds.keys().all(|kind| *kind == Kind::Same))
 }
 
+/// Runs `script` as the random runs do. Returns whether no statement was a
+/// finding.
+fn run_twin(script: &str) -> Result<bool, String> {
+    let text = fs::read_to_string(script).map_err(|err| format!("{script}: {err}"))?;
+    let mut twin = random::Twin::new();
+    let mut findings = 0;
+    let mut total = 0;
+    for piece in split::statements(&text) {
+        total += 1;
+        let step = twin.run(&piece.sql);
+        if step.kind == Kind::Same {
+            continue;
+        }
+        let finding = step.is_finding();
+        findings += usize::from(finding);
+        let what = match step.refusal {
+            Some(refusal) => format!("{}, refused on purpose: {refusal}", step.kind.label()),
+            None if finding => format!("{}, a finding", step.kind.label()),
+            None => step.kind.label().to_string(),
+        };
+        println!("{script}:{}: {what}", piece.line);
+        for line in piece.sql.lines() {
+            println!("    {line}");
+        }
+        println!("  SQLite:    {}", step.sqlite.describe());
+        println!("  FerrousDB: {}", step.ferrous.describe());
+        if let Some(note) = &step.note {
+            println!("  and {note}");
+        }
+        for table in &step.tables {
+            println!("  then {} has", table.name);
+            println!("    in SQLite:    {}", table.sqlite.describe());
+            println!("    in FerrousDB: {}", table.ferrous.describe());
+        }
+        println!();
+    }
+    let findings_shown = match findings {
+        1 => "1 finding".to_string(),
+        n => format!("{n} findings"),
+    };
+    println!(
+        "{total} statements, as the random runs do, in SQLite {}: {findings_shown}",
+        ferrous_compat::sqlite_version()
+    );
+    Ok(findings == 0)
+}
+
 fn import(source: &str, target: Option<&str>) -> Result<bool, String> {
     let target = target.map(PathBuf::from);
     let report = import::import(source.as_ref(), target.as_deref())?;
@@ -117,4 +175,73 @@ fn bench(arguments: &[&str]) -> Result<bool, String> {
     };
     print!("{}", bench::run(&options)?);
     Ok(true)
+}
+
+fn random(arguments: &[&str]) -> Result<bool, String> {
+    let mut numbers = Vec::new();
+    let mut length = 150;
+    let mut show = false;
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let number = |text: &str| {
+            text.parse::<u64>()
+                .map_err(|_| format!("{text} is not a number\n\n{USAGE}"))
+        };
+        match *argument {
+            "--show" => show = true,
+            "--length" => {
+                let value = arguments
+                    .next()
+                    .ok_or(format!("--length needs a number\n\n{USAGE}"))?;
+                length = number(value)? as usize;
+                if length == 0 {
+                    return Err(format!("--length needs at least 1 statement\n\n{USAGE}"));
+                }
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option {flag}\n\n{USAGE}"))
+            }
+            value => numbers.push(number(value)?),
+        }
+    }
+    let (seed, episodes) = match numbers.as_slice() {
+        [] => (1, 100),
+        [seed] => (*seed, 100),
+        [_, 0] => return Err(format!("EPISODES needs to be at least 1\n\n{USAGE}")),
+        [seed, episodes] => (*seed, *episodes as usize),
+        _ => return Err(USAGE.to_string()),
+    };
+    let mut tally = random::Tally::default();
+    // Each kind of finding, with how many episodes found it.
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    for episode in 0..episodes {
+        let shown = |sql: &str, step: &random::Step| {
+            if show {
+                println!("{:<13} {sql}", step.kind.label());
+            }
+        };
+        let Some(found) = random::run_episode(seed, episode, length, &mut tally, shown) else {
+            continue;
+        };
+        let repro = random::reduce(&found, Duration::from_secs(60));
+        // What it is about and how it differs, without numbers: two bugs
+        // with the same features still differ in their values or errors.
+        let print = format!(
+            "{} | {}",
+            random::fingerprint(&repro),
+            random::shape(&random::difference(&repro.step))
+        );
+        let count = kinds.entry(print.clone()).or_default();
+        *count += 1;
+        if *count == 1 {
+            println!("{repro}");
+            println!("({print})\n");
+        }
+    }
+    print!("{tally}");
+    println!("{} kinds of difference:", kinds.len());
+    for (print, count) in &kinds {
+        println!("  {count:>4}  {print}");
+    }
+    Ok(kinds.is_empty())
 }

@@ -1,0 +1,15 @@
+CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'x')
+;
+CREATE INDEX t_name ON t (name)
+;
+INSERT INTO t VALUES (1, 'a')
+;
+SELECT main.t.id FROM main.t
+;
+CREATE TABLE main.scoped (a INTEGER)
+;
+CREATE TABLE "main.scoped" (a INTEGER)
+;
+INSERT INTO "main.scoped" VALUES (1)
+;
+SELECT "main.scoped".a FROM "main.scoped"

@@ -1,0 +1,7 @@
+SELECT sign(-4)
+;
+SELECT ceil(1.2), floor(1.8)
+;
+SELECT sqrt(16), power(2, 10)
+;
+SELECT mod(7, 3)

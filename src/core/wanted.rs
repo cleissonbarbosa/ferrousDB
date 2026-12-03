@@ -175,7 +175,7 @@ impl Prepared {
                 (known, (of, position)) if of == at && known.0 != at => (position, known),
                 _ => return None,
             };
-            let values = self.values_of(sources, known, at, cost)?;
+            let values = self.values_of(sources, known, cost)?;
             let column = Scalar::Column(Column {
                 slot: Some(Slot::Column(position)),
                 ..Column::named("")
@@ -216,18 +216,17 @@ impl Prepared {
     }
 
     /// The values that the column at `place` has in those rows of its source
-    /// that can be in the result, if it is few. The source has to have its rows
-    /// when that at `at` has not.
+    /// that can be in the result, if it is few. The source has to have its rows:
+    /// a view has them only once it has been read.
     fn values_of(
         &self,
         sources: &Sources,
         place: (usize, usize),
-        at: usize,
         cost: usize,
     ) -> Option<BTreeSet<DataType>> {
         let (of, position) = place;
         let source = sources.get(of)?;
-        if source.table.is_view && of > at {
+        if !source.rows_known {
             return None;
         }
         let rows = &source.table.rows;

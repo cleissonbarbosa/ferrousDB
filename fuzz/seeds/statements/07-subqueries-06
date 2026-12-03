@@ -1,0 +1,7 @@
+CREATE TABLE t (id INTEGER PRIMARY KEY, grp TEXT, n INTEGER)
+;
+INSERT INTO t VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 30), (4, 'c', NULL)
+;
+WITH big AS (SELECT * FROM t WHERE n > 15) SELECT id FROM big
+;
+WITH a AS (SELECT 1 AS x), b AS (SELECT x + 1 AS y FROM a) SELECT y FROM b

@@ -229,9 +229,13 @@ impl Attempt<'_> {
             })
             .collect();
         let one_by_one = positions.len() <= MAX_INDEX_MOVES;
+        // A key has a row or two for each value, so its rows are always moved
+        // one by one.
+        let keys = table.keys.moving(&written);
         for (n, &position) in positions.iter().enumerate() {
             let row = &mut table.rows[position];
             let values = new.of(n);
+            let in_keys = table.keys.places(&keys, row);
             for (column, keys) in &mut moved {
                 let value = values.iter().find(|(at, _)| at == column);
                 if let (Some((_, value)), Some(old)) = (value, row.get(*column)) {
@@ -255,6 +259,7 @@ impl Attempt<'_> {
                 let new = done.placed(name, reader.place(row)).flatten();
                 index.move_row(old, new, position);
             }
+            table.keys.moved(&keys, in_keys, row, position);
             if let Some(old) = old {
                 done.events.push(Event::update(table_name, old, row, set));
             }
@@ -326,6 +331,7 @@ impl Attempt<'_> {
             position += 1;
             keep
         });
+        table.keys.deleted(&positions);
         for index in self.db.indexes.values_mut() {
             if index.table_name() == table_name {
                 index.rows_deleted(&positions);
@@ -453,7 +459,7 @@ impl Attempt<'_> {
         }
         for ((table, column), keys) in &done.lost {
             about(table);
-            constraints::check_lost(tables, table, column, keys)?;
+            constraints::check_lost(tables, &self.db.indexes, table, column, keys)?;
         }
         Ok(())
     }

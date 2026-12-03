@@ -20,19 +20,26 @@ in memory and saved to one file. It is three things:
 - **Data:** `INSERT` of one or many rows, `UPDATE`, `DELETE`, `NULL`, and generated columns
   (`GENERATED ALWAYS AS (...)`, `STORED` or `VIRTUAL`).
 - **Queries:** `JOIN`, `LEFT JOIN` and `CROSS JOIN`, `WHERE`, `DISTINCT`, `GROUP BY`, `HAVING`,
-  `ORDER BY`, `LIMIT`, `OFFSET`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `rowid`.
-- **Expressions:** arithmetic, `||`, `LIKE`, `IN`, `BETWEEN`, `CASE`, `CAST` and functions such
-  as `LOWER`, `LENGTH`, `COALESCE` and `JSON_EXTRACT`, in queries, in `VALUES` and in `SET`.
-- **Transactions:** `BEGIN`, `COMMIT` and `ROLLBACK`.
-- **Library:** statement parameters, batch row edits, integrity check and copy of the database.
+  `ORDER BY` (with `COLLATE`), `LIMIT`, `OFFSET`, `COUNT`, `SUM`, `AVG`, `TOTAL`, `MIN`, `MAX`,
+  `GROUP_CONCAT`, `STRING_AGG` and `rowid`.
+- **Expressions:** arithmetic, the bits of numbers, `||`, `LIKE`, `GLOB`, `IS`, `IN`, `BETWEEN`,
+  `COLLATE`, `CASE`, `CAST`, `->` and `->>`, and SQLite's functions of text (`TRIM`, `INSTR`,
+  `PRINTF`, ...), of numbers (`ROUND`, `MOD`, ...), of dates (`DATE`, `STRFTIME`, ...) and of
+  JSON (`JSON_OBJECT`, `JSON_EXTRACT`, ...), in queries, in `VALUES` and in `SET`.
+- **Transactions:** `BEGIN`, `COMMIT`, `ROLLBACK` and named savepoints.
+- **Indexes:** `CREATE INDEX`, an index of its own for each `PRIMARY KEY` and `UNIQUE`, and
+  `EXPLAIN QUERY PLAN`.
+- **Library:** statement parameters, prepared statements, batch row edits, integrity check and
+  copy of the database.
 - **GUI:** grid to sort, filter and edit rows, with changes reviewed as SQL before they
   are written; SQL editor; schema editor and diagram; views; import and export of CSV,
   JSON and SQL.
 
-Not supported: `RIGHT`, `FULL` and `NATURAL JOIN`, subqueries, `UNION`, `WITH`, savepoints,
-`BEFORE` and `INSTEAD OF` triggers, keys of several columns, and exact decimal types. Each is
-refused with an error. [docs/compat.md](docs/compat.md) has every difference from SQLite,
-statement by statement.
+Not supported: `RIGHT`, `FULL` and `NATURAL JOIN`, subqueries, `UNION`, `WITH`,
+`BEFORE` and `INSTEAD OF` triggers, keys of several columns, exact decimal types, window
+functions, functions in `FROM` such as `json_each`, local time (`localtime`), and schemas
+or attached databases (`other.t`). Each is refused with an error.
+[docs/compat.md](docs/compat.md) shows the results of the SQLite compatibility suite.
 
 ## Install
 
@@ -135,6 +142,7 @@ cd compat
 cargo run --release -- import shop.sqlite shop.ferrous   # copies a database, and lists what was refused
 cargo run --release -- run script.sql                    # lists the statements that are not the same
 cargo run --release -- bench                             # times the same work in both
+cargo run --release -- random                            # random statements in both: each kind of difference, cut down
 ```
 
 ## Good to know
@@ -149,8 +157,10 @@ cargo run --release -- bench                             # times the same work i
 - Every statement that parses is recorded in `ferrousdb.log` (`ferrousdb-<name>.log` if
   the database is not `data.ferrous`), with its values. Nothing reads it back. At 4 MiB it
   becomes `<log>.1`.
-- An index is used by `JOIN` and by a `WHERE` that says what one column is equal to. Other
-  conditions, and `ORDER BY`, read every row.
+- An index of one column, or of a `PRIMARY KEY` or `UNIQUE` one, is used by `JOIN`, by a
+  `WHERE` that says what the column is equal to or between which values it is, and by an
+  `ORDER BY` of the column with a `LIMIT`. Other conditions read every row, and other
+  `ORDER BY`s sort them all. `EXPLAIN QUERY PLAN` tells which is used.
 - `VARCHAR(n)` does not limit the length. `INTEGER` and `REAL` are 64-bit.
 
 ## Documentation

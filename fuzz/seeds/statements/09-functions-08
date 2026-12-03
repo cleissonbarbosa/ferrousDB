@@ -1,0 +1,5 @@
+SELECT concat('a', 1, NULL)
+;
+SELECT concat('a', NULL, 'b')
+;
+SELECT concat_ws('-', 'a', 'b')

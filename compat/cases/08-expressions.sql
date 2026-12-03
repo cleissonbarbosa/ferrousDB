@@ -8,6 +8,9 @@ INSERT INTO t VALUES (1, 'Apple'), (2, 'banana'), (NULL, NULL);
 SELECT 1 + 2 * 3, (1 + 2) * 3, -5 + 2, 2 - -2;
 SELECT a * 10 FROM t;
 SELECT +3;
+SELECT 7 % 3, -7 % 3;
+-- SQLite takes the whole part of each number.
+SELECT 5.5 % 2;
 
 -- # Integer overflow
 
@@ -46,6 +49,8 @@ SELECT a FROM t WHERE b IS NULL;
 
 SELECT 1 IS 1;
 SELECT NULL IS NOT 1;
+SELECT a FROM t WHERE a IS NOT 1;
+SELECT a FROM t WHERE b IS 'Apple';
 
 -- # IS DISTINCT FROM
 
@@ -87,12 +92,21 @@ SELECT 'a_c' LIKE 'a\_c' ESCAPE '\', 'abc' LIKE 'a\_c' ESCAPE '\';
 
 SELECT b FROM t WHERE b GLOB 'A*';
 SELECT 'abc' GLOB 'a?c';
+SELECT b FROM t WHERE b NOT GLOB '[A-Z]*';
 
 -- # COLLATE
 
 SELECT b FROM t WHERE b = 'apple' COLLATE NOCASE;
 SELECT b FROM t ORDER BY b COLLATE NOCASE;
 SELECT 'a ' = 'a' COLLATE RTRIM;
+SELECT b FROM t WHERE b COLLATE NOCASE IN ('APPLE', 'BANANA');
+SELECT b FROM t ORDER BY b COLLATE BINARY DESC;
+
+-- # COLLATE after a position in ORDER BY
+
+INSERT INTO t VALUES (3, 'Cherry');
+SELECT b FROM t ORDER BY 1 COLLATE NOCASE;
+SELECT DISTINCT b FROM t ORDER BY b COLLATE NOCASE;
 
 -- # CAST
 
@@ -112,3 +126,5 @@ SELECT 6 & 3;
 SELECT 6 | 3;
 SELECT ~0;
 SELECT 1 << 4, 256 >> 2;
+SELECT 6 | 1 & 3, 1 << 2 + 1;
+SELECT a FROM t WHERE a & 1 = 1;

@@ -1,0 +1,6 @@
+target/
+# What a run of cargo fuzz adds to the corpus, and what it finds before it is
+# looked at. What is kept is in seeds/ and reproducers/.
+corpus/
+artifacts/
+coverage/

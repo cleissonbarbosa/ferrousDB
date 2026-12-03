@@ -308,7 +308,7 @@ const STOCK_INDEXES: [&str; 8] = [
     "CREATE INDEX ON stock (n, name)",
 ];
 
-const STOCK_QUERIES: [&str; 34] = [
+const STOCK_QUERIES: [&str; 80] = [
     "SELECT id FROM stock WHERE n = 0",
     "SELECT id FROM stock WHERE n = 1",
     "SELECT id FROM stock WHERE 2 = n",
@@ -343,12 +343,64 @@ const STOCK_QUERIES: [&str; 34] = [
     "SELECT COUNT(*), SUM(price), MIN(name) FROM stock WHERE n IN (0, 1)",
     "SELECT id FROM stock WHERE n = 1 AND 10 / n > 1",
     "SELECT id FROM stock WHERE n = 0 AND 10 / n > 1",
+    // Ranges.
+    "SELECT id FROM stock WHERE n > 1",
+    "SELECT id FROM stock WHERE n >= 1 AND n < 3",
+    "SELECT id FROM stock WHERE n BETWEEN 1 AND 2",
+    "SELECT id FROM stock WHERE n BETWEEN 2 AND 1",
+    "SELECT id FROM stock WHERE 1 < n AND n <= 3",
+    "SELECT id FROM stock WHERE n > 1 AND n > 2",
+    "SELECT id FROM stock WHERE n > 1.5",
+    "SELECT id FROM stock WHERE n < '2'",
+    "SELECT id FROM stock WHERE n > NULL",
+    "SELECT id FROM stock WHERE n NOT BETWEEN 1 AND 2",
+    "SELECT id FROM stock WHERE price > 2",
+    "SELECT id FROM stock WHERE price BETWEEN 2 AND 10",
+    "SELECT id FROM stock WHERE price <= 2.5 AND n > 0",
+    "SELECT id FROM stock WHERE name > 'a'",
+    "SELECT id FROM stock WHERE ok > false",
+    "SELECT id FROM stock WHERE raw >= x'01'",
+    "SELECT id FROM stock WHERE id > 30",
+    "SELECT id FROM stock WHERE id BETWEEN 5 AND 9 AND n IS NOT NULL",
+    "SELECT id FROM stock WHERE n > 1 AND 10 / n > 1",
+    "SELECT id FROM stock WHERE n < 1 AND 10 / n > 1",
+    // The first rows in the order of an index.
+    "SELECT id, n FROM stock ORDER BY n LIMIT 5",
+    "SELECT id, n FROM stock ORDER BY n DESC LIMIT 5 OFFSET 2",
+    "SELECT id, n FROM stock ORDER BY n NULLS LAST LIMIT 4",
+    "SELECT id, n FROM stock ORDER BY n DESC NULLS FIRST LIMIT 4",
+    "SELECT id, price FROM stock ORDER BY price DESC, id DESC LIMIT 3",
+    "SELECT id FROM stock WHERE n > 0 ORDER BY n LIMIT 3",
+    "SELECT id FROM stock WHERE n > 0 ORDER BY n DESC LIMIT 3 OFFSET 1",
+    "SELECT id FROM stock WHERE price > 2 ORDER BY n DESC LIMIT 3",
+    "SELECT id FROM stock WHERE n = 1 ORDER BY price LIMIT 2",
+    "SELECT id FROM stock ORDER BY id DESC LIMIT 3",
+    "SELECT id FROM stock ORDER BY n, 10 / n LIMIT 2",
+    "SELECT name FROM stock ORDER BY name LIMIT 3",
+    "SELECT id FROM stock ORDER BY n LIMIT 0",
+    "SELECT DISTINCT n FROM stock ORDER BY n LIMIT 2",
+    "SELECT n, COUNT(*) FROM stock GROUP BY n ORDER BY n LIMIT 2",
+    "SELECT id, 10 / n FROM stock ORDER BY n DESC LIMIT 2",
+    "SELECT id FROM stock WHERE n IS 1",
+    "SELECT id FROM stock WHERE n IS NOT 1 AND name IS 'a'",
+    "SELECT id FROM stock WHERE name GLOB 'a*' OR name GLOB '[B]'",
+    "SELECT id FROM stock WHERE name = 'b' COLLATE NOCASE",
+    "SELECT id FROM stock WHERE name COLLATE NOCASE IN ('A', 'b')",
+    "SELECT id FROM stock WHERE n & 1 = 1 AND n = 3",
+    "SELECT id FROM stock WHERE +n = 2",
+    "SELECT id FROM stock WHERE iif(ok, n, 0) = 1",
+    "SELECT name FROM stock WHERE n = 1 ORDER BY name COLLATE NOCASE, id",
+    "SELECT group_concat(name), total(price) FROM stock WHERE n IN (0, 1)",
 ];
 
-/// Random rows of every type, some without a value.
-fn stock(rng: &mut Rng) -> FerrousDB {
-    let mut db = db(&["CREATE TABLE stock \
-         (id INT PRIMARY KEY, n INT, name TEXT, price REAL, ok BOOLEAN, raw BLOB)"]);
+/// Random rows of every type, some without a value. With `keyed`, `id` is a
+/// PRIMARY KEY, which has an index.
+fn stock(rng: &mut Rng, keyed: bool) -> FerrousDB {
+    let key = if keyed { " PRIMARY KEY" } else { "" };
+    let create = format!(
+        "CREATE TABLE stock (id INT{key}, n INT, name TEXT, price REAL, ok BOOLEAN, raw BLOB)"
+    );
+    let mut db = db(&[&create]);
     for id in 0..rng.below(40) as i64 {
         add_stock(&mut db, id, rng);
     }
@@ -384,8 +436,10 @@ fn an_index_changes_nothing_but_the_time_a_where_takes() {
     ];
     let mut rng = Rng::new(seed(0xf117));
     for _ in 0..rounds(40) {
-        let mut plain = stock(&mut rng);
-        let mut indexed = plain.clone();
+        // The same rows, and no index at all in the one.
+        let rows = rng.next();
+        let mut plain = stock(&mut Rng::new(rows), false);
+        let mut indexed = stock(&mut Rng::new(rows), true);
         // Some are made before the rows change, and the rest afterwards.
         let early = rng.below(STOCK_INDEXES.len() + 1);
         run_all(&mut indexed, &STOCK_INDEXES[..early]);
@@ -464,7 +518,7 @@ fn an_index_finds_the_rows_that_are_asked_for() {
 /// A condition, and whether it never fails.
 type Part = (&'static str, bool);
 
-const PARTS: [Part; 26] = [
+const PARTS: [Part; 51] = [
     ("t.k = 1", true),
     ("u.k = 2", true),
     ("v.k = 0", true),
@@ -480,6 +534,14 @@ const PARTS: [Part; 26] = [
     ("(t.k = 1 OR u.k = 2)", true),
     ("NOT v.s = 'b'", true),
     ("t.k BETWEEN 1 AND 2", true),
+    ("t.k > 0", true),
+    ("t.k <= 1", true),
+    ("u.k >= 1", true),
+    ("t.id BETWEEN 2 AND 5", true),
+    ("1 < t.n", true),
+    ("v.k < 2", true),
+    ("u.s > 'a'", true),
+    ("t.n >= 1 AND t.n < 3", true),
     ("1 = 1", true),
     ("1 = 2", true),
     ("t.n <> 0", true),
@@ -491,10 +553,29 @@ const PARTS: [Part; 26] = [
     ("t.k + v.k = 2", false),
     ("CAST(u.s AS INTEGER) = 1", false),
     ("(v.n = 0 OR 10 / v.n > 2)", false),
+    ("t.s GLOB 'a*'", true),
+    ("u.s NOT GLOB '[ab]'", true),
+    ("t.k IS u.k", true),
+    ("v.s IS NOT 'a'", true),
+    ("t.k & 1 = 1", true),
+    ("(u.n | t.k) >> 1 = 1", true),
+    ("~t.n < -2", true),
+    ("t.s COLLATE NOCASE = 'A'", true),
+    ("u.s COLLATE NOCASE IN ('A', 'B')", true),
+    ("IIF(t.k > 0, t.n, 0) = 1", true),
+    ("INSTR(u.s, 'a') = 1 AND MAX(t.k, u.k) = 2", true),
+    ("TYPEOF(v.s) = 'null'", true),
+    ("CHAR(t.n - 1) = 'a'", false),
+    ("UNICODE(u.s) > 0", false),
+    ("DATE(t.s) IS NULL", false),
+    ("MOD(10, v.n) = 0", false),
+    ("u.s -> '$' = '1'", false),
 ];
 
-const ON_U: [Part; 6] = [
+const ON_U: [Part; 8] = [
     ("u.k = t.k", true),
+    ("u.k IS t.k", true),
+    ("u.s GLOB t.s", true),
     ("u.k = t.k AND u.s = t.s", true),
     ("t.k < u.k", true),
     ("u.s = t.s OR u.k = t.k", true),
@@ -502,8 +583,9 @@ const ON_U: [Part; 6] = [
     ("u.k = t.k AND 10 / t.n > 0", false),
 ];
 
-const ON_V: [Part; 5] = [
+const ON_V: [Part; 6] = [
     ("v.k = u.k", true),
+    ("v.s COLLATE NOCASE = u.s", true),
     ("v.k = t.k AND v.s = u.s", true),
     ("v.id = t.id", true),
     ("v.k > t.k", true),
@@ -513,9 +595,11 @@ const ON_V: [Part; 5] = [
 const KINDS: [&str; 3] = ["JOIN", "LEFT JOIN", "CROSS JOIN"];
 
 /// A table of the given name with a few random rows: a key, a text and a
-/// number that is often 0.
-fn fill(db: &mut FerrousDB, table: &str, rng: &mut Rng) {
-    let create = format!("CREATE TABLE {table} (id INT, k INT, s TEXT, n INT)");
+/// number that is often 0. With `keyed`, `id` is a PRIMARY KEY, which has an
+/// index.
+fn fill(db: &mut FerrousDB, table: &str, rng: &mut Rng, keyed: bool) {
+    let key = if keyed { " PRIMARY KEY" } else { "" };
+    let create = format!("CREATE TABLE {table} (id INT{key}, k INT, s TEXT, n INT)");
     run_all(db, &[&create]);
     let insert = format!("INSERT INTO {table} VALUES (?, ?, ?, ?)");
     for id in 0..rng.below(8) as i64 {
@@ -581,12 +665,15 @@ fn a_where_is_the_condition_on_every_row_whatever_is_tested_first() {
     let mut rng = Rng::new(seed(0xf11e));
     let mut found_some = 0;
     let mut failed_some = 0;
-    for _ in 0..rounds(20) {
+    for round in 0..rounds(20) {
         let mut plain = FerrousDB::in_memory();
+        let mut indexed = FerrousDB::in_memory();
         for table in ["t", "u", "v"] {
-            fill(&mut plain, table, &mut rng);
+            // The same rows, with keys in half of the rounds.
+            let rows = rng.next();
+            fill(&mut plain, table, &mut Rng::new(rows), false);
+            fill(&mut indexed, table, &mut Rng::new(rows), round % 2 == 0);
         }
-        let mut indexed = plain.clone();
         run_all(
             &mut indexed,
             &[
@@ -646,10 +733,12 @@ fn a_where_is_the_condition_on_every_row_whatever_is_tested_first() {
 #[test]
 fn a_where_on_one_table_is_the_condition_on_every_row() {
     let mut rng = Rng::new(seed(0xf120));
-    for _ in 0..rounds(60) {
+    for round in 0..rounds(60) {
+        let rows = rng.next();
         let mut plain = FerrousDB::in_memory();
-        fill(&mut plain, "t", &mut rng);
-        let mut indexed = plain.clone();
+        fill(&mut plain, "t", &mut Rng::new(rows), false);
+        let mut indexed = FerrousDB::in_memory();
+        fill(&mut indexed, "t", &mut Rng::new(rows), round % 2 == 0);
         run_all(
             &mut indexed,
             &[
@@ -693,6 +782,53 @@ fn a_where_on_one_table_is_the_condition_on_every_row() {
             }
         }
     }
+}
+
+/// Reading the rows in the order of an index, as far as a `LIMIT` needs them,
+/// gives the rows that sorting all of them does.
+#[test]
+fn the_first_rows_in_the_order_of_an_index_are_those_of_sorting_them_all() {
+    let mut rng = Rng::new(seed(0xf121));
+    let mut through = 0;
+    for round in 0..rounds(60) {
+        let rows = rng.next();
+        let mut plain = FerrousDB::in_memory();
+        fill(&mut plain, "t", &mut Rng::new(rows), false);
+        let mut indexed = FerrousDB::in_memory();
+        fill(&mut indexed, "t", &mut Rng::new(rows), round % 2 == 0);
+        run_all(
+            &mut indexed,
+            &[
+                "CREATE INDEX ON t (k)",
+                "CREATE INDEX ON t (id)",
+                "CREATE INDEX t_s ON t USING HASH (s)",
+                "CREATE INDEX ON t (n)",
+            ],
+        );
+        for _ in 0..30 {
+            let key = rng.pick(&["k", "n", "id", "s"]);
+            let direction = rng.pick(&["", " ASC", " DESC"]);
+            let nulls = rng.pick(&["", "", " NULLS FIRST", " NULLS LAST"]);
+            let then = rng.pick(&["", ", id", ", id DESC", ", s, n", ", 10 / n"]);
+            let filter = match rng.below(3) {
+                0 => String::new(),
+                _ => format!(" WHERE {}", condition(&["t"], &mut rng).0.replace("t.", "")),
+            };
+            let offset = match rng.one_in(3) {
+                true => format!(" OFFSET {}", rng.below(4)),
+                false => String::new(),
+            };
+            let sql = format!(
+                "SELECT id, k, s, n FROM t{filter} ORDER BY {key}{direction}{nulls}{then} \
+                 LIMIT {}{offset}",
+                rng.below(5)
+            );
+            let expected = answer(&plain, &sql);
+            assert_eq!(answer(&indexed, &sql), expected, "{sql}");
+            through += usize::from(key != "s" && filter.is_empty() && expected.is_ok());
+        }
+    }
+    assert!(through > 100, "{through}");
 }
 
 #[test]

@@ -1,0 +1,15 @@
+SELECT '{"a": 2}' -> '$.a'
+;
+SELECT '{"a": "x"}' ->> '$.a'
+;
+SELECT '{"a": [1, 2]}' -> 'a', '[1, 2, 3]' -> -1
+;
+SELECT '{"a": 2}' ->> '$.a'
+;
+SELECT max('{"n": 9}' ->> '$.n', '{"n": 10}' ->> '$.n')
+;
+SELECT '{"a": [1, 2]}' ->> '$.a[1]' = '2'
+;
+SELECT CAST('{"n": 9}' ->> '$.n' AS INTEGER) < CAST('{"n": 10}' ->> '$.n' AS INTEGER)
+;
+SELECT '{"a": 1}' -> ''

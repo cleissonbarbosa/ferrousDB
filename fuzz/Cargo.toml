@@ -1,0 +1,46 @@
+[package]
+name = "ferrous_fuzz"
+# Never published, so it has no version of its own to keep with the engine's.
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz targets for the FerrousDB engine: the parser, statements on a database in memory, and the file format"
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace, so libFuzzer never enters the engine's lock file.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ferrous_db = { path = ".." }
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "statements"
+path = "fuzz_targets/statements.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "from_bytes"
+path = "fuzz_targets/from_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_file"
+path = "fuzz_targets/sealed_file.rs"
+test = false
+doc = false
+bench = false

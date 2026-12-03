@@ -71,9 +71,13 @@ fn rows_that_break_a_constraint_are_told() {
     let told = |table: &str, column: &str, rows: &[usize], fault| {
         (table.to_string(), column.to_string(), rows.to_vec(), fault)
     };
+    // The rows changed under the indexes of the keys of `cities`.
+    let stale = |key: &str| told("cities", "", &[], Fault::KeyOutOfDate(key.to_string()));
     assert_eq!(
         found(&db),
         [
+            stale("PRIMARY KEY (id)"),
+            stale("UNIQUE (name)"),
             told("cities", "id", &[1], Fault::Broken(Constraint::PrimaryKey)),
             told("cities", "name", &[0], Fault::Broken(Constraint::NotNull)),
             told(
@@ -90,6 +94,30 @@ fn rows_that_break_a_constraint_are_told() {
     let before = db.clone();
     db.check_integrity();
     assert!(db == before);
+    // They can be made again.
+    db.tables.get_mut("cities").unwrap().rebuild_keys();
+    let keys = |fault: &Fault| matches!(fault, Fault::KeyOutOfDate(_));
+    assert!(!found(&db).iter().any(|(.., fault)| keys(fault)));
+}
+
+/// A program that changes rows in place has the indexes of their keys made
+/// again before the next statement, or that statement may let a value in
+/// twice.
+#[test]
+fn keys_that_rows_changed_under_are_made_again() {
+    let mut db = shop();
+    set(&mut db, "cities", 0, "id", Some(DataType::Integer(7)));
+    let refused = |db: &mut FerrousDB| {
+        let err = db.execute("INSERT INTO cities VALUES (7, 'Belém')");
+        err.is_err_and(|err| err.to_string().contains("PRIMARY KEY"))
+    };
+    db.tables.get_mut("cities").unwrap().rebuild_keys();
+    assert!(refused(&mut db));
+    let found = db
+        .query("SELECT name FROM cities WHERE id = 7")
+        .unwrap()
+        .rows;
+    assert_eq!(found, [[Some(DataType::Text("Rio".to_string()))]]);
 }
 
 #[test]
@@ -121,6 +149,7 @@ fn values_and_definitions_that_make_no_sense_are_told() {
         faults,
         [
             told("people.", "SeveralPrimaryKeys"),
+            told("people.", "KeyOutOfDate"),
             told("people.", "WrongLength"),
             told("people.age", "WrongType"),
             told("people.age", "Unusable"),

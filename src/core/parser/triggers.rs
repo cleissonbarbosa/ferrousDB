@@ -13,6 +13,7 @@ use sqlparser::{
 use super::{command::SQLCommand, limits::parse_within_limits};
 use crate::core::{
     error_handling::FerrousDBError,
+    names,
     trigger::{Trigger, TriggerEvent},
 };
 
@@ -76,14 +77,24 @@ impl Rest {
 
     /// A name that is not of something inside another.
     fn name(&mut self, of: &str) -> Result<String, FerrousDBError> {
-        let name = match self.next() {
-            Token::Word(word) => word.value,
+        let word = match self.next() {
+            Token::Word(word) => word,
             found => return Err(error(format!("Expected the name of {of}, found: {found}"))),
         };
-        match self.peek() {
-            Token::Period => Err(unsupported(format!("A schema before the name of {of}"))),
-            _ => Ok(name),
+        if *self.peek() != Token::Period {
+            return Ok(word.value);
         }
+        // The name as it is written, for the error.
+        let mut written = word.to_string();
+        while *self.peek() == Token::Period {
+            self.at += 1;
+            written.push('.');
+            match self.next() {
+                Token::Word(part) => written.push_str(&part.to_string()),
+                _ => break,
+            }
+        }
+        Err(names::schema_before(of, written))
     }
 
     /// The text up to a semicolon, or to a word that is in no brackets.

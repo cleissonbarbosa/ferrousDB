@@ -1,0 +1,21 @@
+CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, n INTEGER)
+;
+INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)
+;
+CREATE TABLE d (a INTEGER DEFAULT 1, b TEXT)
+;
+CREATE TABLE u (id INTEGER, name TEXT)
+;
+CREATE TABLE changes (id INTEGER, n INTEGER)
+;
+INSERT INTO changes VALUES (1, 100)
+;
+INSERT INTO t VALUES (4, 'd', 40)
+;
+INSERT INTO t (name, id) VALUES ('e', 5)
+;
+INSERT INTO t VALUES (6, 'f', 60), (7, 'g', 70)
+;
+INSERT INTO t VALUES (8, 'h' || 'i', 2 * 40)
+;
+SELECT * FROM t

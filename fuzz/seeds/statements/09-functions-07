@@ -1,0 +1,9 @@
+SELECT quote('it''s'), quote(1), quote(NULL)
+;
+SELECT quote(0.1), quote(-2.5)
+;
+SELECT quote(1 = 1)
+;
+SELECT quote(1e100)
+;
+SELECT hex('AB'), hex(X'0A')

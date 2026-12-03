@@ -4,13 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 FerrousDB is an educational SQL database inspired by SQLite: the whole database lives in memory and is saved to one file.
 
-## Three Cargo workspaces
+## Four Cargo workspaces
 
 - **Root** — crate `ferrous_db`: the library (`src/lib.rs`, `src/core/`) and the shell binary `ferrousdb` (`src/bin/repl/`).
 - **`gui/`** — crate `ferrous_gui`, binary `ferrousdb-gui` (egui/eframe). It declares its own `[workspace]`, with its own `Cargo.lock` and `target/`, and depends on the engine by path.
 - **`compat/`** — crate `ferrous_compat`, binary `ferrous-compat`: the same SQL run in SQLite (`rusqlite`, which builds SQLite from its source) and in FerrousDB. Also its own `[workspace]`, so SQLite never enters the engine's lock file. Not published, so it has no version.
+- **`fuzz/`** — crate `ferrous_fuzz`: the `cargo fuzz` targets of the engine. Its own `[workspace]` too, so libFuzzer never enters the engine's lock file. It needs a nightly toolchain and `cargo install cargo-fuzz --locked`. Not published.
 
-Cargo commands run at the root never build or test `gui/` or `compat/`. Both use the library's public API (the re-exports in `src/lib.rs`), so after changing a public signature, also build them.
+Cargo commands run at the root never build or test `gui/`, `compat/` or `fuzz/`. They use the library's public API (the re-exports in `src/lib.rs`), so after changing a public signature, also build them.
 
 The `version` in `Cargo.toml` and `gui/Cargo.toml` must be the same.
 
@@ -44,21 +45,42 @@ cargo run -- some.ferrous
 FerrousDB next to SQLite, from `compat/`:
 
 ```sh
-cargo test --locked                                        # what CI runs: the cases, the importer
+cargo test --locked                                        # what CI runs: the cases, the importer, random statements
 UPDATE_SNAPSHOTS=1 cargo test --locked --test cases        # write docs/compat.md again
+FERROUS_TEST_SEED=7 FERROUS_TEST_ROUNDS=10 cargo test --locked --test random   # other random statements, ten times as many
 cargo run -- run script.sql                                # a SQLite script in both: what is not the same
 cargo run -- import some.sqlite new.ferrous                # copy a SQLite file: what FerrousDB refused
 cargo run --release -- bench [--full] [DIRECTORY]          # the same work timed in both, on files
+cargo run --release -- random 7 2000                       # 2,000 random episodes of seed 7: each kind of difference once, cut down
+cargo run --release -- random 7 1 --show                   # every statement of one episode, and how the two compare
+cargo run -- run --twin repro.sql                          # a script as the random runs run it: what they print replays here
 ```
 
+The fuzz targets, from `fuzz/`. Each run here has a cap on memory: `ulimit -v` for the whole process (an out-of-memory once took the desktop down) and libFuzzer's own `-rss_limit_mb`. They are built without a sanitizer: the engine has no `unsafe`, and AddressSanitizer reserves terabytes of address space, which `ulimit -v` refuses.
+
+```sh
+cargo test --locked --lib                                  # the helpers of the targets
+cargo run --locked --example seeds                         # write seeds/ again, after compat/cases or the file format change
+cargo fuzz build --sanitizer none
+(ulimit -v 8000000; cargo fuzz run --sanitizer none statements corpus/statements seeds/statements -- -dict=sql.dict -max_total_time=300 -rss_limit_mb=4096 -timeout=10)
+(ulimit -v 8000000; cargo fuzz run --sanitizer none parse corpus/parse seeds/statements -- -dict=sql.dict -max_total_time=300 -rss_limit_mb=4096 -timeout=10)
+(ulimit -v 8000000; cargo fuzz run --sanitizer none from_bytes corpus/from_bytes seeds/from_bytes -- -max_total_time=300 -rss_limit_mb=4096 -timeout=10)
+(ulimit -v 8000000; cargo fuzz run --sanitizer none sealed_file corpus/sealed_file seeds/from_bytes -- -max_total_time=300 -rss_limit_mb=4096 -timeout=10)
+cargo fuzz tmin --sanitizer none statements artifacts/statements/crash-...   # the smallest input that still fails
+```
+
+- `parse`: `parse_sql` never panics, whatever the text. `statements` (`ferrous_fuzz::check_statements`): no sequence of statements, cut where the shell cuts them, panics on a database in memory; a statement that fails leaves `to_bytes()` and the open transaction as they were; `check_integrity()`, which compares the indexes with the rows, finds nothing after any statement; a `ROLLBACK` gives back the bytes there were at `BEGIN`; and the database reads back from its bytes. `from_bytes`: `FerrousDB::from_bytes` never panics, and what it reads writes and reads back to the same bytes. `sealed_file`: the same, on files whose lengths and CRC-32s `ferrous_fuzz::sealed` makes right, so that the changes reach what reads each section.
+- With `-fork=2 -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1` after the others, a run goes on after a failure, to find several. What a run finds is in `artifacts/<target>/`; what it learned is in `corpus/<target>/`. Both are ignored by git: a minimized input that fails is kept in `reproducers/<target>/`, with a line in `reproducers/README.md`.
+
 - The engine and the shell must build with Rust 1.89 (`rust-version` in `Cargo.toml`; the CI job `msrv` tests it). Do not use newer std APIs there. The GUI needs 1.95.
-- CI (`.github/workflows/ci.yml`) builds and tests the engine and the GUI on Linux, macOS and Windows, tests `compat/` on Linux, and runs `cargo audit` on the three lock files. Its `fmt` and `clippy` jobs are `continue-on-error`, but the root crate passes both today: keep it that way.
+- CI (`.github/workflows/ci.yml`) builds and tests the engine and the GUI on Linux, macOS and Windows, tests `compat/` on Linux, and runs `cargo audit` on the four lock files. It runs the helpers' tests of `fuzz/` on stable, but not the targets, which need nightly. `fuzz/Cargo.lock` was started from the root's, so that the engine fuzzed is built with the same dependencies; keep the two the same. Its `fmt` and `clippy` jobs are `continue-on-error`, but the root crate passes both today: keep it that way.
 - Running the shell or `FerrousDB::new()` without a path uses `data.ferrous` in the current directory and leaves `data.ferrous.lock` and `ferrousdb.log` beside it. All three are ignored by git. Tests use `FerrousDB::in_memory()` or a `TempDir` from `tests/common`.
 
 ## Tests
 
 - `tests/*.rs` are integration tests, each with `mod common;` (`tests/common/mod.rs`: `TempDir`, a seeded `Rng`, `run_all`, child-process helpers).
 - Randomized tests have fixed seeds and print the seed on failure. `FERROUS_TEST_SEED=n` picks another sequence and `FERROUS_TEST_ROUNDS=n` multiplies their length. `tests/model.rs` checks random statements against a small model kept in plain vectors.
+- `compat/tests/random.rs` runs random statements in SQLite and in FerrousDB (`compat/src/random/`: `generate/` writes them, `twin.rs` runs them in both and undoes in SQLite what FerrousDB refused, `reduce.rs` cuts a difference down). It fails on a panic, on what FerrousDB runs and SQLite refuses, on what FerrousDB refuses and SQLite runs unless it is a `random::Refusal` (one that `docs/sql.md` makes on purpose, told by its message), and on other rows, column names, counts, tables, names of indexes, views and triggers, or transaction. It prints the seed (and `FERROUS_TEST_ROUNDS`) and the fewest statements that still differ the same way, which `ferrous-compat run --twin` runs again as the test does. The generator writes only the part of SQL both read the same way. A difference it keeps finding is a `random::Known`, with why: one that is deliberate is left out by name in `AVOIDED`, never by loosening the comparison; a bug is reported, and left out by name only until it is fixed. After a change to SQL behavior, look at whether a `Known` can go.
 - `tests/repl.rs` and `tests/repl_shell.rs` run the real binary (`CARGO_BIN_EXE_ferrousdb`).
 - What can only be seen from outside, such as a stack overflow, is tested by running the same test binary as a child process (`common::child`, `say`, `run`).
 - The one `#[ignore]` in `tests/durability.rs` documents a known bug: a clone of a `FerrousDB` and the original save over each other.
@@ -72,10 +94,10 @@ cargo run --release -- bench [--full] [DIRECTORY]          # the same work timed
 
 `execute` / `execute_with` → `parser::sql_parser::parse_sql_with` → `SQLCommand` (`parser/command.rs`) → `FerrousDB::run`, which logs the statement and dispatches. `query` runs a `SELECT` only, without logging.
 
-- Parsing is done by the `sqlparser` crate (0.51, `GenericDialect`). The modules under `parser/`, and `query.rs` for `SELECT`, turn its syntax tree into `SQLCommand`.
+- Parsing is done by the `sqlparser` crate (0.51), in `parser/dialect.rs`'s `FerrousDialect`: the generic dialect, with SQLite's `IS`, `GLOB`, `ISNULL`, `NOTNULL`, `~` and order of operators. The modules under `parser/`, and `query.rs` for `SELECT`, turn its syntax tree into `SQLCommand`.
 - **Nothing is silently ignored.** A clause that cannot be carried out is refused with an error, never dropped. `parser/statements.rs` and `query.rs` therefore destructure the syntax tree field by field, without `..`, so a field is either used or refused and a new one does not compile until someone decides. Keep to this when adding SQL support.
 - **Depth limits.** `parser/limits.rs` measures how deep a statement is from its tokens, before there is a tree, and reads larger statements on a thread whose stack fits them. The shell runs statements on a thread with a 512 MiB stack. Anything new that walks a tree must not recurse per operator: `Scalar` keeps a chain such as `a + b - c` as a list for this reason.
-- Parameters (`params.rs`) take the place of `?` and `?1` after the text is split in tokens, so a value is never read as SQL.
+- Parameters (`params.rs`) take the place of `?` and `?1` after the text is split in tokens, so a value is never read as SQL. A prepared statement (`prepared.rs`, `FerrousDB::prepare`) is read once with a mark in the place of each parameter (`params::Marks`, `sql_parser::parse_marked`). When it runs, the values take the place of the marks that the command keeps as values, and of those in its texts when the texts are read (`parse_tokens` calls `params::fill_marks`). One whose values are computed as it is read (`VALUES (? + 1)`) or needed as numbers (`LIMIT ?`) is read again each time.
 
 ### Expressions and conditions
 
@@ -83,7 +105,7 @@ cargo run --release -- bench [--full] [DIRECTORY]          # the same work timed
 
 Conditions travel as SQL text: `SQLCommand::Update` and `DeleteFrom` hold `condition: Option<String>`, `Constraint::Check` holds a `String`, an `Index` its expressions and its `WHERE`, a `Trigger` its statements, and a `View` its `SELECT`. They are parsed again against the table when run (`Condition::parse`). So `Condition::to_sql` and the `Display` of `Select` must write text that reads back as the same value; tests check that.
 
-`CURRENT_TIMESTAMP` and `RANDOMBLOB` are *volatile* (`Scalar::volatile`): they are never computed while a statement is parsed, and are refused in what has to be the same whenever it is looked at (`CHECK`, generated columns, indexes). `clock.rs` gives a statement one time: whatever runs statements starts it.
+`CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `'now'`, `RANDOM` and `RANDOMBLOB` are *volatile* (`Scalar::volatile`): they are never computed while a statement is parsed, and are refused in what has to be the same whenever it is looked at (`CHECK`, generated columns, indexes). `clock.rs` gives a statement one time: whatever runs statements starts it.
 
 **A `WHERE` is tested early only where it cannot fail.** `join.rs` tests each part of a `WHERE` (what its `AND`s join) as soon as a row has the tables it names (`Tests`), and `filter.rs` asks an index instead of reading every row. Both leave rows out before the rest of the statement sees them, so they act only on what `Condition::never_fails` says, and only when nothing that may fail, a later part or an `ON`, is left untested for those rows: a statement fails for the same rows as it is written. A new operator or function needs its line in `never_fails`. `tests/filters.rs` compares every `WHERE` with its condition computed on all the rows.
 
@@ -106,7 +128,8 @@ The rule: a statement that fails changes nothing, in memory or in the file.
 - `file.rs` is the file format, version 1: a header and one section per table, index, view, trigger and set of table constraints, each with a CRC-32. What is new gets a new kind of section or constraint, so that files without it stay the same byte by byte. The module documentation is the specification, so change them together. Equal databases give equal bytes. Files from before format 1 are refused; there is no migration.
 - `lock.rs`: the lock is the operating system's, on `<database>.lock`, which is never removed. One session per file.
 - `write_ahead_log.rs` is, despite its name, an append-only log of statements as JSON lines, moved aside at 4 MiB by `log_rotation.rs`. Nothing reads it back; durability comes from the rewrite of the file.
-- Indexes (`index.rs`, `bptree.rs`) are kept up to date by every change and rebuilt when a database is opened. An `index::Reader` tells where a row goes in one. They are read in two places, and only those on one column and of all the rows: `JOIN` looks up the rows that go with one (`Finder` in `join.rs`), and a `WHERE` that says what a column is equal to reads only those rows (`filter.rs`, in `SELECT`, `UPDATE` and `DELETE`). Any other `WHERE` reads every row. An index is found by its table and what it is on, not by its name (`definitions.rs`).
+- Indexes (`index.rs`, `bptree.rs`) are kept up to date by every change and rebuilt when a database is opened. An `index::Reader` tells where a row goes in one. They are read, only those on one column and of all the rows, in three places: `JOIN` looks up the rows that go with one (`HowFound` and `Finder` in `join.rs`), a `WHERE` that says what a column is equal to or between which values it is reads only those rows (`filter::found`, in `SELECT`, `UPDATE` and `DELETE`), and an `ORDER BY` with a `LIMIT` reads one in its order (`Query::ordered` in `query.rs`). `EXPLAIN QUERY PLAN` (`explain.rs`) says what those decide, by calling them. Any other `WHERE` reads every row. An index is found by its table and what it is on, not by its name (`definitions.rs`).
+- Each `PRIMARY KEY` and `UNIQUE` has an index in `Table::keys` (`keys.rs`), which is not in the file: `Table::rebuild_keys` makes it when a table is created, read from a file or altered. Every change of rows keeps it up to date as it does the other indexes (`changes.rs`, `undo.rs`, `Table::add_row`). The checks of `constraints.rs` read it, and `FerrousDB::indexes_on` gives it with those of the database. Tables compare equal whatever their keys, which are made from the rows.
 - A `Row` is an `id` and `values` in the order of the schema. An id never changes and is not used again.
 
 ## Shell (`src/bin/repl/`)

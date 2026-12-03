@@ -11,12 +11,12 @@
 use std::thread;
 
 use sqlparser::{
-    dialect::GenericDialect,
     keywords::Keyword,
     parser::{Parser, ParserError},
-    tokenizer::{Token, TokenWithLocation, Tokenizer},
+    tokenizer::{Token, TokenWithLocation, Tokenizer, Word},
 };
 
+use super::dialect::{FerrousDialect, GLOB};
 use crate::{
     core::{error_handling::FerrousDBError, params},
     DataType,
@@ -86,11 +86,12 @@ pub(crate) fn parse_tokens<T: Send>(
             MAX_SQL_BYTES
         )));
     }
-    let dialect = GenericDialect {};
+    let dialect = FerrousDialect;
     let tokens = Tokenizer::new(&dialect, sql)
         .tokenize_with_location()
         .map_err(|err| parser_error(err.into()))?;
-    let tokens = change(tokens)?;
+    let mut tokens = change(tokens)?;
+    params::fill_marks(sql, &mut tokens);
     let size = measure(&tokens)?;
 
     let run = move || read(&mut Parser::new(&dialect).with_tokens_with_locations(tokens));
@@ -170,6 +171,8 @@ fn measure(tokens: &[TokenWithLocation]) -> Result<Size, FerrousDBError> {
     for TokenWithLocation { token, .. } in tokens {
         match token {
             Token::Whitespace(_) => continue,
+            // Operators of SQLite that are no keywords of the parser.
+            Token::Word(word) if is_operator(word) => level.item += 1,
             // Names and values have nothing below them.
             Token::Word(word) if word.keyword == Keyword::NoKeyword => {}
             Token::Number(..) | Token::SingleQuotedString(_) => {}
@@ -221,12 +224,21 @@ fn measure(tokens: &[TokenWithLocation]) -> Result<Size, FerrousDBError> {
     Ok(Size { depth, nesting })
 }
 
+/// Whether a word that is no keyword of the parser is an operator, as in
+/// `a GLOB b`.
+fn is_operator(word: &Word) -> bool {
+    let is = |name: &str| word.value.eq_ignore_ascii_case(name);
+    word.keyword == Keyword::NoKeyword
+        && word.quote_style.is_none()
+        && (is(GLOB) || is("ISNULL") || is("NOTNULL"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn size(sql: &str) -> Result<Size, String> {
-        let tokens = Tokenizer::new(&GenericDialect {}, sql)
+        let tokens = Tokenizer::new(&FerrousDialect, sql)
             .tokenize_with_location()
             .unwrap();
         measure(&tokens).map_err(|err| err.to_string())
@@ -250,6 +262,9 @@ mod tests {
             ("(1 UNION 2, 3 UNION 4), 5", 3, 1),
             ("STRUCT<a t, b STRUCT<c t, d t>>", 5, 0),
             ("INTERVAL INTERVAL '1'", 8, 0),
+            // Operators that are words, which a name in quotes is not.
+            ("a GLOB b GLOB c", 2, 0),
+            ("a ISNULL OR \"glob\" NOTNULL", 3, 0),
             // Brackets that do not match.
             ("(a + ((b", 4, 3),
             ("a))) + b", 1, 0),

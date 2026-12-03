@@ -1,0 +1,7 @@
+SELECT trim('  x  ')
+;
+SELECT ltrim('xxa', 'x')
+;
+SELECT rtrim('a  ')
+;
+SELECT trim('xyaxy', 'xy')

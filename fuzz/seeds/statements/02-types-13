@@ -1,0 +1,7 @@
+CREATE TABLE v (i INTEGER, r REAL, t TEXT, b BLOB)
+;
+CREATE TABLE mixed (x)
+;
+INSERT INTO mixed VALUES (NULL), (2), (1.5), ('b'), ('a'), (X'00')
+;
+SELECT x FROM mixed ORDER BY x

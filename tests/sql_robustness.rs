@@ -1435,7 +1435,8 @@ fn unsupported_conditions_are_errors_in_every_statement() {
         "a % b = 0",
         "a || 'x' = 'xx'",
         "a ^ 2 = 1",
-        "a & 1 = 1",
+        "n & 1 = 1",
+        "a -> 1 = 1",
         "lower(a) = 'x'",
         "nothing(n) = 'x'",
         "CAST(b AS INTEGER) = 1",
@@ -1457,7 +1458,9 @@ fn unsupported_conditions_are_errors_in_every_statement() {
         "n ~ 'x'",
         "(a, n) = (1, 'x')",
         "a = 1 XOR b",
-        "a IS DISTINCT FROM 1",
+        "a IS DISTINCT FROM 'x'",
+        "n GLOB 1",
+        "a COLLATE NOCASE = 1",
         "b IS TRUE",
         "a IS NULL = true",
         "a = 1 AND n SIMILAR TO 'x%'",
@@ -1628,7 +1631,7 @@ fn an_insert_with_an_unknown_clause_is_refused() {
         "INSERT INTO t (a) VALUES (1) LIMIT 0",
         "INSERT INTO t (a) VALUES (1) ORDER BY 1",
         "INSERT INTO t (a) WITH x AS (SELECT 1) VALUES (1)",
-        "INSERT INTO t (a) SELECT a FROM u",
+        "INSERT INTO t (a) SELECT a FROM u UNION SELECT a FROM u",
     ]);
 }
 

@@ -1,0 +1,7 @@
+CREATE TABLE v (i INTEGER, r REAL, t TEXT, b BLOB)
+;
+SELECT 1.5, 2.0, .5, 1E-3
+;
+SELECT 1e10
+;
+SELECT 0.1 + 0.2

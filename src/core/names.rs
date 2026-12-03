@@ -3,16 +3,28 @@
 //! The quotes around a name are not part of it: `t`, `"t"` and `` `t` `` are
 //! one table.
 
-use std::sync::OnceLock;
+use std::{fmt, sync::OnceLock};
 
 use sqlparser::{ast::ObjectName, keywords::ALL_KEYWORDS};
 
 use super::{db::FerrousDB, error_handling::FerrousDBError};
 
 /// A name in SQL, without the quotes it may be written with.
-pub(crate) fn plain(name: &ObjectName) -> String {
-    let parts: Vec<&str> = name.0.iter().map(|part| part.value.as_str()).collect();
-    parts.join(".")
+///
+/// FerrousDB has one database and refuses a name in parts such as `main.t`.
+/// A dot in quotes is part of a name, so `"main.t"` is one name.
+pub(crate) fn plain(name: &ObjectName, what: &str) -> Result<String, FerrousDBError> {
+    match name.0.as_slice() {
+        [name] => Ok(name.value.clone()),
+        _ => Err(schema_before(what, name)),
+    }
+}
+
+/// Reports a schema before the name of `what` as it was written.
+pub(crate) fn schema_before(what: &str, written: impl fmt::Display) -> FerrousDBError {
+    FerrousDBError::ParseError(format!(
+        "A schema before the name of {what}, as in {written}, is not supported"
+    ))
 }
 
 /// The name of a table or a column as it has to be written in a statement: in
@@ -29,6 +41,14 @@ pub fn sql_name(name: &str) -> String {
     }
 }
 
+/// Whether a word is an operator of SQLite that is no keyword of the parser:
+/// after a value it is read as the operator, so a name of it is quoted.
+pub(crate) fn is_operator(word: &str) -> bool {
+    ["GLOB", "ISNULL", "NOTNULL"]
+        .iter()
+        .any(|operator| word.eq_ignore_ascii_case(operator))
+}
+
 /// Whether each keyword is read as a name, for those that were asked about.
 /// It is the same in upper and lower case, and never changes.
 static KNOWN: [OnceLock<bool>; ALL_KEYWORDS.len()] =
@@ -40,7 +60,7 @@ static KNOWN: [OnceLock<bool>; ALL_KEYWORDS.len()] =
 fn is_read_as_a_name(word: &str) -> bool {
     let keyword = word.to_uppercase();
     // Where a value can be, it is the default of a column.
-    if keyword == "DEFAULT" {
+    if keyword == "DEFAULT" || is_operator(word) {
         return false;
     }
     let Ok(at) = ALL_KEYWORDS.binary_search(&keyword.as_str()) else {
@@ -121,7 +141,20 @@ mod tests {
         let name = parse_within_limits(sql, |parser| {
             parser.parse_object_name(false).map_err(parser_error)
         });
-        plain(&name.unwrap())
+        plain(&name.unwrap(), "a table").unwrap()
+    }
+
+    #[test]
+    fn a_name_with_a_schema_is_refused_and_a_dot_in_quotes_is_part_of_one() {
+        for written in ["main.t", "\"s\".`t`"] {
+            let name = parse_within_limits(written, |parser| {
+                parser.parse_object_name(false).map_err(parser_error)
+            });
+            let err = plain(&name.unwrap(), "a view").unwrap_err().to_string();
+            let expected = format!("A schema before the name of a view, as in {written}, is not");
+            assert!(err.contains(&expected), "{written}: {err}");
+        }
+        assert_eq!(read_name("\"main.t\""), "main.t");
     }
 
     #[test]
@@ -141,6 +174,10 @@ mod tests {
             ("a\"b", "\"a\"\"b\""),
             ("\"my t\"", "\"\"\"my t\"\"\""),
             ("a.b", "\"a.b\""),
+            ("isnull", "\"isnull\""),
+            ("NotNull", "\"NotNull\""),
+            ("Glob", "\"Glob\""),
+            ("isnull_2", "isnull_2"),
         ] {
             assert_eq!(sql_name(name), written);
             assert_eq!(read_name(written), name);

@@ -46,6 +46,15 @@ ATTACH DATABASE ':memory:' AS other;
 CREATE TABLE other.x (a INTEGER);
 DETACH other;
 
+-- # Schema-qualified names
+
+-- FerrousDB refuses an unquoted schema qualifier, even main.
+SELECT main.t.id FROM main.t;
+CREATE TABLE main.scoped (a INTEGER);
+CREATE TABLE "main.scoped" (a INTEGER);
+INSERT INTO "main.scoped" VALUES (1);
+SELECT "main.scoped".a FROM "main.scoped";
+
 -- # Comments
 
 SELECT 1 -- to the end of the line

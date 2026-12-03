@@ -12,15 +12,18 @@
 
 use std::{borrow::Cow, cmp::Ordering};
 
-use sqlparser::ast::{self, BinaryOperator, CastKind, Expr, Ident, UnaryOperator};
+use sqlparser::ast::{
+    self, BinaryOperator, CastKind, CeilFloorKind, DateTimeField, Expr, Ident, UnaryOperator,
+};
 use sqlparser::tokenizer::Token;
 
 use super::{
     aggregate::{is_aggregate, Aggregate},
     clock,
     condition::{self, Condition},
+    dates,
     error_handling::FerrousDBError,
-    json, names, params,
+    format, json, names, params,
     parser::{
         limits::{parse_within_limits, parser_error},
         sql_parser::{literal, literal_error},
@@ -39,6 +42,11 @@ pub(crate) const NUMBERS: &[&str] = &["INTEGER", "REAL"];
 
 pub(crate) const CURRENT_TIMESTAMP: &str = "CURRENT_TIMESTAMP";
 
+const TEXT: &[&str] = &["TEXT"];
+
+/// What JSON can hold.
+const JSON_VALUES: &[&str] = &["TEXT", "INTEGER", "REAL", "BOOLEAN"];
+
 /// An expression with a value.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Scalar {
@@ -46,6 +54,8 @@ pub(crate) enum Scalar {
     Value(DataType),
     Null,
     Negative(Box<Scalar>),
+    /// `+a` and `~a`.
+    Unary(Unary, Box<Scalar>),
     /// Operators of one precedence, applied from left to right.
     Chain(Box<Scalar>, Vec<(Operator, Scalar)>),
     /// A value read as one of another stored type.
@@ -56,6 +66,115 @@ pub(crate) enum Scalar {
     Condition(Box<Condition>),
     /// One that is for a group of rows.
     Aggregate(Aggregate),
+    /// A text that is compared or sorted as a collation says. It is only
+    /// where something is compared or sorted, which tells it apart.
+    Collate(Box<Scalar>, Collation),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Unary {
+    /// `+a`, which is `a`.
+    Plus,
+    /// `~a`, the bits of `a` turned over.
+    Complement,
+}
+
+impl Unary {
+    fn symbol(self) -> &'static str {
+        match self {
+            Unary::Plus => "+",
+            Unary::Complement => "~",
+        }
+    }
+
+    fn takes(self) -> &'static [&'static str] {
+        match self {
+            Unary::Plus => NUMBERS,
+            Unary::Complement => &["INTEGER"],
+        }
+    }
+}
+
+/// How texts are compared, as SQLite's collations of these names do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Collation {
+    /// Character by character, which is how texts are compared without one.
+    Binary,
+    /// The same, but for capitals of the 26 letters of ASCII, which are the
+    /// same as small ones.
+    NoCase,
+    /// The same as `Binary`, but for spaces at the end, which are left out.
+    RTrim,
+}
+
+impl Collation {
+    fn named(name: &ast::ObjectName) -> Result<Self, FerrousDBError> {
+        let plain = names::plain(name, "a collation")?;
+        Ok(match plain.to_uppercase().as_str() {
+            "BINARY" => Collation::Binary,
+            "NOCASE" => Collation::NoCase,
+            "RTRIM" => Collation::RTrim,
+            _ => {
+                return Err(parse_error(format!(
+                    "Unknown collation {plain}: use BINARY, NOCASE or RTRIM"
+                )))
+            }
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Collation::Binary => "BINARY",
+            Collation::NoCase => "NOCASE",
+            Collation::RTrim => "RTRIM",
+        }
+    }
+
+    /// Orders two texts.
+    pub(crate) fn order(self, left: &str, right: &str) -> Ordering {
+        match self {
+            Collation::Binary => left.cmp(right),
+            Collation::NoCase => {
+                let left = left.bytes().map(|byte| byte.to_ascii_lowercase());
+                left.cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
+            }
+            Collation::RTrim => left.trim_end_matches(' ').cmp(right.trim_end_matches(' ')),
+        }
+    }
+
+    /// Orders two values as `compare` does, but texts as it says.
+    pub(crate) fn compare(
+        collation: Option<Collation>,
+        left: &DataType,
+        right: &DataType,
+    ) -> Option<Ordering> {
+        match (collation, left, right) {
+            (Some(collation), DataType::Text(left), DataType::Text(right)) => {
+                Some(collation.order(left, right))
+            }
+            _ => condition::compare(left, right),
+        }
+    }
+
+    /// Orders any two values, as `ORDER BY` does.
+    pub(crate) fn sort(
+        collation: Option<Collation>,
+        left: &DataType,
+        right: &DataType,
+    ) -> Ordering {
+        match (collation, left, right) {
+            (Some(collation), DataType::Text(left), DataType::Text(right)) => {
+                collation.order(left, right)
+            }
+            _ => left.cmp(right),
+        }
+    }
+
+    /// The collation that two operands are compared with: that of the first
+    /// if it has one, as in SQLite.
+    pub(crate) fn of(left: &Scalar, right: &Scalar) -> Option<Collation> {
+        left.collation().or_else(|| right.collation())
+    }
 }
 
 /// A column that an expression names.
@@ -142,22 +261,73 @@ pub(crate) enum Operator {
     Divide,
     Remainder,
     Concatenate,
+    /// `->`: the JSON at a path of a JSON.
+    Json,
+    /// `->>`: the value at a path of a JSON, as `JSON_EXTRACT` gives it.
+    JsonValue,
+    BitAnd,
+    BitOr,
+    ShiftLeft,
+    ShiftRight,
 }
 
+/// A function, called by the name it was written with: `CEIL` and `CEILING`
+/// are the same function with two names.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Function {
     Lower,
     Upper,
     Length,
     Trim,
+    LTrim,
+    RTrim,
     Substr,
     Replace,
+    Instr,
+    Char,
+    Unicode,
+    Quote,
+    Concat,
+    ConcatWs,
+    Printf,
+    Format,
     Abs,
+    Round,
+    Sign,
+    Ceil,
+    Ceiling,
+    Floor,
+    Sqrt,
+    Power,
+    Pow,
+    Mod,
+    /// `MAX` and `MIN` of two values or more, which are no aggregates.
+    Max,
+    Min,
     Coalesce,
+    IfNull,
     NullIf,
+    Iif,
+    TypeOf,
     Hex,
     RandomBlob,
+    Random,
     CurrentTimestamp,
+    CurrentDate,
+    CurrentTime,
+    Date,
+    Time,
+    DateTime,
+    StrFTime,
+    JulianDay,
+    UnixEpoch,
+    /// The time `'now'`, as it is written for one of those: it is the time of
+    /// the statement, which no row has.
+    Now,
+    Json,
+    JsonObject,
+    JsonArray,
+    JsonArrayLength,
     JsonValid,
     JsonType,
     JsonExtract,
@@ -198,11 +368,16 @@ pub(crate) struct AsWritten {
 impl Names for AsWritten {
     fn column(&self, parts: &[Ident]) -> Result<Column, FerrousDBError> {
         let (name, qualifier) = match parts {
-            [qualifier @ .., name] => (name, qualifier),
+            [name] => (name, None),
+            [qualifier, name] => (name, Some(qualifier.value.clone())),
             [] => return Err(parse_error("A name needs a part")),
+            _ => {
+                let written = Expr::CompoundIdentifier(parts.to_vec());
+                return Err(names::schema_before("a table", written));
+            }
         };
         Ok(Column {
-            qualifier: (!qualifier.is_empty()).then(|| joined(qualifier)),
+            qualifier,
             ..Column::named(&name.value)
         })
     }
@@ -210,12 +385,6 @@ impl Names for AsWritten {
     fn has_groups(&self) -> bool {
         self.groups
     }
-}
-
-/// A name in parts, without the quotes it may be written with.
-pub(crate) fn joined(parts: &[Ident]) -> String {
-    let parts: Vec<&str> = parts.iter().map(|part| part.value.as_str()).collect();
-    parts.join(".")
 }
 
 /// None: what is read has no rows to have columns.
@@ -276,14 +445,24 @@ impl Operator {
             BinaryOperator::Divide => Some(Operator::Divide),
             BinaryOperator::Modulo => Some(Operator::Remainder),
             BinaryOperator::StringConcat => Some(Operator::Concatenate),
+            BinaryOperator::Arrow => Some(Operator::Json),
+            BinaryOperator::LongArrow => Some(Operator::JsonValue),
+            BinaryOperator::BitwiseAnd => Some(Operator::BitAnd),
+            BinaryOperator::BitwiseOr => Some(Operator::BitOr),
+            BinaryOperator::PGBitwiseShiftLeft => Some(Operator::ShiftLeft),
+            BinaryOperator::PGBitwiseShiftRight => Some(Operator::ShiftRight),
             _ => None,
         }
     }
 
-    /// Whether it is applied before `+` and `-`. The parser takes `||` for one
-    /// that is.
-    fn is_tight(self) -> bool {
-        !matches!(self, Operator::Add | Operator::Subtract)
+    /// How early it is applied: those of a higher level before those of a
+    /// lower one, as the parser reads them (see [`super::parser::dialect`]).
+    fn level(self) -> u8 {
+        match self {
+            Operator::BitAnd | Operator::BitOr | Operator::ShiftLeft | Operator::ShiftRight => 1,
+            Operator::Add | Operator::Subtract => 2,
+            _ => 3,
+        }
     }
 
     fn symbol(self) -> &'static str {
@@ -294,22 +473,86 @@ impl Operator {
             Operator::Divide => "/",
             Operator::Remainder => "%",
             Operator::Concatenate => "||",
+            Operator::Json => "->",
+            Operator::JsonValue => "->>",
+            Operator::BitAnd => "&",
+            Operator::BitOr => "|",
+            Operator::ShiftLeft => "<<",
+            Operator::ShiftRight => ">>",
         }
     }
 
-    fn apply(self, left: &DataType, right: &DataType) -> Result<DataType, FerrousDBError> {
+    /// The types of what is on its left and on its right.
+    fn takes(self) -> (&'static [&'static str], &'static [&'static str]) {
+        match self {
+            Operator::Concatenate => (TEXT, TEXT),
+            // A path, a key or the place of an element.
+            Operator::Json | Operator::JsonValue => (TEXT, &["TEXT", "INTEGER"]),
+            Operator::BitAnd | Operator::BitOr | Operator::ShiftLeft | Operator::ShiftRight => {
+                (&["INTEGER"], &["INTEGER"])
+            }
+            _ => (NUMBERS, NUMBERS),
+        }
+    }
+
+    /// The type of what it gives.
+    fn gives(self, left: Kind, right: Kind) -> Kind {
+        match self {
+            Operator::Concatenate | Operator::Json | Operator::JsonValue => Some("TEXT"),
+            Operator::BitAnd | Operator::BitOr | Operator::ShiftLeft | Operator::ShiftRight => {
+                Some("INTEGER")
+            }
+            _ => match (left, right) {
+                (Some("REAL"), _) | (_, Some("REAL")) => Some("REAL"),
+                (Some("INTEGER"), Some("INTEGER")) => Some("INTEGER"),
+                _ => None,
+            },
+        }
+    }
+
+    /// Whether it has a value for all values of the types it takes. See
+    /// [`Scalar::never_fails`].
+    fn never_fails(self) -> bool {
+        // The others may not fit, divide by zero, make too long a text or be
+        // given a text that is not JSON.
+        matches!(
+            self,
+            Operator::BitAnd | Operator::BitOr | Operator::ShiftLeft | Operator::ShiftRight
+        )
+    }
+
+    /// What it gives for two values, which is NULL where a JSON has nothing
+    /// at a path.
+    fn apply(self, left: &DataType, right: &DataType) -> Result<Option<DataType>, FerrousDBError> {
         use Operator::*;
         let failed = |why: &str| {
             let symbol = self.symbol();
             let (left, right) = (shown(left), shown(right));
             FerrousDBError::Evaluation(format!("{left} {symbol} {right} {why}"))
         };
-        let (left, right) = match (left, right) {
-            (DataType::Text(left), DataType::Text(right)) if self == Concatenate => {
+        let (left, right) = match (self, left, right) {
+            (Concatenate, DataType::Text(left), DataType::Text(right)) => {
                 check_length("||", left.len() + right.len())?;
-                return Ok(DataType::Text(format!("{left}{right}")));
+                return Ok(Some(DataType::Text(format!("{left}{right}"))));
             }
-            (DataType::Integer(left), DataType::Integer(right)) if self != Concatenate => {
+            (Json | JsonValue, DataType::Text(json), at) => return self.json_at(json, at),
+            (
+                BitAnd | BitOr | ShiftLeft | ShiftRight,
+                DataType::Integer(left),
+                DataType::Integer(right),
+            ) => {
+                return Ok(Some(DataType::Integer(match self {
+                    BitAnd => left & right,
+                    BitOr => left | right,
+                    ShiftLeft => shifted(*left, *right),
+                    _ => shifted(*left, right.checked_neg().unwrap_or(i64::MAX)),
+                })))
+            }
+            (
+                Add | Subtract | Multiply | Divide | Remainder,
+                DataType::Integer(left),
+                DataType::Integer(right),
+            ) => {
                 let result = match self {
                     Add => left.checked_add(*right),
                     Subtract => left.checked_sub(*right),
@@ -320,9 +563,11 @@ impl Operator {
                     _ => Some(left.wrapping_rem(*right)),
                 };
                 let result = result.ok_or_else(|| failed("does not fit an INTEGER"))?;
-                return Ok(DataType::Integer(result));
+                return Ok(Some(DataType::Integer(result)));
             }
-            (left, right) if self != Concatenate => (number(left), number(right)),
+            (Add | Subtract | Multiply | Divide | Remainder, left, right) => {
+                (number(left), number(right))
+            }
             _ => (None, None),
         };
         let (Some(left), Some(right)) = (left, right) else {
@@ -337,8 +582,63 @@ impl Operator {
             _ => left % right,
         };
         let result = Real::new(result).ok_or_else(|| failed("does not fit a REAL"))?;
-        Ok(DataType::Real(result))
+        Ok(Some(DataType::Real(result)))
     }
+
+    /// What `->` and `->>` give for a JSON and a path, a key or the place of
+    /// an element, which is the last one for -1.
+    fn json_at(self, json: &str, at: &DataType) -> Result<Option<DataType>, FerrousDBError> {
+        let path = match at {
+            DataType::Text(path) if path.starts_with('$') => json_path(path)?,
+            DataType::Text(path) if path.starts_with('[') && path.ends_with(']') => {
+                json_path(&format!("${path}"))?
+            }
+            // As SQLite, which says "bad JSON path".
+            DataType::Text(key) if key.is_empty() => return Err(empty_path(self.symbol())),
+            DataType::Text(key) => json::Path::key(key),
+            DataType::Integer(at) => json::Path::element(*at),
+            _ => {
+                return Err(FerrousDBError::Evaluation(format!(
+                    "{} was given values of the wrong type",
+                    self.symbol()
+                )))
+            }
+        };
+        let found = match self {
+            Operator::Json => json::found(json, &path),
+            _ => json::extract(json, &path),
+        };
+        let found = found.map_err(|fault| json_fault(self.symbol(), json, fault))?;
+        Ok(found.map(DataType::Text))
+    }
+}
+
+/// The bits of a number moved left by `by`, or right if it is negative, as
+/// SQLite moves them: what is moved out is lost, and a negative number that
+/// is moved right keeps its sign.
+fn shifted(number: i64, by: i64) -> i64 {
+    match by {
+        0.. if by >= 64 => 0,
+        0.. => ((number as u64) << by) as i64,
+        _ if by <= -64 => number >> 63,
+        _ => number >> -by,
+    }
+}
+
+/// Says that `->` or `->>` was given '' for a path.
+fn empty_path(symbol: &str) -> FerrousDBError {
+    FerrousDBError::Evaluation(format!(
+        "{symbol} takes a path, a key or the place of an element, and '' is none of them"
+    ))
+}
+
+/// Says what was wrong with a text that was given as JSON.
+fn json_fault(name: &str, text: &str, fault: json::Fault) -> FerrousDBError {
+    let text = cut(text);
+    FerrousDBError::Evaluation(match fault {
+        json::Fault::NotJson => format!("{name} takes JSON, and '{text}' is not"),
+        json::Fault::HalfCharacter => format!("{name} found half of a character in '{text}'"),
+    })
 }
 
 fn number(value: &DataType) -> Option<f64> {
@@ -351,188 +651,443 @@ fn number(value: &DataType) -> Option<f64> {
 
 impl Function {
     fn named(name: &str) -> Option<Self> {
+        use Function::*;
         Some(match name.to_uppercase().as_str() {
-            "LOWER" => Function::Lower,
-            "UPPER" => Function::Upper,
-            "LENGTH" => Function::Length,
-            "TRIM" => Function::Trim,
-            "SUBSTR" => Function::Substr,
-            "REPLACE" => Function::Replace,
-            "ABS" => Function::Abs,
-            "COALESCE" => Function::Coalesce,
-            "NULLIF" => Function::NullIf,
-            "HEX" => Function::Hex,
-            "RANDOMBLOB" => Function::RandomBlob,
-            "CURRENT_TIMESTAMP" => Function::CurrentTimestamp,
-            "JSON_VALID" => Function::JsonValid,
-            "JSON_TYPE" => Function::JsonType,
-            "JSON_EXTRACT" => Function::JsonExtract,
+            "LOWER" => Lower,
+            "UPPER" => Upper,
+            "LENGTH" => Length,
+            "TRIM" => Trim,
+            "LTRIM" => LTrim,
+            "RTRIM" => RTrim,
+            "SUBSTR" => Substr,
+            "REPLACE" => Replace,
+            "INSTR" => Instr,
+            "CHAR" => Char,
+            "UNICODE" => Unicode,
+            "QUOTE" => Quote,
+            "CONCAT" => Concat,
+            "CONCAT_WS" => ConcatWs,
+            "PRINTF" => Printf,
+            "FORMAT" => Format,
+            "ABS" => Abs,
+            "ROUND" => Round,
+            "SIGN" => Sign,
+            "CEIL" => Ceil,
+            "CEILING" => Ceiling,
+            "FLOOR" => Floor,
+            "SQRT" => Sqrt,
+            "POWER" => Power,
+            "POW" => Pow,
+            "MOD" => Mod,
+            "MAX" => Max,
+            "MIN" => Min,
+            "COALESCE" => Coalesce,
+            "IFNULL" => IfNull,
+            "NULLIF" => NullIf,
+            "IIF" => Iif,
+            "TYPEOF" => TypeOf,
+            "HEX" => Hex,
+            "RANDOMBLOB" => RandomBlob,
+            "RANDOM" => Random,
+            "CURRENT_TIMESTAMP" => CurrentTimestamp,
+            "CURRENT_DATE" => CurrentDate,
+            "CURRENT_TIME" => CurrentTime,
+            "DATE" => Date,
+            "TIME" => Time,
+            "DATETIME" => DateTime,
+            "STRFTIME" => StrFTime,
+            "JULIANDAY" => JulianDay,
+            "UNIXEPOCH" => UnixEpoch,
+            "JSON" => Json,
+            "JSON_OBJECT" => JsonObject,
+            "JSON_ARRAY" => JsonArray,
+            "JSON_ARRAY_LENGTH" => JsonArrayLength,
+            "JSON_VALID" => JsonValid,
+            "JSON_TYPE" => JsonType,
+            "JSON_EXTRACT" => JsonExtract,
             _ => return None,
         })
     }
 
     fn name(self) -> &'static str {
+        use Function::*;
         match self {
-            Function::Lower => "LOWER",
-            Function::Upper => "UPPER",
-            Function::Length => "LENGTH",
-            Function::Trim => "TRIM",
-            Function::Substr => "SUBSTR",
-            Function::Replace => "REPLACE",
-            Function::Abs => "ABS",
-            Function::Coalesce => "COALESCE",
-            Function::NullIf => "NULLIF",
-            Function::Hex => "HEX",
-            Function::RandomBlob => "RANDOMBLOB",
-            Function::CurrentTimestamp => CURRENT_TIMESTAMP,
-            Function::JsonValid => "JSON_VALID",
-            Function::JsonType => "JSON_TYPE",
-            Function::JsonExtract => "JSON_EXTRACT",
+            Lower => "LOWER",
+            Upper => "UPPER",
+            Length => "LENGTH",
+            Trim => "TRIM",
+            LTrim => "LTRIM",
+            RTrim => "RTRIM",
+            Substr => "SUBSTR",
+            Replace => "REPLACE",
+            Instr => "INSTR",
+            Char => "CHAR",
+            Unicode => "UNICODE",
+            Quote => "QUOTE",
+            Concat => "CONCAT",
+            ConcatWs => "CONCAT_WS",
+            Printf => "PRINTF",
+            Format => "FORMAT",
+            Abs => "ABS",
+            Round => "ROUND",
+            Sign => "SIGN",
+            Ceil => "CEIL",
+            Ceiling => "CEILING",
+            Floor => "FLOOR",
+            Sqrt => "SQRT",
+            Power => "POWER",
+            Pow => "POW",
+            Mod => "MOD",
+            Max => "MAX",
+            Min => "MIN",
+            Coalesce => "COALESCE",
+            IfNull => "IFNULL",
+            NullIf => "NULLIF",
+            Iif => "IIF",
+            TypeOf => "TYPEOF",
+            Hex => "HEX",
+            RandomBlob => "RANDOMBLOB",
+            Random => "RANDOM",
+            CurrentTimestamp => CURRENT_TIMESTAMP,
+            CurrentDate => "CURRENT_DATE",
+            CurrentTime => "CURRENT_TIME",
+            Date => "DATE",
+            Time => "TIME",
+            DateTime => "DATETIME",
+            StrFTime => "STRFTIME",
+            JulianDay => "JULIANDAY",
+            UnixEpoch => "UNIXEPOCH",
+            Now => "'now'",
+            Json => "JSON",
+            JsonObject => "JSON_OBJECT",
+            JsonArray => "JSON_ARRAY",
+            JsonArrayLength => "JSON_ARRAY_LENGTH",
+            JsonValid => "JSON_VALID",
+            JsonType => "JSON_TYPE",
+            JsonExtract => "JSON_EXTRACT",
         }
+    }
+
+    /// Whether it is written without brackets, as `CURRENT_TIMESTAMP` is.
+    fn is_bare(self) -> bool {
+        use Function::*;
+        matches!(self, CurrentTimestamp | CurrentDate | CurrentTime | Now)
     }
 
     /// Whether it gives another value each time it is asked for one.
     fn is_random(self) -> bool {
-        self == Function::RandomBlob
+        matches!(self, Function::RandomBlob | Function::Random)
     }
 
     /// Whether what it gives depends on more than what it is given, so that it
     /// is not the same when it is computed again.
     fn is_volatile(self) -> bool {
-        self.is_random() || self == Function::CurrentTimestamp
+        use Function::*;
+        self.is_random() || matches!(self, CurrentTimestamp | CurrentDate | CurrentTime | Now)
+    }
+
+    /// Where the time that it reads is among its values, if it is one of the
+    /// functions of dates.
+    fn time_at(self) -> Option<usize> {
+        use Function::*;
+        match self {
+            Date | Time | DateTime | JulianDay | UnixEpoch => Some(0),
+            StrFTime => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Whether it gives a text that is JSON, which `JSON_OBJECT` and
+    /// `JSON_ARRAY` put in as JSON and not as a string.
+    fn gives_json(self) -> bool {
+        matches!(
+            self,
+            Function::Json | Function::JsonObject | Function::JsonArray
+        )
     }
 
     /// Whether it has a result for whatever values of the types it takes, so
     /// that a call fails only if one of `arguments` does.
     fn never_fails(self, arguments: &[Scalar]) -> bool {
+        use Function::*;
         // A whole number that is written.
         let whole = |at: usize| match arguments.get(at) {
             Some(Scalar::Value(DataType::Integer(number))) => Some(*number),
             _ => None,
         };
         match self {
-            Function::Lower | Function::Upper | Function::Length | Function::Trim => true,
-            Function::Coalesce | Function::NullIf | Function::JsonValid => true,
-            Function::CurrentTimestamp => true,
+            Lower | Upper | Length | Trim | LTrim | RTrim | Instr | TypeOf => true,
+            Coalesce | IfNull | NullIf | Iif | Max | Min | JsonValid => true,
+            Sign | Ceil | Ceiling | Floor => true,
+            CurrentTimestamp | CurrentDate | CurrentTime | Now => true,
+            // It keeps no fewer than no decimals.
+            Round => arguments.len() == 1 || whole(1).is_some_and(|digits| digits >= 0),
             // It counts from 1 or from the end, and takes no fewer than no
             // characters, which only what is written is known to keep to.
-            Function::Substr => {
+            Substr => {
                 let starts = whole(1).is_some_and(|start| start != 0);
                 let takes = arguments.len() == 2 || whole(2).is_some_and(|count| count >= 0);
                 starts && takes
             }
             // A text can get too long, a number may have no opposite that
             // fits, and a text may not be JSON.
-            Function::Replace | Function::Hex | Function::Abs | Function::RandomBlob => false,
-            Function::JsonType | Function::JsonExtract => false,
+            Replace | Hex | Quote | Concat | ConcatWs | Abs | RandomBlob => false,
+            // The system may have no random bytes to give.
+            Random => false,
+            // A number may be no character, a text may have none, and a
+            // format may not be for the values it is given.
+            Char | Unicode | Printf | Format => false,
+            // A root of a negative number, a power that is no number and a
+            // division by zero.
+            Sqrt | Power | Pow | Mod => false,
+            // A text that is no time and a modifier that is none.
+            Date | Time | DateTime | StrFTime | JulianDay | UnixEpoch => false,
+            Json | JsonObject | JsonArray | JsonArrayLength | JsonType | JsonExtract => false,
         }
     }
 
     /// The fewest and the most values it takes.
     fn takes(self) -> (usize, usize) {
+        use Function::*;
         match self {
-            Function::Lower | Function::Upper | Function::Length => (1, 1),
-            Function::Trim | Function::Abs | Function::Hex | Function::RandomBlob => (1, 1),
-            Function::CurrentTimestamp => (0, 0),
-            Function::JsonValid => (1, 1),
-            Function::JsonType => (1, 2),
-            Function::JsonExtract => (2, 2),
-            Function::Substr => (2, 3),
-            Function::Replace => (3, 3),
-            Function::Coalesce => (2, usize::MAX),
-            Function::NullIf => (2, 2),
+            Lower | Upper | Length | Abs | Hex | RandomBlob | Unicode | Quote | TypeOf => (1, 1),
+            Sign | Ceil | Ceiling | Floor | Sqrt | Json | JsonValid => (1, 1),
+            Trim | LTrim | RTrim | Round | JsonType | JsonArrayLength => (1, 2),
+            Random | CurrentTimestamp | CurrentDate | CurrentTime | Now => (0, 0),
+            JsonExtract | Instr | Power | Pow | Mod | NullIf | IfNull => (2, 2),
+            Substr | Iif => (2, 3),
+            Replace => (3, 3),
+            Coalesce | Max | Min | ConcatWs => (2, usize::MAX),
+            Concat | Printf | Format | StrFTime => (1, usize::MAX),
+            Char | Date | Time | DateTime | JulianDay | UnixEpoch => (0, usize::MAX),
+            JsonObject | JsonArray => (0, usize::MAX),
         }
     }
 
     /// A call of it, if it takes as many values.
-    fn call(self, arguments: Vec<Scalar>) -> Result<Scalar, FerrousDBError> {
+    fn call(self, mut arguments: Vec<Scalar>) -> Result<Scalar, FerrousDBError> {
         let (fewest, most) = self.takes();
-        if (fewest..=most).contains(&arguments.len()) {
-            return Ok(Scalar::Call(self, arguments));
+        let most = most.min(MAX_ARGUMENTS);
+        let count = arguments.len();
+        if !(fewest..=most).contains(&count) {
+            let takes = match (fewest, most) {
+                (_, MAX_ARGUMENTS) if count > most => format!("at most {most} values"),
+                (fewest, MAX_ARGUMENTS) => format!("at least {fewest} values"),
+                (1, 1) => "1 value".to_string(),
+                (fewest, most) if fewest == most => format!("{fewest} values"),
+                (fewest, most) => format!("{fewest} or {most} values"),
+            };
+            let name = self.name();
+            return Err(parse_error(format!("{name} takes {takes}, not {count}")));
         }
-        let takes = match (fewest, most) {
-            (fewest, usize::MAX) => format!("at least {fewest} values"),
-            (1, 1) => "1 value".to_string(),
-            (fewest, most) if fewest == most => format!("{fewest} values"),
-            (fewest, most) => format!("{fewest} or {most} values"),
-        };
-        Err(parse_error(format!(
-            "{} takes {takes}, not {}",
-            self.name(),
-            arguments.len()
-        )))
+        if self == Function::JsonObject && count % 2 == 1 {
+            return Err(parse_error(format!(
+                "JSON_OBJECT takes a name and a value for each key, and it is given {count} values"
+            )));
+        }
+        // The time of the statement, which is written as 'now' and is what
+        // there is without a time.
+        if let Some(at) = self.time_at() {
+            let now = Scalar::Call(Function::Now, Vec::new());
+            match arguments.get_mut(at) {
+                Some(argument @ Scalar::Value(DataType::Text(_))) if is_now(argument) => {
+                    *argument = now;
+                }
+                // 'subsec' is 'now', with milliseconds.
+                Some(Scalar::Value(DataType::Text(text))) if dates::is_subsec(text) => {
+                    let subsec = Scalar::Value(DataType::Text(std::mem::take(text)));
+                    arguments[at] = now;
+                    arguments.insert(at + 1, subsec);
+                }
+                None => arguments.push(now),
+                Some(_) => {}
+            }
+        }
+        Ok(Scalar::Call(self, arguments))
     }
 
     /// Checks the types of the values it is called with, and gives that of the
     /// result.
     fn bind(self, arguments: &mut [Scalar], columns: &dyn Columns) -> Result<Kind, FerrousDBError> {
+        use Function::*;
         let kinds = arguments
             .iter_mut()
             .map(|argument| argument.bind(columns))
             .collect::<Result<Vec<Kind>, _>>()?;
-        let needs = |at: usize, types: &[&str]| match (arguments.get(at), kinds.get(at)) {
-            (Some(argument), Some(kind)) => needs(self.name(), argument, *kind, types),
-            _ => Ok(()),
+        let name = self.name();
+        let needs_as =
+            |what: &str, at: usize, types: &[&str]| match (arguments.get(at), kinds.get(at)) {
+                (Some(argument), Some(kind)) => needs(what, argument, *kind, types),
+                _ => Ok(()),
+            };
+        let needs = |at: usize, types: &[&str]| needs_as(name, at, types);
+        let all =
+            |from: usize, types: &[&str]| (from..kinds.len()).try_for_each(|at| needs(at, types));
+        // What is written, which is checked before it is computed.
+        let written = |at: usize| match arguments.get(at) {
+            Some(Scalar::Value(DataType::Text(text))) => Some(text.as_str()),
+            _ => None,
         };
-        match self {
-            Function::Lower | Function::Upper | Function::Trim => {
-                needs(0, &["TEXT"])?;
-                Ok(Some("TEXT"))
+        let kind = match self {
+            Lower | Upper | Trim | LTrim | RTrim | Concat | ConcatWs => {
+                all(0, TEXT)?;
+                "TEXT"
             }
-            Function::Length => {
+            Length => {
                 needs(0, &["TEXT", "BLOB"])?;
-                Ok(Some("INTEGER"))
+                "INTEGER"
             }
-            Function::Hex => {
+            Hex => {
                 needs(0, &["TEXT", "BLOB"])?;
-                Ok(Some("TEXT"))
+                "TEXT"
             }
-            Function::RandomBlob => {
-                needs(0, &["INTEGER"])?;
-                Ok(Some("BLOB"))
-            }
-            Function::CurrentTimestamp => Ok(Some("TEXT")),
-            Function::JsonValid => {
-                needs(0, &["TEXT"])?;
-                Ok(Some("BOOLEAN"))
-            }
-            Function::JsonType | Function::JsonExtract => {
-                needs(0, &["TEXT"])?;
-                needs(1, &["TEXT"])?;
-                // The path hardly ever comes from a row.
-                if let Some(Scalar::Value(DataType::Text(path))) = arguments.get(1) {
-                    json_path(path).map_err(|err| match err {
-                        FerrousDBError::Evaluation(why) => FerrousDBError::ParseError(why),
-                        err => err,
-                    })?;
+            Instr => {
+                all(0, &["TEXT", "BLOB"])?;
+                if let [Some(one), Some(other)] = kinds.as_slice() {
+                    if one != other {
+                        return Err(parse_error(format!(
+                            "INSTR takes two TEXTs or two BLOBs, and {} is {one} and {} is {other}",
+                            arguments[0].brief(),
+                            arguments[1].brief()
+                        )));
+                    }
                 }
-                Ok(Some("TEXT"))
+                "INTEGER"
             }
-            Function::Substr => {
-                needs(0, &["TEXT"])?;
+            Char => {
+                all(0, &["INTEGER"])?;
+                "TEXT"
+            }
+            Unicode => {
+                needs(0, TEXT)?;
+                "INTEGER"
+            }
+            Quote | TypeOf | Now | CurrentTimestamp | CurrentDate | CurrentTime => "TEXT",
+            Printf | Format => {
+                needs(0, TEXT)?;
+                if let Some(text) = written(0) {
+                    let pieces = format::pieces(text).map_err(parse_error)?;
+                    let specs: Vec<format::Spec> = format::specs(&pieces).collect();
+                    if specs.len() != arguments.len() - 1 {
+                        let counted = format::counted(specs.len(), arguments.len() - 1);
+                        return Err(parse_error(counted.replace("PRINTF", name)));
+                    }
+                    for (at, spec) in specs.iter().enumerate() {
+                        let what = format!("{name} {}", spec.name());
+                        needs_as(&what, at + 1, spec.conversion.takes())?;
+                    }
+                }
+                "TEXT"
+            }
+            RandomBlob => {
+                needs(0, &["INTEGER"])?;
+                "BLOB"
+            }
+            Random => "INTEGER",
+            JsonValid => {
+                needs(0, TEXT)?;
+                "BOOLEAN"
+            }
+            Json => {
+                needs(0, TEXT)?;
+                "TEXT"
+            }
+            JsonType | JsonExtract | JsonArrayLength => {
+                all(0, TEXT)?;
+                // The path hardly ever comes from a row.
+                if let Some(path) = written(1) {
+                    json_path(path).map_err(evaluation_to_parse)?;
+                }
+                match self {
+                    JsonArrayLength => "INTEGER",
+                    _ => "TEXT",
+                }
+            }
+            JsonObject => {
+                for at in 0..kinds.len() {
+                    match at % 2 {
+                        0 => needs_as("JSON_OBJECT, for a name,", at, TEXT)?,
+                        _ => needs(at, JSON_VALUES)?,
+                    }
+                }
+                "TEXT"
+            }
+            JsonArray => {
+                all(0, JSON_VALUES)?;
+                "TEXT"
+            }
+            Substr => {
+                needs(0, TEXT)?;
                 needs(1, &["INTEGER"])?;
                 needs(2, &["INTEGER"])?;
-                Ok(Some("TEXT"))
+                "TEXT"
             }
-            Function::Replace => {
-                for at in 0..3 {
-                    needs(at, &["TEXT"])?;
+            Replace => {
+                all(0, TEXT)?;
+                "TEXT"
+            }
+            Abs | Ceil | Ceiling | Floor => {
+                needs(0, NUMBERS)?;
+                return Ok(kinds[0]);
+            }
+            Sign => {
+                needs(0, NUMBERS)?;
+                "INTEGER"
+            }
+            Round => {
+                needs(0, NUMBERS)?;
+                needs(1, &["INTEGER"])?;
+                if let Some(Scalar::Value(DataType::Integer(digits))) = arguments.get(1) {
+                    if *digits < 0 {
+                        return Err(parse_error(fewer_decimals(*digits)));
+                    }
                 }
-                Ok(Some("TEXT"))
+                "REAL"
             }
-            Function::Abs => {
-                needs(0, &["INTEGER", "REAL"])?;
-                Ok(kinds[0])
+            Sqrt | Power | Pow | Mod => {
+                all(0, NUMBERS)?;
+                "REAL"
             }
-            Function::Coalesce => same_kind(arguments.iter_mut().zip(kinds)),
-            Function::NullIf => {
+            Date | Time | DateTime | StrFTime | JulianDay | UnixEpoch => {
+                let at = self.time_at().unwrap_or(0);
+                if self == StrFTime {
+                    needs(0, TEXT)?;
+                    if let Some(format) = written(0) {
+                        dates::check_format(format).map_err(parse_error)?;
+                    }
+                }
+                needs(at, &["TEXT", "INTEGER", "REAL"])?;
+                all(at + 1, TEXT)?;
+                for modifier in at + 1..arguments.len() {
+                    if let Some(modifier) = written(modifier) {
+                        dates::check_modifier(modifier).map_err(parse_error)?;
+                    }
+                }
+                let subsec = (at + 1..arguments.len())
+                    .any(|modifier| written(modifier).is_some_and(dates::is_subsec));
+                match self {
+                    JulianDay => "REAL",
+                    // With milliseconds, as in SQLite.
+                    UnixEpoch if subsec => "REAL",
+                    UnixEpoch => "INTEGER",
+                    _ => "TEXT",
+                }
+            }
+            Coalesce | IfNull | Max | Min => return same_kind(arguments.iter_mut().zip(kinds)),
+            Iif => {
+                needs(0, &["BOOLEAN"])?;
+                let results = arguments.iter_mut().zip(kinds).skip(1);
+                return same_kind(results);
+            }
+            NullIf => {
                 let [left, right] = arguments else {
                     return Ok(None);
                 };
                 check_comparable(left, kinds[0], right, kinds[1])?;
-                Ok(kinds[0])
+                return Ok(kinds[0]);
             }
-        }
+        };
+        Ok(Some(kind))
     }
 
     fn value<'a, 'r: 'a, R: Record<'r>>(
@@ -540,25 +1095,66 @@ impl Function {
         arguments: &'a [Scalar],
         row: R,
     ) -> Result<Option<Cow<'a, DataType>>, FerrousDBError> {
-        if self == Function::Coalesce {
-            for argument in arguments {
-                if let Some(value) = argument.eval(row)? {
-                    return Ok(Some(value));
+        use Function::*;
+        match self {
+            // Only what is needed is computed.
+            Coalesce | IfNull => {
+                for argument in arguments {
+                    if let Some(value) = argument.eval(row)? {
+                        return Ok(Some(value));
+                    }
                 }
+                return Ok(None);
             }
-            return Ok(None);
+            Iif => {
+                let holds = arguments[0].eval(row)?;
+                let chosen = match holds.as_deref() == Some(&DataType::Boolean(true)) {
+                    true => arguments.get(1),
+                    false => arguments.get(2),
+                };
+                return match chosen {
+                    Some(chosen) => chosen.eval(row),
+                    None => Ok(None),
+                };
+            }
+            _ => {}
         }
-        let values = arguments
-            .iter()
-            .map(|argument| argument.eval(row))
-            .collect::<Result<Vec<_>, _>>()?;
-        if self == Function::NullIf {
-            let [left, right] = <[_; 2]>::try_from(values).unwrap_or_default();
-            let are_equal = match (&left, &right) {
-                (Some(left), Some(right)) => condition::compare(left, right),
-                _ => None,
-            };
-            return Ok(left.filter(|_| are_equal != Some(Ordering::Equal)));
+        // What is kept for a call is no more than a text may be, so that one
+        // of many large values cannot ask for more memory than there is.
+        let mut values = Vec::with_capacity(arguments.len());
+        let mut kept: usize = 0;
+        for argument in arguments {
+            let value = argument.eval(row)?;
+            kept = kept.saturating_add(match value.as_deref() {
+                Some(DataType::Text(text)) => text.len(),
+                Some(DataType::Blob(bytes)) => bytes.len(),
+                _ => 0,
+            });
+            if kept > MAX_TEXT_BYTES {
+                return Err(FerrousDBError::Evaluation(format!(
+                    "{} was given more than {MAX_TEXT_BYTES} bytes",
+                    self.name()
+                )));
+            }
+            values.push(value);
+        }
+        match self {
+            NullIf => {
+                let [left, right] = <[_; 2]>::try_from(values).unwrap_or_default();
+                let are_equal = match (&left, &right) {
+                    (Some(left), Some(right)) => condition::compare(left, right),
+                    _ => None,
+                };
+                return Ok(left.filter(|_| are_equal != Some(Ordering::Equal)));
+            }
+            // What is made of NULL too.
+            TypeOf | Quote | Concat | ConcatWs | JsonObject | JsonArray => {
+                let values: Vec<Option<&DataType>> = values.iter().map(|v| v.as_deref()).collect();
+                return self
+                    .of_nullable(arguments, &values)
+                    .map(|value| value.map(Cow::Owned));
+            }
+            _ => {}
         }
         let mut known = Vec::with_capacity(values.len());
         for value in values {
@@ -568,11 +1164,14 @@ impl Function {
             }
         }
         let known: Vec<&DataType> = known.iter().map(Cow::as_ref).collect();
-        if let Function::JsonType | Function::JsonExtract = self {
-            let value = self.of_json(&known)?;
-            return Ok(value.map(Cow::Owned));
-        }
-        self.of_values(&known).map(|value| Some(Cow::Owned(value)))
+        let value = match self {
+            JsonType | JsonExtract | JsonArrayLength => self.of_json(&known)?,
+            Date | Time | DateTime | StrFTime | JulianDay | UnixEpoch => {
+                Some(self.of_time(arguments, &known)?)
+            }
+            _ => Some(self.of_values(&known)?),
+        };
+        Ok(value.map(Cow::Owned))
     }
 
     /// Its result, for a text that is JSON and maybe a path in it.
@@ -581,90 +1180,408 @@ impl Function {
         let (text, path) = match values {
             [DataType::Text(text)] => (text, "$"),
             [DataType::Text(text), DataType::Text(path)] => (text, path.as_str()),
-            _ => {
-                return Err(FerrousDBError::Evaluation(format!(
-                    "{name} was given values of the wrong type"
-                )))
-            }
+            _ => return Err(wrong_types(name)),
         };
         let path = json_path(path)?;
         let found = match self {
             Function::JsonType => json::kind(text, &path).map(|kind| kind.map(String::from)),
+            Function::JsonArrayLength => {
+                let count = json::array_length(text, &path);
+                let count = count.map_err(|fault| json_fault(name, text, fault))?;
+                return Ok(count.map(length));
+            }
             _ => json::extract(text, &path),
         };
         found
             .map(|found| found.map(DataType::Text))
-            .map_err(|fault| {
-                let text = cut(text);
-                FerrousDBError::Evaluation(match fault {
-                    json::Fault::NotJson => format!("{name} takes JSON, and '{text}' is not"),
-                    json::Fault::HalfCharacter => {
-                        format!("{name} found half of a character in '{text}'")
-                    }
-                })
-            })
+            .map_err(|fault| json_fault(name, text, fault))
+    }
+
+    /// Its result for a time and the modifiers after it.
+    fn of_time(
+        self,
+        arguments: &[Scalar],
+        values: &[&DataType],
+    ) -> Result<DataType, FerrousDBError> {
+        let at = self.time_at().unwrap_or(0);
+        let time = match (arguments.get(at), values.get(at)) {
+            (Some(Scalar::Call(Function::Now, _)), _) => dates::Time::Now,
+            (_, Some(DataType::Text(text))) if is_now_text(text) => {
+                return Err(FerrousDBError::Evaluation(format!(
+                    "{} cannot read the time '{text}' from a row: write 'now' in the statement",
+                    self.name()
+                )))
+            }
+            (_, Some(DataType::Text(text))) => dates::Time::Text(text),
+            (_, Some(DataType::Integer(number))) => dates::Time::Number(*number as f64),
+            (_, Some(DataType::Real(number))) => dates::Time::Number(number.get()),
+            _ => return Err(wrong_types(self.name())),
+        };
+        let modifiers = values[at + 1..].iter().map(|value| match value {
+            DataType::Text(text) => Ok(text.as_str()),
+            _ => Err(wrong_types(self.name())),
+        });
+        let modifiers = modifiers.collect::<Result<Vec<&str>, _>>()?;
+        // What UNIXEPOCH is, an INTEGER or a REAL, is known before a row is.
+        if self == Function::UnixEpoch {
+            let from_a_row = modifiers.iter().enumerate().find(|(place, text)| {
+                dates::is_subsec(text)
+                    && !matches!(arguments.get(at + 1 + place), Some(Scalar::Value(_)))
+            });
+            if let Some((_, text)) = from_a_row {
+                return Err(FerrousDBError::Evaluation(format!(
+                    "UNIXEPOCH cannot take '{text}' from a row: write it in the statement"
+                )));
+            }
+        }
+        let moment = dates::moment(time, &modifiers).map_err(FerrousDBError::Evaluation)?;
+        Ok(match self {
+            Function::Date => DataType::Text(dates::date(moment)),
+            Function::Time => DataType::Text(dates::time(moment)),
+            Function::JulianDay => DataType::Real(
+                Real::new(dates::julian_days(moment)).ok_or_else(|| wrong_types(self.name()))?,
+            ),
+            Function::UnixEpoch => match dates::unix_seconds(moment) {
+                Ok(seconds) => DataType::Integer(seconds),
+                Err(seconds) => {
+                    DataType::Real(Real::new(seconds).ok_or_else(|| wrong_types(self.name()))?)
+                }
+            },
+            Function::StrFTime => {
+                let Some(DataType::Text(format)) = values.first() else {
+                    return Err(wrong_types(self.name()));
+                };
+                let text = dates::strftime(format, moment).map_err(FerrousDBError::Evaluation)?;
+                check_length("STRFTIME", text.len())?;
+                DataType::Text(text)
+            }
+            _ => DataType::Text(dates::datetime(moment)),
+        })
+    }
+
+    /// Its result for values of which some may be NULL.
+    fn of_nullable<'v>(
+        self,
+        arguments: &[Scalar],
+        values: &[Option<&'v DataType>],
+    ) -> Result<Option<DataType>, FerrousDBError> {
+        let text = |text: String| -> Result<Option<DataType>, FerrousDBError> {
+            check_length(self.name(), text.len())?;
+            Ok(Some(DataType::Text(text)))
+        };
+        let texts = |values: &[Option<&'v DataType>]| texts_of(self.name(), values);
+        let joined = |texts: &[&str], between: &str| -> Result<Option<DataType>, FerrousDBError> {
+            let length = texts.iter().map(|text| text.len()).sum::<usize>();
+            let length = length.saturating_add(between.len().saturating_mul(texts.len()));
+            check_length(self.name(), length)?;
+            Ok(Some(DataType::Text(texts.join(between))))
+        };
+        match (self, values) {
+            (Function::TypeOf, [value]) => Ok(Some(DataType::Text(
+                match value {
+                    None => "null",
+                    Some(DataType::Integer(_)) => "integer",
+                    Some(DataType::Real(_)) => "real",
+                    Some(DataType::Text(_)) => "text",
+                    Some(DataType::Blob(_)) => "blob",
+                    Some(DataType::Boolean(_)) => "boolean",
+                }
+                .to_string(),
+            ))),
+            (Function::Quote, [value]) => {
+                let length = match value {
+                    Some(DataType::Text(text)) => text.len().saturating_mul(2),
+                    Some(DataType::Blob(bytes)) => bytes.len().saturating_mul(2),
+                    _ => 0,
+                };
+                check_length("QUOTE", length)?;
+                text(format::quote(*value))
+            }
+            (Function::Concat, values) => joined(&texts(values)?, ""),
+            (Function::ConcatWs, [None, ..]) => Ok(None),
+            (Function::ConcatWs, [between, values @ ..]) => {
+                let between = texts(&[*between])?.concat();
+                joined(&texts(values)?, &between)
+            }
+            (Function::JsonArray, values) => {
+                let mut json = Vec::with_capacity(values.len());
+                for (argument, value) in arguments.iter().zip(values) {
+                    json.push(json_of(argument, *value)?);
+                }
+                text(format!("[{}]", json.join(",")))
+            }
+            (Function::JsonObject, values) => {
+                let mut json = Vec::with_capacity(values.len() / 2);
+                let pairs = arguments.chunks(2).zip(values.chunks(2));
+                for (arguments, pair) in pairs {
+                    let (Some(value), [Some(DataType::Text(key)), found]) =
+                        (arguments.get(1), pair)
+                    else {
+                        return Err(FerrousDBError::Evaluation(
+                            "JSON_OBJECT takes a text for each name, not NULL".to_string(),
+                        ));
+                    };
+                    json.push(format!("{}:{}", json::quoted(key), json_of(value, *found)?));
+                }
+                text(format!("{{{}}}", json.join(",")))
+            }
+            _ => Err(wrong_types(self.name())),
+        }
     }
 
     /// Its result, for values that are not NULL.
     fn of_values(self, values: &[&DataType]) -> Result<DataType, FerrousDBError> {
+        use Function::*;
+        let name = self.name();
+        let failed = |why: String| FerrousDBError::Evaluation(why);
+        let real =
+            |number: f64, written: &dyn Fn() -> String| -> Result<DataType, FerrousDBError> {
+                match Real::new(number) {
+                    Some(number) => Ok(DataType::Real(number)),
+                    None if number.is_nan() => Err(failed(format!("{} has no value", written()))),
+                    None => Err(failed(format!("{} does not fit a REAL", written()))),
+                }
+            };
+        let called = || {
+            let values: Vec<String> = values.iter().map(|value| shown(value)).collect();
+            format!("{name}({})", values.join(", "))
+        };
         Ok(match (self, values) {
-            (Function::Lower, [DataType::Text(text)]) => DataType::Text(text.to_lowercase()),
-            (Function::Upper, [DataType::Text(text)]) => DataType::Text(text.to_uppercase()),
-            (Function::Trim, [DataType::Text(text)]) => {
-                DataType::Text(text.trim_matches(' ').to_string())
+            (Lower, [DataType::Text(text)]) => DataType::Text(text.to_lowercase()),
+            (Upper, [DataType::Text(text)]) => DataType::Text(text.to_uppercase()),
+            (Trim | LTrim | RTrim, [DataType::Text(text), rest @ ..]) => {
+                let set: Vec<char> = match rest {
+                    [DataType::Text(set)] => set.chars().collect(),
+                    _ => vec![' '],
+                };
+                let is_one = |c: char| set.contains(&c);
+                DataType::Text(
+                    match self {
+                        LTrim => text.trim_start_matches(is_one),
+                        RTrim => text.trim_end_matches(is_one),
+                        _ => text.trim_matches(is_one),
+                    }
+                    .to_string(),
+                )
             }
-            (Function::Length, [DataType::Text(text)]) => length(text.chars().count()),
-            (Function::Length, [DataType::Blob(bytes)]) => length(bytes.len()),
-            (Function::RandomBlob, [DataType::Integer(count)]) => random_blob(*count)?,
-            (Function::JsonValid, [DataType::Text(text)]) => DataType::Boolean(json::is_json(text)),
-            (Function::CurrentTimestamp, []) => DataType::Text(clock::now()),
-            (Function::Hex, [DataType::Text(text)]) => hex_of(text.as_bytes())?,
-            (Function::Hex, [DataType::Blob(bytes)]) => hex_of(bytes)?,
-            (Function::Substr, [DataType::Text(text), DataType::Integer(start)]) => {
+            (Length, [DataType::Text(text)]) => length(text.chars().count()),
+            (Length, [DataType::Blob(bytes)]) => length(bytes.len()),
+            (Instr, [DataType::Text(text), DataType::Text(part)]) => {
+                DataType::Integer(match text.find(part.as_str()) {
+                    Some(at) => text[..at].chars().count() as i64 + 1,
+                    None => 0,
+                })
+            }
+            (Instr, [DataType::Blob(bytes), DataType::Blob(part)]) => {
+                let at = match part.is_empty() {
+                    true => Some(0),
+                    false => bytes
+                        .windows(part.len())
+                        .position(|bytes| bytes == &part[..]),
+                };
+                DataType::Integer(at.map_or(0, |at| at as i64 + 1))
+            }
+            (Char, codes) => {
+                let mut text = String::with_capacity(codes.len());
+                for code in codes {
+                    let DataType::Integer(code) = code else {
+                        return Err(wrong_types(name));
+                    };
+                    let character = u32::try_from(*code).ok().and_then(char::from_u32);
+                    let character =
+                        character.ok_or_else(|| failed(format!("CHAR({code}) is no character")))?;
+                    text.push(character);
+                }
+                DataType::Text(text)
+            }
+            (Unicode, [DataType::Text(text)]) => match text.chars().next() {
+                Some(first) => DataType::Integer(i64::from(u32::from(first))),
+                None => {
+                    return Err(failed(
+                        "UNICODE('') has no value: the text has no character".to_string(),
+                    ))
+                }
+            },
+            (Printf | Format, [DataType::Text(written), values @ ..]) => {
+                let pieces =
+                    format::pieces(written).map_err(|why| failed(why.replace("PRINTF", name)))?;
+                let text = format::printf(&pieces, values, MAX_TEXT_BYTES)
+                    .map_err(|why| failed(why.replace("PRINTF", name)))?;
+                DataType::Text(text)
+            }
+            (RandomBlob, [DataType::Integer(count)]) => random_blob(*count)?,
+            (Random, []) => {
+                let mut bytes = [0; 8];
+                getrandom::fill(&mut bytes)
+                    .map_err(|err| failed(format!("RANDOM got no bytes from the system: {err}")))?;
+                DataType::Integer(i64::from_le_bytes(bytes))
+            }
+            (JsonValid, [DataType::Text(text)]) => DataType::Boolean(json::is_json(text)),
+            (Json, [DataType::Text(text)]) => {
+                DataType::Text(json::minified(text).map_err(|fault| json_fault(name, text, fault))?)
+            }
+            (CurrentTimestamp, []) => DataType::Text(clock::now()),
+            (CurrentDate, []) => DataType::Text(clock::now()[..10].to_string()),
+            (CurrentTime, []) => DataType::Text(clock::now()[11..].to_string()),
+            (Now, []) => DataType::Text("now".to_string()),
+            (Hex, [DataType::Text(text)]) => hex_of(text.as_bytes())?,
+            (Hex, [DataType::Blob(bytes)]) => hex_of(bytes)?,
+            (Substr, [DataType::Text(text), DataType::Integer(start)]) => {
                 DataType::Text(substr(text, *start, None)?)
             }
             (
-                Function::Substr,
+                Substr,
                 [DataType::Text(text), DataType::Integer(start), DataType::Integer(count)],
             ) => DataType::Text(substr(text, *start, Some(*count))?),
-            (
-                Function::Replace,
-                [DataType::Text(text), DataType::Text(from), DataType::Text(to)],
-            ) => DataType::Text(match from.is_empty() {
-                true => text.clone(),
-                false => {
-                    let found = text.matches(from.as_str()).count();
-                    let added = found.saturating_mul(to.len());
-                    let length = (text.len() - found * from.len()).saturating_add(added);
-                    check_length("REPLACE", length)?;
-                    text.replace(from.as_str(), to)
-                }
-            }),
-            (Function::Abs, [DataType::Integer(number)]) => {
+            (Replace, [DataType::Text(text), DataType::Text(from), DataType::Text(to)]) => {
+                DataType::Text(match from.is_empty() {
+                    true => text.clone(),
+                    false => {
+                        let found = text.matches(from.as_str()).count();
+                        let added = found.saturating_mul(to.len());
+                        let length = (text.len() - found * from.len()).saturating_add(added);
+                        check_length("REPLACE", length)?;
+                        text.replace(from.as_str(), to)
+                    }
+                })
+            }
+            (Abs, [DataType::Integer(number)]) => {
                 DataType::Integer(number.checked_abs().ok_or_else(|| {
                     let why = format!("ABS({number}) does not fit an INTEGER");
                     FerrousDBError::Evaluation(why)
                 })?)
             }
-            (Function::Abs, [value @ DataType::Real(number)]) => {
+            (Abs, [value @ DataType::Real(number)]) => {
                 let positive = Real::new(number.get().abs());
                 positive.map_or_else(|| (*value).clone(), DataType::Real)
             }
-            _ => {
-                let name = self.name();
-                return Err(FerrousDBError::Evaluation(format!(
-                    "{name} was given values of the wrong type"
-                )));
+            (Sign, [DataType::Integer(number)]) => DataType::Integer(number.signum()),
+            (Sign, [DataType::Real(number)]) => {
+                let number = number.get();
+                DataType::Integer(i64::from(number > 0.0) - i64::from(number < 0.0))
             }
+            (Ceil | Ceiling | Floor, [whole @ DataType::Integer(_)]) => (*whole).clone(),
+            (Ceil | Ceiling, [DataType::Real(number)]) => real(number.get().ceil(), &called)?,
+            (Floor, [DataType::Real(number)]) => real(number.get().floor(), &called)?,
+            (Round, [value, rest @ ..]) => {
+                let digits = match rest {
+                    [] => 0,
+                    [DataType::Integer(digits)] => *digits,
+                    _ => return Err(wrong_types(name)),
+                };
+                let digits = u64::try_from(digits).map_err(|_| failed(fewer_decimals(digits)))?;
+                let number = number(value).ok_or_else(|| wrong_types(name))?;
+                real(format::round(number, digits), &called)?
+            }
+            (Sqrt, [value]) => {
+                let number = number(value).ok_or_else(|| wrong_types(name))?;
+                real(number.sqrt(), &called)?
+            }
+            (Power | Pow | Mod, [left, right]) => {
+                let (Some(left), Some(right)) = (number(left), number(right)) else {
+                    return Err(wrong_types(name));
+                };
+                let result = match self {
+                    Mod if right == 0.0 => {
+                        return Err(failed(format!("{} divides by zero", called())))
+                    }
+                    Mod => left % right,
+                    _ => left.powf(right),
+                };
+                real(result, &called)?
+            }
+            (Max | Min, [first, rest @ ..]) => {
+                let better = match self {
+                    Max => Ordering::Greater,
+                    _ => Ordering::Less,
+                };
+                let mut chosen = *first;
+                for value in rest {
+                    if condition::compare(value, chosen) == Some(better) {
+                        chosen = value;
+                    }
+                }
+                chosen.clone()
+            }
+            _ => return Err(wrong_types(name)),
         })
     }
 }
 
+/// The texts of some values, but for those that are NULL.
+fn texts_of<'v>(
+    name: &str,
+    values: &[Option<&'v DataType>],
+) -> Result<Vec<&'v str>, FerrousDBError> {
+    let mut texts = Vec::with_capacity(values.len());
+    for value in values.iter().flatten() {
+        match value {
+            DataType::Text(text) => texts.push(text.as_str()),
+            _ => return Err(wrong_types(name)),
+        }
+    }
+    Ok(texts)
+}
+
+/// Whether a value is the time `'now'` as it is written.
+fn is_now(scalar: &Scalar) -> bool {
+    matches!(scalar, Scalar::Value(DataType::Text(text)) if is_now_text(text))
+}
+
+fn is_now_text(text: &str) -> bool {
+    text.eq_ignore_ascii_case("now")
+}
+
+fn fewer_decimals(digits: i64) -> String {
+    format!("ROUND cannot keep {digits} decimals: give it 0 or more")
+}
+
+fn wrong_types(name: &str) -> FerrousDBError {
+    FerrousDBError::Evaluation(format!("{name} was given values of the wrong type"))
+}
+
+/// An error in what was written, which was found when it was computed.
+fn evaluation_to_parse(err: FerrousDBError) -> FerrousDBError {
+    match err {
+        FerrousDBError::Evaluation(why) => FerrousDBError::ParseError(why),
+        err => err,
+    }
+}
+
+/// A value as `JSON_OBJECT` and `JSON_ARRAY` put it in a JSON: a text that
+/// a JSON function gave is JSON, and any other is a string.
+fn json_of(scalar: &Scalar, value: Option<&DataType>) -> Result<String, FerrousDBError> {
+    let is_json = match scalar {
+        Scalar::Call(function, _) => function.gives_json(),
+        Scalar::Chain(_, links) => links
+            .last()
+            .is_some_and(|(operator, _)| *operator == Operator::Json),
+        _ => false,
+    };
+    Ok(match value {
+        None => "null".to_string(),
+        Some(DataType::Text(text)) if is_json => text.clone(),
+        Some(DataType::Text(text)) => json::quoted(text),
+        Some(DataType::Integer(number)) => number.to_string(),
+        Some(DataType::Real(number)) => number.to_string(),
+        Some(DataType::Boolean(flag)) => flag.to_string(),
+        Some(DataType::Blob(_)) => {
+            return Err(FerrousDBError::Evaluation(format!(
+                "JSON cannot hold {}, which is a BLOB",
+                scalar.brief()
+            )))
+        }
+    })
+}
+
 /// Longest text that is made, in bytes. A short expression could otherwise ask
 /// for more memory than there is: `REPLACE` inside `REPLACE` multiplies.
-const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
 
-fn check_length(what: &str, bytes: usize) -> Result<(), FerrousDBError> {
+/// Most values that a function takes, as in SQLite.
+const MAX_ARGUMENTS: usize = 1000;
+
+pub(crate) fn check_length(what: &str, bytes: usize) -> Result<(), FerrousDBError> {
     if bytes > MAX_TEXT_BYTES {
         return Err(FerrousDBError::Evaluation(format!(
             "{what} would make a text of more than {MAX_TEXT_BYTES} bytes"
@@ -840,6 +1757,8 @@ impl Scalar {
         match expr {
             Expr::Nested(inner) => Scalar::from_expr(inner, names),
             _ if params::is_null(expr) => Ok(Scalar::Null),
+            // A GLOB is a call to the parser.
+            _ if condition::is_condition(expr) => Err(unsupported(expr)),
             Expr::Identifier(name) => {
                 let column = names.column(std::slice::from_ref(name))?;
                 Ok(Scalar::Column(column))
@@ -854,9 +1773,37 @@ impl Scalar {
                 Err(err) if matches!(**inner, Expr::Value(ast::Value::Number(..))) => Err(err),
                 Err(_) => negative(Scalar::operand(inner, names)?),
             },
+            Expr::UnaryOp {
+                op: op @ (UnaryOperator::Plus | UnaryOperator::PGBitwiseNot),
+                expr: inner,
+            } => {
+                let unary = match op {
+                    UnaryOperator::Plus => Unary::Plus,
+                    _ => Unary::Complement,
+                };
+                Ok(Scalar::Unary(unary, Scalar::operand(inner, names)?.into()))
+            }
+            Expr::Collate {
+                expr: inner,
+                collation,
+            } => {
+                let collation = Collation::named(collation)?;
+                Ok(Scalar::Collate(
+                    Scalar::operand(inner, names)?.into(),
+                    collation,
+                ))
+            }
+            Expr::Ceil {
+                expr: inner,
+                field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime),
+            } => Function::Ceil.call(vec![Scalar::from_expr(inner, names)?]),
+            Expr::Floor {
+                expr: inner,
+                field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime),
+            } => Function::Floor.call(vec![Scalar::from_expr(inner, names)?]),
             Expr::BinaryOp { op, .. } => {
                 let last = Operator::from_sql(op).ok_or_else(|| unsupported(expr))?;
-                Scalar::chain(expr, last.is_tight(), names)
+                Scalar::chain(expr, last.level(), names)
             }
             Expr::Cast {
                 kind: CastKind::Cast,
@@ -875,6 +1822,15 @@ impl Scalar {
                 trim_what: None,
                 trim_characters: None,
             } => Function::Trim.call(vec![Scalar::from_expr(inner, names)?]),
+            Expr::Trim {
+                expr: inner,
+                trim_where: None,
+                trim_what: None,
+                trim_characters: Some(characters),
+            } if characters.len() == 1 => {
+                let text = Scalar::from_expr(inner, names)?;
+                Function::Trim.call(vec![text, Scalar::from_expr(&characters[0], names)?])
+            }
             Expr::Substring {
                 expr: text,
                 substring_from: Some(from),
@@ -913,12 +1869,12 @@ impl Scalar {
 
     /// Reads operators of one precedence. They are nested to the left, so they
     /// are walked in a loop.
-    fn chain(expr: &Expr, tight: bool, names: &dyn Names) -> Result<Scalar, FerrousDBError> {
+    fn chain(expr: &Expr, level: u8, names: &dyn Names) -> Result<Scalar, FerrousDBError> {
         let mut links = Vec::new();
         let mut first = expr;
         while let Expr::BinaryOp { left, op, right } = first {
             match Operator::from_sql(op) {
-                Some(operator) if operator.is_tight() == tight => {
+                Some(operator) if operator.level() == level => {
                     links.push((operator, right));
                     first = left;
                 }
@@ -935,8 +1891,12 @@ impl Scalar {
     }
 
     fn call(function: &ast::Function, names: &dyn Names) -> Result<Scalar, FerrousDBError> {
-        let name = names::plain(&function.name);
-        if is_aggregate(&name) {
+        let name = names::plain(&function.name, "a function")?;
+        // MAX and MIN of several values are of those values.
+        let is_of_values = name.eq_ignore_ascii_case("MAX") || name.eq_ignore_ascii_case("MIN");
+        let several =
+            matches!(&function.args, ast::FunctionArguments::List(list) if list.args.len() > 1);
+        if is_aggregate(&name) && !(is_of_values && several) {
             return match names.has_groups() {
                 true => Aggregate::from_function(function, names).map(Scalar::Aggregate),
                 false => Err(parse_error(format!(
@@ -962,13 +1922,11 @@ impl Scalar {
             return Err(wrong());
         };
         let list = match (known, args) {
-            // The one that is written without brackets.
-            (Function::CurrentTimestamp, ast::FunctionArguments::None)
-                if within_group.is_empty() =>
-            {
+            // Those that are written without brackets.
+            (_, ast::FunctionArguments::None) if known.is_bare() && within_group.is_empty() => {
                 return known.call(Vec::new())
             }
-            (Function::CurrentTimestamp, _) => return Err(wrong()),
+            (_, _) if known.is_bare() => return Err(wrong()),
             (_, ast::FunctionArguments::List(list)) => list,
             _ => return Err(wrong()),
         };
@@ -1008,27 +1966,37 @@ impl Scalar {
                 needs("-", inner, kind, NUMBERS)?;
                 Ok(kind)
             }
+            Scalar::Unary(unary, inner) => {
+                let kind = inner.bind(columns)?;
+                needs(unary.symbol(), inner, kind, unary.takes())?;
+                Ok(kind)
+            }
             Scalar::Chain(first, links) => {
                 let mut kind = first.bind(columns)?;
                 let mut before = Some(&**first);
                 for (operator, right) in links {
                     let right_kind = right.bind(columns)?;
-                    let types = match operator {
-                        Operator::Concatenate => &["TEXT"],
-                        _ => NUMBERS,
-                    };
+                    let (left_types, right_types) = operator.takes();
                     let symbol = operator.symbol();
                     match before.take() {
-                        Some(left) => needs(symbol, left, kind, types)?,
-                        None => needs_result(symbol, kind, types)?,
+                        Some(left) => needs(symbol, left, kind, left_types)?,
+                        None => needs_result(symbol, kind, left_types)?,
                     }
-                    needs(symbol, right, right_kind, types)?;
-                    kind = match (operator, kind, right_kind) {
-                        (Operator::Concatenate, ..) => Some("TEXT"),
-                        (_, Some("REAL"), _) | (_, _, Some("REAL")) => Some("REAL"),
-                        (_, Some("INTEGER"), Some("INTEGER")) => Some("INTEGER"),
-                        _ => None,
-                    };
+                    needs(symbol, right, right_kind, right_types)?;
+                    // The path hardly ever comes from a row.
+                    if let (
+                        Operator::Json | Operator::JsonValue,
+                        Scalar::Value(DataType::Text(path)),
+                    ) = (*operator, &*right)
+                    {
+                        if path.is_empty() {
+                            return Err(evaluation_to_parse(empty_path(operator.symbol())));
+                        }
+                        if path.starts_with('$') {
+                            json_path(path).map_err(evaluation_to_parse)?;
+                        }
+                    }
+                    kind = operator.gives(kind, right_kind);
                 }
                 Ok(kind)
             }
@@ -1049,6 +2017,30 @@ impl Scalar {
                 Ok(Some("BOOLEAN"))
             }
             Scalar::Aggregate(aggregate) => aggregate.bind(columns),
+            Scalar::Collate(..) => Err(parse_error(format!(
+                "COLLATE is for what =, <, IN, BETWEEN and IS compare and for ORDER BY, and not \
+                 for {}",
+                self.brief()
+            ))),
+        }
+    }
+
+    /// Like [`Scalar::bind`], for what is compared or sorted, which may have a
+    /// collation.
+    pub(crate) fn bind_collated(&mut self, columns: &dyn Columns) -> Result<Kind, FerrousDBError> {
+        let Scalar::Collate(inner, _) = self else {
+            return self.bind(columns);
+        };
+        let kind = inner.bind(columns)?;
+        needs("COLLATE", inner, kind, TEXT)?;
+        Ok(kind)
+    }
+
+    /// The collation it is compared or sorted with, if it has one.
+    pub(crate) fn collation(&self) -> Option<Collation> {
+        match self {
+            Scalar::Collate(_, collation) => Some(*collation),
+            _ => None,
         }
     }
 
@@ -1095,13 +2087,22 @@ impl Scalar {
                 })?)),
                 None => None,
             },
+            Scalar::Unary(unary, inner) => match (unary, inner.eval(row)?) {
+                (Unary::Complement, Some(value)) => match value.as_ref() {
+                    DataType::Integer(number) => Some(Cow::Owned(DataType::Integer(!number))),
+                    _ => {
+                        let value = shown(&value);
+                        return Err(FerrousDBError::Evaluation(format!("~{value} has no value")));
+                    }
+                },
+                (_, value) => value,
+            },
+            Scalar::Collate(inner, _) => inner.eval(row)?,
             Scalar::Chain(first, links) => {
                 let mut result = first.eval(row)?;
                 for (operator, right) in links {
                     result = match (result, right.eval(row)?) {
-                        (Some(left), Some(right)) => {
-                            Some(Cow::Owned(operator.apply(&left, &right)?))
-                        }
+                        (Some(left), Some(right)) => operator.apply(&left, &right)?.map(Cow::Owned),
                         _ => None,
                     };
                 }
@@ -1154,14 +2155,40 @@ impl Scalar {
                 let grouped = is_negative || matches!(**inner, Scalar::Chain(..));
                 inner.write_grouped(text, sql_name, grouped);
             }
+            Scalar::Unary(unary, inner) => {
+                text.push_str(unary.symbol());
+                // `~~` is another operator, and brackets would make it deeper.
+                if *unary == Unary::Complement
+                    && matches!(**inner, Scalar::Unary(Unary::Complement, _))
+                {
+                    text.push(' ');
+                }
+                let grouped = matches!(**inner, Scalar::Chain(..));
+                inner.write_grouped(text, sql_name, grouped);
+            }
+            Scalar::Collate(inner, collation) => {
+                // A sign is applied after it, and two of them one after the
+                // other are not read.
+                let grouped = match &**inner {
+                    Scalar::Value(value) => value.get_value().starts_with('-'),
+                    inner => matches!(
+                        inner,
+                        Scalar::Chain(..)
+                            | Scalar::Negative(_)
+                            | Scalar::Unary(..)
+                            | Scalar::Collate(..)
+                    ),
+                };
+                inner.write_grouped(text, sql_name, grouped);
+                text.push_str(" COLLATE ");
+                text.push_str(collation.name());
+            }
             Scalar::Chain(first, links) => {
-                let tight = links.iter().any(|(operator, _)| operator.is_tight());
-                // Those of the other precedence need no brackets if they are
-                // applied first.
+                let level = chain_level(links);
+                // Those of a higher level need no brackets: they are applied
+                // first.
                 let grouped = |operand: &Scalar| match operand {
-                    Scalar::Chain(_, links) => {
-                        tight || !links.iter().any(|(operator, _)| operator.is_tight())
-                    }
+                    Scalar::Chain(_, links) => chain_level(links) <= level,
                     _ => false,
                 };
                 first.write_grouped(text, sql_name, grouped(first));
@@ -1179,7 +2206,7 @@ impl Scalar {
                 text.push_str(to);
                 text.push(')');
             }
-            Scalar::Call(Function::CurrentTimestamp, _) => text.push_str(CURRENT_TIMESTAMP),
+            Scalar::Call(function, _) if function.is_bare() => text.push_str(function.name()),
             Scalar::Call(function, arguments) => {
                 text.push_str(function.name());
                 text.push('(');
@@ -1187,7 +2214,11 @@ impl Scalar {
                     if position > 0 {
                         text.push_str(", ");
                     }
-                    argument.write(text, sql_name);
+                    // What is between commas needs no brackets.
+                    match argument {
+                        Scalar::Condition(condition) => condition.write(text, sql_name),
+                        argument => argument.write(text, sql_name),
+                    }
                 }
                 text.push(')');
             }
@@ -1239,7 +2270,10 @@ impl Scalar {
         visit(self);
         match self {
             Scalar::Column(_) | Scalar::Value(_) | Scalar::Null => {}
-            Scalar::Negative(inner) | Scalar::Cast(inner, _) => inner.visit(visit),
+            Scalar::Negative(inner)
+            | Scalar::Unary(_, inner)
+            | Scalar::Cast(inner, _)
+            | Scalar::Collate(inner, _) => inner.visit(visit),
             Scalar::Chain(first, links) => {
                 first.visit(visit);
                 for (_, right) in links {
@@ -1276,7 +2310,10 @@ impl Scalar {
         }
         match self {
             Scalar::Column(_) | Scalar::Value(_) | Scalar::Null => Ok(()),
-            Scalar::Negative(inner) | Scalar::Cast(inner, _) => inner.change(change),
+            Scalar::Negative(inner)
+            | Scalar::Unary(_, inner)
+            | Scalar::Cast(inner, _)
+            | Scalar::Collate(inner, _) => inner.change(change),
             Scalar::Chain(first, links) => {
                 first.change(change)?;
                 let mut links = links.iter_mut();
@@ -1329,9 +2366,14 @@ impl Scalar {
     pub(crate) fn never_fails(&self) -> bool {
         match self {
             Scalar::Column(_) | Scalar::Value(_) | Scalar::Null => true,
-            // A number may not fit, a division may be by zero, a text may not
-            // be a number.
-            Scalar::Negative(_) | Scalar::Chain(..) | Scalar::Cast(..) => false,
+            Scalar::Unary(_, inner) | Scalar::Collate(inner, _) => inner.never_fails(),
+            Scalar::Chain(first, links) => {
+                let operators = links.iter().all(|(operator, _)| operator.never_fails());
+                let operands = links.iter().map(|(_, operand)| operand);
+                operators && first.never_fails() && operands.into_iter().all(Scalar::never_fails)
+            }
+            // A number may not fit, a text may not be a number.
+            Scalar::Negative(_) | Scalar::Cast(..) => false,
             Scalar::Call(function, arguments) => {
                 function.never_fails(arguments) && arguments.iter().all(Scalar::never_fails)
             }
@@ -1497,6 +2539,15 @@ impl Case {
     }
 }
 
+/// The level of the operators of a chain, which are all of one.
+fn chain_level(links: &[(Operator, Scalar)]) -> u8 {
+    links
+        .iter()
+        .map(|(operator, _)| operator.level())
+        .max()
+        .unwrap_or(3)
+}
+
 /// The opposite of `scalar`, which is a value if that one is.
 fn negative(scalar: Scalar) -> Result<Scalar, FerrousDBError> {
     let Scalar::Value(value) = scalar else {
@@ -1552,9 +2603,8 @@ fn unsupported(expr: &Expr) -> FerrousDBError {
             "A condition that something is applied to needs brackets:"
         }
         _ => {
-            "Unsupported expression, use values, columns, + - * / % ||, CASE, CAST and the functions \
-             LOWER, UPPER, LENGTH, TRIM, SUBSTR, REPLACE, ABS, COALESCE, NULLIF, HEX, RANDOMBLOB, \
-             JSON_VALID, JSON_TYPE, JSON_EXTRACT and CURRENT_TIMESTAMP:"
+            "Unsupported expression, use values, columns, the operators + - * / % || & | << >> ~ \
+             -> ->>, CASE, CAST and the functions of docs/sql.md:"
         }
     };
     parse_error(format!("{what} {}", cut(&expr.to_string())))

@@ -1,0 +1,13 @@
+CREATE TABLE src (a INTEGER, b TEXT)
+;
+INSERT INTO src VALUES (1, 'x'), (2, 'y')
+;
+CREATE TABLE doubles (a DOUBLE)
+;
+CREATE TABLE floats (a FLOAT)
+;
+CREATE TABLE precise (a DOUBLE PRECISION)
+;
+INSERT INTO doubles VALUES (1.5)
+;
+SELECT a FROM doubles

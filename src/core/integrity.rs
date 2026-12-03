@@ -63,6 +63,10 @@ pub enum Fault {
     IndexOnNothing(String),
     /// The index of this name does not say what the rows say.
     IndexOutOfDate(String),
+    /// The index of a key, as it is written (`PRIMARY KEY (id)`), does not say
+    /// what the rows say: they were changed other than by a statement.
+    /// [`Table::rebuild_keys`](crate::Table::rebuild_keys) makes it again.
+    KeyOutOfDate(String),
     /// The view cannot be read, for a reason. It is told as a table.
     UnreadableView(String),
     /// The trigger of this name cannot be fired, for a reason.
@@ -175,6 +179,10 @@ fn check_table(tables: &HashMap<String, Table>, name: &str, problems: &mut Vec<P
     let is_key = |column: &&ColumnSchema| column.constraints.contains(&Constraint::PrimaryKey);
     if table.schema.iter().filter(is_key).count() > 1 {
         problems.push(of_table(Fault::SeveralPrimaryKeys));
+    }
+
+    for key in table.stale_keys() {
+        problems.push(of_table(Fault::KeyOutOfDate(key)));
     }
 
     let is_wrong = |row: &Row| row.values.len() != table.schema.len();

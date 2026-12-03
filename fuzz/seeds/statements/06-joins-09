@@ -1,0 +1,21 @@
+CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT)
+;
+CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, author INTEGER)
+;
+INSERT INTO authors VALUES (1, 'Ana'), (2, 'Bruno'), (3, 'Clara')
+;
+INSERT INTO books VALUES (10, 'Rio', 1), (11, 'Mar', 1), (12, 'Sol', 2), (13, 'Lua', NULL)
+;
+CREATE TABLE prizes (author INTEGER, prize TEXT)
+;
+INSERT INTO prizes VALUES (1, 'gold')
+;
+CREATE TABLE ages (id INTEGER, age INTEGER)
+;
+INSERT INTO ages VALUES (1, 40), (2, 35)
+;
+CREATE TABLE sales (book INTEGER, copies INTEGER)
+;
+INSERT INTO sales VALUES (10, 100), (12, 50), (10, 20)
+;
+SELECT x.title, y.title FROM books AS x JOIN books AS y ON x.author = y.author AND x.id < y.id

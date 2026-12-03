@@ -1,0 +1,9 @@
+SELECT json_object('a', 1, 'b', 'x')
+;
+SELECT json_array(1, 'two', NULL)
+;
+SELECT json_array(1 = 1)
+;
+SELECT json_object('a', 1 = 0)
+;
+SELECT json_array(1e-5)

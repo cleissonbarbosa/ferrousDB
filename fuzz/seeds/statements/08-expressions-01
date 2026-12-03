@@ -1,0 +1,13 @@
+CREATE TABLE t (a INTEGER, b TEXT)
+;
+INSERT INTO t VALUES (1, 'Apple'), (2, 'banana'), (NULL, NULL)
+;
+SELECT 1 + 2 * 3, (1 + 2) * 3, -5 + 2, 2 - -2
+;
+SELECT a * 10 FROM t
+;
+SELECT +3
+;
+SELECT 7 % 3, -7 % 3
+;
+SELECT 5.5 % 2

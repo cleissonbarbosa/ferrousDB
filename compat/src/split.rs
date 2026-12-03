@@ -9,6 +9,24 @@ use std::ffi::CString;
 
 use rusqlite::ffi;
 
+/// The first unquoted word of a statement, ignoring SQL comments and empty
+/// statements before it.
+pub(crate) fn first_word(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        if let Some(rest) = text.strip_prefix(';') {
+            text = rest;
+        } else if let Some(comment) = text.strip_prefix("--") {
+            text = comment.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if let Some(comment) = text.strip_prefix("/*") {
+            text = comment.split_once("*/").map_or("", |(_, rest)| rest);
+        } else {
+            let end = text.find(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'));
+            return &text[..end.unwrap_or(text.len())];
+        }
+    }
+}
+
 /// One statement of a script.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Piece {

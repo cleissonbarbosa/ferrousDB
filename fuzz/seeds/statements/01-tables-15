@@ -1,0 +1,7 @@
+CREATE TABLE src (a INTEGER, b TEXT)
+;
+INSERT INTO src VALUES (1, 'x'), (2, 'y')
+;
+CREATE TABLE copied AS SELECT * FROM src
+;
+SELECT * FROM copied

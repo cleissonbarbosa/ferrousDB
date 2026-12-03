@@ -1,0 +1,11 @@
+CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT)
+;
+CREATE TABLE b (id INTEGER PRIMARY KEY, name TEXT)
+;
+INSERT INTO a VALUES (1, 'z'), (2, 'x')
+;
+INSERT INTO b VALUES (1, 'b'), (2, 'a')
+;
+SELECT a.id AS id, b.name FROM a JOIN b ON a.id = b.id ORDER BY name
+;
+SELECT a.id AS id, b.name AS selected_name FROM a JOIN b ON a.id = b.id ORDER BY selected_name

@@ -4,12 +4,14 @@ This file provides guidance to Codex (claude.ai/code) when working with code in 
 
 FerrousDB is an educational SQL database inspired by SQLite: the whole database lives in memory and is saved to one file.
 
-## Two Cargo workspaces
+## Cargo workspaces
 
 - **Root** — crate `ferrous_db`: the library (`src/lib.rs`, `src/core/`) and the shell binary `ferrousdb` (`src/bin/repl/`).
 - **`gui/`** — crate `ferrous_gui`, binary `ferrousdb-gui` (egui/eframe). It declares its own `[workspace]`, with its own `Cargo.lock` and `target/`, and depends on the engine by path.
+- **`compat/`** — SQLite compatibility tests, importer, and benchmarks. The bundled SQLite dependency has a separate lock file.
+- **`fuzz/`** — engine fuzz targets and their helpers. The helpers are tested on stable Rust. The targets use nightly.
 
-Cargo commands run at the root never build or test the GUI. The GUI uses the library's public API (the re-exports in `src/lib.rs`), so after changing a public signature, also build `gui/`.
+Cargo commands at the root cover the engine and shell. After changing the public API in `src/lib.rs`, build `gui/` and test the affected tooling workspaces.
 
 The `version` in `Cargo.toml` and `gui/Cargo.toml` must be the same.
 
@@ -61,7 +63,7 @@ cargo run -- some.ferrous
 
 `execute` / `execute_with` → `parser::sql_parser::parse_sql_with` → `SQLCommand` (`parser/command.rs`) → `FerrousDB::run`, which logs the statement and dispatches. `query` runs a `SELECT` only, without logging.
 
-- Parsing is done by the `sqlparser` crate (0.51, `GenericDialect`). The modules under `parser/`, and `query.rs` for `SELECT`, turn its syntax tree into `SQLCommand`.
+- Parsing uses `sqlparser` 0.51 and `FerrousDialect`, which builds on the generic dialect. The modules under `parser/`, and `query.rs` for `SELECT`, turn its syntax tree into `SQLCommand`. Prepared statements use the same parser.
 - **Nothing is silently ignored.** A clause that cannot be carried out is refused with an error, never dropped. `parser/statements.rs` and `query.rs` therefore destructure the syntax tree field by field, without `..`, so a field is either used or refused and a new one does not compile until someone decides. Keep to this when adding SQL support.
 - **Depth limits.** `parser/limits.rs` measures how deep a statement is from its tokens, before there is a tree, and reads larger statements on a thread whose stack fits them. The shell runs statements on a thread with a 512 MiB stack. Anything new that walks a tree must not recurse per operator: `Scalar` keeps a chain such as `a + b - c` as a list for this reason.
 - Parameters (`params.rs`) take the place of `?` and `?1` after the text is split in tokens, so a value is never read as SQL.
@@ -93,7 +95,7 @@ The rule: a statement that fails changes nothing, in memory or in the file.
 - `file.rs` is the file format, version 1: a header and one section per table, index, view, trigger and set of table constraints, each with a CRC-32. What is new gets a new kind of section or constraint, so that files without it stay the same byte by byte. The module documentation is the specification, so change them together. Equal databases give equal bytes. Files from before format 1 are refused; there is no migration.
 - `lock.rs`: the lock is the operating system's, on `<database>.lock`, which is never removed. One session per file.
 - `write_ahead_log.rs` is, despite its name, an append-only log of statements as JSON lines, moved aside at 4 MiB by `log_rotation.rs`. Nothing reads it back; durability comes from the rewrite of the file.
-- Indexes (`index.rs`, `bptree.rs`) are kept up to date by every change and rebuilt when a database is opened. An `index::Reader` tells where a row goes in one. They are read in two places, and only those on one column and of all the rows: `JOIN` looks up the rows that go with one (`Finder` in `join.rs`), and a `WHERE` that says what a column is equal to reads only those rows (`filter.rs`, in `SELECT`, `UPDATE` and `DELETE`). Any other `WHERE` reads every row. An index is found by its table and what it is on, not by its name (`definitions.rs`).
+- Indexes (`index.rs`, `bptree.rs`) are kept up to date by every change and rebuilt when a database is opened. The `PRIMARY KEY` and `UNIQUE` indexes in `keys.rs` are derived from the rows and schema. Eligible single-column indexes serve equality, ranges, joins and ordered scans. The query planner and `EXPLAIN QUERY PLAN` share the access-path selection. Code that writes directly to `Table::rows` must rebuild the affected indexes before running another statement.
 - A `Row` is an `id` and `values` in the order of the schema. An id never changes and is not used again.
 
 ## Shell (`src/bin/repl/`)
@@ -113,6 +115,7 @@ The rule: a statement that fails changes nothing, in memory or in the file.
 ## Documents that follow the code
 
 - `docs/sql.md` is the SQL reference. It lists exactly what is accepted and refused, and its output blocks are copied from runs of `ferrousdb`. Update it with any change to SQL behavior.
+- After changing SQL behavior, run `UPDATE_SNAPSHOTS=1 cargo test --locked --test cases` from `compat/` and review the resulting `docs/compat.md` diff. Run `cargo test --locked` in `compat/` to verify the generated page and differential tests.
 - `CHANGELOG.md`: add to `Unreleased`, under `Breaking changes`, `Added` or `Fixed`.
 - `README.md` has the list of what is not supported.
 

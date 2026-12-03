@@ -1,0 +1,17 @@
+CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)
+;
+INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 10, 'z')
+;
+CREATE TABLE kept (k INTEGER)
+;
+CREATE INDEX kept_k ON kept (k)
+;
+INSERT INTO kept VALUES (1), (2)
+;
+CREATE INDEX t_a ON t (a)
+;
+SELECT id FROM t WHERE a = 10
+;
+CREATE INDEX IF NOT EXISTS t_a ON t (a)
+;
+CREATE INDEX t_a ON t (b)

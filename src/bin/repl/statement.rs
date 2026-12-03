@@ -3,11 +3,11 @@
 use std::ops::Range;
 
 use ferrous_db::{
-    command::SQLCommand, sql_parser::parse_sql, statement_end::StatementEnd, FerrousDBError,
+    command::SQLCommand, dialect::FerrousDialect, sql_parser::parse_sql,
+    statement_end::StatementEnd, FerrousDBError,
 };
 use sqlparser::{
     ast::{SetExpr, Statement},
-    dialect::GenericDialect,
     keywords::Keyword,
     parser::Parser,
     tokenizer::{Location, Token, TokenWithLocation, Tokenizer},
@@ -66,7 +66,7 @@ pub struct Scan {
 pub fn scan(text: &str) -> Scan {
     let mut tokens = Vec::new();
     let tokenized =
-        Tokenizer::new(&GenericDialect {}, text).tokenize_with_location_into_buf(&mut tokens);
+        Tokenizer::new(&FerrousDialect, text).tokenize_with_location_into_buf(&mut tokens);
     let quoted = match &tokenized {
         Ok(()) => false,
         Err(err) => err.message.starts_with("Unterminated") || err.message.contains("EOF"),
@@ -243,7 +243,7 @@ pub fn readiness(statement: &str) -> Readiness {
         // Only a trigger without a body is whole for the parser.
         Err(_)
             if is_in_header(statement)
-                && Parser::parse_sql(&GenericDialect {}, statement).is_err() =>
+                && Parser::parse_sql(&FerrousDialect, statement).is_err() =>
         {
             Readiness::Unfinished
         }
@@ -254,7 +254,7 @@ pub fn readiness(statement: &str) -> Readiness {
 /// `SELECT f(a)` is a whole statement for the parser, though it can be refused
 /// for something else before a `FROM` follows.
 fn is_select_without_from(statement: &str) -> bool {
-    match Parser::parse_sql(&GenericDialect {}, statement).as_deref() {
+    match Parser::parse_sql(&FerrousDialect, statement).as_deref() {
         Ok([Statement::Query(query)]) => match query.body.as_ref() {
             SetExpr::Select(select) => select.from.is_empty(),
             _ => false,
@@ -265,7 +265,7 @@ fn is_select_without_from(statement: &str) -> bool {
 
 /// Whether the parser can make sense of `statement`, as far as it goes.
 fn is_well_formed(statement: &str) -> bool {
-    match Parser::parse_sql(&GenericDialect {}, statement) {
+    match Parser::parse_sql(&FerrousDialect, statement) {
         Ok(_) => true,
         Err(err) => err.to_string().ends_with("found: EOF"),
     }
@@ -290,6 +290,8 @@ pub fn starting_word(text: &str) -> Option<Keyword> {
             | Keyword::COMMIT
             | Keyword::END
             | Keyword::ROLLBACK
+            | Keyword::SAVEPOINT
+            | Keyword::RELEASE
             | Keyword::PRAGMA
     )
     .then_some(keyword)
@@ -334,6 +336,7 @@ pub fn goes_on_with(unfinished: &str, line: &str, word: Keyword) -> bool {
         // EXPLAIN, for instance, can hold any statement.
         (None, _) => true,
         (Some(Keyword::INSERT | Keyword::CREATE), Keyword::SELECT) => true,
+        (Some(Keyword::ROLLBACK | Keyword::RELEASE), Keyword::SAVEPOINT) => true,
         (_, Keyword::END) => words(unfinished).any(|word| word == Keyword::CASE),
         (Some(Keyword::SELECT), Keyword::SELECT) => matches!(
             words(unfinished).last(),
@@ -372,6 +375,6 @@ fn words(text: &str) -> impl Iterator<Item = Keyword> {
 fn tokens(text: &str) -> impl Iterator<Item = Token> {
     let mut tokens = Vec::new();
     // An error only means that the text ends inside a quoted text.
-    let _ = Tokenizer::new(&GenericDialect {}, text).tokenize_with_location_into_buf(&mut tokens);
+    let _ = Tokenizer::new(&FerrousDialect, text).tokenize_with_location_into_buf(&mut tokens);
     tokens.into_iter().map(|one| one.token)
 }

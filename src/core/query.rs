@@ -16,6 +16,7 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
     fmt,
+    ops::Bound,
 };
 
 use serde::{Deserialize, Serialize};
@@ -25,11 +26,14 @@ use super::{
     aggregate::{Aggregate, Total},
     condition::Condition,
     error_handling::FerrousDBError,
-    filter,
-    join::{Joining, Sources},
+    explain::{Step, Words},
+    filter::{self, Found},
+    index::Index,
+    join::{Joining, Source, Sources},
+    names,
     row::{DataType, Row, Slot},
-    scalar::{joined, AsWritten, Column, Columns, Kind, Names, Record, Scalar},
-    table::Table,
+    scalar::{AsWritten, Collation, Column, Columns, Kind, Names, Record, Scalar},
+    table::{Constraint, Table},
     wanted::Wanted,
 };
 
@@ -124,11 +128,15 @@ fn write_line(
         if column > 0 {
             f.write_str(" | ")?;
         }
-        let width = widths[column];
+        // By hand: the formatter panics on a width above 65535.
+        let padding = widths[column].saturating_sub(cell.chars().count());
+        let spaces = || " ".repeat(padding);
         if numeric[column] {
-            write!(f, "{:>width$}", cell)?;
+            f.write_str(&spaces())?;
+            f.write_str(cell)?;
         } else if column + 1 < cells.len() {
-            write!(f, "{:<width$}", cell)?;
+            f.write_str(cell)?;
+            f.write_str(&spaces())?;
         } else {
             f.write_str(cell)?;
         }
@@ -407,7 +415,8 @@ impl fmt::Display for Name<'_> {
                 .all(|c| c.is_alphabetic() || c.is_ascii_digit() || c == '_')
             && ALL_KEYWORDS
                 .binary_search(&self.0.to_uppercase().as_str())
-                .is_err();
+                .is_err()
+            && !names::is_operator(self.0);
         if plain {
             f.write_str(self.0)
         } else {
@@ -547,7 +556,7 @@ pub(crate) fn refuse(present: bool, clause: &str) -> Result<(), FerrousDBError> 
 ///
 /// Every field is named, so that a clause added by a newer parser is a
 /// compile error here instead of being ignored.
-fn supported_select(query: &ast::Query) -> Result<&ast::Select, FerrousDBError> {
+pub(crate) fn supported_select(query: &ast::Query) -> Result<&ast::Select, FerrousDBError> {
     let ast::Query {
         with,
         body,
@@ -680,7 +689,7 @@ fn relation_of(relation: &ast::TableFactor) -> Result<Relation, FerrousDBError> 
         None => None,
     };
     Ok(Relation {
-        table: joined(&name.0),
+        table: names::plain(name, "a table")?,
         alias,
     })
 }
@@ -775,7 +784,7 @@ fn select_item(item: &ast::SelectItem, scope: &Scope) -> Result<SelectItem, Ferr
         }
         ast::SelectItem::QualifiedWildcard(name, options) => {
             refuse_wildcard_options(options)?;
-            let qualifier = joined(&name.0);
+            let qualifier = names::plain(name, "a table")?;
             return match scope.has(&qualifier) {
                 true if scope.is_single() => Ok(SelectItem::Wildcard),
                 true => Ok(SelectItem::TableWildcard(qualifier)),
@@ -829,8 +838,11 @@ fn key(clause: &str, expr: &ast::Expr, scope: &Scope) -> Result<Key, FerrousDBEr
         expr @ ast::Expr::Tuple(_) => Err(unsupported(expr)),
         expr => {
             let scalar = Scalar::from_expr(expr, &Groups(scope))?;
+            // A position with a collation, as in `ORDER BY 1 COLLATE NOCASE`.
+            let is_position = matches!(&scalar, Scalar::Collate(inner, _)
+                if matches!(**inner, Scalar::Value(DataType::Integer(_))));
             // It would be read and make no difference.
-            if scalar.is_constant() && !scalar.is_random() {
+            if scalar.is_constant() && !scalar.is_random() && !is_position {
                 return Err(parse_error(format!(
                     "{clause} {} is the same for every row: use a column or a position",
                     scalar.brief()
@@ -965,6 +977,65 @@ impl Prepared {
         let columns = query.outputs.into_iter().map(|output| output.name);
         let columns = columns.collect();
         Ok(ResultSet { columns, rows })
+    }
+
+    /// The steps that running it on `sources` takes, as `EXPLAIN QUERY PLAN`
+    /// tells them. `views` has the steps of the sources that are views, by
+    /// their places, which are part of the steps that read them.
+    pub(crate) fn explain(
+        &mut self,
+        sources: &Sources,
+        words: &Words,
+        mut views: HashMap<usize, Vec<Step>>,
+    ) -> Result<Vec<Step>, FerrousDBError> {
+        // One that is wrong is told when it would be read.
+        for joining in &mut self.joins {
+            if let Some(Err(_)) = &joining.on {
+                if let Some(Err(err)) = joining.on.take() {
+                    return Err(err);
+                }
+            }
+        }
+        let wanted = self.wanted.iter().map(|one| one.condition.clone());
+        let filter = Condition::all(self.filter.iter().cloned().chain(wanted));
+        let filter = filter.as_ref();
+        let mut step =
+            |at: usize, detail: String| Step::of(detail, views.remove(&at).unwrap_or_default());
+        let mut steps = Vec::new();
+        let mut sorted = !self.query.plan.order.is_empty();
+        match sources.only() {
+            Some(source) => {
+                let (found, ordered) = self.query.how_read(source, filter);
+                sorted &= ordered.is_none();
+                let nulls = ordered
+                    .as_ref()
+                    .and_then(|ordered| words.nulls(source, ordered));
+                steps.extend(nulls.map(Step::new));
+                let detail = words.read(source, found.as_ref(), ordered.as_ref());
+                steps.push(step(0, detail));
+                if let Some(nulls) = ordered.as_ref().and_then(|ordered| {
+                    ordered
+                        .may_read_nulls_last(filter.is_some())
+                        .then(|| words.nulls_last(source, ordered))
+                }) {
+                    steps.push(Step::new(nulls));
+                }
+            }
+            None if sources.are_several() => {
+                let (first, others) = sources.how_joined(&self.joins, filter);
+                if let Some(source) = sources.get(0) {
+                    steps.push(step(0, words.read(source, first.as_ref(), None)));
+                }
+                for (at, how) in (1..).zip(&others) {
+                    steps.push(step(at, words.joined(sources, at, how)));
+                }
+            }
+            None => steps.push(Step::new("ONE ROW, OF NO TABLE".to_string())),
+        }
+        if sorted {
+            steps.push(Step::new("SORT FOR ORDER BY".to_string()));
+        }
+        Ok(steps)
     }
 
     /// Whether telling which rows are in the result fails for none there can
@@ -1140,7 +1211,12 @@ impl Query {
             let key = of_record(&scalar)?;
             // One row of the result may come from several with different
             // values of the key, so there would be no telling its place.
-            if select.distinct && !planned.contains(&key) {
+            // What it sorts, which may be a selected text with a collation.
+            let sorted = match &key {
+                Scalar::Collate(inner, _) => inner,
+                key => key,
+            };
+            if select.distinct && !planned.contains(sorted) {
                 return Err(parse_error(format!(
                     "With DISTINCT, {} has to be selected to be used in ORDER BY",
                     scalar.plain()
@@ -1151,6 +1227,7 @@ impl Query {
                 direction: Direction {
                     ascending: order.ascending,
                     nulls_first: order.nulls_first,
+                    collation: scalar.collation(),
                 },
             });
         }
@@ -1183,16 +1260,23 @@ impl Query {
         match sources.only() {
             Some(source) => {
                 let rows = &source.table.rows;
-                let places = filter
-                    .and_then(|filter| filter::places(&source.table, &source.indexes, filter));
+                let (found, ordered) = self.how_read(source, filter);
+                if let Some(ordered) = ordered {
+                    let first = ordered.first_rows(&source.table, filter)?;
+                    return self.rows(first.into_iter());
+                }
                 let mut failed = Ok(());
-                let rows = match &places {
+                let rows = match &found {
                     // An index tells which rows to read.
-                    Some(places) => {
-                        let found = filter::rows_at(rows, places).map(|(_, row)| row);
+                    Some(found) => {
+                        let found = filter::rows_at(rows, &found.places).map(|(_, row)| row);
+                        let found = found.inspect(|_| filter::count_read(1));
                         self.rows(matching(found, filter, &mut failed))?
                     }
-                    None => self.rows(matching(rows.iter(), filter, &mut failed))?,
+                    None => {
+                        let all = rows.iter().inspect(|_| filter::count_read(1));
+                        self.rows(matching(all, filter, &mut failed))?
+                    }
                 };
                 failed?;
                 Ok(rows)
@@ -1211,6 +1295,76 @@ impl Query {
                 self.rows(is_kept.then_some(&row).into_iter())
             }
         }
+    }
+
+    /// How the rows of `source`, the only one, are read for `filter`: those
+    /// that an index finds, or all of them in the order of an index. An index
+    /// that finds the rows for the `WHERE` reads fewer than the one of the
+    /// `ORDER BY`, but for its bounds, which tell where to start and end.
+    pub(crate) fn how_read<'i>(
+        &self,
+        source: &Source<'i>,
+        filter: Option<&Condition>,
+    ) -> (Option<Found<'i>>, Option<Ordered<'i>>) {
+        let ordered = self.ordered(source, filter);
+        let bounded = ordered.as_ref().map(|ordered| ordered.column);
+        let table = &source.table;
+        let found =
+            filter.and_then(|filter| filter::found(table, &source.indexes, filter, bounded));
+        match found {
+            Some(found) => (Some(found), None),
+            None => (None, ordered),
+        }
+    }
+
+    /// How to read the rows of `source`, the only one, in the order of the
+    /// first key of the `ORDER BY`, if an index of it can tell that order and
+    /// only the first rows are needed. What `filter` says of the bounds of the
+    /// column tells where to start and where to end.
+    ///
+    /// The rows that are not read are not tested, so nothing that tells which
+    /// rows there are and in what order may fail.
+    fn ordered<'i>(&self, source: &Source<'i>, filter: Option<&Condition>) -> Option<Ordered<'i>> {
+        let Plan {
+            order,
+            distinct,
+            limit,
+            offset,
+            ..
+        } = &self.plan;
+        let limit = limit.filter(|_| self.grouping.is_none() && !distinct)?;
+        let first = order.first()?;
+        let sure = order.iter().all(|key| key.scalar.never_fails());
+        if !sure || !filter.is_none_or(Condition::never_fails) {
+            return None;
+        }
+        let Scalar::Column(Column {
+            slot: Some(Slot::Column(column)),
+            ..
+        }) = first.scalar
+        else {
+            return None;
+        };
+        let table = &source.table;
+        let index = filter::index_of(table, &source.indexes, column, true)?;
+        let ranges = filter
+            .map(|filter| filter::ranges(table, filter))
+            .unwrap_or_default();
+        let bounds = ranges.into_iter().find(|(other, _)| *other == column);
+        let bounds = bounds.map_or((Bound::Unbounded, Bound::Unbounded), |(_, bounds)| bounds);
+        let schema = &table.schema.get(column)?;
+        let present =
+            |one: &Constraint| matches!(one, Constraint::NotNull | Constraint::PrimaryKey);
+        Some(Ordered {
+            index,
+            column,
+            descending: !first.direction.ascending,
+            nulls_first: first.direction.nulls_first,
+            // The index has all the rows but those without a value.
+            nulls: !schema.constraints.iter().any(present) && index.len() < table.rows.len(),
+            bounds,
+            count: limit.saturating_add(*offset),
+        })
     }
 
     /// Where the columns of the result are in the rows that are read, if its
@@ -1391,10 +1545,20 @@ fn order_scalar(
             Some(scalar) => return Ok(scalar.clone()),
             None => Scalar::Column(Column::named(name)),
         },
-        Key::Term(term) => term.scalar()?,
+        Key::Term(term) => match term.scalar()? {
+            Scalar::Collate(inner, collation) => match *inner {
+                Scalar::Value(DataType::Integer(position)) => {
+                    let position = usize::try_from(position).unwrap_or(0);
+                    let output = output_at(position, outputs)?.clone();
+                    Scalar::Collate(Box::new(output), collation)
+                }
+                inner => Scalar::Collate(Box::new(inner), collation),
+            },
+            scalar => scalar,
+        },
     };
     scalar.change(&mut |scalar| read_aliases(scalar, outputs, sources))?;
-    scalar.bind(sources)?;
+    scalar.bind_collated(sources)?;
     Ok(scalar)
 }
 
@@ -1445,6 +1609,98 @@ impl<'a> Record<'a> for &'a [Option<Cow<'_, DataType>>] {
     }
 }
 
+/// How the rows of a table are read in the order of the first key of an
+/// `ORDER BY`, through an index of its column, until there are enough.
+pub(crate) struct Ordered<'i> {
+    pub(crate) index: &'i Index,
+    /// Where the column is in the table.
+    pub(crate) column: usize,
+    pub(crate) descending: bool,
+    nulls_first: bool,
+    /// Whether some rows have NULL in the column, which are in no index.
+    nulls: bool,
+    /// What the `WHERE` says of the values of the column, through the index.
+    pub(crate) bounds: filter::Bounds,
+    /// How many rows the result needs: those of its `LIMIT` and of its
+    /// `OFFSET`.
+    count: usize,
+}
+
+impl Ordered<'_> {
+    /// Whether every row of the table is read first, for those without a
+    /// value, which come before the others.
+    pub(crate) fn reads_nulls_first(&self) -> bool {
+        let unbounded = self.bounds == (Bound::Unbounded, Bound::Unbounded);
+        self.nulls && self.nulls_first && unbounded && self.count > 0
+    }
+
+    /// Whether reading the first values may leave room for trailing NULLs.
+    pub(crate) fn may_read_nulls_last(&self, filtered: bool) -> bool {
+        let unbounded = self.bounds == (Bound::Unbounded, Bound::Unbounded);
+        self.nulls
+            && !self.nulls_first
+            && unbounded
+            && self.count > 0
+            && (filtered || self.index.len() < self.count)
+    }
+
+    /// The first rows of `table` that `filter` is true for, in the order of
+    /// the column, with all the others that have the same value as the last
+    /// one: what comes of sorting them is what comes of sorting all the rows,
+    /// as far as they go. Rows of one value are in the order of the table.
+    fn first_rows<'r>(
+        &self,
+        table: &'r Table,
+        filter: Option<&Condition>,
+    ) -> Result<Vec<&'r Row>, FerrousDBError> {
+        let mut first = Vec::new();
+        let is_kept = |row: &Row| filter.map_or(Ok(true), |filter| filter.matches(row));
+        // Of the rows without a value, which a range leaves out anyway.
+        let unbounded = self.bounds == (Bound::Unbounded, Bound::Unbounded);
+        let nulls = |first: &mut Vec<&'r Row>| {
+            if self.nulls && unbounded && first.len() < self.count {
+                filter::count_read(table.rows.len());
+                for row in table
+                    .rows
+                    .iter()
+                    .filter(|row| row.get(self.column).is_none())
+                {
+                    if is_kept(row)? {
+                        first.push(row);
+                    }
+                }
+            }
+            Ok::<(), FerrousDBError>(())
+        };
+        if self.nulls_first {
+            nulls(&mut first)?;
+        }
+        let Some(values) = self.index.range(self.bounds.clone()) else {
+            return Ok(first);
+        };
+        let mut values: Box<dyn Iterator<Item = (&DataType, &[usize])>> = match self.descending {
+            true => Box::new(values.rev()),
+            false => Box::new(values),
+        };
+        while first.len() < self.count {
+            let Some((value, positions)) = values.next() else {
+                break;
+            };
+            for row in filter::rows_at(&table.rows, positions).map(|(_, row)| row) {
+                filter::count_read(1);
+                // An index that is out of date may tell of another row.
+                if row.get(self.column) == Some(value) && is_kept(row)? {
+                    first.push(row);
+                }
+            }
+        }
+        if !self.nulls_first {
+            nulls(&mut first)?;
+        }
+        Ok(first)
+    }
+}
+
 /// How to turn records into the rows of the result.
 struct Plan {
     outputs: Vec<Scalar>,
@@ -1462,6 +1718,8 @@ struct SortKey {
 struct Direction {
     ascending: bool,
     nulls_first: bool,
+    /// How texts are ordered, if not as they are without one.
+    collation: Option<Collation>,
 }
 
 impl Plan {
@@ -1588,8 +1846,10 @@ impl Plan {
 impl Direction {
     fn compare(&self, left: Option<&DataType>, right: Option<&DataType>) -> Ordering {
         match (left, right) {
-            (Some(left), Some(right)) if self.ascending => left.cmp(right),
-            (Some(left), Some(right)) => right.cmp(left),
+            (Some(left), Some(right)) if self.ascending => {
+                Collation::sort(self.collation, left, right)
+            }
+            (Some(left), Some(right)) => Collation::sort(self.collation, right, left),
             (None, None) => Ordering::Equal,
             (None, Some(_)) if self.nulls_first => Ordering::Less,
             (Some(_), None) if !self.nulls_first => Ordering::Less,
@@ -1721,6 +1981,7 @@ pub(crate) fn sort_rows(rows: &mut [&Row], column: usize, ascending: bool) {
     let direction = Direction {
         ascending,
         nulls_first: ascending,
+        collation: None,
     };
     rows.sort_by(|a, b| direction.compare(a.get(column), b.get(column)));
 }
@@ -1785,6 +2046,7 @@ mod tests {
             qualifier: table.name.clone(),
             table: Cow::Borrowed(table),
             indexes: Vec::new(),
+            rows_known: true,
         };
         run(&read(sql)?, Sources::new(vec![source]))
     }
@@ -2240,12 +2502,22 @@ mod tests {
             "SELECT items.name FROM items i",
             "SELECT name FROM items WHERE other.price > 10",
             "SELECT name FROM items ORDER BY other.price",
-            "SELECT db.items.name FROM items",
         ] {
             assert!(
                 matches!(error(sql), FerrousDBError::ColumnNotFound(_)),
                 "{}",
                 sql
+            );
+        }
+        for sql in [
+            "SELECT db.items.name FROM items",
+            "SELECT name FROM items WHERE db.items.price > 10",
+        ] {
+            assert!(
+                error(sql)
+                    .to_string()
+                    .contains("A schema before the name of a table, as in db.items."),
+                "{sql}"
             );
         }
         assert!(matches!(
@@ -2263,8 +2535,13 @@ mod tests {
             );
         }
         assert_eq!(
-            read("SELECT * FROM shop.\"my items\"").unwrap().from,
+            read("SELECT * FROM \"shop.my items\"").unwrap().from,
             Select::all_from("shop.my items").from
+        );
+        let err = read("SELECT * FROM shop.\"my items\"").unwrap_err();
+        assert!(
+            err.to_string().contains("as in shop.\"my items\","),
+            "{err}"
         );
         assert_eq!(
             rows("SELECT \"name\", `price` FROM items ORDER BY \"price\" DESC LIMIT 1"),
@@ -2534,7 +2811,8 @@ mod tests {
              LIMIT 5 OFFSET 7",
             "SELECT i.name, i.\"order\" FROM items i WHERE i.price = 1 GROUP BY name \
              HAVING MIN(i.price) > 0 AND i.name IS NOT NULL OFFSET 2",
-            "SELECT \"a \"\"quoted\"\" name\", \"1st\", `x``y` FROM shop.items LIMIT 0",
+            "SELECT \"a \"\"quoted\"\" name\", \"1st\", `x``y` FROM \"shop.items\" LIMIT 0",
+            "SELECT name ISNULL AS ISNULL, price NOTNULL AS NOTNULL, city AS GLOB FROM items",
             "SELECT \"a b\" FROM items WHERE \"a b\" = \"x\"\"y\" GROUP BY \"a b\" \
              HAVING \"a b\" <> 'it''s' AND MAX(\"x\"\"y\") > 1",
             r"SELECT name FROM items WHERE name = 'x\'' OR 1=1 --'",

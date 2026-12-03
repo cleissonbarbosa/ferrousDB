@@ -263,6 +263,7 @@ fn restore_rows(db: &mut FerrousDB, name: &str, count: usize, rows: Vec<(usize, 
         .filter(|index| index.table_name() == name);
 
     if table.rows.len() > count {
+        table.keys.truncated(&table.rows, count);
         for index in indexes {
             let Ok(reader) = Reader::of(index, table) else {
                 continue;
@@ -281,6 +282,7 @@ fn restore_rows(db: &mut FerrousDB, name: &str, count: usize, rows: Vec<(usize, 
     }
 
     if table.rows.len() < count {
+        let positions: Vec<usize> = rows.iter().map(|(position, _)| *position).collect();
         let mut left = mem::take(&mut table.rows).into_iter();
         for (position, row) in rows {
             let before = position.saturating_sub(table.rows.len());
@@ -288,8 +290,15 @@ fn restore_rows(db: &mut FerrousDB, name: &str, count: usize, rows: Vec<(usize, 
             table.rows.push(row);
         }
         table.rows.extend(left);
+        table.keys.put_back(&table.rows, &positions);
     } else {
-        for (position, row) in rows {
+        let all: Vec<usize> = (0..table.schema.len()).collect();
+        let keys = table.keys.moving(&all);
+        // From the last, so that rows that were all given one value leave its
+        // list from its end.
+        for (position, row) in rows.into_iter().rev() {
+            let now = table.keys.places(&keys, &table.rows[position]);
+            table.keys.moved(&keys, now, &row, position);
             table.rows[position] = row;
         }
     }
@@ -338,19 +347,21 @@ fn indexes_of_either<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::keys::are_up_to_date;
     use crate::{DataType, FerrousDBError, IndexType, TriggerEvent};
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
-    /// Tables `t` and `other`, with the same ten rows and an index on `n`.
+    /// Tables `t` and `other`, with the same ten rows, an index on `n` and a
+    /// key on `s`.
     fn db() -> FerrousDB {
         let mut db = FerrousDB::in_memory();
         for table in ["t", "other"] {
-            db.execute_sql(&format!("CREATE TABLE {} (n INT, s TEXT)", table))
+            db.execute_sql(&format!("CREATE TABLE {} (n INT, s TEXT UNIQUE)", table))
                 .unwrap();
             db.create_index(table, "n", IndexType::BTree).unwrap();
             for n in 0..10 {
-                db.execute_sql(&format!("INSERT INTO {} VALUES ({}, 'x')", table, n % 3))
-                    .unwrap();
+                let sql = format!("INSERT INTO {} VALUES ({}, 'x{n}')", table, n % 3);
+                db.execute_sql(&sql).unwrap();
             }
         }
         db
@@ -376,6 +387,8 @@ mod tests {
         });
         assert!(matches!(result, Err(FerrousDBError::RecoveryError(_))));
         assert!(db == before, "after an error");
+        // Tables are equal whatever their keys.
+        assert!(are_up_to_date(&db), "the keys after an error");
 
         let panicked = catch_unwind(AssertUnwindSafe(|| {
             db.apply(scope(), |db| -> Result<(), FerrousDBError> {
@@ -385,6 +398,7 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert!(db == before, "after a panic");
+        assert!(are_up_to_date(&db), "the keys after a panic");
     }
 
     #[test]
@@ -437,6 +451,7 @@ mod tests {
                     for &position in positions.iter().rev() {
                         table.rows.remove(position);
                     }
+                    table.keys.deleted(positions);
                     let index = db.indexes.get_mut("t_n").unwrap();
                     index.rebuild(table);
                 },
@@ -554,6 +569,7 @@ mod tests {
             let table = attempt.db.tables.get_mut("t").unwrap();
             table.rows.remove(2);
             table.rows.remove(0);
+            table.keys.deleted(&[0, 2]);
             attempt.db.indexes.get_mut("t_n").unwrap().rebuild(table);
             for id in 11..14 {
                 attempt.about_to_change(Scope::NewRows("t"));
@@ -562,17 +578,21 @@ mod tests {
                 table.rows.push(row(id, 7));
             }
             attempt.about_to_change(Scope::Rows("other", &[0]));
-            attempt.db.tables.get_mut("other").unwrap().rows.remove(0);
+            let other = attempt.db.tables.get_mut("other").unwrap();
+            other.rows.remove(0);
+            other.keys.deleted(&[0]);
             attempt.about_to_change(Scope::Rows("t", &[8, 10]));
             let table = attempt.db.tables.get_mut("t").unwrap();
             table.rows.remove(10);
             table.rows.remove(8);
+            table.keys.deleted(&[8, 10]);
             assert!(attempt.changed());
             Err(FerrousDBError::RecoveryError("failed".to_string()))
         });
         assert!(result.is_err());
         // The other table was left out of its index, which is made again.
         assert!(db == before);
+        assert!(are_up_to_date(&db));
     }
 
     #[test]

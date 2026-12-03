@@ -22,6 +22,7 @@ nothing.
 - [Constraints](#constraints)
 - [Changing a table](#changing-a-table)
 - [Indexes](#indexes)
+- [EXPLAIN QUERY PLAN](#explain-query-plan)
 - [Triggers](#triggers)
 - [Views](#views)
 - [Transactions](#transactions)
@@ -42,11 +43,12 @@ nothing.
 | Drop a view | `DROP VIEW [IF EXISTS] name` |
 | Create a trigger | `CREATE TRIGGER [IF NOT EXISTS] name AFTER event ON table [FOR EACH ROW] [WHEN condition] BEGIN statement; ... END` (see [Triggers](#triggers)) |
 | Drop a trigger | `DROP TRIGGER [IF EXISTS] name` |
-| Insert | `INSERT INTO table [(column, ...)] VALUES (expression, ...), (expression, ...), ...`, `INSERT INTO table DEFAULT VALUES` |
+| Insert | `INSERT INTO table [(column, ...)] VALUES (expression, ...), (expression, ...), ...`, `INSERT INTO table DEFAULT VALUES`, `INSERT INTO table [(column, ...)] SELECT ...` |
 | Select | `SELECT [DISTINCT] item, ... [FROM table-or-view [[AS] alias] [JOIN ...]] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` |
 | Update | `UPDATE table SET column = expression, ... [WHERE ...]` |
 | Delete | `DELETE FROM table [WHERE ...]` (`DELETE table WHERE ...` is also read) |
-| Transaction | `BEGIN`, `BEGIN WORK`, `BEGIN TRANSACTION`, `START TRANSACTION`, `COMMIT`, `COMMIT WORK`, `END` (same as `COMMIT`), `ROLLBACK`, `ROLLBACK WORK`, `ROLLBACK TRANSACTION` |
+| Explain | `EXPLAIN QUERY PLAN SELECT ...` (see [EXPLAIN QUERY PLAN](#explain-query-plan)) |
+| Transaction | `BEGIN`, `BEGIN WORK`, `BEGIN TRANSACTION`, `START TRANSACTION`, `COMMIT`, `COMMIT WORK`, `END` (same as `COMMIT`), `ROLLBACK`, `ROLLBACK WORK`, `ROLLBACK TRANSACTION`, `SAVEPOINT name`, `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`, `RELEASE [SAVEPOINT] name` |
 
 `STRICT` is what always happens here: no column takes values of another type.
 `PRAGMA foreign_keys = ON` is accepted for the same reason, and `PRAGMA foreign_keys`
@@ -58,18 +60,22 @@ Keywords are not case sensitive. Names are (see below). A statement may end with
 
 Refused, with the message in brackets:
 
-- `ALTER INDEX`, `ALTER VIEW`, `TRUNCATE`, `EXPLAIN`, `SET` (`Unsupported SQL command`).
+- `ALTER INDEX`, `ALTER VIEW`, `TRUNCATE`, `SET`, `DESCRIBE` (`Unsupported SQL command`).
+- `EXPLAIN` without `QUERY PLAN` (`EXPLAIN is supported only as EXPLAIN QUERY PLAN, of a
+  SELECT`), and `EXPLAIN QUERY PLAN` of anything but a `SELECT` (`EXPLAIN QUERY PLAN is
+  supported only of a SELECT`).
 - `PRAGMA` of anything else, and `PRAGMA foreign_keys = OFF`
   (`PRAGMA foreign_keys = OFF, as foreign keys are always enforced, is not supported`).
 - `CREATE VIEW` with `OR REPLACE`, `MATERIALIZED`, `TEMPORARY` or `WITH CHECK OPTION`.
-- `INSERT ... SELECT` (`INSERT without VALUES, as in INSERT ... SELECT, is not supported`),
-  `INSERT OR IGNORE`, `INSERT OR REPLACE`.
+- `INSERT OR IGNORE`, `INSERT OR REPLACE`, `INSERT ... ON CONFLICT` and `INSERT ... RETURNING`.
 - `CREATE TABLE ... AS SELECT`, `CREATE TABLE ... LIKE`, `OR REPLACE`, `TEMPORARY`,
   `WITHOUT ROWID`.
 - `DROP TABLE a, b` (`DROP with several names is not supported`) and `DROP ... CASCADE`.
 - `CREATE UNIQUE INDEX` (`UNIQUE in CREATE INDEX is not supported`), `USING GIST` and
   other index methods, and `NULLS FIRST` or `LAST` in an index.
-- `SAVEPOINT`, `ROLLBACK TO`, `COMMIT AND CHAIN`.
+- `COMMIT AND CHAIN`, `ROLLBACK AND CHAIN`.
+- Schema-qualified names (`A schema before the name of a table, as in other.x, is not
+  supported`). See [Names and quotes](#names-and-quotes).
 
 A `CREATE TABLE` without columns (`CREATE TABLE e;`, `CREATE TABLE d ();`) fails
 with `Parse error: Table e needs at least one column`.
@@ -116,6 +122,31 @@ id
  1
  2
 (2 rows)
+```
+
+FerrousDB has one database and refuses schema-qualified names such as `other.x` and `main.t`.
+SQLite uses such names to refer to a table in a named database. The error identifies the kind
+of name, as in `A schema before the name of an index, as in main.i, is not supported`.
+FerrousDB also refuses a schema before a qualified column, as in `other.x.a`.
+A dot inside quotes is part of the name, so `"other.x"` names one table.
+
+```sql
+CREATE TABLE other.x (a INTEGER);
+CREATE TABLE "other.x" (a INTEGER);
+INSERT INTO "other.x" VALUES (1);
+SELECT other.x.a FROM "other.x";
+SELECT "other.x".a FROM "other.x";
+```
+
+```text
+Error: Parse error: A schema before the name of a table, as in other.x, is not supported
+Table 'other.x' created successfully
+Data inserted into table 'other.x' successfully
+Error: Parse error: A schema before the name of a table, as in other.x.a, is not supported
+a
+-
+1
+(1 row)
 ```
 
 ## Types and literals
@@ -209,6 +240,45 @@ SUM(price) | AVG(price) | AVG(rowid)
   (see the first example in [README](../README.md#run-the-repl)).
 - A multi-row `INSERT` is all or nothing: if one row fails, no row of that statement is kept.
 
+### Inserting query results
+
+`INSERT INTO table [(column, ...)] SELECT ...` inserts the result of a [SELECT](#select)
+in the order it returns rows. The source is read in full before any rows are inserted,
+so it can read the target table directly or through a view. It sees any earlier changes
+in the current transaction.
+
+- The result must have one column for each named target column, in the order listed.
+  Without a list it must have one for every column of the table, in schema order.
+  These rules apply even if the query returns zero rows.
+- Omitted columns get their defaults or `NULL`. Omit generated columns from the target
+  list so the engine computes them. Each row is checked using the usual INSERT type
+  and constraint rules, and the inserted rows fire the target table's triggers.
+- A failure in the query, a row or a trigger rolls back the statement. The source
+  supports the ordinary SELECT clauses, including joins, grouping, ordering, limits
+  and offsets. `WITH`, compound queries and subqueries are refused.
+
+```sql
+CREATE TABLE queue (id INT PRIMARY KEY, state TEXT DEFAULT 'new');
+INSERT INTO queue (id) SELECT 1;
+INSERT INTO queue (id) SELECT id + 10 FROM queue ORDER BY id DESC;
+SELECT * FROM queue ORDER BY id;
+```
+
+```text
+Table 'queue' created successfully
+Data inserted into table 'queue' successfully
+Data inserted into table 'queue' successfully
+id  | state
+----+------
+  1 | new
+ 11 | new
+(2 rows)
+```
+
+In the library, `parse_sql` returns `SQLCommand::InsertSelect { table, columns, query }`
+for this form. `SQLCommand::InsertInto { table, columns, rows }` represents `VALUES`
+and `DEFAULT VALUES`. Exhaustive matches on `SQLCommand` need an arm for `InsertSelect`.
+
 ## Parameters
 
 In the library, `execute_with` and `query_with` take values apart from the SQL. The
@@ -234,17 +304,49 @@ let found = db.query_with("SELECT id FROM people WHERE name = ?1 OR age = ?2", p
 - A parameter can be where a value can: in an [expression](#expressions), and in `LIMIT` and
   `OFFSET`. It cannot be a name, a keyword or a part of one. In `ORDER BY ?` and `GROUP BY ?`
   a whole number is a position, and anything else is refused.
-- Only `SELECT`, `INSERT`, `UPDATE` and `DELETE` have parameters.
+- Only `SELECT`, `INSERT`, `UPDATE` and `DELETE` have parameters, and `EXPLAIN QUERY PLAN`
+  of a `SELECT`.
 - The statement log has the statement with its values, as it always does.
+
+A statement that is run many times can be read once, with `prepare`, and run with other
+values each time. That takes less time than reading it again: finding a row by its key in a
+table of 100,000 took 15 µs with `query_with` and takes 5 µs, and an `INSERT` in a
+transaction 10 µs and 3 µs.
+
+```rust
+let insert = db.prepare("INSERT INTO people VALUES (?, ?, ?)")?;
+for (id, name) in [(2, "Ann"), (3, "Bo")] {
+    insert.execute(&mut db, params![id, name, None])?;
+}
+let by_id = db.prepare("SELECT name FROM people WHERE id = ?")?;
+let found = by_id.query(&db, params![3])?;
+```
+
+- `Statement::execute` runs it as `execute_with` runs its text, and `Statement::query` as
+  `query_with` does: they give the same, change the same and fail the same way.
+- The source of `INSERT ... SELECT` takes the same parameters as a standalone SELECT.
+  Run a prepared insert with `Statement::execute`. A source with `LIMIT ?`, for example,
+  is read again with its bound values on each execution.
+- `prepare` checks the SQL syntax and the statement form. It rejects multiple statements
+  and forms that accept no parameters. If a statement needs the parameter values to be
+  read, some expression checks happen when it runs. Table and column names are resolved
+  at execution time.
+- It is not of one database, and what it names is looked for each time it runs, so it goes on
+  working when tables change.
+- What is computed from a parameter as the statement is read, as in `VALUES (? + 1)` or a
+  `CASE` of a parameter in a `SET`, and a parameter in `LIMIT`, `OFFSET`, `ORDER BY` or
+  `GROUP BY`, or in a type length such as `VARCHAR(?)`, may require parsing again with the
+  values on each execution.
+- A parameter goes no further than `?4294967295` in `prepare`.
 
 ## NULL and three-valued logic
 
-- A comparison with `NULL` is unknown, not false. `WHERE price = NULL` matches no row; use `IS NULL` and `IS NOT NULL`.
+- A comparison with `NULL` is unknown, not false. `WHERE price = NULL` matches no row; use `IS NULL` and `IS NOT NULL`, or `IS`, which takes two `NULL`s for equal: `a IS b`.
 - `AND`, `OR` and `NOT` use SQL's three-valued logic. A `WHERE` keeps only the rows where the condition is true.
 - A `CHECK` passes when its condition is true *or unknown*, so `CHECK (x > 1)` accepts `NULL`.
 - A `UNIQUE` column accepts several `NULL`s. A `PRIMARY KEY` column accepts none.
-- `COUNT(*)` counts all rows; `COUNT(column)` counts the non-`NULL` values. `SUM`, `AVG`, `MIN` and `MAX` ignore `NULL`s.
-  `SUM` and `AVG` over no non-`NULL` values are `NULL`; `COUNT(*)` over no rows is `0`.
+- `COUNT(*)` counts all rows; `COUNT(column)` counts the non-`NULL` values. `SUM`, `AVG`, `TOTAL`, `MIN`, `MAX`, `GROUP_CONCAT` and `STRING_AGG` ignore `NULL`s.
+  `SUM`, `AVG` and `GROUP_CONCAT` over no non-`NULL` values are `NULL`; `COUNT(*)` over no rows is `0` and `TOTAL` is `0.0`.
 - `DISTINCT` and `GROUP BY` treat all `NULL`s as one value, and a `NULL` group is a group of its own.
 - `ORDER BY` puts `NULL` first in `ASC` and last in `DESC`. `NULLS FIRST` and `NULLS LAST` override that.
 
@@ -258,27 +360,25 @@ the items of a `SELECT`, in `WHERE`, `ON`, `GROUP BY`, `HAVING`, `ORDER BY` and 
 |------------|-------|
 | `a + b`, `a - b`, `a * b`, `-a` | An `INTEGER` of two `INTEGER`s, and a `REAL` if one of them is a `REAL` |
 | `a / b`, `a % b` | The same. Between `INTEGER`s the division leaves the fraction out: `7 / 2` is 3 and `-7 / 2` is -3 |
+| `+a` | `a`, of a number |
+| `a & b`, `a \| b`, `~a` | The bits of two `INTEGER`s that are both 1, that are 1 in either, and those of one turned over: `6 & 3` is 2, `6 \| 3` is 7, `~0` is -1 |
+| `a << n`, `a >> n` | The bits of an `INTEGER` moved left or right, as in SQLite: what is moved out is lost, a negative `n` moves them the other way, and `>>` keeps the sign. `1 << 64` is 0 and `-8 >> 1` is -4 |
 | `a \|\| b` | `TEXT`, of two `TEXT`s. Use `CAST` to join a number |
-| `LOWER(a)`, `UPPER(a)`, `TRIM(a)` | `TEXT`, of a `TEXT`. `TRIM` takes the spaces from both ends |
-| `LENGTH(a)` | The number of characters of a `TEXT`, or of bytes of a `BLOB` |
-| `SUBSTR(a, start [, count])` | A part of a `TEXT`. The first character is 1, and the last one is -1. `SUBSTRING(a, 1, 2)` and `SUBSTRING(a FROM 1 FOR 2)` are read too |
-| `REPLACE(a, from, to)` | `TEXT`, of three `TEXT`s |
-| `ABS(a)` | A number without its sign |
-| `COALESCE(a, b, ...)` | The first one that is not `NULL`. They have to be of one type; whole numbers become `REAL` among `REAL`s |
-| `NULLIF(a, b)` | `a`, or `NULL` if it is equal to `b` |
-| `HEX(a)` | The bytes of a `TEXT` or a `BLOB` as `TEXT`, two digits each |
-| `RANDOMBLOB(n)` | A `BLOB` of `n` bytes that nobody can tell beforehand, another each time |
-| `CURRENT_TIMESTAMP` | The time of the statement in UTC, as `TEXT`: `2026-11-29 18:05:00`. It is the same for all that the statement does |
-| `JSON_VALID(a)` | Whether a `TEXT` is JSON |
-| `JSON_TYPE(a [, path])` | What the value at a path of a JSON is: `object`, `array`, `text`, `integer`, `real`, `true`, `false` or `null` |
-| `JSON_EXTRACT(a, path)` | The value at a path of a JSON, as `TEXT` |
-| `CASE WHEN condition THEN b ... [ELSE c] END` | What the first condition that is true gives, or `NULL` without one and without `ELSE` |
+| `json -> path`, `json ->> path` | What is at a path of a JSON (see [JSON](#json)) |
+| `CASE WHEN condition THEN b ... [ELSE c] END` | What the first condition that is true gives, or `NULL` without one and without `ELSE`. As with `COALESCE`, whole numbers become `REAL` among `REAL` results. SQLite keeps the type of the chosen value |
 | `CASE a WHEN b THEN c ... [ELSE d] END` | The same for `a = b` |
 | `CAST(a AS type)` | The value read as another type |
 | `(condition)` | A `BOOLEAN`, as in `(a > 1) = b` |
+| `function(a, ...)` | One of the [functions](#functions) |
 
-- What is computed from a `NULL` is `NULL`, except in `COALESCE`, `NULLIF`, `CASE` and conditions.
-- `*`, `/`, `%` and `||` are applied before `+` and `-`, from left to right.
+- What is computed from a `NULL` is `NULL`, except in `COALESCE`, `IFNULL`, `NULLIF`, `IIF`,
+  `CASE`, `CONCAT`, `CONCAT_WS`, `QUOTE`, `TYPEOF`, `JSON_OBJECT`, `JSON_ARRAY` and conditions.
+- Casting a `REAL` to `TEXT` uses the shortest representation that reads back as the same
+  number. For example, `CAST(1e16 AS TEXT)` gives `'1e16'`. SQLite can use more digits.
+- An `UPDATE` validates a constant `SET` value even when the `WHERE` matches no rows. For example,
+  `SET a = CAST('x' AS INTEGER) WHERE 1 = 0` fails here and changes zero rows in SQLite.
+- `*`, `/`, `%`, `||`, `->` and `->>` are applied first, then `+` and `-`, then `&`, `|`, `<<`
+  and `>>`, each from left to right, as in SQLite: `6 | 1 & 3` is 3, and `1 << 2 + 1` is 8.
 - Types are checked before any row is read: `name + 1` fails with
   `+ takes INTEGER or REAL, and name is TEXT`. Nothing is converted without `CAST`.
 - What has no value is an error, and not `NULL`: a division by zero, an `INTEGER` that does
@@ -287,18 +387,18 @@ the items of a `SELECT`, in `WHERE`, `ON`, `GROUP BY`, `HAVING`, `ORDER BY` and 
   The message is `Evaluation error: 10 / 0 divides by zero`. The statement changes nothing.
   `AND` and `OR` stop at what decides them, so `n <> 0 AND 10 / n > 1` is safe.
 - `CAST` does not round: `CAST(2.5 AS INTEGER)` is an error and `CAST(2.0 AS INTEGER)` is 2.
+- `%` of a `REAL` keeps its fraction: `5.5 % 2` is 1.5, where SQLite takes the whole part of each
+  number and gives 1.0.
+- A `REAL` is written as text, by `CAST`, `QUOTE`, JSON and the shell, with the fewest digits that
+  read back as the same number: `1e100`, `1e-5`, `0.1`. SQLite writes 15 to 17 significant digits,
+  as `1.0e+100` and `1.0e-05`, and the number of them changed in its version 3.54.
 - `SET` is computed on the row as it was before the statement, so `SET a = b, b = a` swaps
   two columns. The result has to be of the type of the column.
-- A path in a JSON is `$` and then `.name`, `."a name"`, `[0]` or `[#-1]`, the last element.
-  `JSON_TYPE` and `JSON_EXTRACT` are `NULL` where there is nothing, and fail if the text is
-  not JSON.
-- `JSON_EXTRACT` is always `TEXT`: that of a text, the digits of a number as they are written,
-  `true` or `false`, and JSON without spaces for an array or an object. It is `NULL` for
-  `null`. Use `CAST` for a number. (SQLite gives a value of its own type, and 1 for `true`.)
-- `CURRENT_TIMESTAMP` and `RANDOMBLOB` cannot be in a `CHECK`, in a generated column nor in an
-  index, which have to be the same whenever they are looked at.
-- Refused: other functions (`Unknown function SOUNDEX`), `a::type`, `TRY_CAST`, `^`, `&`, `|`,
-  `+a`, and subqueries.
+- `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `'now'`, `RANDOM` and `RANDOMBLOB` cannot be
+  in a `CHECK`, in a generated column nor in an index, which have to be the same whenever they are
+  looked at.
+- Refused: other functions (`Unknown function SOUNDEX`), functions in `FROM` such as
+  `json_each`, window functions, `a::type`, `TRY_CAST`, `^`, and subqueries.
 
 ```sql
 CREATE TABLE cart (id INT PRIMARY KEY, item TEXT, price REAL, n INT);
@@ -353,6 +453,212 @@ Error: Parse error: Unsupported value "pen": it is the name of a column, and tex
 Error: Evaluation error: 10 / 0 divides by zero
 ```
 
+### Functions
+
+They are called by their name in any case: `lower(a)` is `LOWER(a)`. Each takes values of the
+types it says, and a call with others fails before any row is read, as
+`LTRIM takes TEXT, and 1 is INTEGER`. A function takes 1000 values at most, as in SQLite, and a
+text or a `BLOB` that it makes or is given has 268435456 bytes (256 MiB) at most.
+
+Text:
+
+| Function | Gives |
+|----------|-------|
+| `LOWER(a)`, `UPPER(a)` | The `TEXT` in small or capital letters, also letters such as `Ç` and `ß`, which `UPPER` makes `SS`. SQLite changes the 26 letters of ASCII only |
+| `TRIM(a [, characters])`, `LTRIM(...)`, `RTRIM(...)` | The `TEXT` without the characters at both ends, at the start or at the end: spaces, or those of the second `TEXT` |
+| `LENGTH(a)` | The number of characters of a `TEXT`, or of bytes of a `BLOB` |
+| `SUBSTR(a, start [, count])` | A part of a `TEXT`. The first character is 1, and the last one is -1. `SUBSTRING(a, 1, 2)` and `SUBSTRING(a FROM 1 FOR 2)` are read too |
+| `REPLACE(a, from, to)` | `TEXT`, of three `TEXT`s |
+| `INSTR(a, b)` | Where `b` is first in `a`, from 1, or 0 if it is not: in characters of two `TEXT`s, in bytes of two `BLOB`s |
+| `CHAR(n, ...)` | The `TEXT` of the characters of these code points. A number that is no character is an error. With a `NULL` it is `NULL`, where SQLite takes `NULL` for the character 0 |
+| `UNICODE(a)` | The code point of the first character of a `TEXT`. Of `''` it is an error. Of a text that starts with the character 0 it is 0, where SQLite gives `NULL`; and `PRINTF`'s `%s` writes a text past a character 0, where SQLite stops at it |
+| `CONCAT(a, ...)` | The `TEXT`s one after the other, leaving out the `NULL`s. It is never `NULL` |
+| `CONCAT_WS(separator, a, ...)` | The same, with the separator between them. `NULL` if the separator is |
+| `PRINTF(format, ...)`, `FORMAT(format, ...)` | The values written as the format says (below) |
+| `QUOTE(a)` | The value as it is written in SQL, also `NULL`: `'it''s'`, `1.5`, `true`, `X'0A'`, `NULL`. SQLite writes a `BOOLEAN` as 1 or 0 and a `REAL` otherwise (below) |
+| `HEX(a)` | The bytes of a `TEXT` or a `BLOB` as `TEXT`, two digits each. `HEX(NULL)` returns `NULL` here and an empty string in SQLite |
+
+- A format of `PRINTF` has `%d` and `%i` for an `INTEGER`, `%f` for a number, `%s` for a `TEXT`,
+  `%x`, `%X` and `%o` for the 64 bits of an `INTEGER` in hexadecimal or octal, and `%%` for `%`.
+  Each may have the flags `-` (on the left of its width), `+` (a sign also when it is positive),
+  a space (a space where there is no sign) and `0` (zeros on the left), a width and a precision:
+  `%-8s`, `%05.2f`, `%.3s`, as SQLite's `printf` has them: `%f` writes 16 significant digits at
+  most, rounded half away from zero, and zeros after them; `+` and a space are for `%d`, `%i` and
+  `%f` only; and `0` with `%d`, `%x` and `%o` gives as many digits as the width has room for, also
+  with `-`, so `%-05d` of 42 is `00042`. The width and the precision of `%s` are in bytes, as in
+  SQLite, and a precision that would cut a character in two is refused. `%5%` is `%` in a width of
+  5, and a `%` at the end is itself.
+- Refused: `%c`, `%e`, `%E`, `%g`, `%G`, `%q`, `%Q`, `%w`, `%z`, `%n` and `%p`, the flags `#`,
+  `,` and `!`, and a width or a precision of `*`.
+- The format has to be for as many values as it is given, each of the type it takes: `%s` of a
+  number fails with `PRINTF %s takes TEXT, and 12 is INTEGER`, where SQLite writes the number.
+  A format that is not written in the statement is checked when it is computed. A `NULL` makes
+  the result `NULL`, where SQLite writes nothing or 0.
+- `CONCAT` and `CONCAT_WS` take `TEXT`s only, where SQLite also writes numbers.
+
+Numbers:
+
+| Function | Gives |
+|----------|-------|
+| `ABS(a)` | A number without its sign |
+| `ROUND(a [, decimals])` | A `REAL` with no more decimals than asked, 0 if not asked and 30 at most, rounded half away from zero as SQLite does it, from the first 18 significant digits of the number: `ROUND(2.5)` is 3.0, `ROUND(0.125, 2)` is 0.13 and `ROUND(2.675, 2)`, which is a little less, is 2.67. A negative number of decimals is an error |
+| `SIGN(a)` | -1, 0 or 1, as an `INTEGER` |
+| `CEIL(a)`, `CEILING(a)`, `FLOOR(a)` | The nearest whole number above or below: an `INTEGER` of an `INTEGER` and a `REAL` of a `REAL` |
+| `SQRT(a)`, `POWER(a, b)`, `POW(a, b)`, `MOD(a, b)` | A `REAL`: the square root, `a` to the power of `b`, and what is left of `a` divided by `b`. What has no value, as `SQRT(-1)` and `MOD(1, 0)`, is an error |
+| `MAX(a, b, ...)`, `MIN(a, b, ...)` | The largest or the smallest of two values or more, which have to be of one type, or `NULL` if one is. Whole numbers become `REAL` among `REAL`s, as in `COALESCE`: `MAX(3, 2.5)` is 3.0, where SQLite gives the `INTEGER` 3. With one value they are the aggregates |
+| `RANDOM()` | An `INTEGER` that nobody can tell beforehand, another each time |
+| `RANDOMBLOB(n)` | A `BLOB` of `n` bytes that nobody can tell beforehand, another each time |
+
+Others:
+
+| Function | Gives |
+|----------|-------|
+| `COALESCE(a, b, ...)`, `IFNULL(a, b)` | The first one that is not `NULL`. They have to be of one type; whole numbers become `REAL` among `REAL`s: `IFNULL(1, 2.5)` is 1.0, where SQLite gives the `INTEGER` 1. Only what is needed is computed |
+| `NULLIF(a, b)` | `a`, or `NULL` if it is equal to `b` |
+| `IIF(condition, a [, b])` | `a` if the condition is true, otherwise `b`, or `NULL` without it. Only the one chosen is computed. Whole numbers become `REAL` among `REAL`s, as in `COALESCE`, where SQLite keeps an `INTEGER` |
+| `TYPEOF(a)` | `integer`, `real`, `text`, `blob`, `boolean` or `null`. SQLite has no `boolean`: it gives `integer` for `1 > 0` |
+
+```sql
+SELECT ltrim('xxaxx', 'x') AS l, instr('hello', 'l') AS i, char(72, 105) AS c, unicode('é') AS u, quote('it''s') AS q;
+SELECT concat('a', NULL, 'b') AS joined, concat_ws(', ', 'x', NULL, 'y') AS listed, printf('%-6s|%05.1f|%+d|%x', 'pen', 3.14159, 7, 255) AS printed;
+SELECT round(2.675, 2), round(0.125, 2), round(-2.5), sign(-4), ceil(1.2), floor(-1.2), mod(7, 3), max(1, 5, 3), min('a', 'B');
+SELECT iif(2 > 1, 'yes', 'no') AS chosen, ifnull(NULL, 'x') AS other, typeof(1.5) AS kind, typeof(NULL) AS nothing, 6 & 3, 6 | 1 & 3, ~0, 1 << 4;
+SELECT concat('n', 1);
+SELECT printf('%d', 'x');
+SELECT unicode('');
+```
+
+```text
+l   | i | c  |   u | q
+----+---+----+-----+--------
+axx | 3 | Hi | 233 | 'it''s'
+(1 row)
+joined | listed | printed
+-------+--------+-------------------
+ab     | x, y   | pen   |003.1|+7|ff
+(1 row)
+ROUND(2.675, 2) | ROUND(0.125, 2) | ROUND(-2.5) | SIGN(-4) | CEIL(1.2) | FLOOR(-1.2) | MOD(7, 3) | MAX(1, 5, 3) | MIN('a', 'B')
+----------------+-----------------+-------------+----------+-----------+-------------+-----------+--------------+--------------
+           2.67 |            0.13 |        -3.0 |       -1 |       2.0 |        -2.0 |       1.0 |            5 | B
+(1 row)
+chosen | other | kind | nothing | 6 & 3 | 6 | 1 & 3 | ~0 | 1 << 4
+-------+-------+------+---------+-------+-----------+----+-------
+yes    | x     | real | null    |     2 |         3 | -1 |     16
+(1 row)
+Error: Parse error: CONCAT takes TEXT, and 1 is INTEGER
+Error: Parse error: PRINTF %d takes INTEGER, and 'x' is TEXT
+Error: Evaluation error: UNICODE('') has no value: the text has no character
+```
+
+### Dates and times
+
+| Function | Gives |
+|----------|-------|
+| `DATE(time, modifier, ...)` | The day, as `TEXT`: `2024-03-15` |
+| `TIME(time, modifier, ...)` | The time of the day: `10:20:30` |
+| `DATETIME(time, modifier, ...)` | Both: `2024-03-15 10:20:30` |
+| `STRFTIME(format, time, modifier, ...)` | The time written as the format says |
+| `JULIANDAY(time, modifier, ...)` | The number of days since noon of 24 November 4714 BC, as a `REAL` |
+| `UNIXEPOCH(time, modifier, ...)` | The whole seconds since 1970-01-01, rounded down, as an `INTEGER` |
+| `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME` | The time of the statement in UTC, as `TEXT`: `2026-11-29 18:05:00`, `2026-11-29` and `18:05:00`. It is the same for all that the statement does |
+
+- A time is a `TEXT` of the forms `2024-03-15`, `-0001-12-31`, `2024-03-15 10:20`,
+  `2024-03-15 10:20:30` and `2024-03-15 10:20:30.123` (with spaces or a `T` between the day and
+  the time), `10:20` and `10:20:30` (of 2000-01-01), and `24:00` for the end of a day, with `Z`
+  or a time zone such as `+02:00` at the end; a number of julian days, as an `INTEGER`, a `REAL`
+  or a `TEXT`; or `'now'`, the time of the statement, which is what there is without a time. A
+  fraction of a second is kept to the millisecond, rounded, as in SQLite. All times are in UTC.
+- The modifiers are applied in order: `+N days`, `hours`, `minutes`, `seconds`, `months` or
+  `years` (also `-N`, without a sign and in the singular, and with a fraction, which SQLite takes
+  as 30 days to a month and 365 to a year); `start of day`, `start of month` and `start of year`;
+  `end of day`, `end of month` and `end of year`; `+HH:MM[:SS]` and `+YYYY-MM-DD [HH:MM:SS]`, also
+  with a minus; `weekday N`, the next day that is the `N`th of the week, from 0 for Sunday,
+  unless it is that day, or the one before with a minus; `unixepoch`, `julianday` and `auto`,
+  which read the number before them as seconds since 1970, as julian days, or as either by its
+  size, and have to come first; `subsec`, which writes milliseconds and makes `UNIXEPOCH` a `REAL`;
+  and `ceiling` and `floor`, which keep or take back the days that a month added to the 31st of
+  January goes past the end of February: `date('2024-01-31', '+1 month')` is `2024-03-02`, as in
+  SQLite, and `2024-02-29` with `floor`. The time has to be one after each modifier, where SQLite
+  only looks at the end.
+  FerrousDB accepts `date('9999-12-15', 'end of month')` as `9999-12-31`. SQLite gives `NULL`.
+- `STRFTIME` knows `%d %e %f %F %G %g %H %I %j %J %k %l %m %M %p %P %R %s %S %T %u %U %V %w %W %Y
+  %%`, as SQLite does.
+- What SQLite gives `NULL` for is an error: a text that is no time, a day that its month does
+  not have (SQLite takes `2024-02-30` for the first of March), a modifier that is none and a
+  time before julian day 0, -4713-11-24 12:00:00, or after 9999. `localtime` and `utc` are
+  refused, as there is no time zone but UTC.
+- `'now'` and `'subsec'` have to be written in the statement: a `'now'` that a row has is an
+  error, so that only what is written may change from one statement to the next. So is a
+  `'subsec'` that a row gives `UNIXEPOCH`, whose type has to be known before a row is read.
+
+```sql
+SELECT date('2024-01-31', '+1 month') AS next, datetime('2024-03-15 10:20:30', '+1.5 hours', 'start of day') AS day, date('2024-03-15', 'weekday 0') AS sunday;
+SELECT strftime('%d/%m/%Y %H:%M', '2024-03-05 07:08:09') AS written, julianday('2024-03-15') AS julian, unixepoch('2024-03-15') AS seconds, datetime(1710460800, 'unixepoch') AS back;
+SELECT date('now') = CURRENT_DATE AS today;
+SELECT date('2024-02-30');
+SELECT date('2024-03-15', 'localtime');
+CREATE TABLE logs (day TEXT CHECK (day < date('now')));
+```
+
+```text
+next       | day                 | sunday
+-----------+---------------------+-----------
+2024-03-02 | 2024-03-15 00:00:00 | 2024-03-17
+(1 row)
+written          |    julian |    seconds | back
+-----------------+-----------+------------+--------------------
+05/03/2024 07:08 | 2460384.5 | 1710460800 | 2024-03-15 00:00:00
+(1 row)
+today
+-----
+true
+(1 row)
+Error: Evaluation error: '2024-02-30' is not a time: write it as 2024-03-15, 2024-03-15 10:20:30, 10:20 or a number of julian days
+Error: Parse error: 'localtime' cannot be computed: there is no time zone but UTC
+Error: Parse error: A CHECK cannot use 'now', which is not the same each time
+```
+
+### JSON
+
+| Function | Gives |
+|----------|-------|
+| `JSON_VALID(a)` | Whether a `TEXT` is JSON |
+| `JSON(a)` | The JSON without spaces |
+| `JSON_TYPE(a [, path])` | What the value at a path of a JSON is: `object`, `array`, `text`, `integer`, `real`, `true`, `false` or `null` |
+| `JSON_EXTRACT(a, path)` | The value at a path of a JSON, as `TEXT` |
+| `JSON_ARRAY_LENGTH(a [, path])` | How many elements the array at a path has, or 0 if it is no array |
+| `JSON_OBJECT(name, value, ...)`, `JSON_ARRAY(value, ...)` | A JSON of the values: a `TEXT` is a string, a number a number, a `BOOLEAN` `true` or `false`, where SQLite writes 1 or 0, and `NULL` `null`. A `BLOB` is an error |
+| `a -> path` | The JSON at a path, without spaces, as `TEXT`: `"x"` for a string, `null` for null |
+| `a ->> path` | The same as `JSON_EXTRACT`: always `TEXT`. SQLite gives a number of the JSON as an `INTEGER` or a `REAL`, so what is sorted, compared or taken as the `MAX` differs: `9` comes after `10` here. Use `CAST(doc ->> '$.n' AS INTEGER)` for a number |
+
+- A path in a JSON is `$` and then `.name`, `."a name"`, `[0]` or `[#-1]`, the last element.
+  After `->` and `->>` it may also be a name alone, as in `doc -> 'tags'`, `[0]`, or an
+  `INTEGER`, where -1 is the last element; `''` is refused, as in SQLite. These functions are `NULL` where there is nothing,
+  and fail if the text is not JSON.
+- `JSON_EXTRACT` and `->>` are always `TEXT`: that of a text, the digits of a number as they are
+  written, `true` or `false`, and JSON without spaces for an array or an object. They are `NULL`
+  for `null`. Use `CAST` for a number. (SQLite gives a value of its own type, and 1 for `true`.)
+- In `JSON_OBJECT` and `JSON_ARRAY`, what `JSON`, `JSON_OBJECT`, `JSON_ARRAY` and `->` give is
+  put in as JSON, and any other `TEXT` as a string, also what `JSON_EXTRACT` gives.
+
+```sql
+SELECT json('{ "a" : [1, 2] }') AS minified, json_object('name', 'Ann', 'tags', json_array('a', 'b'), 'age', NULL) AS made;
+SELECT '{"a": {"b": [5, 6]}}' -> '$.a' AS inner_json, '{"a": {"b": [5, 6]}}' -> 'a' ->> 'b' AS inner_text, '[1, 2, 3]' -> -1 AS last, json_array_length('[1, 2, 3]') AS n;
+SELECT json_object('a', x'00');
+```
+
+```text
+minified    | made
+------------+-------------------------------------------
+{"a":[1,2]} | {"name":"Ann","tags":["a","b"],"age":null}
+(1 row)
+inner_json  | inner_text | last | n
+------------+------------+------+--
+{"b":[5,6]} | [5,6]      | 3    | 3
+(1 row)
+Error: Parse error: JSON_OBJECT takes TEXT or INTEGER or REAL or BOOLEAN, and x'00' is BLOB
+```
+
 ```sql
 CREATE TABLE docs (id INT PRIMARY KEY, doc TEXT NOT NULL CHECK (json_valid(doc) AND json_type(doc) = 'object'));
 INSERT INTO docs VALUES (1, '{"name": "Ann", "tags": ["a", "b"], "age": 30}'), (2, '{"name": null}');
@@ -383,18 +689,35 @@ Error: Evaluation error: JSON_TYPE takes JSON, and 'nope' is not
 Conditions are used by `SELECT`, `UPDATE`, `DELETE` and by `CHECK`.
 
 - Comparisons: `=`, `!=` or `<>`, `<`, `<=`, `>`, `>=`.
-- `IS NULL`, `IS NOT NULL`, `AND`, `OR`, `NOT` and parentheses.
+- `IS NULL`, `IS NOT NULL` (also written `ISNULL` and `NOTNULL`), `AND`, `OR`, `NOT` and
+  parentheses.
+- `a IS b` and `a IS NOT b`: whether they are equal, where two `NULL`s are equal and `NULL` is
+  equal to nothing else, so it is never unknown. `IS NOT DISTINCT FROM` and `IS DISTINCT FROM`
+  are the same. The two sides have to be of types that can be compared, as with `=`.
 - `a LIKE pattern`, where `%` is any text and `_` is one character. It is case sensitive in
   all letters, unlike that of SQLite; `ILIKE` is not, also in letters such as `Ç`. With
   `ESCAPE '!'`, the characters after a `!` stand for themselves. Without it no character does.
+- `a GLOB pattern`, where `*` is any text, `?` one character and `[...]` one of the characters
+  between the brackets: `[a-z]` is a range of them, `[^...]` any other character, and `]` first
+  is itself. It tells capitals apart, as in SQLite, and has no `ESCAPE`. A pattern with a `[` that
+  is not closed matches nothing.
 - `a IN (b, c, ...)` and `a BETWEEN low AND high`, which includes both ends.
-- `NOT LIKE`, `NOT ILIKE`, `NOT IN` and `NOT BETWEEN`.
+- `NOT LIKE`, `NOT ILIKE`, `NOT GLOB`, `NOT IN` and `NOT BETWEEN`.
+- `COLLATE NOCASE`, `COLLATE RTRIM` and `COLLATE BINARY` after a text that is compared by `=`,
+  `<` and the others, by `IS`, by `BETWEEN` and by `IN`, on what it looks for: `NOCASE` takes the
+  capitals of the 26 letters of ASCII for small ones, as SQLite does, so `'é' = 'É' COLLATE NOCASE`
+  is false; `RTRIM` leaves out the spaces at the end; and `BINARY` compares as without one. If
+  both sides have one, that on the left counts. `ORDER BY` takes one too, also after a position
+  (`ORDER BY 1 COLLATE NOCASE`) and with `DISTINCT`. Anywhere else it is refused: SQLite also uses
+  it in `GROUP BY`, `DISTINCT`, `LIKE`, `MIN` and `MAX`, which FerrousDB does not do, and carries
+  it from an item of a `SELECT` or a column of a table to what reads it, which FerrousDB does not
+  have; in an index it would not be used.
 - A `BOOLEAN` on its own: `WHERE active`, `WHERE true`.
 - Both sides can be any [expression](#expressions). In a `SELECT`, a column may be
   written with its table name or alias: `v.n = 1`, `s.price = 7`.
 - What is applied to a condition needs it in brackets, as in `(a = 1) = b` and
   `(a < b) IS NULL`: `a < b < c` is refused.
-- Refused: `IS TRUE`, `IS DISTINCT FROM`, `SIMILAR TO`, `RLIKE`, `ANY` and `ALL`
+- Refused: `IS TRUE`, `IS FALSE`, `SIMILAR TO`, `RLIKE`, `REGEXP`, `ANY` and `ALL`
   (`Unsupported condition ... use =, !=, <, ...`), `EXISTS`, `IN (SELECT ...)` and other subqueries.
 
 ```sql
@@ -444,6 +767,45 @@ Error: Constraint violation: CHECK constraint failed: price >= 0 AND name NOT LI
 
 `stock NOT IN (0, NULL)` finds nothing: no number is known to be different from `NULL`.
 
+```sql
+CREATE TABLE fruit (id INT PRIMARY KEY, name TEXT, n INT);
+INSERT INTO fruit VALUES (1, 'Apple', 3), (2, 'banana', NULL), (3, 'apple', 4), (4, 'Cherry', NULL);
+SELECT id FROM fruit WHERE name GLOB '[A-Z]*';
+SELECT id FROM fruit WHERE n IS NOT 3;
+SELECT id FROM fruit WHERE name = 'APPLE' COLLATE NOCASE;
+SELECT name FROM fruit ORDER BY name COLLATE NOCASE, id;
+SELECT name COLLATE NOCASE FROM fruit;
+```
+
+```text
+Table 'fruit' created successfully
+4 row(s) inserted into table 'fruit'
+id
+--
+ 1
+ 4
+(2 rows)
+id
+--
+ 2
+ 3
+ 4
+(3 rows)
+id
+--
+ 1
+ 3
+(2 rows)
+name
+------
+Apple
+apple
+banana
+Cherry
+(4 rows)
+Error: Parse error: COLLATE is for what =, <, IN, BETWEEN and IS compare and for ORDER BY, and not for name COLLATE NOCASE
+```
+
 Types:
 
 - A literal compared with a column is converted to the column's type when that is
@@ -491,12 +853,13 @@ FROM table [[AS] alias]
 [WHERE condition]
 [GROUP BY key, ...]
 [HAVING condition]
-[ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...]
+[ORDER BY key [COLLATE collation] [ASC | DESC] [NULLS FIRST | NULLS LAST], ...]
 [LIMIT n] [OFFSET n]
 ```
 
 - Items are `*`, `table.*` and [expressions](#expressions), in which there can be aggregates:
-  `COUNT(*)`, `COUNT(a)`, `SUM(a)`, `AVG(a)`, `MIN(a)` and `MAX(a)`, of any expression, each
+  `COUNT(*)`, `COUNT(a)`, `SUM(a)`, `AVG(a)`, `TOTAL(a)`, `MIN(a)`, `MAX(a)`,
+  `GROUP_CONCAT(a [, 'separator'])` and `STRING_AGG(a, 'separator')`, of any expression, each
   optionally with `DISTINCT` inside the brackets. `SUM(price * n) / COUNT(*)` is an item.
 - Without `AS`, a column of the result has its own name, and an expression is called as it is
   written, with the spaces and the parentheses it needs.
@@ -504,10 +867,24 @@ FROM table [[AS] alias]
   fails with `No FROM clause in SELECT statement: there is no table for column 'a'`.
 - `SUM` has the type of what it adds up. Over integers it fails with `SUM(a) does not fit an INTEGER: ...` only when the total does not fit 64 bits; over reals, with `SUM(a) does not fit a REAL`, also when only the total of the rows so far does not. `AVG` is a `REAL`, and fails with its total.
 - `SUM` and `AVG` are of numbers: `SELECT SUM(note) FROM sales` gives `Type mismatch for column 'note'`. `MIN` and `MAX` work on every type; text is compared by code point.
+- `TOTAL` is a sum that is always a `REAL`, and 0.0 of no values, as in SQLite. It fails only if
+  the total would be infinite.
+- `GROUP_CONCAT` and `STRING_AGG` put the `TEXT`s of the group one after the other, in the order
+  the rows are read, with `,` or the separator between them, and leave out the `NULL`s; of no
+  values they are `NULL`. The separator is a text in quotes, the same for all the rows. Numbers
+  are refused, where SQLite writes them: use `CAST`. With `DISTINCT` they take no separator, as in
+  SQLite.
+- `MIN` and `MAX` of two values or more, as `MAX(a, b)`, are no aggregates but
+  [functions](#functions) of the values of a row.
 - Without `ORDER BY`, rows come in insertion order, and groups in the order of their first row.
 - `ORDER BY` accepts an expression, an alias from the select list or a position (`ORDER BY 1`).
+  An expression may have a collation, as in `ORDER BY name COLLATE NOCASE`, which sorts texts as
+  [conditions](#conditions-where-check) compare them.
   `GROUP BY` does too, but for aggregates. What is the same for every row, such as
   `ORDER BY 'name'`, is refused.
+- An `ORDER BY` name that identifies one result column refers to that column even without `AS`.
+  If both joined tables have a `name` column and the result selects only `b.name`, FerrousDB
+  sorts by `b.name`. SQLite reports an ambiguous name.
 - An item, `HAVING` or `ORDER BY` can have what is grouped by inside: `SELECT (a % 2) * 10` with
   `GROUP BY a % 2`. A column that is neither grouped nor inside an aggregate fails with
   `Column 'id' has to be in GROUP BY or in an aggregate such as MIN(id)`.
@@ -550,6 +927,26 @@ AVG(price)
 (1 row)
 Error: Parse error: SELECT does not support UNION
 Error: Parse error: Column 'id' has to be in GROUP BY or in an aggregate such as MIN(id)
+```
+
+```sql
+SELECT city, total(price), group_concat(note), string_agg(note, ' / ') FROM sales GROUP BY city;
+SELECT total(price), group_concat(note) FROM sales WHERE id > 100;
+SELECT group_concat(note, price) FROM sales;
+```
+
+```text
+city | TOTAL(price) | GROUP_CONCAT(note) | STRING_AGG(note, ' / ')
+-----+--------------+--------------------+------------------------
+Rio  |         10.0 | a                  | a
+Sao  |         14.0 | b,d                | b / d
+NULL |          3.0 | c                  | c
+(3 rows)
+TOTAL(price) | GROUP_CONCAT(note)
+-------------+-------------------
+         0.0 | NULL
+(1 row)
+Error: Parse error: GROUP_CONCAT takes what goes between the texts as a text in quotes, such as ', ', and not price
 ```
 
 Ordering with `NULL`s (the same table, `price` is `10, NULL, 7, 3, 7` for ids `1..5`):
@@ -602,7 +999,8 @@ A `SELECT` can read several tables and views, put together from left to right.
   their table before it, such as `people.name`.
 - Rows come in the order of the first table, and then in that of the next.
 - Columns of one type that have to be equal are looked up, in an index of the joined table
-  if there is one. Other conditions are tested for every pair of rows.
+  if there is one, such as the index of its `PRIMARY KEY`. Other conditions are tested for
+  every pair of rows.
 - What a `WHERE` says of the tables that are already put together is tested before the next
   one is joined, so the rows it leaves out are joined with nothing: in
   `FROM a JOIN b ON ... WHERE a.n = 1 AND b.s = 'x'`, only the rows of `a` with that `n` are
@@ -663,7 +1061,7 @@ Column constraints, written after the type:
 | `UNIQUE` | No two rows have the same non-`NULL` value. |
 | `PRIMARY KEY` | `UNIQUE` and `NOT NULL` at once. A table has at most one. |
 | `CHECK (condition)` | Every row must satisfy the condition, or make it unknown (see [NULL](#null-and-three-valued-logic)). The condition may name only columns of the table, and it must name at least one. |
-| `DEFAULT value` | What a new row has in the column when the `INSERT` leaves it out. The value is an [expression](#expressions) without columns, of the type of the column. It is computed once, or for each row if it has `CURRENT_TIMESTAMP` or `RANDOMBLOB`. |
+| `DEFAULT value` | What a new row has in the column when the `INSERT` leaves it out. The value is an [expression](#expressions) without columns, of the type of the column. It is computed once, or for each row if it has `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `'now'`, `RANDOM` or `RANDOMBLOB`. |
 | `GENERATED ALWAYS AS (expression) STORED` or `VIRTUAL` | The database computes the column from other columns of the same row, and nothing else gives it a value (see [Generated columns](#generated-columns)). |
 | `REFERENCES table (column) [ON DELETE action] [ON UPDATE action]` | Every non-`NULL` value must be a value of `column` in `table`. The types must be the same. The actions are of [foreign keys](#foreign-keys). |
 
@@ -708,6 +1106,9 @@ id | code | n
 
 - A statement that breaks a constraint changes nothing, even when only some of its
   rows break it.
+- `UNIQUE` and `PRIMARY KEY` are checked on the table as the statement leaves it, so
+  `UPDATE t SET id = id + 1` takes the keys 1, 2 and 3 to 2, 3 and 4. (SQLite checks them
+  row by row, and refuses it.)
 - Without actions, a foreign key blocks changes that would leave a child row without its
   parent: inserting a child with a missing parent, changing or deleting a referenced value,
   and dropping the parent table (`Table 'parent' cannot be dropped: child.pid references it`).
@@ -827,7 +1228,8 @@ when that one gets another value in the column.
 
 - What follows is part of the statement: it is followed by others in turn, its constraints are
   checked, and if anything fails nothing changes. Rows that swap their keys take the rows that
-  point to them along.
+  point to them along. (SQLite applies the actions row by row, as it changes each row, also to
+  the rows that the statement goes on to delete itself.)
 - Only the rows the statement names are counted in its message.
 - `SET DEFAULT` is refused. The foreign key of a generated column can only have
   `ON DELETE CASCADE`.
@@ -891,6 +1293,7 @@ computed when it is opened, and are otherwise the same.
   accepted in its place and stands for what is computed.
 - `INSERT INTO t VALUES (...)` without a list of columns has a value for every column of the
   table, so `DEFAULT` is written for a generated one.
+- `INSERT ... SELECT` needs a list of target columns that omits generated columns.
 - If the expression has no value for a row, as in a division by zero, the statement fails
   and changes nothing (`Column 'per_point' cannot be generated: 100 / 0 divides by zero`).
 - It can have `NOT NULL`, `UNIQUE`, `PRIMARY KEY`, `CHECK` and `REFERENCES`, be pointed to by
@@ -988,6 +1391,8 @@ ALTER TABLE name change, ...
   one is dropped or given another expression in the same statement. Nor can it lose its
   `UNIQUE` or `PRIMARY KEY`, or change type, while the foreign key of another table points
   to it.
+- A table may keep only generated columns after `DROP COLUMN` when their expressions still
+  resolve. SQLite requires at least one non-generated column.
 - No change is made that would leave a view that cannot be read (see [Views](#views)) or a
   trigger that cannot be fired, nor one that gives another name to a column a trigger names.
 - Refused: any other change, such as `ALTER COLUMN` and `CHANGE COLUMN`, and `IF EXISTS`,
@@ -1061,20 +1466,116 @@ t_a_b on t (a, b)
   fails with `Column a of table 't' already has an index, 't_a'`.
 - A row that an expression of an index has no value for is refused, as in a division by zero
   (`Index 'i' has no place for a row: 100 / 0 divides by zero`).
-- An index cannot name `rowid`, nor use `CURRENT_TIMESTAMP` or `RANDOMBLOB`.
+- An index cannot name `rowid`, nor use `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `'now'`, `RANDOM` or `RANDOMBLOB`.
 - `CREATE INDEX IF NOT EXISTS name ...` prints `Index 'name' already exists` when it exists.
 - `DROP TABLE` drops the table's indexes too.
-- `INSERT`, `UPDATE` and `DELETE` keep the indexes up to date. An index on one column and of
-  all the rows is used in two ways. A [`JOIN`](#join) finds with it the rows of the table it
-  joins. And a `WHERE` that says what the column is equal to reads only the rows with those
-  values, and not the whole table: `n = 1`, `n IN (1, 2)`, `n = 1 AND name LIKE 'a%'`. That is
-  so in `SELECT`, `UPDATE` and `DELETE`, for the first table of a `FROM`, with values of the
-  type of the column, and when no part of the `WHERE` can fail as a division can. It is so for
-  the first table of a [view](#views) too, with what is asked of the view.
-- Any other `WHERE` reads every row, such as `n > 1` and `n = 1 OR m = 2`, and `ORDER BY` never
-  reads an index. The result is the same with and without one. An index is not a constraint
-  either, and a `PRIMARY KEY` has no index unless one is created.
+- `INSERT`, `UPDATE` and `DELETE` keep the indexes up to date.
+- A `PRIMARY KEY` and each `UNIQUE`, of one column or of several, have an index of their own.
+  `.indexes` does not list it, and it is not in the file: it is made again from the rows when
+  the file is opened. Checking the key, and the foreign keys that point to it, reads it and not
+  every row, so a row takes as long to add however many there are. A row with `NULL` in a
+  column of the key is in none of its indexes. The index of a key of one column is used as any
+  other index of the column.
+- An index on one column and of all the rows is used in three ways. A [`JOIN`](#join) finds
+  with it the rows of the table it joins. A `WHERE` that says what the column is equal to, or
+  between which values it is, reads only those rows, and not the whole table: `n = 1`,
+  `n IN (1, 2)`, `n > 1`, `n BETWEEN 1 AND 5`, `n >= 1 AND n < 5`, `n = 1 AND name LIKE 'a%'`.
+  Of several such parts, it reads the one with the fewest rows. And an `ORDER BY` whose first
+  key is the column, with a `LIMIT`, reads the rows in the order of the index until it has
+  enough, instead of sorting them all.
+- A `WHERE` reads an index in `SELECT`, `UPDATE` and `DELETE`, for the first table of a `FROM`,
+  with values of the type of the column or numbers that are exactly one of them (`2` for a
+  `REAL`, `2.0` for an `INTEGER`), and when no part of the `WHERE` can fail as a division can.
+  It does so for the first table of a [view](#views) too, with what is asked of the view. Only
+  a `BTREE` index answers about bounds and order; a `HASH` one answers `=` and `IN`.
+- An `ORDER BY` reads an index when the `SELECT` reads one table, has no `GROUP BY`, `DISTINCT`
+  or aggregate, has no key or part of its `WHERE` that can fail, and has no index of another
+  column for its `WHERE`.
+- Any other `WHERE` reads every row, such as `n <> 1`, `n = 1 OR m = 2` and `n + 0 = 1`. The
+  result is the same with and without an index. An index is not a constraint either.
+  [`EXPLAIN QUERY PLAN`](#explain-query-plan) tells which index a `SELECT` reads.
 - `DROP INDEX nope` fails with `Index on 'nope' not found`. The wording says "on" although the name given is the index's name.
+
+## EXPLAIN QUERY PLAN
+
+```sql
+CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, email TEXT UNIQUE);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer INTEGER REFERENCES customers (id), total REAL, status TEXT);
+CREATE INDEX orders_customer ON orders (customer);
+CREATE INDEX orders_total ON orders (total);
+CREATE VIEW big AS SELECT id, customer, total FROM orders WHERE total > 100;
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE id = 2;
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE total BETWEEN 100 AND 200 AND status = 'new';
+EXPLAIN QUERY PLAN SELECT id, total FROM orders ORDER BY total DESC LIMIT 10;
+EXPLAIN QUERY PLAN SELECT status FROM orders ORDER BY status;
+EXPLAIN QUERY PLAN SELECT c.name, o.total FROM orders AS o JOIN customers AS c ON c.id = o.customer WHERE o.status = 'new';
+EXPLAIN QUERY PLAN SELECT * FROM big WHERE customer = 2;
+EXPLAIN SELECT 1;
+```
+
+```text
+Table 'customers' created successfully
+Table 'orders' created successfully
+Index 'orders_customer' created on orders.customer
+Index 'orders_total' created on orders.total
+View 'big' created
+id | parent | detail
+---+--------+-----------------------------------------
+ 1 |      0 | SEARCH orders USING PRIMARY KEY (id = ?)
+(1 row)
+id | parent | detail
+---+--------+-------------------------------------------------------------------
+ 1 |      0 | SEARCH orders USING INDEX orders_total (total >= ? AND total <= ?)
+(1 row)
+id | parent | detail
+---+--------+-------------------------------------------------------
+ 1 |      0 | SCAN orders USING INDEX orders_total, IN REVERSE ORDER
+(1 row)
+id | parent | detail
+---+--------+------------------
+ 1 |      0 | SCAN orders
+ 2 |      0 | SORT FOR ORDER BY
+(2 rows)
+id | parent | detail
+---+--------+-------------------------------------------------
+ 1 |      0 | SCAN orders AS o
+ 2 |      0 | SEARCH customers AS c USING PRIMARY KEY (id = ?)
+(2 rows)
+id | parent | detail
+---+--------+---------------------------------------------------------
+ 1 |      0 | SCAN VIEW big
+ 2 |      1 | SEARCH orders USING INDEX orders_customer (customer = ?)
+(2 rows)
+Error: Parse error: EXPLAIN is supported only as EXPLAIN QUERY PLAN, of a SELECT
+```
+
+- `EXPLAIN QUERY PLAN` before a `SELECT` gives the steps the `SELECT` takes to read the tables and
+  views it reads, without running it. Each step is a row, with its `id`, the `id` of the step
+  it is a part of or 0, and its `detail`. A view is read as a part of the step that reads it,
+  by the steps of its own `SELECT`.
+- The words are close to those of SQLite, and not the same:
+  - `SCAN t`: every row of `t` is read. `SCAN VIEW v`: every row that the view gives.
+  - `SEARCH t USING INDEX i (a = ?)`: the index `i` finds the rows with a value of `a`, or with
+    one of several, `(a IN (?, ?))`, or within bounds, `(a > ? AND a <= ?)`. `USING PRIMARY KEY`
+    and `USING UNIQUE KEY` are the indexes of the [keys](#indexes). Values are written `?`.
+  - `, IN ORDER` and `, IN REVERSE ORDER`: the rows are read in the order of the index for an
+    `ORDER BY`, until there are as many as its `LIMIT` and `OFFSET` need.
+  - `SCAN t FOR NULL IN a`: before those, every row is read for those without a value in `a`,
+    which come first in ascending order and are in no index. It is so only when some rows
+    have none.
+  - `SEARCH t USING A HASH TABLE OF ITS ROWS (a = ?)`: a `JOIN` finds the rows of `t` by columns
+    that have no index, in a table of all its rows made for the statement.
+  - `SORT FOR ORDER BY`: the rows are sorted. `ONE ROW, OF NO TABLE`: a `SELECT` without `FROM`.
+- The steps are those the `SELECT` takes, as they are told by what decides them. Of several
+  indexes that a `WHERE` can read, it reads the one that finds the fewest rows, so a plan can
+  change as the rows do.
+- It takes [parameters](#parameters) as a `SELECT` does, and changes nothing. A `SELECT` that
+  is wrong, as one that names a column there is not, fails in it the same way.
+- No row of a view is read for it, so a view that fails when it is read does not make it fail.
+  When it runs, a view in a `JOIN` may be asked only for the rows that go with the values of
+  another view before it, if those are few ([Views](#views)); the plan, which does not read
+  those values, leaves that out, and the view may read fewer rows than it says.
+- Refused: `EXPLAIN` without `QUERY PLAN`, and `EXPLAIN QUERY PLAN` of anything but a `SELECT`.
 
 ## Triggers
 
@@ -1139,23 +1640,28 @@ Error: Parse error: A BEFORE trigger is not supported
 - `NEW.column` and `OLD.column` are what the row has after and before the statement. An
   `INSERT` has no `OLD`, and a `DELETE` no `NEW`. In the `WHEN` there are no other columns.
 - The statements are `INSERT`, `UPDATE` and `DELETE`, each ended by `;`.
+  `INSERT ... SELECT` is refused inside a trigger body.
 - Triggers are fired when the statement has made all its changes, those of foreign keys
   included, and its constraints were checked. So the statements of a trigger see all the rows
   as they were left. (SQLite fires them after each row.)
-- Those of one row are fired in the order of their names. Rows that a foreign key changes fire
-  them too.
+- Those of one row are fired in the order of their names, and the rows fire them in the order
+  they were inserted. (SQLite fires the trigger made last first, and goes through the rows by
+  rowid or by an index.) Rows that a foreign key changes fire them too.
 - A trigger is not fired by what it does itself, directly or through others. Triggers fire
   one another up to 16 deep.
 - `UPDATE OF a` is fired when the statement sets `a`, also to the value that it had.
 - What a trigger does is part of the statement. If it fails, nothing of the statement is left,
   and the message ends with the name of the trigger.
+- FerrousDB checks foreign keys after each statement in the trigger. SQLite can check them at
+  the end of the outer statement. An insert in a trigger therefore needs its parent to exist
+  before the trigger moves to its next statement.
 - What a trigger names has to be there, and of types that make sense, when it is created. A
   table it uses cannot be dropped or renamed afterwards, nor a column of it dropped, renamed or
   changed to a type that it cannot work with. The triggers of a table go with it.
 - Each row a trigger is fired for runs its statements. One that finds its row with
-  `WHERE id = NEW.id` reads every row of the table, unless `id` has an [index](#indexes), and
-  then takes a time that grows with the square of the rows: 1.0 s for 10,000 of 10,000 rows
-  without an index and 0.2 s with one, in a test.
+  `WHERE id = NEW.id` reads every row of the table, unless `id` has an [index](#indexes) or is
+  a key, and then takes a time that grows with the square of the rows: 1.0 s for 10,000 of
+  10,000 rows without an index and 0.2 s with one, in a test.
 - Refused: `BEFORE`, `INSTEAD OF`, `FOR EACH STATEMENT`, several events, `TEMPORARY`,
   `OR REPLACE`, `SELECT` (and so `RAISE`) in the body, and parameters. A trigger is refused
   whole: the statements between its `BEGIN` and its `END;` are not run by themselves.
@@ -1201,6 +1707,8 @@ CREATE VIEW cheap (what, cost) AS SELECT "name", price FROM p WHERE price < 9.8;
   columns of a view with `GROUP BY` that are not made of what it groups by.
 - The names of its columns are those of the `SELECT`, or the ones listed after its name.
   No two can be the same. Their types are those of what is selected.
+  FerrousDB requires a type for each view column. Give an untyped expression such as `NULL`
+  a type with `CAST(NULL AS INTEGER)`. SQLite accepts the untyped expression.
 - Views and tables share their names. A view can be made of another view, up to 32 deep.
 - Its rows are not changed through it, it has no indexes and no `rowid`, and no foreign key can point to it.
 - A table, a column or a view that a view needs cannot be dropped, renamed or changed
@@ -1256,9 +1764,18 @@ Warning: the transaction was not committed, so it was rolled back
 - `COMMIT` or `ROLLBACK` without an open transaction fails with `There is no transaction to COMMIT` (or `ROLLBACK`).
 - If `COMMIT` cannot write the file, it fails (for example `IO error: Permission denied (os error 13)`), and the transaction stays open with its changes. It can be committed again or rolled back.
 - When the REPL ends with a transaction open, the transaction is rolled back and the REPL prints a warning. With `--command` the same is an error and the exit status is 1.
-- A process that is killed while a transaction is open loses the transaction; the file keeps the state from before `BEGIN`.
-- `SAVEPOINT`, `ROLLBACK TO`, `COMMIT AND CHAIN` and nested transactions are refused.
-- Outside a transaction every change is its own transaction: it is saved to the file before the statement reports success.
+- A process that is killed while a transaction is open loses the transaction. The file keeps the state from before it opened.
+- Outside a transaction every change is its own transaction and is saved before the statement reports success.
+
+### Savepoints
+
+- `SAVEPOINT name` marks the current state of the database. If no transaction is open, it starts one. Names can be quoted and are matched without regard to ASCII case. If a name is used more than once, `ROLLBACK TO` and `RELEASE` act on the most recent match.
+- `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name` restores the state at that savepoint, including schema and rows. The transaction and the named savepoint stay open, and newer savepoints are discarded.
+- `RELEASE [SAVEPOINT] name` removes the named savepoint and any newer ones, keeping their changes in the transaction. Releasing the savepoint that started an implicit transaction commits it. If the write fails, the transaction and all its savepoints stay open so the release can be retried.
+- An unknown savepoint name is an error and leaves the transaction as it was. A plain `COMMIT` or `ROLLBACK` ends the whole transaction and clears its savepoints.
+- A `FerrousDB::transaction` closure can create, roll back to and release savepoints. The closure's result still determines whether the transaction commits or rolls back.
+
+Each savepoint copies the full database contents in memory, including indexes, views and triggers. The first savepoint of an implicit transaction shares its copy with the transaction. Rolling back to a savepoint copies its contents again so the same savepoint can be used for another rollback.
 
 ## Parser limits
 

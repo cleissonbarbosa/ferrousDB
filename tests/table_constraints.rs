@@ -527,8 +527,13 @@ fn rows_that_break_them_are_found() {
     table.constraints[0].rule = TableRule::Unique(vec!["nope".to_string()]);
     table.constraints[1].rule = TableRule::Check("nope > 1".to_string());
     let found = db.check_integrity().problems;
-    assert_eq!(found.len(), 2);
-    assert!(found
+    let (first, remaining) = found.split_first().unwrap();
+    assert_eq!(
+        first.fault,
+        Fault::KeyOutOfDate("UNIQUE (a, b)".to_string())
+    );
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining
         .iter()
         .all(|problem| matches!(problem.fault, Fault::UnusableTogether(..))));
 }

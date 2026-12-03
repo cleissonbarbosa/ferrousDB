@@ -1,0 +1,3 @@
+SELECT typeof(1), typeof(1.5), typeof('a'), typeof(X'00'), typeof(NULL)
+;
+SELECT typeof(1 > 0)

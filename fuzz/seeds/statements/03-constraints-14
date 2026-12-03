@@ -1,0 +1,9 @@
+PRAGMA foreign_keys = ON
+;
+PRAGMA foreign_keys = OFF
+;
+CREATE TABLE parent (id INTEGER PRIMARY KEY)
+;
+CREATE TABLE child (parent INTEGER REFERENCES parent (id))
+;
+INSERT INTO child VALUES (9)

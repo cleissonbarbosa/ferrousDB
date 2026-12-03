@@ -1,0 +1,22 @@
+CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT)
+;
+CREATE TABLE b (id INTEGER PRIMARY KEY, name TEXT)
+;
+INSERT INTO a VALUES (1, 'z'), (2, 'x')
+;
+INSERT INTO b VALUES (1, 'b'), (2, 'a')
+;
+PRAGMA foreign_keys = ON
+;
+CREATE TABLE events (id INTEGER PRIMARY KEY)
+;
+CREATE TABLE tree (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES tree (id))
+;
+CREATE TRIGGER store_event AFTER INSERT ON events
+BEGIN
+    INSERT INTO tree (id, parent) VALUES (NEW.id, 3);
+END
+;
+INSERT INTO events VALUES (19), (20), (3)
+;
+SELECT id, parent FROM tree ORDER BY id

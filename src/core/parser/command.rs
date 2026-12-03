@@ -34,7 +34,7 @@ pub enum Inserted {
     Default,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SQLCommand {
     CreateTable {
         name: String,
@@ -93,7 +93,17 @@ pub enum SQLCommand {
         /// The values of each row.
         rows: Vec<Vec<Inserted>>,
     },
+    /// Inserts the rows of a SELECT, read before the target changes.
+    InsertSelect {
+        table: String,
+        /// The target columns in order, or `None` for all of them.
+        columns: Option<Vec<String>>,
+        query: Select,
+    },
     SelectFrom(Select),
+    /// `EXPLAIN QUERY PLAN` of a `SELECT`: how it reads each table, without
+    /// running it.
+    ExplainQueryPlan(Select),
     DeleteFrom {
         table: String,
         condition: Option<String>,
@@ -112,4 +122,13 @@ pub enum SQLCommand {
     Begin,
     Commit,
     Rollback,
+    Savepoint {
+        name: String,
+    },
+    RollbackTo {
+        name: String,
+    },
+    Release {
+        name: String,
+    },
 }

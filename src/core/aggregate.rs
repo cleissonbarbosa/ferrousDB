@@ -7,9 +7,10 @@ use sqlparser::ast;
 use super::{
     error_handling::FerrousDBError,
     names,
+    parser::sql_parser::literal,
     query::{refuse, unsupported},
     row::{DataType, Real},
-    scalar::{Column, Columns, Kind, Names, Record, Scalar, NUMBERS},
+    scalar::{self, Column, Columns, Kind, Names, Record, Scalar, NUMBERS},
 };
 
 /// An aggregate of the rows of a group.
@@ -20,6 +21,9 @@ pub(crate) struct Aggregate {
     distinct: bool,
     /// What it is computed on, or `None` for `COUNT(*)`.
     on: Option<Box<Scalar>>,
+    /// What `GROUP_CONCAT` and `STRING_AGG` put between texts, if it is
+    /// written.
+    separator: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +33,12 @@ enum AggregateFunction {
     Avg,
     Min,
     Max,
+    /// A sum that is always a REAL, and 0.0 of no rows.
+    Total,
+    /// The texts one after the other, with a separator between them.
+    GroupConcat,
+    /// The same, with a separator that has to be written.
+    StringAgg,
 }
 
 impl AggregateFunction {
@@ -39,6 +49,9 @@ impl AggregateFunction {
             "AVG" => AggregateFunction::Avg,
             "MIN" => AggregateFunction::Min,
             "MAX" => AggregateFunction::Max,
+            "TOTAL" => AggregateFunction::Total,
+            "GROUP_CONCAT" => AggregateFunction::GroupConcat,
+            "STRING_AGG" => AggregateFunction::StringAgg,
             _ => return None,
         })
     }
@@ -50,7 +63,18 @@ impl AggregateFunction {
             AggregateFunction::Avg => "AVG",
             AggregateFunction::Min => "MIN",
             AggregateFunction::Max => "MAX",
+            AggregateFunction::Total => "TOTAL",
+            AggregateFunction::GroupConcat => "GROUP_CONCAT",
+            AggregateFunction::StringAgg => "STRING_AGG",
         }
+    }
+
+    /// Whether it puts texts together.
+    fn joins(self) -> bool {
+        matches!(
+            self,
+            AggregateFunction::GroupConcat | AggregateFunction::StringAgg
+        )
     }
 }
 
@@ -92,7 +116,7 @@ impl Aggregate {
             "functions with parameters",
         )?;
 
-        let function = AggregateFunction::named(&names::plain(name))
+        let function = AggregateFunction::named(&names::plain(name, "a function")?)
             .ok_or_else(|| unsupported(format!("the function {name}")))?;
         let wrong_arguments = || unsupported(format!("{name}{args}"));
         let ast::FunctionArguments::List(list) = args else {
@@ -107,14 +131,42 @@ impl Aggregate {
             return Err(wrong_arguments());
         }
         let distinct = matches!(duplicate_treatment, Some(ast::DuplicateTreatment::Distinct));
-        let on = match values.as_slice() {
+        let (on, separator) = match values.as_slice() {
             [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard)]
                 if function == AggregateFunction::Count && !distinct =>
             {
-                None
+                (None, None)
             }
-            [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr))] => {
-                Some(Box::new(Scalar::from_expr(expr, &Inside(names))?))
+            [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr))]
+                if function != AggregateFunction::StringAgg =>
+            {
+                (
+                    Some(Box::new(Scalar::from_expr(expr, &Inside(names))?)),
+                    None,
+                )
+            }
+            [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr)), ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(separator))]
+                if function.joins() =>
+            {
+                if distinct {
+                    return Err(FerrousDBError::ParseError(
+                        "DISTINCT aggregates must have exactly one argument, as in SQLite"
+                            .to_string(),
+                    ));
+                }
+                let on = Scalar::from_expr(expr, &Inside(names))?;
+                // It is the same for all the rows, as it is written.
+                let separator = match literal(separator) {
+                    Ok(DataType::Text(separator)) => separator,
+                    _ => {
+                        return Err(FerrousDBError::ParseError(format!(
+                            "{} takes what goes between the texts as a text in quotes, such as \
+                             ', ', and not {separator}",
+                            function.name()
+                        )))
+                    }
+                };
+                (Some(Box::new(on)), Some(separator))
             }
             _ => return Err(wrong_arguments()),
         };
@@ -122,6 +174,7 @@ impl Aggregate {
             function,
             distinct,
             on,
+            separator,
         })
     }
 
@@ -138,7 +191,9 @@ impl Aggregate {
     /// may not fit. See [`Scalar::never_fails`].
     pub(crate) fn never_fails(&self) -> bool {
         match self.function {
-            AggregateFunction::Sum | AggregateFunction::Avg => false,
+            // A text may get too long.
+            AggregateFunction::Sum | AggregateFunction::Avg | AggregateFunction::Total => false,
+            AggregateFunction::GroupConcat | AggregateFunction::StringAgg => false,
             AggregateFunction::Count | AggregateFunction::Min | AggregateFunction::Max => {
                 self.on().is_none_or(Scalar::never_fails)
             }
@@ -154,6 +209,10 @@ impl Aggregate {
         match &self.on {
             Some(on) => on.write(text, sql_name),
             None => text.push('*'),
+        }
+        if let Some(separator) = &self.separator {
+            text.push_str(", ");
+            text.push_str(&DataType::Text(separator.clone()).to_sql());
         }
         text.push(')');
     }
@@ -175,7 +234,11 @@ impl Aggregate {
         match self.function {
             AggregateFunction::Count => Ok(Some("INTEGER")),
             AggregateFunction::Min | AggregateFunction::Max => Ok(kind),
-            AggregateFunction::Sum | AggregateFunction::Avg => {
+            AggregateFunction::GroupConcat | AggregateFunction::StringAgg => {
+                scalar::needs(self.function.name(), on, kind, &["TEXT"])?;
+                Ok(Some("TEXT"))
+            }
+            AggregateFunction::Sum | AggregateFunction::Avg | AggregateFunction::Total => {
                 if kind.is_some_and(|kind| !NUMBERS.contains(&kind)) {
                     if let Scalar::Column(column) = &**on {
                         return Err(FerrousDBError::TypeMismatch(column.name.clone()));
@@ -183,7 +246,7 @@ impl Aggregate {
                 }
                 super::scalar::needs(self.function.name(), on, kind, NUMBERS)?;
                 Ok(match self.function {
-                    AggregateFunction::Avg => Some("REAL"),
+                    AggregateFunction::Avg | AggregateFunction::Total => Some("REAL"),
                     _ => kind,
                 })
             }
@@ -203,6 +266,7 @@ enum TotalValue<'a> {
     Count(i64),
     Sum(Sum),
     Extreme(Option<Cow<'a, DataType>>),
+    Joined(Option<String>),
 }
 
 impl<'a> Total<'a> {
@@ -211,7 +275,12 @@ impl<'a> Total<'a> {
             aggregate,
             value: match aggregate.function {
                 AggregateFunction::Count => TotalValue::Count(0),
-                AggregateFunction::Sum | AggregateFunction::Avg => TotalValue::Sum(Sum::default()),
+                AggregateFunction::Sum | AggregateFunction::Avg | AggregateFunction::Total => {
+                    TotalValue::Sum(Sum::default())
+                }
+                AggregateFunction::GroupConcat | AggregateFunction::StringAgg => {
+                    TotalValue::Joined(None)
+                }
                 AggregateFunction::Min | AggregateFunction::Max => TotalValue::Extreme(None),
             },
             seen: HashSet::new(),
@@ -249,6 +318,22 @@ impl<'a> Total<'a> {
                     )),
                 })
             }
+            (TotalValue::Joined(joined), DataType::Text(text)) => match joined {
+                None => *joined = Some(text.clone()),
+                Some(joined) => {
+                    let separator = self.aggregate.separator.as_deref().unwrap_or(",");
+                    let length = joined.len() + separator.len() + text.len();
+                    scalar::check_length(self.aggregate.function.name(), length)?;
+                    joined.push_str(separator);
+                    joined.push_str(text);
+                }
+            },
+            (TotalValue::Joined(_), _) => {
+                return Err(FerrousDBError::Evaluation(format!(
+                    "{} was given a value of the wrong type",
+                    self.aggregate.plain()
+                )))
+            }
             (TotalValue::Extreme(extreme), _) => {
                 let better = match self.aggregate.function {
                     AggregateFunction::Min => Ordering::Less,
@@ -267,6 +352,9 @@ impl<'a> Total<'a> {
         let aggregate = self.aggregate;
         Ok(match self.value {
             TotalValue::Count(count) => Some(Cow::Owned(DataType::Integer(count))),
+            TotalValue::Sum(sum) if aggregate.function == AggregateFunction::Total => {
+                Some(Cow::Owned(real(aggregate, sum.real())?))
+            }
             TotalValue::Sum(sum) if sum.count == 0 => None,
             TotalValue::Sum(sum) => Some(Cow::Owned(match aggregate.function {
                 AggregateFunction::Avg => real(aggregate, sum.real() / sum.count as f64)?,
@@ -280,6 +368,7 @@ impl<'a> Total<'a> {
                 })?),
             })),
             TotalValue::Extreme(extreme) => extreme,
+            TotalValue::Joined(joined) => joined.map(|joined| Cow::Owned(DataType::Text(joined))),
         })
     }
 }

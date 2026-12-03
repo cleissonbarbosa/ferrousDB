@@ -820,10 +820,6 @@ fn json_is_read_where_it_is_one() {
                 "SELECT id FROM docs WHERE json_extract(doc, '$.n[0]') = 1",
                 "Cannot compare JSON_EXTRACT(doc, '$.n[0]') with 1",
             ),
-            (
-                "SELECT id FROM docs WHERE doc -> 'owner' = 'x'",
-                "Unsupported expression",
-            ),
         ],
     );
 }

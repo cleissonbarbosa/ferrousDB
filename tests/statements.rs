@@ -341,7 +341,7 @@ fn clauses_that_cannot_be_honoured_are_refused() {
             ("INSERT OR REPLACE INTO t VALUES (1, 3)", "REPLACE"),
             ("INSERT INTO LOCAL t VALUES (3, 3)", "LOCAL"),
             ("INSERT LOCAL t VALUES (3, 3)", "LOCAL"),
-            ("INSERT INTO t SELECT a, a FROM u", "SELECT"),
+            ("INSERT INTO t SELECT a, a FROM u FOR UPDATE", "FOR UPDATE"),
             ("INSERT INTO t (a) VALUES (DEFAULT + 1)", "DEFAULT"),
             ("INSERT INTO t (a) DEFAULT VALUES", "DEFAULT"),
             (
@@ -753,10 +753,133 @@ fn the_quotes_around_a_name_are_not_part_of_it() {
     assert!(db.tables.is_empty() && db.indexes.is_empty());
 }
 
+/// There is one database, with no schemas and nothing attached. SQLite reads
+/// `main.t` as the table `t` of the database `main`, and earlier versions took
+/// it for a table called "main.t". It is refused wherever a name is; a dot in
+/// quotes is part of a name.
+#[test]
+fn a_name_with_a_schema_is_refused_in_every_statement() {
+    let dir = TempDir::new();
+    let mut db = dir.open();
+    run(
+        &mut db,
+        &[
+            "CREATE TABLE t (a INT PRIMARY KEY)",
+            "CREATE TABLE \"main.t\" (a INT)",
+            "INSERT INTO t VALUES (1)",
+            "INSERT INTO \"main.t\" VALUES (2)",
+            "CREATE INDEX i ON t (a)",
+            "CREATE VIEW \"main.w\" AS \
+             SELECT a ISNULL AS ISNULL, a NOTNULL AS NOTNULL FROM \"main.t\"",
+            "CREATE TRIGGER g AFTER UPDATE ON t BEGIN DELETE FROM \"main.t\"; END",
+        ],
+    );
+    let on_disk = || fs::read(dir.db_file()).unwrap();
+    let saved = on_disk();
+    refused(
+        &mut db,
+        &[
+            (
+                "CREATE TABLE other.x (a INTEGER)",
+                "A schema before the name of a table, as in other.x, is not supported",
+            ),
+            // There is a table called that, so it would have done nothing.
+            ("CREATE TABLE IF NOT EXISTS main.t (a INT)", "as in main.t,"),
+            ("CREATE TABLE \"main\".`t` (a INT)", "as in \"main\".`t`,"),
+            (
+                "CREATE TABLE r (b INT REFERENCES main.t (a))",
+                "as in main.t,",
+            ),
+            (
+                "CREATE TABLE r (b INT, FOREIGN KEY (b) REFERENCES main.t (a))",
+                "as in main.t,",
+            ),
+            ("INSERT INTO main.t VALUES (3)", "of a table, as in main.t,"),
+            ("INSERT INTO main.t DEFAULT VALUES", "as in main.t,"),
+            ("UPDATE main.t SET a = 3", "as in main.t,"),
+            ("DELETE FROM main.t", "as in main.t,"),
+            ("DELETE main.t WHERE a = 2", "as in main.t,"),
+            ("SELECT a FROM main.t", "as in main.t,"),
+            ("SELECT x.a FROM t JOIN main.t x ON true", "as in main.t,"),
+            ("SELECT main.t.a FROM \"main.t\"", "as in main.t.a,"),
+            ("SELECT main.t.* FROM \"main.t\"", "as in main.t,"),
+            (
+                "EXPLAIN QUERY PLAN SELECT a FROM main.t",
+                "of a table, as in main.t,",
+            ),
+            ("SELECT a FROM t WHERE main.t.a = 1", "as in main.t.a,"),
+            ("SELECT a FROM t ORDER BY main.t.a", "as in main.t.a,"),
+            ("SELECT main.upper('x')", "of a function, as in main.upper,"),
+            (
+                "SELECT main.count(*) FROM t",
+                "of a function, as in main.count,",
+            ),
+            (
+                "SELECT a FROM t WHERE main.glob('x', 'x')",
+                "of a function, as in main.glob,",
+            ),
+            (
+                "SELECT 'x' COLLATE main.nocase",
+                "of a collation, as in main.nocase,",
+            ),
+            ("CREATE INDEX main.j ON t (a)", "of an index, as in main.j,"),
+            ("CREATE INDEX j ON main.t (a)", "of a table, as in main.t,"),
+            (
+                "CREATE VIEW main.v AS SELECT a FROM t",
+                "of a view, as in main.v,",
+            ),
+            ("CREATE VIEW v AS SELECT a FROM main.t", "as in main.t,"),
+            ("DROP TABLE main.t", "of a table, as in main.t,"),
+            ("DROP TABLE IF EXISTS other.x", "as in other.x,"),
+            ("DROP INDEX main.i", "of an index, as in main.i,"),
+            ("DROP VIEW main.w", "of a view, as in main.w,"),
+            ("ALTER TABLE main.t ADD COLUMN b INT", "as in main.t,"),
+            ("ALTER TABLE t RENAME TO main.u", "as in main.u,"),
+            (
+                "CREATE TRIGGER main.h AFTER INSERT ON t BEGIN DELETE FROM t; END",
+                "of the trigger, as in main.h,",
+            ),
+            (
+                "CREATE TRIGGER h AFTER INSERT ON main.t BEGIN DELETE FROM t; END",
+                "of a table, as in main.t,",
+            ),
+            ("DROP TRIGGER main.g", "of the trigger, as in main.g,"),
+            ("PRAGMA main.foreign_keys = ON", "PRAGMA main.foreign_keys"),
+        ],
+    );
+    assert_eq!(on_disk(), saved);
+    let mut tables: Vec<&String> = db.tables.keys().collect();
+    tables.sort();
+    assert_eq!(tables, ["main.t", "t"]);
+    let found = db.query("SELECT \"main.t\".a FROM \"main.t\"").unwrap();
+    assert_eq!(found.rows, [[Some(int(2))]]);
+
+    let prepared = db
+        .prepare("SELECT \"main.t\".* FROM \"main.t\" WHERE a = ?")
+        .unwrap();
+    assert_eq!(
+        prepared.query(&db, ferrous_db::params![2]).unwrap().rows,
+        found.rows
+    );
+    let err = db.prepare("SELECT a FROM main.t").unwrap_err().to_string();
+    assert!(err.contains("of a table, as in main.t,"), "{err}");
+
+    let found = db
+        .query("SELECT \"ISNULL\", \"NOTNULL\" FROM \"main.w\"")
+        .unwrap();
+    assert_eq!(
+        found.rows,
+        [[
+            Some(DataType::Boolean(false)),
+            Some(DataType::Boolean(true))
+        ]]
+    );
+}
+
 #[test]
 fn any_name_can_be_used_in_every_statement() {
     for name in [
-        "my t", "from", "1st", "a\"b", "a`b", "a.b", "it's", "é ü", "--", ";",
+        "my t", "from", "1st", "a\"b", "a`b", "a.b", "it's", "é ü", "--", ";", "isnull", "NotNull",
     ] {
         let sql = ferrous_db::sql_name(name);
         let mut db = db_with(&[
@@ -887,7 +1010,6 @@ fn transactions_do_not_nest_and_end_only_once() {
             ("BEGIN READ ONLY", "mode"),
             ("ROLLBACK TO SAVEPOINT s", "savepoint"),
             ("COMMIT AND CHAIN", "AND CHAIN"),
-            ("SAVEPOINT s", "SAVEPOINT"),
         ],
     );
     assert!(db.begin().is_err());
@@ -897,6 +1019,232 @@ fn transactions_do_not_nest_and_end_only_once() {
     db.commit().unwrap();
     assert_eq!(rows(&db, "t", &["a"]), ["1"]);
     assert!(db.rollback().is_err());
+}
+
+#[test]
+fn rollback_to_restores_rows_and_schema_and_keeps_the_savepoint() {
+    let mut db = db_with(&[
+        "CREATE TABLE t (a INT PRIMARY KEY)",
+        "CREATE TABLE audit (a INT)",
+        "CREATE INDEX i ON t (a)",
+        "CREATE VIEW v AS SELECT a FROM t",
+        "CREATE TRIGGER copied AFTER INSERT ON t BEGIN INSERT INTO audit VALUES (NEW.a); END",
+        "INSERT INTO t VALUES (1)",
+    ]);
+    let initial = db.clone();
+    run(
+        &mut db,
+        &["BEGIN", "INSERT INTO t VALUES (2)", "SAVEPOINT early"],
+    );
+    let checkpoint = db.clone();
+    run(
+        &mut db,
+        &[
+            "UPDATE t SET a = 10 WHERE a = 1",
+            "CREATE TABLE u (b INT)",
+            "SAVEPOINT later",
+            "INSERT INTO t VALUES (3)",
+            "DROP TRIGGER copied",
+            "DROP VIEW v",
+            "DROP INDEX i",
+            "DELETE FROM t WHERE a = 2",
+            "ALTER TABLE t ADD COLUMN b INT",
+            "ROLLBACK TRANSACTION TO SAVEPOINT EARLY",
+        ],
+    );
+    assert_eq!(db, checkpoint);
+    check_indexes(&db);
+    refused(
+        &mut db,
+        &[
+            ("RELEASE later", "No such savepoint"),
+            ("ROLLBACK TO later", "No such savepoint"),
+            ("INSERT INTO t VALUES (3), (2)", "PRIMARY KEY"),
+        ],
+    );
+
+    run(&mut db, &["INSERT INTO t VALUES (4)"]);
+    assert_eq!(rows(&db, "audit", &["a"]), ["1", "2", "4"]);
+    run(&mut db, &["ROLLBACK TO early"]);
+    assert_eq!(db, checkpoint);
+    run(&mut db, &["RELEASE early"]);
+    assert!(db.in_transaction());
+    run(&mut db, &["ROLLBACK"]);
+    assert_eq!(db, initial);
+}
+
+#[test]
+fn reusing_a_name_selects_the_newest_savepoint() {
+    let mut db = db_with(&["CREATE TABLE t (a INT)"]);
+    refused(
+        &mut db,
+        &[
+            ("RELEASE repeat", "No such savepoint"),
+            ("ROLLBACK TO repeat", "No such savepoint"),
+        ],
+    );
+    run(
+        &mut db,
+        &[
+            "SAVEPOINT repeat",
+            "INSERT INTO t VALUES (1)",
+            "SAVEPOINT RePeAt",
+            "INSERT INTO t VALUES (2)",
+            "SAVEPOINT newer",
+            "INSERT INTO t VALUES (3)",
+            "ROLLBACK TO REPEAT",
+        ],
+    );
+    assert!(db.in_transaction());
+    assert_eq!(rows(&db, "t", &["a"]), ["1"]);
+    refused(&mut db, &[("RELEASE newer", "No such savepoint")]);
+
+    run(
+        &mut db,
+        &[
+            "INSERT INTO t VALUES (4)",
+            "SAVEPOINT newer",
+            "INSERT INTO t VALUES (5)",
+            "RELEASE SAVEPOINT repeat",
+        ],
+    );
+    assert!(db.in_transaction());
+    assert_eq!(rows(&db, "t", &["a"]), ["1", "4", "5"]);
+    refused(&mut db, &[("ROLLBACK TO newer", "No such savepoint")]);
+
+    let mut copy = db.clone();
+    run(&mut copy, &["RELEASE repeat"]);
+    assert!(!copy.in_transaction());
+    assert!(db.in_transaction());
+    run(&mut db, &["ROLLBACK TO repeat"]);
+    assert!(rows(&db, "t", &["a"]).is_empty());
+    assert!(db.in_transaction());
+    run(&mut db, &["RELEASE repeat"]);
+    assert!(!db.in_transaction());
+
+    run(
+        &mut db,
+        &[
+            "SAVEPOINT repeat",
+            "INSERT INTO t VALUES (6)",
+            "SAVEPOINT newer",
+            "COMMIT",
+            "SAVEPOINT repeat",
+            "INSERT INTO t VALUES (7)",
+            "SAVEPOINT newer",
+            "ROLLBACK",
+        ],
+    );
+    assert!(!db.in_transaction());
+    assert_eq!(rows(&db, "t", &["a"]), ["6"]);
+}
+
+#[test]
+fn releasing_an_outer_savepoint_is_atomic_and_can_be_retried() {
+    let dir = TempDir::new();
+    let mut db = dir.open();
+    run(
+        &mut db,
+        &["CREATE TABLE t (a INT)", "INSERT INTO t VALUES (1)"],
+    );
+    let read_file = || fs::read(dir.db_file()).unwrap();
+    let before = read_file();
+    run(
+        &mut db,
+        &[
+            r#"SAVEPOINT "Root mark""#,
+            "INSERT INTO t VALUES (2)",
+            "SAVEPOINT child",
+            "INSERT INTO t VALUES (3)",
+        ],
+    );
+    let pending = db.clone();
+    dir.block_saving(true);
+    for _ in 0..2 {
+        assert!(matches!(
+            db.execute_sql(r#"RELEASE "root mark""#),
+            Err(FerrousDBError::IoError(_))
+        ));
+        assert_eq!(db, pending);
+        assert_eq!(read_file(), before);
+    }
+
+    let log = dir.0.join("ferrousdb.log");
+    let logged = fs::read_to_string(&log).unwrap();
+    let commands: Vec<_> = logged
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect();
+    assert!(commands.contains(&serde_json::json!({ "Command": "SAVEPOINT \"Root mark\"" })));
+    assert!(commands.contains(&serde_json::json!({ "Command": "RELEASE SAVEPOINT \"root mark\"" })));
+    fs::remove_file(&log).unwrap();
+    fs::create_dir(&log).unwrap();
+    assert!(matches!(
+        db.execute_sql("SAVEPOINT unavailable"),
+        Err(FerrousDBError::IoError(_))
+    ));
+    assert_eq!(db, pending);
+
+    run(&mut db, &["ROLLBACK TO child", "RELEASE child"]);
+    assert!(db.in_transaction());
+    assert_eq!(rows(&db, "t", &["a"]), ["1", "2"]);
+    assert_eq!(read_file(), before);
+    dir.block_saving(false);
+    run(&mut db, &[r#"RELEASE "Root mark""#]);
+    assert!(!db.in_transaction());
+    drop((db, pending));
+    let db = dir.open();
+    assert_eq!(rows(&db, "t", &["a"]), ["1", "2"]);
+    assert!(!db.in_transaction());
+}
+
+#[test]
+fn scoped_transactions_can_use_savepoints_without_ending_the_scope() {
+    let dir = TempDir::new();
+    let mut db = dir.open();
+    run(&mut db, &["CREATE TABLE t (a INT)"]);
+    let before = fs::read(dir.db_file()).unwrap();
+
+    db.transaction(|db| {
+        run(
+            db,
+            &[
+                "SAVEPOINT first",
+                "INSERT INTO t VALUES (1)",
+                "SAVEPOINT second",
+                "INSERT INTO t VALUES (2)",
+                "ROLLBACK TO second",
+                "RELEASE first",
+            ],
+        );
+        assert!(db.in_transaction());
+        assert_eq!(fs::read(dir.db_file()).unwrap(), before);
+        refused(
+            db,
+            &[
+                ("COMMIT", "FerrousDB::transaction"),
+                ("ROLLBACK", "FerrousDB::transaction"),
+                ("RELEASE first", "No such savepoint"),
+            ],
+        );
+        run(db, &["SAVEPOINT left_open"]);
+        Ok(())
+    })
+    .unwrap();
+    assert!(!db.in_transaction());
+    assert_eq!(rows(&db, "t", &["a"]), ["1"]);
+    refused(&mut db, &[("RELEASE left_open", "No such savepoint")]);
+
+    let before = fs::read(dir.db_file()).unwrap();
+    dir.block_saving(true);
+    let failed = db.transaction(|db| {
+        run(db, &["SAVEPOINT left_open", "INSERT INTO t VALUES (2)"]);
+        Ok(())
+    });
+    assert!(matches!(failed, Err(FerrousDBError::IoError(_))));
+    assert!(!db.in_transaction());
+    assert_eq!(rows(&db, "t", &["a"]), ["1"]);
+    assert_eq!(fs::read(dir.db_file()).unwrap(), before);
 }
 
 #[test]

@@ -80,6 +80,18 @@ impl Words {
         self.keyword(0) == Keyword::PRAGMA
     }
 
+    /// Whether it starts with `EXPLAIN QUERY PLAN`, which the SQL parser does
+    /// not read.
+    pub(super) fn is_explain_query_plan(&self) -> bool {
+        let plan = match self.0.get(2) {
+            Some(Token::Word(word)) => {
+                word.quote_style.is_none() && word.value.eq_ignore_ascii_case("PLAN")
+            }
+            _ => false,
+        };
+        self.keyword(0) == Keyword::EXPLAIN && self.keyword(1) == Keyword::QUERY && plan
+    }
+
     /// The keyword at `position`, if there is a word there without quotes.
     fn keyword(&self, position: usize) -> Keyword {
         match self.0.get(position) {
@@ -107,52 +119,29 @@ impl std::fmt::Display for Words {
 
 pub(super) fn insert(insert: &Insert, words: &Words) -> Result<SQLCommand, FerrousDBError> {
     let Insert {
-        or,
-        ignore,
+        or: _,
+        ignore: _,
         into: _,
         table_name,
-        table_alias,
+        table_alias: _,
         columns,
-        overwrite,
+        overwrite: _,
         source,
-        partitioned,
-        after_columns,
-        table,
-        on,
-        returning,
-        replace_into,
-        priority,
-        insert_alias,
+        partitioned: _,
+        after_columns: _,
+        table: _,
+        on: _,
+        returning: _,
+        replace_into: _,
+        priority: _,
+        insert_alias: _,
     } = insert;
-    refuse(
-        "INSERT",
-        &[
-            (or.is_some(), "OR"),
-            (*ignore, "IGNORE"),
-            (table_alias.is_some() || insert_alias.is_some(), "AS"),
-            (*overwrite, "OVERWRITE"),
-            (
-                partitioned.is_some() || !after_columns.is_empty(),
-                "PARTITION",
-            ),
-            (*table, "TABLE"),
-            (on.is_some(), "ON CONFLICT"),
-            (returning.is_some(), "RETURNING"),
-            (*replace_into, "REPLACE"),
-            (priority.is_some(), "A priority"),
-            (
-                // INTO can be left out.
-                words.keyword(1) == Keyword::LOCAL
-                    || (words.keyword(1) == Keyword::INTO && words.keyword(2) == Keyword::LOCAL),
-                "LOCAL",
-            ),
-        ],
-    )?;
+    check_insert_options(insert, words)?;
     let Some(source) = source else {
         // DEFAULT VALUES, which names no columns.
         return match columns.is_empty() {
             true => Ok(SQLCommand::InsertInto {
-                table: names::plain(table_name),
+                table: names::plain(table_name, "a table")?,
                 columns: Some(Vec::new()),
                 rows: vec![Vec::new()],
             }),
@@ -160,10 +149,6 @@ pub(super) fn insert(insert: &Insert, words: &Words) -> Result<SQLCommand, Ferro
         };
     };
 
-    let rows = rows_of(source)?
-        .iter()
-        .map(|row| row.iter().map(value).collect())
-        .collect::<Result<Vec<Vec<_>>, _>>()?;
     let mut seen = HashSet::new();
     let mut listed = Vec::with_capacity(columns.len());
     for column in columns {
@@ -175,7 +160,21 @@ pub(super) fn insert(insert: &Insert, words: &Words) -> Result<SQLCommand, Ferro
         }
         listed.push(column.value.clone());
     }
-    if !listed.is_empty() {
+    let table = names::plain(table_name, "a table")?;
+    let columns = Some(listed).filter(|columns| !columns.is_empty());
+    let Some(rows) = rows_of(source)? else {
+        let query = Select::from_ast(source)?;
+        return Ok(SQLCommand::InsertSelect {
+            table,
+            columns,
+            query,
+        });
+    };
+    let rows = rows
+        .iter()
+        .map(|row| row.iter().map(value).collect())
+        .collect::<Result<Vec<Vec<_>>, _>>()?;
+    if let Some(listed) = &columns {
         if let Some(row) = rows.iter().find(|row| row.len() != listed.len()) {
             return Err(error(format!(
                 "INSERT lists {} columns but {} values",
@@ -185,14 +184,44 @@ pub(super) fn insert(insert: &Insert, words: &Words) -> Result<SQLCommand, Ferro
         }
     }
     Ok(SQLCommand::InsertInto {
-        table: names::plain(table_name),
-        columns: Some(listed).filter(|columns| !columns.is_empty()),
+        table,
+        columns,
         rows,
     })
 }
 
-/// The rows written after VALUES.
-fn rows_of(source: &Query) -> Result<&[Vec<Expr>], FerrousDBError> {
+pub(super) fn check_insert_options(insert: &Insert, words: &Words) -> Result<(), FerrousDBError> {
+    refuse(
+        "INSERT",
+        &[
+            (insert.or.is_some(), "OR"),
+            (insert.ignore, "IGNORE"),
+            (
+                insert.table_alias.is_some() || insert.insert_alias.is_some(),
+                "AS",
+            ),
+            (insert.overwrite, "OVERWRITE"),
+            (
+                insert.partitioned.is_some() || !insert.after_columns.is_empty(),
+                "PARTITION",
+            ),
+            (insert.table, "TABLE"),
+            (insert.on.is_some(), "ON CONFLICT"),
+            (insert.returning.is_some(), "RETURNING"),
+            (insert.replace_into, "REPLACE"),
+            (insert.priority.is_some(), "A priority"),
+            (
+                // INTO can be left out.
+                words.keyword(1) == Keyword::LOCAL
+                    || (words.keyword(1) == Keyword::INTO && words.keyword(2) == Keyword::LOCAL),
+                "LOCAL",
+            ),
+        ],
+    )
+}
+
+/// The rows written after VALUES, if this is an INSERT ... VALUES.
+fn rows_of(source: &Query) -> Result<Option<&[Vec<Expr>]>, FerrousDBError> {
     let Query {
         with,
         body,
@@ -207,9 +236,7 @@ fn rows_of(source: &Query) -> Result<&[Vec<Expr>], FerrousDBError> {
         format_clause,
     } = source;
     let SetExpr::Values(Values { explicit_row, rows }) = &**body else {
-        return Err(unsupported(
-            "INSERT without VALUES, as in INSERT ... SELECT,",
-        ));
+        return Ok(None);
     };
     refuse(
         "INSERT",
@@ -225,7 +252,7 @@ fn rows_of(source: &Query) -> Result<&[Vec<Expr>], FerrousDBError> {
             (*explicit_row, "VALUES ROW"),
         ],
     )?;
-    Ok(rows)
+    Ok(Some(rows))
 }
 
 /// What an UPDATE sets, by column.
@@ -340,7 +367,7 @@ pub(super) fn plain_table(
             ),
         ],
     )?;
-    Ok(names::plain(name))
+    names::plain(name, "a table")
 }
 
 pub(super) fn create_index(
@@ -398,8 +425,11 @@ pub(super) fn create_index(
         None => None,
     };
     Ok(SQLCommand::CreateIndex {
-        name: name.as_ref().map(names::plain),
-        table: names::plain(table_name),
+        name: name
+            .as_ref()
+            .map(|name| names::plain(name, "an index"))
+            .transpose()?,
+        table: names::plain(table_name, "a table")?,
         keys,
         condition,
         index_type,
@@ -458,11 +488,19 @@ pub(super) fn drop(statement: &Statement) -> Result<SQLCommand, FerrousDBError> 
     let [name] = dropped.as_slice() else {
         return Err(unsupported("DROP with several names"));
     };
-    let name = names::plain(name);
     match object_type {
-        ObjectType::Table => Ok(SQLCommand::DropTable { name, if_exists }),
-        ObjectType::Index => Ok(SQLCommand::DropIndex { name, if_exists }),
-        ObjectType::View => Ok(SQLCommand::DropView { name, if_exists }),
+        ObjectType::Table => Ok(SQLCommand::DropTable {
+            name: names::plain(name, "a table")?,
+            if_exists,
+        }),
+        ObjectType::Index => Ok(SQLCommand::DropIndex {
+            name: names::plain(name, "an index")?,
+            if_exists,
+        }),
+        ObjectType::View => Ok(SQLCommand::DropView {
+            name: names::plain(name, "a view")?,
+            if_exists,
+        }),
         other => Err(unsupported(format!("DROP {}", other))),
     }
 }
@@ -516,7 +554,7 @@ pub(super) fn create_view(statement: &Statement, sql: &str) -> Result<SQLCommand
         Ok(statements.iter().map(Statement::to_string).collect())
     })?;
     Ok(SQLCommand::CreateView {
-        name: names::plain(name),
+        name: names::plain(name, "a view")?,
         columns,
         query: Select::from_ast(query)?,
         if_not_exists: *if_not_exists,
@@ -554,16 +592,16 @@ pub(super) fn alter_table(statement: &Statement, sql: &str) -> Result<SQLCommand
         Ok(statements.iter().map(Statement::to_string).collect())
     })?;
     Ok(SQLCommand::AlterTable {
-        table: names::plain(name),
+        table: names::plain(name, "a table")?,
         changes,
     })
 }
 
 fn alteration(operation: &AlterTableOperation) -> Result<Alteration, FerrousDBError> {
     match operation {
-        AlterTableOperation::RenameTable { table_name } => {
-            Ok(Alteration::RenameTable(names::plain(table_name)))
-        }
+        AlterTableOperation::RenameTable { table_name } => Ok(Alteration::RenameTable(
+            names::plain(table_name, "a table")?,
+        )),
         AlterTableOperation::RenameColumn {
             old_column_name,
             new_column_name,
@@ -640,9 +678,11 @@ fn place(position: &MySQLColumnPosition) -> Place {
     }
 }
 
-/// Reads a [`Statement::StartTransaction`], [`Statement::Commit`] or
-/// [`Statement::Rollback`].
-pub(super) fn transaction(statement: &Statement) -> Result<SQLCommand, FerrousDBError> {
+/// Reads a transaction control statement.
+pub(super) fn transaction(
+    statement: &Statement,
+    words: &Words,
+) -> Result<SQLCommand, FerrousDBError> {
     match statement {
         Statement::StartTransaction {
             modes,
@@ -663,16 +703,28 @@ pub(super) fn transaction(statement: &Statement) -> Result<SQLCommand, FerrousDB
             Ok(SQLCommand::Commit)
         }
         Statement::Rollback { chain, savepoint } => {
-            refuse(
-                "ROLLBACK",
-                &[
-                    (*chain, "AND CHAIN"),
-                    (savepoint.is_some(), "TO a savepoint"),
-                ],
-            )?;
-            Ok(SQLCommand::Rollback)
+            refuse("ROLLBACK", &[(*chain, "AND CHAIN")])?;
+            let Some(name) = savepoint else {
+                return Ok(SQLCommand::Rollback);
+            };
+            // The parser also reads WORK and AND NO CHAIN without keeping them.
+            if !matches!(
+                (words.keyword(1), words.keyword(2)),
+                (Keyword::TO, _) | (Keyword::TRANSACTION, Keyword::TO)
+            ) {
+                return Err(error("Expected ROLLBACK [TRANSACTION] TO [SAVEPOINT] name"));
+            }
+            Ok(SQLCommand::RollbackTo {
+                name: name.value.clone(),
+            })
         }
-        _ => Err(error("Expected BEGIN, COMMIT or ROLLBACK")),
+        Statement::Savepoint { name } => Ok(SQLCommand::Savepoint {
+            name: name.value.clone(),
+        }),
+        Statement::ReleaseSavepoint { name } => Ok(SQLCommand::Release {
+            name: name.value.clone(),
+        }),
+        _ => Err(error("Expected a transaction control statement")),
     }
 }
 
@@ -681,7 +733,11 @@ pub(super) fn transaction(statement: &Statement) -> Result<SQLCommand, FerrousDB
 pub(super) fn pragma(parser: &mut Parser) -> Result<SQLCommand, FerrousDBError> {
     parser.next_token();
     let name = parser.parse_object_name(false).map_err(parser_error)?;
-    if !names::plain(&name).eq_ignore_ascii_case("foreign_keys") {
+    let is_foreign_keys = |parts: &[ast::Ident]| match parts {
+        [only] => only.value.eq_ignore_ascii_case("foreign_keys"),
+        _ => false,
+    };
+    if !is_foreign_keys(&name.0) {
         return Err(unsupported(format!("PRAGMA {name}")));
     }
     let value = match parser.next_token().token {

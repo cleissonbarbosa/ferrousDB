@@ -1,0 +1,17 @@
+CREATE TABLE sales (id INTEGER PRIMARY KEY, region TEXT, product TEXT, amount INTEGER, price REAL)
+;
+INSERT INTO sales VALUES
+  (1, 'north', 'apple', 10, 1.5),
+  (2, 'north', 'pear', 5, 2.0),
+  (3, 'south', 'apple', 7, 1.5),
+  (4, 'south', 'plum', NULL, 3.0),
+  (5, 'east', 'apple', 3, 1.25),
+  (6, 'east', 'pear', 8, 2.0)
+;
+SELECT id, row_number() OVER (ORDER BY price DESC, id) AS n FROM sales ORDER BY id
+;
+SELECT id, sum(amount) OVER (PARTITION BY region) FROM sales
+;
+SELECT id, rank() OVER (ORDER BY price) AS r FROM sales ORDER BY id
+;
+SELECT id, lag(amount) OVER (ORDER BY id) AS before FROM sales ORDER BY id

@@ -1,0 +1,13 @@
+CREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept TEXT, salary INTEGER)
+;
+INSERT INTO emp VALUES (1, 'Ana', 'eng', 100), (2, 'Bia', 'eng', 120), (3, 'Caio', 'ops', 90)
+;
+CREATE TABLE depts (code TEXT, title TEXT)
+;
+INSERT INTO depts VALUES ('eng', 'Engineering'), ('ops', 'Operations')
+;
+CREATE VIEW eng AS SELECT id, name FROM emp WHERE dept = 'eng'
+;
+CREATE VIEW eng_names AS SELECT upper(name) AS name FROM eng
+;
+SELECT * FROM eng_names

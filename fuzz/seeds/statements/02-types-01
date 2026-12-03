@@ -1,0 +1,5 @@
+CREATE TABLE v (i INTEGER, r REAL, t TEXT, b BLOB)
+;
+INSERT INTO v VALUES (1, 1.5, 'x', X'01')
+;
+SELECT i, r, t, b FROM v

@@ -1,0 +1,3 @@
+SELECT json_type('{"a": 1}', '$.a')
+;
+SELECT json_valid('{"a":'), json_valid('[1]')

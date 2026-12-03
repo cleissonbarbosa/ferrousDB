@@ -1,0 +1,9 @@
+CREATE TABLE src (a INTEGER, b TEXT)
+;
+INSERT INTO src VALUES (1, 'x'), (2, 'y')
+;
+CREATE TABLE "Order Items" ("item id" INTEGER, `price` REAL)
+;
+INSERT INTO "Order Items" VALUES (1, 3.5)
+;
+SELECT "item id", `price` FROM "Order Items"

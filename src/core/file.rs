@@ -522,6 +522,9 @@ pub(super) fn decode(bytes: &[u8]) -> Result<FerrousDB, Unreadable> {
     if reader.left() > 0 {
         return damaged("there is something after its sections");
     }
+    for table in db.tables.values_mut() {
+        table.rebuild_keys();
+    }
     for index in db.indexes.values_mut() {
         if let Some(table) = db.tables.get(index.table_name()) {
             index.rebuild(table);

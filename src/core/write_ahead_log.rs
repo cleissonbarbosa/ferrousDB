@@ -11,6 +11,7 @@ use super::{
     alter::Alteration,
     index::Index,
     log_rotation::{rotate_if_full, MAX_LOG_BYTES},
+    names::sql_name,
     permissions::keep_as_private,
     view::View,
 };
@@ -110,7 +111,22 @@ impl WriteAheadLog {
                 columns,
                 rows,
             } => LogEntry::Command(insert_text(table, columns.as_deref(), rows)),
+            SQLCommand::InsertSelect {
+                table,
+                columns,
+                query,
+            } => {
+                let table = sql_name(table);
+                let columns = columns.as_ref().map_or_else(String::new, |columns| {
+                    let names: Vec<_> = columns.iter().map(|column| sql_name(column)).collect();
+                    format!(" ({})", names.join(", "))
+                });
+                LogEntry::Command(format!("INSERT INTO {table}{columns} {query}"))
+            }
             SQLCommand::SelectFrom(select) => LogEntry::SelectFrom(select.clone()),
+            SQLCommand::ExplainQueryPlan(select) => {
+                LogEntry::Command(format!("EXPLAIN QUERY PLAN {select}"))
+            }
             SQLCommand::DeleteFrom { table, condition } => LogEntry::DeleteFrom {
                 table: table.clone(),
                 condition: condition.clone(),
@@ -132,6 +148,15 @@ impl WriteAheadLog {
             SQLCommand::Begin => LogEntry::Command("BEGIN".to_string()),
             SQLCommand::Commit => LogEntry::Command("COMMIT".to_string()),
             SQLCommand::Rollback => LogEntry::Command("ROLLBACK".to_string()),
+            SQLCommand::Savepoint { name } => {
+                LogEntry::Command(format!("SAVEPOINT {}", sql_name(name)))
+            }
+            SQLCommand::RollbackTo { name } => {
+                LogEntry::Command(format!("ROLLBACK TO SAVEPOINT {}", sql_name(name)))
+            }
+            SQLCommand::Release { name } => {
+                LogEntry::Command(format!("RELEASE SAVEPOINT {}", sql_name(name)))
+            }
         };
 
         let entry_str = serde_json::to_string(&entry)?;

@@ -11,6 +11,7 @@ pub use core::integrity::{Fault, Integrity, Problem};
 pub use core::names::sql_name;
 pub use core::params::Param;
 pub use core::parser::*;
+pub use core::prepared::Statement;
 pub use core::query::{self, Output, ResultSet};
 pub use core::row::*;
 pub use core::table::*;

@@ -757,8 +757,8 @@ fn a_statement_that_contains_another_is_not_taken_apart() {
     );
 
     session.assert_ok();
-    assert_eq!(session.errors(), 5, "{}", session.stdout);
-    assert_eq!(dir.column("t", "a"), ["1", "2", "3"]);
+    assert_eq!(session.errors(), 4, "{}", session.stdout);
+    assert_eq!(dir.column("t", "a"), ["1", "2", "3", "1", "2", "3"]);
 }
 
 // Commands
@@ -971,6 +971,26 @@ fn the_end_of_a_transaction_also_ends_a_waiting_statement() {
     session.assert_lacks("committed");
     session.assert_contains("Transaction rolled back\n");
     assert_eq!(dir.column("t", "a").len(), 3);
+}
+
+#[test]
+fn savepoint_commands_end_waiting_statements() {
+    let sql = "SAVEPOINT first\nDELETE FROM t\nSAVEPOINT second\nINSERT INTO t (a) VALUES (4)\n\
+               ROLLBACK TO\nSAVEPOINT second;\nINSERT INTO t (a) VALUES (5)\n\
+               DELETE FROM t\nWHERE a = 6\nRELEASE\nSAVEPOINT first;\n";
+    for from_file in [false, true] {
+        let dir = dir_with_rows();
+        let session = if from_file {
+            fs::write(dir.file("savepoints.sql"), sql).unwrap();
+            run(&dir, ".read savepoints.sql\n")
+        } else {
+            run(&dir, sql)
+        };
+        session.assert_ok();
+        assert_eq!(session.errors(), 0, "{}", session.stdout);
+        session.assert_lacks("Warning");
+        assert_eq!(dir.column("t", "a"), ["5"]);
+    }
 }
 
 #[test]

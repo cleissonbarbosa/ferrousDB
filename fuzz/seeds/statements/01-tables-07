@@ -1,0 +1,11 @@
+CREATE TABLE src (a INTEGER, b TEXT)
+;
+INSERT INTO src VALUES (1, 'x'), (2, 'y')
+;
+CREATE TABLE dates (a DATE)
+;
+CREATE TABLE times (a DATETIME)
+;
+INSERT INTO dates VALUES ('2024-03-15')
+;
+SELECT a FROM dates

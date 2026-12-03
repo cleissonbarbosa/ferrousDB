@@ -8,7 +8,7 @@ use std::{
 use super::{
     condition::Condition,
     error_handling::FerrousDBError,
-    filter,
+    filter::{self, Found},
     index::Index,
     query::{ambiguous, no_from, Join, JoinKind},
     row::{DataType, Row, Slot, ROW_ID},
@@ -22,6 +22,8 @@ pub(crate) struct Source<'a> {
     pub(crate) table: Cow<'a, Table>,
     /// Those of the table, which hold the positions of its rows.
     pub(crate) indexes: Vec<&'a Index>,
+    /// Whether the table has its rows: a view has none until it is read.
+    pub(crate) rows_known: bool,
 }
 
 /// How a source is put together with those before it.
@@ -86,6 +88,7 @@ impl<'a> Sources<'a> {
         let Some(source) = self.sources.get_mut(at) else {
             return Ok(());
         };
+        source.rows_known = true;
         let table = source.table.to_mut();
         rows.into_iter()
             .try_for_each(|values| table.add_row(values).map(|_| ()))
@@ -225,27 +228,22 @@ impl<'a> Sources<'a> {
                 columns: &self.columns,
             });
         };
-        let last_to_fail = joins
-            .iter()
-            .rposition(|join| !join.never_fails())
-            .map_or(0, |before| before + 1);
+        let last_to_fail = last_to_fail(&joins);
         let tests = Tests::new(self, filter, last_to_fail);
-
-        // An index leaves rows out before anything is tested on them. The
-        // others are tested when they are joined: a row is read once, for all
-        // that is asked of it.
-        let looked_up = filter.filter(|_| tests.whole && last_to_fail == 0);
-        let places =
-            looked_up.and_then(|filter| filter::places(&first.table, &first.indexes, filter));
+        let found = self.found_first(&tests, last_to_fail, filter);
         let rows = &first.table.rows;
         let mut joined = Joined {
             width: 1,
-            rows: match &places {
-                Some(places) => (filter::rows_at(rows, places).map(|(_, row)| Some(row))).collect(),
+            rows: match &found {
+                Some(found) => {
+                    let rows = filter::rows_at(rows, &found.places);
+                    rows.map(|(_, row)| Some(row)).collect()
+                }
                 None => rows.iter().map(Some).collect(),
             },
             columns: &self.columns,
         };
+        filter::count_read(joined.rows.len());
         // What comes after the last one takes the rows as they are.
         let last = joins.len();
         for (at, Joining { kind, on }) in (1..).zip(joins) {
@@ -253,6 +251,39 @@ impl<'a> Sources<'a> {
             joined = self.join(joined, at, kind, on.transpose()?, &tests, most)?;
         }
         Ok(joined)
+    }
+
+    /// What an index of the first source finds of its rows for `filter`, if
+    /// one does and there is nothing that may fail for the rows it leaves out.
+    /// The others are tested when they are joined: a row is read once, for
+    /// all that is asked of it.
+    fn found_first(
+        &self,
+        tests: &Tests,
+        last_to_fail: usize,
+        filter: Option<&Condition>,
+    ) -> Option<Found<'a>> {
+        let first = self.sources.first()?;
+        let looked_up = filter.filter(|_| tests.whole && last_to_fail == 0)?;
+        filter::found(&first.table, &first.indexes, looked_up, None)
+    }
+
+    /// How the rows of each source are found when they are joined: those of
+    /// the first by an index or by reading them all, and those of each of the
+    /// others by what its `ON` says they are equal to.
+    pub(crate) fn how_joined(
+        &self,
+        joins: &[Joining],
+        filter: Option<&Condition>,
+    ) -> (Option<Found<'a>>, Vec<HowFound<'a>>) {
+        let last_to_fail = last_to_fail(joins);
+        let tests = Tests::new(self, filter, last_to_fail);
+        let first = self.found_first(&tests, last_to_fail, filter);
+        let mut others = Vec::with_capacity(joins.len());
+        for (at, joining) in (1..).zip(joins) {
+            others.push(HowFound::of(self, at, joining.condition()));
+        }
+        (first, others)
     }
 
     /// The last of the sources that a condition names, or the first if it
@@ -480,18 +511,28 @@ impl Columns for First<'_, '_> {
     }
 }
 
-/// Finds the rows of a source that may go with one of those before it.
-enum Finder<'s> {
-    /// All of them may.
-    All,
-    /// The columns on the left, and the rows by what they have to be equal to.
-    Hash(Vec<(usize, usize)>, HashMap<Vec<&'s DataType>, Vec<usize>>),
-    /// The same for one column that has an index.
-    Index((usize, usize), &'s Index),
+/// The position of the source after the last `ON` that may fail, or 0 if none
+/// may.
+fn last_to_fail(joins: &[Joining]) -> usize {
+    let last = joins.iter().rposition(|join| !join.never_fails());
+    last.map_or(0, |before| before + 1)
 }
 
-impl<'s> Finder<'s> {
-    fn new(sources: &'s Sources, at: usize, on: Option<&Condition>) -> Self {
+/// How the rows of a source that may go with one of those before it are
+/// found.
+pub(crate) enum HowFound<'s> {
+    /// All of them are read.
+    All,
+    /// By the values of some of its columns, in a table of all its rows made
+    /// for the statement: the place of what each is equal to on the left, and
+    /// where it is in the source.
+    Hash(Vec<((usize, usize), usize)>),
+    /// By the value of one column, in an index of it.
+    Index((usize, usize), usize, &'s Index),
+}
+
+impl<'s> HowFound<'s> {
+    fn of(sources: &Sources<'s>, at: usize, on: Option<&Condition>) -> Self {
         let mut pairs: Vec<((usize, usize), usize)> = Vec::new();
         for (one, other) in on.into_iter().flat_map(Condition::equal_columns) {
             let place = |column: &Column| match column.slot {
@@ -518,26 +559,47 @@ impl<'s> Finder<'s> {
             }
         }
         let source = &sources.sources[at];
-        let schema = &source.table.schema;
         for (left, position) in &pairs {
-            let name = schema[*position].name.as_str();
-            let is_of = |index: &&&'s Index| index.column_name() == Some(name);
-            if let Some(index) = source.indexes.iter().find(is_of) {
-                return Finder::Index(*left, index);
+            let table = &source.table;
+            if let Some(index) = filter::index_of(table, &source.indexes, *position, false) {
+                return HowFound::Index(*left, *position, index);
             }
         }
-        if pairs.is_empty() {
-            return Finder::All;
+        match pairs.is_empty() {
+            true => HowFound::All,
+            false => HowFound::Hash(pairs),
         }
-        let mut positions: HashMap<Vec<&DataType>, Vec<usize>> = HashMap::new();
-        for (at, row) in source.table.rows.iter().enumerate() {
-            let key = pairs.iter().map(|(_, position)| row.get(*position));
-            // NULL is equal to nothing.
-            if let Some(key) = key.collect() {
-                positions.entry(key).or_default().push(at);
+    }
+}
+
+/// Finds the rows of a source that may go with one of those before it.
+enum Finder<'s> {
+    /// All of them may.
+    All,
+    /// The columns on the left, and the rows by what they have to be equal to.
+    Hash(Vec<(usize, usize)>, HashMap<Vec<&'s DataType>, Vec<usize>>),
+    /// The same for one column that has an index.
+    Index((usize, usize), &'s Index),
+}
+
+impl<'s> Finder<'s> {
+    fn new(sources: &'s Sources, at: usize, on: Option<&Condition>) -> Self {
+        let source = &sources.sources[at];
+        match HowFound::of(sources, at, on) {
+            HowFound::All => Finder::All,
+            HowFound::Index(left, _, index) => Finder::Index(left, index),
+            HowFound::Hash(pairs) => {
+                let mut found: HashMap<Vec<&DataType>, Vec<usize>> = HashMap::new();
+                for (at, row) in source.table.rows.iter().enumerate() {
+                    let key = pairs.iter().map(|(_, position)| row.get(*position));
+                    // NULL is equal to nothing.
+                    if let Some(key) = key.collect() {
+                        found.entry(key).or_default().push(at);
+                    }
+                }
+                Finder::Hash(pairs.into_iter().map(|(left, _)| left).collect(), found)
             }
         }
-        Finder::Hash(pairs.into_iter().map(|(left, _)| left).collect(), positions)
     }
 
     /// Calls `visit` with the positions of the rows that may go with `left`, in
@@ -550,7 +612,10 @@ impl<'s> Finder<'s> {
     ) -> Result<(), FerrousDBError> {
         let value = |&(source, position): &(usize, usize)| left[source]?.get(position);
         let found = match self {
-            Finder::All => return (0..count).try_for_each(visit),
+            Finder::All => {
+                filter::count_read(count);
+                return (0..count).try_for_each(visit);
+            }
             Finder::Hash(columns, positions) => {
                 let key: Option<Vec<&DataType>> = columns.iter().map(value).collect();
                 key.and_then(|key| positions.get(&key))
@@ -558,7 +623,10 @@ impl<'s> Finder<'s> {
             Finder::Index(column, index) => value(column).and_then(|value| index.find(value)),
         };
         let mut found = found.into_iter().flatten();
-        found.try_for_each(|position| visit(*position))
+        found.try_for_each(|position| {
+            filter::count_read(1);
+            visit(*position)
+        })
     }
 }
 

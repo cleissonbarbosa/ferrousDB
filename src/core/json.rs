@@ -74,6 +74,19 @@ impl Path {
         Some(Path(steps))
     }
 
+    /// The value of a key of an object.
+    pub(super) fn key(name: &str) -> Self {
+        Path(vec![Step::Key(name.to_string())])
+    }
+
+    /// An element of an array, from 0 at the start or from -1 at the end.
+    pub(super) fn element(at: i64) -> Self {
+        Path(vec![match usize::try_from(at) {
+            Ok(at) => Step::Element(at),
+            Err(_) => Step::FromEnd(usize::try_from(at.unsigned_abs()).unwrap_or(usize::MAX)),
+        }])
+    }
+
     /// The text of the value at this path in `json`, if there is one.
     fn find<'a>(&self, json: &'a str) -> Result<Option<&'a str>, Fault> {
         let whole = value_of(json).ok_or(Fault::NotJson)?;
@@ -134,6 +147,46 @@ pub(super) fn extract(json: &str, path: &Path) -> Result<Option<String>, Fault> 
         b'{' | b'[' => Ok(Some(without_spaces(value))),
         _ => Ok(Some(value.to_string())),
     }
+}
+
+/// The JSON at a path, without spaces, as `->` gives it: also `null`.
+pub(super) fn found(json: &str, path: &Path) -> Result<Option<String>, Fault> {
+    Ok(path.find(json)?.map(without_spaces))
+}
+
+/// The JSON that a text is, without spaces.
+pub(super) fn minified(json: &str) -> Result<String, Fault> {
+    value_of(json).map(without_spaces).ok_or(Fault::NotJson)
+}
+
+/// How many elements the array at a path has, or 0 if it is no array.
+pub(super) fn array_length(json: &str, path: &Path) -> Result<Option<usize>, Fault> {
+    let found = path.find(json)?;
+    Ok(found.map(|value| match value.starts_with('[') {
+        true => Parts::of(value).count(),
+        false => 0,
+    }))
+}
+
+/// A text as a string of JSON, in quotes.
+pub(super) fn quoted(text: &str) -> String {
+    let mut json = String::with_capacity(text.len() + 2);
+    json.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => json.push_str("\\\""),
+            '\\' => json.push_str("\\\\"),
+            '\n' => json.push_str("\\n"),
+            '\r' => json.push_str("\\r"),
+            '\t' => json.push_str("\\t"),
+            '\u{8}' => json.push_str("\\b"),
+            '\u{c}' => json.push_str("\\f"),
+            c if c < ' ' => json.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => json.push(c),
+        }
+    }
+    json.push('"');
+    json
 }
 
 /// What `text` is without the spaces around it, if that is one value.

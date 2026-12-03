@@ -1,0 +1,7 @@
+CREATE TABLE v (i INTEGER, r REAL, t TEXT, b BLOB)
+;
+SELECT 1 = 1.0, 1 < 2.5
+;
+SELECT 1 < 'a'
+;
+SELECT '1' = 1

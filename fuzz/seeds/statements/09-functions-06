@@ -1,0 +1,7 @@
+SELECT char(72, 105)
+;
+SELECT unicode('A')
+;
+SELECT char(65, NULL)
+;
+SELECT unicode(char(0))

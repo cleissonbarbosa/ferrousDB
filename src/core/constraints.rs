@@ -21,7 +21,9 @@ use super::{
     condition::Condition,
     defaults,
     error_handling::FerrousDBError,
+    filter,
     generated::{self, Generated},
+    index::Index,
     names,
     parser::limits::{parse_within_limits, parser_error},
     row::Row,
@@ -143,10 +145,24 @@ pub(crate) fn refuse_forgotten_words(
     for word in words(tokenize(&kept)?) {
         *kept_words.entry(word).or_default() += 1;
     }
+    let mut take = |word: &str| match kept_words.get_mut(word) {
+        Some(times) if *times > 0 => {
+            *times -= 1;
+            true
+        }
+        _ => false,
+    };
     for word in words(written) {
-        match kept_words.get_mut(&word) {
-            Some(times) if *times > 0 => *times -= 1,
-            _ => return Err(unsupported(format!("{} where it is", word))),
+        // `a ISNULL` and `a NOTNULL` are printed as `a IS NULL` and
+        // `a IS NOT NULL`, and a name of them as it is.
+        let kept = take(&word)
+            || match word.as_str() {
+                "ISNULL" => take("IS") && take("NULL"),
+                "NOTNULL" => take("IS") && take("NOT") && take("NULL"),
+                _ => false,
+            };
+        if !kept {
+            return Err(unsupported(format!("{} where it is", word)));
         }
     }
     Ok(())
@@ -450,8 +466,12 @@ fn check_one_default(column: &ColumnSchema) -> Result<(), FerrousDBError> {
 
 /// Fails if a row of any table still points to one of the keys that rows of
 /// `table_name` had in `column` and lost, and none has now.
+///
+/// `indexes` are those of the database, which tell where the rows that point to
+/// a key are without reading all of them.
 pub(crate) fn check_lost(
     tables: &HashMap<String, Table>,
+    indexes: &HashMap<String, Index>,
     table_name: &str,
     column: &str,
     lost: &HashSet<DataType>,
@@ -459,8 +479,13 @@ pub(crate) fn check_lost(
     let mut lost: HashSet<&DataType> = lost.iter().collect();
     if let Some(table) = tables.get(table_name) {
         if let Some(position) = table.position(column) {
-            for value in values_of(&table.rows, position) {
-                lost.remove(value);
+            match table.keys.on(&table.schema, &[position]) {
+                Some(key) => lost.retain(|value| !table.has_at(key.find(value), position, value)),
+                None => {
+                    for value in values_of(&table.rows, position) {
+                        lost.remove(value);
+                    }
+                }
             }
         }
     }
@@ -472,7 +497,13 @@ pub(crate) fn check_lost(
         let Some(position) = position.filter(|_| key.to.column == column) else {
             continue;
         };
-        if values_of(&child.rows, position).any(|value| lost.contains(value)) {
+        let points = match index_of(child, indexes, position) {
+            Some(index) => {
+                (lost.iter()).any(|value| child.has_at(index.find(value), position, value))
+            }
+            None => values_of(&child.rows, position).any(|value| lost.contains(value)),
+        };
+        if points {
             return Err(violation(
                 "FOREIGN KEY",
                 format!(
@@ -483,6 +514,21 @@ pub(crate) fn check_lost(
         }
     }
     Ok(())
+}
+
+/// An index of one column of `table` and of all its rows: one of its keys, or
+/// one of `indexes`, those of the database.
+pub(crate) fn index_of<'a>(
+    table: &'a Table,
+    indexes: &'a HashMap<String, Index>,
+    column: usize,
+) -> Option<&'a Index> {
+    let name = &table.schema.get(column)?.name;
+    let of_table = indexes
+        .values()
+        .filter(|index| index.table_name() == table.name);
+    let mut of_column = of_table.filter(|index| index.column_name() == Some(name));
+    (table.keys.on(&table.schema, &[column])).or_else(|| of_column.next())
 }
 
 /// Every foreign key that points to `table_name`, with the table it is of.
@@ -523,7 +569,8 @@ fn values_of<'a>(
     rows: impl IntoIterator<Item = &'a Row>,
     column: usize,
 ) -> impl Iterator<Item = &'a DataType> {
-    rows.into_iter().filter_map(move |row| row.get(column))
+    let rows = rows.into_iter().inspect(|_| filter::count_read(1));
+    rows.filter_map(move |row| row.get(column))
 }
 
 fn all_present(rows: &[&Row], column: usize) -> bool {
@@ -533,6 +580,13 @@ fn all_present(rows: &[&Row], column: usize) -> bool {
 /// Whether no value that `rows` have in `column` appears twice in `table`.
 /// The rows are part of the table.
 fn all_unique(table: &Table, rows: &[&Row], column: usize) -> bool {
+    if let Some(key) = table.keys.on(&table.schema, &[column]) {
+        return values_of(rows.iter().copied(), column).all(|value| {
+            let found = key.find(value).into_iter().flatten();
+            let has = |position: &&usize| table.value_at(**position, column) == Some(value);
+            found.filter(has).nth(1).is_none()
+        });
+    }
     let mut times_seen: HashMap<&DataType, usize> = values_of(rows.iter().copied(), column)
         .map(|value| (value, 0))
         .collect();
@@ -551,15 +605,34 @@ fn all_unique_together(table: &Table, rows: &[&Row], columns: &[usize]) -> bool 
     fn key<'a>(row: &'a Row, columns: &'a [usize]) -> Option<Vec<&'a DataType>> {
         columns.iter().map(|column| row.get(*column)).collect()
     }
+    if let Some(index) = table.keys.on(&table.schema, columns) {
+        return rows
+            .iter()
+            .filter_map(|row| key(row, columns))
+            .all(|values| {
+                let values: Vec<Option<DataType>> = values.into_iter().cloned().map(Some).collect();
+                let found = index.find_all(&values).into_iter().flatten();
+                let has = |position: &&usize| {
+                    let row = table.rows.get(**position);
+                    row.is_some_and(|row| {
+                        (columns.iter().zip(&values))
+                            .all(|(at, value)| row.get(*at) == value.as_ref())
+                    })
+                };
+                found.filter(has).nth(1).is_none()
+            });
+    }
     let mut times_seen: HashMap<Vec<&DataType>, usize> = (rows.iter())
         .filter_map(|row| Some((key(row, columns)?, 0)))
         .collect();
     // Few rows of the table have the first value of one of those.
     let firsts: HashSet<&DataType> = times_seen.keys().map(|key| key[0]).collect();
-    let alike = (table.rows.iter()).filter(|row| {
-        let first = row.get(columns[0]);
-        first.is_some_and(|first| firsts.contains(first))
-    });
+    let alike = (table.rows.iter())
+        .inspect(|_| filter::count_read(1))
+        .filter(|row| {
+            let first = row.get(columns[0]);
+            first.is_some_and(|first| firsts.contains(first))
+        });
     let mut keys = alike.filter_map(|row| key(row, columns));
     keys.all(|key| match times_seen.get_mut(&key) {
         Some(times) => {
@@ -573,6 +646,10 @@ fn all_unique_together(table: &Table, rows: &[&Row], columns: &[usize]) -> bool 
 /// Whether every value that `rows` have in `column` is in `ref_column` of
 /// `parent`.
 fn all_found(parent: &Table, ref_column: usize, rows: &[&Row], column: usize) -> bool {
+    if let Some(key) = parent.keys.on(&parent.schema, &[ref_column]) {
+        return values_of(rows.iter().copied(), column)
+            .all(|value| parent.has_at(key.find(value), ref_column, value));
+    }
     let mut missing: HashSet<&DataType> = values_of(rows.iter().copied(), column).collect();
     for value in values_of(&parent.rows, ref_column) {
         if missing.is_empty() {
@@ -875,7 +952,7 @@ fn reference(
         }
     };
     Ok(Reference {
-        table: names::plain(table),
+        table: names::plain(table, "a table")?,
         column: column.value.clone(),
         on_delete: action("DELETE", on_delete)?,
         on_update: action("UPDATE", on_update)?,
@@ -1046,7 +1123,7 @@ mod tests {
                 table.add_row(vec![Some(DataType::Integer(*id))]).unwrap();
             }
             let lost = HashSet::from([1, 2].map(DataType::Integer));
-            message(check_lost(&after, "p", "id", &lost))
+            message(check_lost(&after, &HashMap::new(), "p", "id", &lost))
         };
         let failed = "Constraint violation: FOREIGN KEY constraint failed: c.p references p.id";
 
@@ -1057,7 +1134,10 @@ mod tests {
         let lost = HashSet::from([DataType::Integer(2)]);
         // Nothing points to `c`, nor to other columns of `p`.
         for (table, column) in [("c", "p"), ("p", "other"), ("gone", "id")] {
-            assert_eq!(message(check_lost(&before, table, column, &lost)), "ok");
+            assert_eq!(
+                message(check_lost(&before, &HashMap::new(), table, column, &lost)),
+                "ok"
+            );
         }
     }
 
@@ -1085,7 +1165,7 @@ mod tests {
         check_rows(&tables, "c", &positions, &HashSet::from(["a"])).unwrap();
         check_rows(&tables, "p", &positions, &HashSet::from(["id"])).unwrap();
         let lost = (0..ROWS).map(DataType::Integer).collect();
-        check_lost(&tables, "p", "id", &lost).unwrap();
+        check_lost(&tables, &HashMap::new(), "p", "id", &lost).unwrap();
         // One pass takes a fraction of a second, even without optimizations;
         // a pass per row would be 2.5 billion comparisons for each check.
         assert!(started.elapsed() < std::time::Duration::from_secs(20));

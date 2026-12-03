@@ -41,6 +41,8 @@ pub struct Index {
     /// The rows holding each value: never an empty list, always in ascending
     /// order and without repeats.
     entries: Entries,
+    /// How many rows it has.
+    rows: usize,
 }
 
 /// What the rows are in the order of.
@@ -143,6 +145,7 @@ impl Index {
             keys,
             condition,
             index_type,
+            rows: 0,
         }
     }
 
@@ -191,7 +194,7 @@ impl Index {
     /// [`Index::rebuild`] is much faster.
     pub fn remove(&mut self, value: &DataType, row_index: usize) {
         if let Entries::One(entries) = &mut self.entries {
-            take_row(entries, value, row_index);
+            self.rows -= usize::from(take_row(entries, value, row_index));
         }
     }
 
@@ -205,26 +208,28 @@ impl Index {
     }
 
     pub(crate) fn add(&mut self, place: Place, row_index: usize) {
-        match (&mut self.entries, place) {
+        let added = match (&mut self.entries, place) {
             (Entries::One(entries), Place::One(value)) => {
-                add_row(entries.entry(value).or_default(), row_index);
+                add_row(entries.entry(value).or_default(), row_index)
             }
             (Entries::Several(entries), Place::Several(fields)) => {
-                add_row(entries.entry(fields).or_default(), row_index);
+                add_row(entries.entry(fields).or_default(), row_index)
             }
             // A place is of the index it was asked for.
-            _ => {}
-        }
+            _ => false,
+        };
+        self.rows += usize::from(added);
     }
 
     pub(crate) fn take(&mut self, place: &Place, row_index: usize) {
-        match (&mut self.entries, place) {
+        let taken = match (&mut self.entries, place) {
             (Entries::One(entries), Place::One(value)) => take_row(entries, value, row_index),
             (Entries::Several(entries), Place::Several(fields)) => {
-                take_row(entries, fields, row_index);
+                take_row(entries, fields, row_index)
             }
-            _ => {}
-        }
+            _ => false,
+        };
+        self.rows -= usize::from(taken);
     }
 
     /// Moves a row from one place to another, at the cost of
@@ -244,7 +249,8 @@ impl Index {
     /// Takes out the rows at some positions, in ascending order, which were
     /// deleted. Those after them move up.
     pub(crate) fn rows_deleted(&mut self, deleted: &[usize]) {
-        let keep = |rows: &mut Vec<usize>| {
+        let mut left = 0;
+        let mut keep = |rows: &mut Vec<usize>| {
             rows.retain_mut(|row| match deleted.binary_search(row) {
                 Ok(_) => false,
                 Err(before) => {
@@ -252,12 +258,36 @@ impl Index {
                     true
                 }
             });
+            left += rows.len();
             !rows.is_empty()
         };
         match &mut self.entries {
             Entries::One(entries) => entries.retain(|_, rows| keep(rows)),
             Entries::Several(entries) => entries.retain(|_, rows| keep(rows)),
         }
+        self.rows = left;
+    }
+
+    /// Makes room for rows that are put back at some positions, in ascending
+    /// order, as they were before they were deleted. Those after them move
+    /// down. The rows put back are not in it.
+    pub(crate) fn rows_put_back(&mut self, positions: &[usize]) {
+        // Where each would be among the rows that stayed.
+        let among: Vec<usize> = positions.iter().enumerate().map(|(n, at)| at - n).collect();
+        let shift = |rows: &mut Vec<usize>| {
+            for row in rows {
+                *row += among.partition_point(|at| at <= row);
+            }
+        };
+        match &mut self.entries {
+            Entries::One(entries) => entries.values_mut().for_each(shift),
+            Entries::Several(entries) => entries.values_mut().for_each(shift),
+        }
+    }
+
+    /// How many rows it has.
+    pub(crate) fn len(&self) -> usize {
+        self.rows
     }
 
     /// Name of the table the index belongs to.
@@ -383,6 +413,7 @@ impl Index {
             Entries::One(entries) => entries.clear(),
             Entries::Several(entries) => entries.clear(),
         }
+        self.rows = 0;
     }
 
     fn fill(&mut self, reader: &Reader, table: &Table) -> Result<(), FerrousDBError> {
@@ -392,10 +423,11 @@ impl Index {
                     continue;
                 };
                 // Only the first row with a value needs a copy of it.
-                match entries.get_mut(value) {
+                let added = match entries.get_mut(value) {
                     Some(rows) => add_row(rows, row_index),
                     None => add_row(entries.entry(value.clone()).or_default(), row_index),
-                }
+                };
+                self.rows += usize::from(added);
             }
             return Ok(());
         }
@@ -405,6 +437,30 @@ impl Index {
             }
         }
         Ok(())
+    }
+
+    /// Makes its entries again of the places of some rows, in the order of
+    /// the rows. All are made at once, which takes less time than adding the
+    /// rows one by one when their values are many.
+    pub(crate) fn fill_with(&mut self, places: impl Iterator<Item = (Place, usize)>) {
+        match &mut self.entries {
+            Entries::One(entries) => {
+                let places = places.filter_map(|(place, row)| match place {
+                    Place::One(value) => Some((value, row)),
+                    Place::Several(_) => None,
+                });
+                *entries = grouped(places.collect());
+                self.rows = entries.values().map(Vec::len).sum();
+            }
+            Entries::Several(entries) => {
+                let places = places.filter_map(|(place, row)| match place {
+                    Place::Several(fields) => Some((fields, row)),
+                    Place::One(_) => None,
+                });
+                *entries = grouped(places.collect());
+                self.rows = entries.values().map(Vec::len).sum();
+            }
+        }
     }
 
     /// Whether any row holds `value`: what UNIQUE asks of a new row.
@@ -606,25 +662,55 @@ fn add_columns(columns: &mut Vec<usize>, named: Vec<&Column>) -> Result<(), Ferr
     Ok(())
 }
 
-/// Adds a row to the rows holding a value, keeping them in order.
-fn add_row(rows: &mut Vec<usize>, row_index: usize) {
+/// The rows of each value, of rows in their order.
+fn grouped<K: Ord>(mut places: Vec<(K, usize)>) -> BTreeMap<K, Vec<usize>> {
+    // Stable, so that the rows of a value stay in their order.
+    places.sort_by(|one, other| one.0.cmp(&other.0));
+    let mut grouped: Vec<(K, Vec<usize>)> = Vec::new();
+    for (key, row) in places {
+        match grouped.last_mut() {
+            Some((last, rows)) if *last == key => {
+                add_row(rows, row);
+            }
+            _ => grouped.push((key, vec![row])),
+        }
+    }
+    // In order already, which it is quicker to make a map of.
+    grouped.into_iter().collect()
+}
+
+/// Adds a row to the rows holding a value, keeping them in order. Says whether
+/// it was not there.
+fn add_row(rows: &mut Vec<usize>, row_index: usize) -> bool {
     if rows.last().is_none_or(|&last| last < row_index) {
         rows.push(row_index);
-    } else if let Err(position) = rows.binary_search(&row_index) {
-        rows.insert(position, row_index);
+        return true;
+    }
+    match rows.binary_search(&row_index) {
+        Ok(_) => false,
+        Err(position) => {
+            rows.insert(position, row_index);
+            true
+        }
     }
 }
 
-fn take_row<K: Ord>(entries: &mut BTreeMap<K, Vec<usize>>, key: &K, row_index: usize) {
+/// Takes a row out of the rows holding a value. Says whether it was there.
+fn take_row<K: Ord>(entries: &mut BTreeMap<K, Vec<usize>>, key: &K, row_index: usize) -> bool {
     let Some(rows) = entries.get_mut(key) else {
-        return;
+        return false;
     };
-    if let Ok(position) = rows.binary_search(&row_index) {
-        rows.remove(position);
-    }
+    let taken = match rows.binary_search(&row_index) {
+        Ok(position) => {
+            rows.remove(position);
+            true
+        }
+        Err(_) => false,
+    };
     if rows.is_empty() {
         entries.remove(key);
     }
+    taken
 }
 
 #[cfg(test)]
@@ -671,6 +757,24 @@ mod tests {
             assert!(!rows.is_empty(), "no rows for {:?}", value);
             assert!(rows.is_sorted_by(|a, b| a < b), "{:?}: {:?}", value, rows);
         }
+    }
+
+    #[test]
+    fn rows_that_are_put_back_go_where_they_were() {
+        let mut index = btree(&[(1, 0), (2, 1), (1, 2), (3, 3), (2, 4), (4, 5)]);
+        assert_eq!(index.len(), 6);
+        let before = index.clone();
+        index.rows_deleted(&[1, 3, 4]);
+        assert_eq!(index.len(), 3);
+        assert_eq!(index.find(&int(4)), Some(&vec![2]));
+        index.rows_put_back(&[1, 3, 4]);
+        for (value, row) in [(2, 1), (3, 3), (2, 4)] {
+            index.insert(int(value), row);
+        }
+        assert_eq!(index, before);
+        index.insert(int(4), 5);
+        index.remove(&int(9), 0);
+        assert_eq!(index.len(), 6, "neither is a row more or less");
     }
 
     #[test]

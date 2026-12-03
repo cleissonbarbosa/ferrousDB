@@ -41,23 +41,27 @@ impl Drop for Running {
 
 /// The time of the statement, in UTC, as `2026-11-29 18:05:00`.
 pub(super) fn now() -> String {
+    written(now_millis().div_euclid(1000))
+}
+
+/// The time of the statement, in milliseconds since the start of 1970.
+pub(super) fn now_millis() -> i64 {
     let moment = MOMENT.get().unwrap_or_else(SystemTime::now);
-    let seconds = match moment.duration_since(UNIX_EPOCH) {
-        Ok(after) => i64::try_from(after.as_secs()).unwrap_or(i64::MAX),
-        // A part of a second before it is in the second before.
+    match moment.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
+        // A part of a millisecond before it is in the millisecond before.
         Err(before) => {
             let before = before.duration();
-            let whole = i64::try_from(before.as_secs()).unwrap_or(i64::MAX);
-            -whole - i64::from(before.subsec_nanos() > 0)
+            let whole = i64::try_from(before.as_millis()).unwrap_or(i64::MAX);
+            -whole - i64::from(before.subsec_nanos() % 1_000_000 > 0)
         }
-    };
-    written(seconds)
+    }
 }
 
 /// A number of seconds since the start of 1970 as a date and a time.
 fn written(seconds: i64) -> String {
     const DAY: i64 = 24 * 60 * 60;
-    let (year, month, day) = date(seconds.div_euclid(DAY));
+    let (year, month, day) = civil(seconds.div_euclid(DAY));
     let second = seconds.rem_euclid(DAY);
     format!(
         "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
@@ -72,7 +76,7 @@ fn written(seconds: i64) -> String {
 ///
 /// Years are counted from March, so that the day a leap year adds is the last
 /// one. The calendar repeats itself every 400 of them.
-fn date(days: i64) -> (i64, i64, i64) {
+pub(super) fn civil(days: i64) -> (i64, i64, i64) {
     const CYCLE: i64 = 146_097;
     let days = days + 719_468;
     let day_of_cycle = days.rem_euclid(CYCLE);
@@ -117,9 +121,9 @@ mod tests {
     /// Every day follows the one before it.
     #[test]
     fn no_day_is_left_out() {
-        let mut before = date(-1_000_000);
+        let mut before = civil(-1_000_000);
         for days in -999_999..1_000_000 {
-            let (year, month, day) = date(days);
+            let (year, month, day) = civil(days);
             let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
             let length = |month| match month {
                 2 => 28 + i64::from(leap),

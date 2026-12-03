@@ -1,0 +1,19 @@
+CREATE TABLE sales (id INTEGER PRIMARY KEY, region TEXT, product TEXT, amount INTEGER, price REAL)
+;
+INSERT INTO sales VALUES
+  (1, 'north', 'apple', 10, 1.5),
+  (2, 'north', 'pear', 5, 2.0),
+  (3, 'south', 'apple', 7, 1.5),
+  (4, 'south', 'plum', NULL, 3.0),
+  (5, 'east', 'apple', 3, 1.25),
+  (6, 'east', 'pear', 8, 2.0)
+;
+SELECT group_concat(product) FROM sales WHERE region = 'north'
+;
+SELECT region, group_concat(product, '/') FROM sales GROUP BY region
+;
+SELECT string_agg(product, ',') FROM sales WHERE region = 'east'
+;
+SELECT group_concat(DISTINCT product) FROM sales
+;
+SELECT group_concat(DISTINCT product, '/') FROM sales

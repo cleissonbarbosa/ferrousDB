@@ -1,0 +1,11 @@
+CREATE TABLE t (a INTEGER, b TEXT)
+;
+INSERT INTO t VALUES (1, 'Apple'), (2, 'banana'), (NULL, NULL)
+;
+SELECT b FROM t WHERE b NOT LIKE '%an%'
+;
+SELECT 'abc' LIKE 'a_c'
+;
+SELECT b FROM t WHERE b LIKE 'a%'
+;
+SELECT b FROM t WHERE b LIKE 'A%'

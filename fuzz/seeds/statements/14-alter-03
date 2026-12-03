@@ -1,0 +1,9 @@
+CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)
+;
+INSERT INTO t VALUES (1, 'a'), (2, 'b')
+;
+ALTER TABLE t RENAME COLUMN name TO title
+;
+SELECT title FROM t
+;
+SELECT name FROM t

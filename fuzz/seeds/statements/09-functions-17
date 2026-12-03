@@ -1,0 +1,45 @@
+SELECT date('2024-03-15')
+;
+SELECT time('2024-03-15 10:20:30')
+;
+SELECT datetime('2024-03-15 10:20:30')
+;
+SELECT date('2024-03-15', '+1 month')
+;
+SELECT datetime('2024-01-31 10:20:30', '+1 month', 'start of day')
+;
+SELECT date('2024-03-15', 'weekday 0'), date('2024-03-15', 'start of year')
+;
+SELECT datetime(1710460800, 'unixepoch'), date(2460384.5)
+;
+SELECT datetime(1710460800, 'auto'), datetime(2460384.5, 'auto')
+;
+SELECT datetime(2460384.5, 'julianday')
+;
+SELECT datetime('2024-03-15T10:20:30Z'), datetime('2024-03-15 10:20:30+02:00')
+;
+SELECT datetime('2024-03-15 10:20:30', '+02:00')
+;
+SELECT datetime('2024-03-15 10:20:30', '-0001-02-03 04:05:06')
+;
+SELECT datetime('2024-03-15 10:20:30', 'end of month')
+;
+SELECT date('9999-12-15', 'end of month')
+;
+SELECT date('2024-01-31', '+1 month', 'floor'), date('2024-01-31', '+1 month', 'ceiling')
+;
+SELECT date('2024-03-15', 'weekday -1')
+;
+SELECT datetime('2024-03-15', 'subsec')
+;
+SELECT time('10:20:30.9999')
+;
+SELECT date('0000-01-01', '-1 day')
+;
+SELECT date(date('0000-01-01', '-1 day'))
+;
+SELECT date('-4713-11-24', '-1 day')
+;
+SELECT date('2024-02-30')
+;
+SELECT date('2024-03-15', 'localtime')

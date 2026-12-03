@@ -20,7 +20,7 @@ use sqlparser::{
 
 use super::{
     condition::Condition,
-    db::FerrousDB,
+    db::{FerrousDB, InsertSource},
     error_handling::FerrousDBError,
     names::sql_name,
     params::token_of,
@@ -396,7 +396,9 @@ impl Attempt<'_> {
                 columns,
                 rows,
             } => {
-                let rows = self.db.planned_insert(&table, columns, rows)?;
+                let rows = self
+                    .db
+                    .planned_insert(&table, columns, InsertSource::Values(rows))?;
                 self.insert(&table, rows)
             }
             SQLCommand::Update {
@@ -538,7 +540,8 @@ impl FerrousDB {
                 rows,
             } => {
                 let db = without_rows(&table)?;
-                db.planned_insert(&table, columns, rows).map(|_| ())
+                db.planned_insert(&table, columns, InsertSource::Values(rows))
+                    .map(|_| ())
             }
             SQLCommand::Update {
                 table,

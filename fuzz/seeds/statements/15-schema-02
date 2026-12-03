@@ -1,0 +1,11 @@
+CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'x')
+;
+CREATE INDEX t_name ON t (name)
+;
+INSERT INTO t VALUES (1, 'a')
+;
+PRAGMA table_info(t)
+;
+SELECT name, type FROM pragma_table_info('t')
+;
+PRAGMA index_list(t)

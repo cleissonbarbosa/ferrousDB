@@ -5,6 +5,10 @@
 //! between leaves the file as it was at BEGIN, and so does one that drops the
 //! database. COMMIT writes the file once, whatever the number of statements,
 //! which is also why a transaction is the way to load many rows.
+//!
+//! Each savepoint keeps a snapshot of the full contents in memory. A savepoint
+//! that opens a transaction shares its snapshot with the transaction itself.
+//! Releasing that savepoint commits the transaction.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -18,8 +22,38 @@ use super::{
 pub(super) struct Transaction {
     /// What ROLLBACK puts back. Shared, because the database is copied.
     before: Arc<Contents>,
-    /// Begun by [`FerrousDB::transaction`], the only one that can end it.
-    scoped: bool,
+    origin: Origin,
+    savepoints: Vec<Savepoint>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    Begin,
+    Scoped,
+    Savepoint,
+}
+
+#[derive(Clone, Debug)]
+struct Savepoint {
+    name: String,
+    before: Arc<Contents>,
+}
+
+impl Transaction {
+    fn new(before: Arc<Contents>, origin: Origin) -> Self {
+        Self {
+            before,
+            origin,
+            savepoints: Vec::new(),
+        }
+    }
+}
+
+impl PartialEq for Savepoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.name.eq_ignore_ascii_case(&other.name)
+            && (Arc::ptr_eq(&self.before, &other.before) || self.before == other.before)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,21 +64,46 @@ struct Contents {
     triggers: HashMap<String, Trigger>,
 }
 
+impl Contents {
+    fn of(db: &FerrousDB) -> Self {
+        Self {
+            tables: db.tables.clone(),
+            indexes: db.indexes.clone(),
+            views: db.views.clone(),
+            triggers: db.triggers.clone(),
+        }
+    }
+
+    fn restore(self, db: &mut FerrousDB) {
+        db.tables = self.tables;
+        db.indexes = self.indexes;
+        db.views = self.views;
+        db.triggers = self.triggers;
+    }
+}
+
 /// The function that ends the transaction of a database does not see the
 /// copies of it, so those have one that is ended as any other.
 impl Clone for Transaction {
     fn clone(&self) -> Self {
         Transaction {
             before: Arc::clone(&self.before),
-            scoped: false,
+            origin: match self.origin {
+                Origin::Scoped => Origin::Begin,
+                origin => origin,
+            },
+            savepoints: self.savepoints.clone(),
         }
     }
 }
 
-/// Two databases are only equal if rolling them back leaves them equal too.
+/// Compare what rollback and release would do. The scope of a closure is
+/// ignored so that a database and its clone compare equal inside the closure.
 impl PartialEq for Transaction {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.before, &other.before) || self.before == other.before
+        (self.origin == Origin::Savepoint) == (other.origin == Origin::Savepoint)
+            && (Arc::ptr_eq(&self.before, &other.before) || self.before == other.before)
+            && self.savepoints == other.savepoints
     }
 }
 
@@ -58,11 +117,11 @@ impl FerrousDB {
     ///
     /// Fails if a transaction is already open.
     pub fn begin(&mut self) -> Result<(), FerrousDBError> {
-        self.start(false)
+        self.start(Origin::Begin)
     }
 
-    /// Writes every change made since [`FerrousDB::begin`] to the file, all or
-    /// none, and ends the transaction.
+    /// Writes every change in the open transaction to the file, all or none,
+    /// and ends the transaction.
     ///
     /// If they cannot be written, nothing changes: the transaction stays open,
     /// with its changes, and can be committed again or rolled back.
@@ -71,8 +130,7 @@ impl FerrousDB {
         self.write_changes()
     }
 
-    /// Puts the database back as it was at [`FerrousDB::begin`] and ends the
-    /// transaction.
+    /// Restores the state before the transaction opened and ends it.
     pub fn rollback(&mut self) -> Result<(), FerrousDBError> {
         self.check_can_end("ROLLBACK")?;
         self.give_up_changes();
@@ -89,38 +147,68 @@ impl FerrousDB {
     /// back to how it was before.
     ///
     /// `work` cannot end the transaction by itself: it returns an error to
-    /// have it rolled back.
+    /// have it rolled back. It can use SQL savepoints within the transaction.
     pub fn transaction<T>(
         &mut self,
         work: impl FnOnce(&mut FerrousDB) -> Result<T, FerrousDBError>,
     ) -> Result<T, FerrousDBError> {
-        self.start(true)?;
+        self.start(Origin::Scoped)?;
         let scope = RollbackOnDrop(self);
         let result = work(scope.0)?;
         scope.0.write_changes()?;
         Ok(result)
     }
 
-    fn start(&mut self, scoped: bool) -> Result<(), FerrousDBError> {
+    pub(super) fn savepoint(&mut self, name: String) {
+        let before = Arc::new(Contents::of(self));
+        let transaction = self
+            .transaction
+            .get_or_insert_with(|| Transaction::new(Arc::clone(&before), Origin::Savepoint));
+        transaction.savepoints.push(Savepoint { name, before });
+    }
+
+    pub(super) fn rollback_to(&mut self, name: &str) -> Result<(), FerrousDBError> {
+        let (transaction, at) = self.find_savepoint(name)?;
+        let before = Contents::clone(&transaction.savepoints[at].before);
+        transaction.savepoints.truncate(at + 1);
+        before.restore(self);
+        Ok(())
+    }
+
+    pub(super) fn release(&mut self, name: &str) -> Result<(), FerrousDBError> {
+        let (transaction, at) = self.find_savepoint(name)?;
+        if at == 0 && transaction.origin == Origin::Savepoint {
+            // Keep every savepoint until the commit succeeds, so it can be retried.
+            self.write_changes()
+        } else {
+            transaction.savepoints.truncate(at);
+            Ok(())
+        }
+    }
+
+    fn find_savepoint(&mut self, name: &str) -> Result<(&mut Transaction, usize), FerrousDBError> {
+        let missing = || error(&format!("No such savepoint: {name}"));
+        let transaction = self.transaction.as_mut().ok_or_else(missing)?;
+        let at = transaction
+            .savepoints
+            .iter()
+            .rposition(|savepoint| savepoint.name.eq_ignore_ascii_case(name))
+            .ok_or_else(missing)?;
+        Ok((transaction, at))
+    }
+
+    fn start(&mut self, origin: Origin) -> Result<(), FerrousDBError> {
         if self.in_transaction() {
             return Err(error("A transaction is already open"));
         }
-        self.transaction = Some(Transaction {
-            before: Arc::new(Contents {
-                tables: self.tables.clone(),
-                indexes: self.indexes.clone(),
-                views: self.views.clone(),
-                triggers: self.triggers.clone(),
-            }),
-            scoped,
-        });
+        self.transaction = Some(Transaction::new(Arc::new(Contents::of(self)), origin));
         Ok(())
     }
 
     fn check_can_end(&self, statement: &str) -> Result<(), FerrousDBError> {
         match &self.transaction {
             None => Err(error(&format!("There is no transaction to {}", statement))),
-            Some(transaction) if transaction.scoped => Err(error(&format!(
+            Some(transaction) if transaction.origin == Origin::Scoped => Err(error(&format!(
                 "{} cannot end a transaction begun by FerrousDB::transaction",
                 statement
             ))),
@@ -147,11 +235,11 @@ impl FerrousDB {
     /// Ends the transaction without saving, if there is one.
     fn give_up_changes(&mut self) {
         if let Some(transaction) = self.transaction.take() {
-            let before = Arc::unwrap_or_clone(transaction.before);
-            self.tables = before.tables;
-            self.indexes = before.indexes;
-            self.views = before.views;
-            self.triggers = before.triggers;
+            let Transaction {
+                before, savepoints, ..
+            } = transaction;
+            drop(savepoints);
+            Arc::unwrap_or_clone(before).restore(self);
         }
     }
 }

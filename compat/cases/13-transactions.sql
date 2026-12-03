@@ -60,11 +60,32 @@ ROLLBACK;
 
 -- # SAVEPOINT, RELEASE and ROLLBACK TO
 
--- Outside a transaction, SQLite starts one.
+-- An outer savepoint opens a transaction.
 SAVEPOINT s;
 INSERT INTO t VALUES (2);
 SAVEPOINT inner_one;
 INSERT INTO t VALUES (3);
+SAVEPOINT later;
+INSERT INTO t VALUES (4);
+ROLLBACK TRANSACTION TO SAVEPOINT inner_one;
+-- Rolling back removed the later savepoint.
+RELEASE later;
+INSERT INTO t VALUES (5);
 ROLLBACK TO inner_one;
-RELEASE s;
-SELECT a FROM t;
+RELEASE SAVEPOINT s;
+SELECT a FROM t ORDER BY a;
+
+-- # Savepoints with the same name
+
+BEGIN;
+SAVEPOINT repeated;
+INSERT INTO t VALUES (6);
+SAVEPOINT RePeAtEd;
+INSERT INTO t VALUES (7);
+RELEASE repeated;
+SELECT a FROM t ORDER BY a;
+ROLLBACK TO REPEATED;
+RELEASE repeated;
+INSERT INTO t VALUES (8);
+ROLLBACK;
+SELECT a FROM t ORDER BY a;

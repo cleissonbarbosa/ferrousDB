@@ -1,4 +1,5 @@
-//! Matching of `LIKE`, where `%` stands for any text and `_` for any character.
+//! Matching of `LIKE`, where `%` stands for any text and `_` for any
+//! character, and of `GLOB`, where `*` and `?` do.
 
 use std::str::Chars;
 
@@ -66,6 +67,79 @@ pub(crate) fn is_like(text: &str, pattern: &str, escape: Option<char>, case: boo
         }
         text = text_left.clone();
         pattern = pattern_left.clone();
+    }
+}
+
+/// Whether `text` is matched by the pattern of a `GLOB`, as in SQLite: `*`
+/// stands for any text, `?` for any character and `[...]` for one of the
+/// characters between the brackets, where `a-z` is a range of them, `^` first
+/// means any other and `]` first is itself. Capitals are told apart. A pattern
+/// with a `[` that is not closed matches nothing.
+pub(crate) fn is_glob(text: &str, pattern: &str) -> bool {
+    let text: Vec<char> = text.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+    let (mut at, mut wanted) = (0, 0);
+    // Where to go on after the last `*`, which is first taken for as little
+    // text as possible. The ones before it never need to take more.
+    let mut again: Option<(usize, usize)> = None;
+    loop {
+        let found = text.get(at).copied();
+        let matched = match (pattern.get(wanted), found) {
+            (Some('*'), _) => {
+                again = Some((at, wanted + 1));
+                wanted += 1;
+                continue;
+            }
+            (None, None) => return true,
+            (None, Some(_)) | (Some(_), None) => None,
+            (Some('?'), Some(_)) => Some(wanted + 1),
+            (Some('['), Some(found)) => match one_of(&pattern, wanted, found) {
+                Some((true, after)) => Some(after),
+                Some((false, _)) => None,
+                None => return false,
+            },
+            (Some(expected), Some(found)) => (*expected == found).then_some(wanted + 1),
+        };
+        if let Some(after) = matched {
+            at += 1;
+            wanted = after;
+            continue;
+        }
+        match &mut again {
+            Some((start, after)) if *start < text.len() => {
+                *start += 1;
+                (at, wanted) = (*start, *after);
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether `found` is one of the characters of the brackets that open at
+/// `open` in `pattern`, and where they close. `None` if they do not.
+fn one_of(pattern: &[char], open: usize, found: char) -> Option<(bool, usize)> {
+    let mut at = open + 1;
+    let negated = pattern.get(at) == Some(&'^');
+    if negated {
+        at += 1;
+    }
+    let mut is_one = false;
+    let first = at;
+    loop {
+        let start = *pattern.get(at)?;
+        if start == ']' && at > first {
+            return Some((is_one != negated, at + 1));
+        }
+        match (pattern.get(at + 1), pattern.get(at + 2)) {
+            (Some('-'), Some(&end)) if end != ']' => {
+                is_one |= (start..=end).contains(&found);
+                at += 3;
+            }
+            _ => {
+                is_one |= start == found;
+                at += 1;
+            }
+        }
     }
 }
 
@@ -203,11 +277,50 @@ mod tests {
     }
 
     #[test]
+    fn a_glob_is_matched_as_in_sqlite() {
+        for (text, pattern, expected) in [
+            ("abc", "a*", true),
+            ("abc", "A*", false),
+            ("abc", "a?c", true),
+            ("abc", "a?", false),
+            ("", "*", true),
+            ("", "?", false),
+            ("abc", "*c", true),
+            ("abc", "*b", false),
+            ("a*c", "a[*]c", true),
+            ("abc", "a[*]c", false),
+            ("a[bc]c", "a[[]bc]c", true),
+            ("abc", "a[^x]c", true),
+            ("axc", "a[^x]c", false),
+            ("abc", "a[a-c]c", true),
+            ("adc", "a[a-c]c", false),
+            ("a", "[", false),
+            ("a", "*[", false),
+            ("a]", "[]]*", false),
+            ("]a", "[]]*", true),
+            ("b", "[!a]", false),
+            ("!", "[!a]", true),
+            ("-", "[a-]", true),
+            ("-", "[-a]", true),
+            ("b", "[-a]", false),
+            ("é😀", "??", true),
+            ("é😀", "[é][😀]", true),
+            ("aXb", "a*b", true),
+            ("ab%_", "ab%_", true),
+        ] {
+            assert_eq!(is_glob(text, pattern), expected, "{text} GLOB {pattern}");
+        }
+    }
+
+    #[test]
     fn many_wildcards_do_not_take_forever() {
         let text = "a".repeat(20_000);
         let pattern = format!("{}b", "a%".repeat(100));
         assert_eq!(is_like(&text, &pattern, None, true), Some(false));
         let pattern = "%a".repeat(100);
         assert_eq!(is_like(&text, &pattern, None, true), Some(true));
+        let pattern = format!("{}b", "a*".repeat(100));
+        assert!(!is_glob(&text, &pattern));
+        assert!(is_glob(&text, &"*a".repeat(100)));
     }
 }

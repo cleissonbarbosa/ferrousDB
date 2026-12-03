@@ -1,0 +1,27 @@
+SELECT printf('%05.2f|%d|%s', 3.14159, 42, 'x')
+;
+SELECT format('%s!', 'hi')
+;
+SELECT printf('%-5s|%+d|%x|%.1f|%%', 'ab', 3, 255, 0.25)
+;
+SELECT printf('%s|%d', NULL, NULL)
+;
+SELECT printf('%s', 12)
+;
+SELECT printf('%-05d|%+x|% d|%05s', 42, 255, 7, 'ab')
+;
+SELECT printf('%5%|%.3s|%-4d|', 'abcdef', 7)
+;
+SELECT printf('%08.3f|%+.2f|%.0f', -3.14159, 2.5, 0.5)
+;
+SELECT printf('%.4f', 100.00855)
+;
+SELECT printf('%.20f', 0.1)
+;
+SELECT printf('%d%%', 50)
+;
+SELECT hex(printf('%s', 'a' || char(0) || 'b'))
+;
+SELECT printf('%c', 65)
+;
+SELECT printf('%F', 1.25)

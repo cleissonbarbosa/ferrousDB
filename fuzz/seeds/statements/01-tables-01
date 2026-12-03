@@ -1,0 +1,9 @@
+CREATE TABLE src (a INTEGER, b TEXT)
+;
+INSERT INTO src VALUES (1, 'x'), (2, 'y')
+;
+CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, score REAL, photo BLOB)
+;
+INSERT INTO people VALUES (1, 'Ann', 31, 9.5, X'00FF')
+;
+SELECT * FROM people

@@ -1,0 +1,7 @@
+CREATE TABLE t (a INTEGER, b TEXT)
+;
+INSERT INTO t VALUES (1, 'Apple'), (2, 'banana'), (NULL, NULL)
+;
+SELECT CASE WHEN a > 1 THEN 'big' WHEN a = 1 THEN 'one' ELSE 'none' END FROM t
+;
+SELECT CASE a WHEN 1 THEN 'x' WHEN 2 THEN 'y' END FROM t

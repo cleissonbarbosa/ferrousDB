@@ -1,0 +1,11 @@
+PRAGMA foreign_keys = ON
+;
+CREATE TABLE t (a INTEGER CHECK (a > 0), b TEXT, CONSTRAINT short CHECK (length(b) < 5))
+;
+INSERT INTO t VALUES (1, 'ok')
+;
+INSERT INTO t VALUES (0, 'ok')
+;
+INSERT INTO t VALUES (1, 'too long')
+;
+INSERT INTO t VALUES (NULL, NULL)

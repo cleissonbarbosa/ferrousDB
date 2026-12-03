@@ -54,7 +54,7 @@ jobs:
       - run: cargo test --locked
 
   msrv:
-    name: Library and REPL (minimum Rust)
+    name: Library, REPL and compat (minimum Rust)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -72,8 +72,10 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: msrv-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+            compat/target
+          key: msrv-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'compat/Cargo.toml', 'compat/Cargo.lock') }}
       - run: cargo test --locked
+      - run: cargo check --locked --manifest-path compat/Cargo.toml
 
   # The desktop client. It is a workspace of its own, in gui/.
   client:
@@ -140,6 +142,36 @@ jobs:
           restore-keys: compat-${{ steps.rust.outputs.version }}-
       - run: cargo test --locked
 
+  # The helpers of the fuzz targets, in fuzz/, a workspace of its own. The targets
+  # themselves need nightly and cargo-fuzz, and are run by hand (CLAUDE.md).
+  fuzz:
+    name: Fuzz helpers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: fuzz
+    steps:
+      - uses: actions/checkout@v6.0.0
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v5.0.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            fuzz/target
+          key: fuzz-${{ steps.rust.outputs.version }}-${{ hashFiles('fuzz/Cargo.lock') }}
+          restore-keys: fuzz-${{ steps.rust.outputs.version }}-
+      - run: cargo test --locked --lib
+
   # Fails on a known vulnerability; crates that are only unmaintained are listed as warnings.
   audit:
     name: Security audit
@@ -166,6 +198,7 @@ jobs:
       - run: cargo audit
       - run: cargo audit --file gui/Cargo.lock
       - run: cargo audit --file compat/Cargo.lock
+      - run: cargo audit --file fuzz/Cargo.lock
 
   fmt:
     name: Formatting (informational)

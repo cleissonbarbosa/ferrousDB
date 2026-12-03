@@ -1,0 +1,10 @@
+CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'x')
+;
+CREATE INDEX t_name ON t (name)
+;
+INSERT INTO t VALUES (1, 'a')
+;
+SELECT 1 -- to the end of the line
+
+;
+SELECT /* in the middle */ 2

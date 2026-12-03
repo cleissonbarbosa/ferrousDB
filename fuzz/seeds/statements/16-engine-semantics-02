@@ -1,0 +1,9 @@
+CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT)
+;
+CREATE TABLE b (id INTEGER PRIMARY KEY, name TEXT)
+;
+INSERT INTO a VALUES (1, 'z'), (2, 'x')
+;
+INSERT INTO b VALUES (1, 'b'), (2, 'a')
+;
+SELECT HEX(NULL) AS written

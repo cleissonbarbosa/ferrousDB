@@ -1,0 +1,19 @@
+CREATE TABLE sales (id INTEGER PRIMARY KEY, region TEXT, product TEXT, amount INTEGER, price REAL)
+;
+INSERT INTO sales VALUES
+  (1, 'north', 'apple', 10, 1.5),
+  (2, 'north', 'pear', 5, 2.0),
+  (3, 'south', 'apple', 7, 1.5),
+  (4, 'south', 'plum', NULL, 3.0),
+  (5, 'east', 'apple', 3, 1.25),
+  (6, 'east', 'pear', 8, 2.0)
+;
+SELECT region, count(*), sum(amount) FROM sales GROUP BY region
+;
+SELECT region, product, count(*) FROM sales GROUP BY region, product
+;
+SELECT product, sum(amount * price) FROM sales GROUP BY product
+;
+SELECT length(product), count(*) FROM sales GROUP BY length(product)
+;
+SELECT region, count(*) AS n FROM sales GROUP BY region ORDER BY n DESC, region

@@ -176,9 +176,16 @@ impl FerrousDB {
         if plan.name != name {
             self.check_free(&plan.name)?;
         }
+        table.rebuild_keys();
         self.tables.insert(plan.name.clone(), table);
         plan.check_definition(&self.tables)?;
         let computed = self.compute(&plan)?;
+        // Those that were computed have other values.
+        if !computed.is_empty() {
+            if let Some(table) = self.tables.get_mut(&plan.name) {
+                table.rebuild_keys();
+            }
+        }
         plan.check_rows(&self.tables, &computed)?;
         self.remake_indexes(&plan, &computed)?;
         self.check_triggers(&triggers, cannot)?;

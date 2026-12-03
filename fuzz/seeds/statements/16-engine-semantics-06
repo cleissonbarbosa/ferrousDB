@@ -1,0 +1,17 @@
+CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT)
+;
+CREATE TABLE b (id INTEGER PRIMARY KEY, name TEXT)
+;
+INSERT INTO a VALUES (1, 'z'), (2, 'x')
+;
+INSERT INTO b VALUES (1, 'b'), (2, 'a')
+;
+CREATE TABLE numbers (id INTEGER PRIMARY KEY, i INTEGER, r REAL)
+;
+INSERT INTO numbers VALUES (1, 7, 2.5)
+;
+UPDATE numbers SET i = CAST('x' AS INTEGER) WHERE 1 = 0
+;
+UPDATE numbers SET r = 9007199254740993 WHERE 1 = 0
+;
+SELECT id, i, r FROM numbers

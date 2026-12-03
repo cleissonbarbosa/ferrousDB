@@ -1,0 +1,13 @@
+CREATE TABLE src (a INTEGER, b TEXT)
+;
+INSERT INTO src VALUES (1, 'x'), (2, 'y')
+;
+CREATE TABLE ints (a INT)
+;
+CREATE TABLE bigints (a BIGINT)
+;
+CREATE TABLE smallints (a SMALLINT)
+;
+CREATE TABLE tinyints (a TINYINT)
+;
+CREATE TABLE int8s (a INT8)

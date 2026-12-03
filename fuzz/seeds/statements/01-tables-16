@@ -1,0 +1,11 @@
+CREATE TABLE src (a INTEGER, b TEXT)
+;
+INSERT INTO src VALUES (1, 'x'), (2, 'y')
+;
+CREATE TABLE gone (a INTEGER)
+;
+DROP TABLE gone
+;
+DROP TABLE IF EXISTS gone
+;
+DROP TABLE gone

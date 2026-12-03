@@ -5,6 +5,7 @@ use super::{
     defaults,
     error_handling::FerrousDBError,
     generated,
+    keys::Keys,
     names::sql_name,
     row::{DataType, Real, Row, Slot, ROW_ID},
     scalar::CURRENT_TIMESTAMP,
@@ -378,12 +379,19 @@ pub struct Table {
     /// The constraints that are not kept in one of the columns.
     pub constraints: Vec<TableConstraint>,
     /// The rows of the table, in the order of their ids.
+    ///
+    /// After editing rows directly, call [`Table::rebuild_keys`] and rebuild
+    /// the database's named indexes with [`Index::rebuild`](crate::Index::rebuild).
+    /// [`Table::add_row`] maintains derived keys. Its callers still need to
+    /// maintain any named indexes. SQL statements maintain both.
     pub rows: Vec<Row>,
     /// The id of the next row that is added. Ids are not used again, unless
     /// what used them is rolled back.
     pub next_id: i64,
     /// Whether it is what a view shows, whose rows have no ids of their own.
     pub(crate) is_view: bool,
+    /// The indexes of its PRIMARY KEY and UNIQUE columns, which are not saved.
+    pub(crate) keys: Keys,
 }
 
 impl Table {
@@ -395,7 +403,29 @@ impl Table {
             rows: Vec::new(),
             next_id: 1,
             is_view: false,
+            keys: Keys::default(),
         }
+    }
+
+    /// Makes the indexes of its keys again, from its definition and its rows.
+    ///
+    /// Each `PRIMARY KEY` and `UNIQUE` has an index that the table keeps, which
+    /// the statements of the database keep up to date. One that changes
+    /// [`Table::rows`] or [`Table::schema`] in place, other than with
+    /// [`Table::add_row`], leaves them out of date, and has to call this
+    /// before the next statement: a key that is out of date may let a value
+    /// in twice, and may not find a row. [`FerrousDB::check_integrity`]
+    /// tells of one.
+    ///
+    /// [`FerrousDB::check_integrity`]: crate::FerrousDB::check_integrity
+    pub fn rebuild_keys(&mut self) {
+        self.keys = Keys::of(self);
+    }
+
+    /// What the indexes of its keys that are out of date are of, as they are
+    /// written: `PRIMARY KEY (id)` or `UNIQUE (a, b)`.
+    pub(crate) fn stale_keys(&self) -> Vec<String> {
+        self.keys.stale(self)
     }
 
     /// The foreign keys of the table, those of its columns first.
@@ -494,6 +524,24 @@ impl Table {
         }
     }
 
+    /// The value that the row at `position` has in the column at `column`.
+    pub(crate) fn value_at(&self, position: usize, column: usize) -> Option<&DataType> {
+        self.rows.get(position)?.get(column)
+    }
+
+    /// Whether one of the rows at `positions`, which an index gave, has `value`
+    /// in the column at `column`. An index that is out of date may tell of
+    /// rows that do not.
+    pub(crate) fn has_at(
+        &self,
+        positions: Option<&Vec<usize>>,
+        column: usize,
+        value: &DataType,
+    ) -> bool {
+        let mut positions = positions.into_iter().flatten();
+        positions.any(|position| self.value_at(*position, column) == Some(value))
+    }
+
     /// The position of the row with this id.
     pub fn row_with_id(&self, id: i64) -> Option<usize> {
         self.rows.binary_search_by_key(&id, |row| row.id).ok()
@@ -513,6 +561,8 @@ impl Table {
         })?;
         values.resize(self.schema.len(), None);
         self.rows.push(Row { id, values });
+        let position = self.rows.len() - 1;
+        self.keys.added(&self.rows[position..], position);
         Ok(id)
     }
 

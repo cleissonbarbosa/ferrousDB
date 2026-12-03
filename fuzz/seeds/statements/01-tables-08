@@ -1,0 +1,9 @@
+CREATE TABLE src (a INTEGER, b TEXT)
+;
+INSERT INTO src VALUES (1, 'x'), (2, 'y')
+;
+CREATE TABLE flags (a BOOLEAN)
+;
+INSERT INTO flags VALUES (TRUE), (FALSE)
+;
+SELECT a FROM flags

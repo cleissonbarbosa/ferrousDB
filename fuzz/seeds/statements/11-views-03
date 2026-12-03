@@ -1,0 +1,15 @@
+CREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept TEXT, salary INTEGER)
+;
+INSERT INTO emp VALUES (1, 'Ana', 'eng', 100), (2, 'Bia', 'eng', 120), (3, 'Caio', 'ops', 90)
+;
+CREATE TABLE depts (code TEXT, title TEXT)
+;
+INSERT INTO depts VALUES ('eng', 'Engineering'), ('ops', 'Operations')
+;
+CREATE VIEW by_dept AS SELECT dept, count(*) AS n, sum(salary) AS total FROM emp GROUP BY dept
+;
+SELECT * FROM by_dept
+;
+CREATE VIEW titled AS SELECT e.name, d.title FROM emp AS e JOIN depts AS d ON d.code = e.dept
+;
+SELECT * FROM titled

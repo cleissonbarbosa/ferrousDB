@@ -1,0 +1,7 @@
+CREATE TABLE src (a INTEGER, b TEXT)
+;
+INSERT INTO src VALUES (1, 'x'), (2, 'y')
+;
+CREATE TEMP TABLE scratch (a INTEGER)
+;
+INSERT INTO scratch VALUES (1)

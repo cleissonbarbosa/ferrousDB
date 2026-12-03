@@ -1,0 +1,19 @@
+CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)
+;
+INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 10, 'z')
+;
+CREATE TABLE kept (k INTEGER)
+;
+CREATE INDEX kept_k ON kept (k)
+;
+INSERT INTO kept VALUES (1), (2)
+;
+CREATE INDEX t_a ON t (a)
+;
+UPDATE t SET a = 20 WHERE id = 1
+;
+DELETE FROM t WHERE id = 2
+;
+SELECT id FROM t WHERE a = 20
+;
+SELECT id FROM t WHERE a = 10

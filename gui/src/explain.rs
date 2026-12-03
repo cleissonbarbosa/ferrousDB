@@ -137,6 +137,7 @@ pub fn problem(problem: &Problem) -> String {
             format!("O índice {name} é de uma coluna que não existe")
         }
         Fault::IndexOutOfDate(name) => format!("O índice {name} não confere com as linhas"),
+        Fault::KeyOutOfDate(key) => format!("O índice de {key} não confere com as linhas"),
         Fault::UnreadableView(_) => "Esta view não pode ser lida".to_string(),
         Fault::BrokenTogether(constraint) => format!(
             "{rows} que não {} a {}",
@@ -288,7 +289,7 @@ fn expression(plain: &str) -> Option<String> {
     }
     if let Some((_, expression)) = between(plain, "Unsupported expression, use ", ": ") {
         return Some(format!(
-            "A expressão {expression} não é aceita. Use valores, colunas, + - * / % ||, CASE, CAST e as funções LOWER, UPPER, LENGTH, TRIM, SUBSTR, REPLACE, ABS, COALESCE, NULLIF, HEX, RANDOMBLOB, JSON_VALID, JSON_TYPE, JSON_EXTRACT e CURRENT_TIMESTAMP."
+            "A expressão {expression} não é aceita. Use valores, colunas, os operadores + - * / % || & | << >> ~ -> ->>, CASE, CAST e as funções da referência de SQL (docs/sql.md)."
         ));
     }
     if let Some((_, cast)) = between(plain, "Unsupported conversion, use ", ": ") {
@@ -482,6 +483,9 @@ fn parse(detail: &str) -> String {
     if let Some(verb) = after("There is no transaction to ") {
         return format!("Não há transação aberta para o {verb}.");
     }
+    if plain.starts_with("EXPLAIN is supported only") {
+        return "O motor aceita EXPLAIN QUERY PLAN seguido de um SELECT.".to_string();
+    }
     if let Some(words) = after("Unsupported SQL command: ") {
         return format!("O motor não tem o comando {words}.");
     }
@@ -517,7 +521,7 @@ fn parse(detail: &str) -> String {
     }
     if let Some((condition, _)) = between(&plain, "Unsupported condition \"", "\": use") {
         return format!(
-            "A condição {condition} não é aceita. Use =, !=, <, <=, >, >=, LIKE, ILIKE, IN, BETWEEN, IS NULL, AND, OR, NOT e parênteses."
+            "A condição {condition} não é aceita. Use =, !=, <, <=, >, >=, LIKE, ILIKE, IN, BETWEEN, IS NULL, IS, IS NOT, GLOB, AND, OR, NOT e parênteses."
         );
     }
     if let Some((value, _)) = between(&plain, "Unsupported value ", ": use") {
@@ -823,8 +827,7 @@ fn parse_place(sql: &str, detail: &str) -> Option<Range<usize>> {
         .or_else(|| between(&plain, "Unsupported value ", ": use"))
         .or_else(|| between(&plain, "Unsupported value ", ": it is"))
         .or_else(|| {
-            between(&plain, "the functions LOWER", "CURRENT_TIMESTAMP: ")
-                .map(|(_, rest)| (rest, ""))
+            between(&plain, "Unsupported expression, use ", ": ").map(|(_, rest)| (rest, ""))
         })
         .or_else(|| between(&plain, " BY ", " is the same for every row"))
         .or_else(|| between(&plain, "Column '", "' has to be"));
@@ -1118,7 +1121,7 @@ mod tests {
                 "O valor 1e999 não é aceito",
             ),
             ("SELECT SUM(b) FROM t", "não é do tipo da coluna b"),
-            ("EXPLAIN SELECT * FROM t", "não tem o comando EXPLAIN"),
+            ("EXPLAIN SELECT * FROM t", "aceita EXPLAIN QUERY PLAN"),
             ("SELECT *", "Falta o FROM"),
             ("COMMIT", "Não há transação aberta para o COMMIT"),
             (
@@ -1273,6 +1276,7 @@ mod tests {
         assert_eq!(
             told,
             [
+                "O índice de UNIQUE (a) não confere com as linhas.",
                 "1 linha sem valor em uma coluna obrigatória, a partir da linha 2.",
                 "1 linha com valor repetido em uma coluna única, a partir da linha 3.",
                 "2 linhas que apontam para um valor que não está em mae.id, a partir da linha 1.",

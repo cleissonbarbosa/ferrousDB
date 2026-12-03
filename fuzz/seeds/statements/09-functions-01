@@ -1,0 +1,5 @@
+SELECT lower('ABC'), upper('abc'), length('hello'), length(NULL)
+;
+SELECT length('ção')
+;
+SELECT upper('ção')

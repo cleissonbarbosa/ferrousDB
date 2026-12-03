@@ -1,0 +1,20 @@
+CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER)
+;
+CREATE TABLE log (what TEXT, id INTEGER, value INTEGER)
+;
+INSERT INTO accounts VALUES (1, 100), (2, 50)
+;
+CREATE TABLE small (n INTEGER CHECK (n < 100))
+;
+CREATE VIEW rich AS SELECT id, balance FROM accounts WHERE balance > 60
+;
+CREATE TRIGGER twice AFTER INSERT ON accounts BEGIN
+  INSERT INTO log VALUES ('first', NEW.id, 1);
+  UPDATE accounts SET balance = balance * 2 WHERE id = NEW.id;
+END
+;
+INSERT INTO accounts VALUES (7, 3)
+;
+SELECT * FROM log
+;
+SELECT balance FROM accounts WHERE id = 7

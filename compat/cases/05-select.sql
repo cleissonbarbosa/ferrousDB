@@ -68,6 +68,7 @@ SELECT count(*) FROM sales WHERE id > 100;
 -- # total
 
 SELECT total(amount) FROM sales;
+SELECT total(amount) FROM sales WHERE id > 100;
 
 -- # GROUP BY
 
@@ -94,6 +95,8 @@ SELECT region, product, max(amount) FROM sales GROUP BY region;
 SELECT group_concat(product) FROM sales WHERE region = 'north';
 SELECT region, group_concat(product, '/') FROM sales GROUP BY region;
 SELECT string_agg(product, ',') FROM sales WHERE region = 'east';
+SELECT group_concat(DISTINCT product) FROM sales;
+SELECT group_concat(DISTINCT product, '/') FROM sales;
 
 -- # FILTER
 

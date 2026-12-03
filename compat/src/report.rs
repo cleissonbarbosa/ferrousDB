@@ -240,5 +240,7 @@ mod tests {
         assert_eq!(code("SELECT a\n  || b"), "`SELECT a \\|\\| b`");
         assert_eq!(code("a `b`"), "`` a `b` ``");
         assert_eq!(anchor("Joins and USING"), "joins-and-using");
+        let value = crate::outcome::Value::Text("A\0\n".to_owned());
+        assert_eq!(code(&value.to_string()), "`'A\\0\\n'`");
     }
 }

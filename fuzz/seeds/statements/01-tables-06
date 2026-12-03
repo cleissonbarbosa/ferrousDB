@@ -1,0 +1,11 @@
+CREATE TABLE src (a INTEGER, b TEXT)
+;
+INSERT INTO src VALUES (1, 'x'), (2, 'y')
+;
+CREATE TABLE numerics (a NUMERIC)
+;
+CREATE TABLE decimals (a DECIMAL(10, 2))
+;
+INSERT INTO decimals VALUES (2.25)
+;
+SELECT a FROM decimals

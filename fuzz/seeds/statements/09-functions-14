@@ -1,0 +1,9 @@
+SELECT coalesce(NULL, NULL, 3)
+;
+SELECT nullif(1, 1), nullif(1, 2)
+;
+SELECT ifnull(NULL, 'x')
+;
+SELECT ifnull(1, 2.5)
+;
+SELECT coalesce(NULL, 1, 2.5)

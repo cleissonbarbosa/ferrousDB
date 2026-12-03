@@ -1,0 +1,5 @@
+CREATE TABLE t (a INTEGER, b TEXT)
+;
+INSERT INTO t VALUES (1, 'Apple'), (2, 'banana'), (NULL, NULL)
+;
+SELECT 'a_c' LIKE 'a\_c' ESCAPE '\', 'abc' LIKE 'a\_c' ESCAPE '\'

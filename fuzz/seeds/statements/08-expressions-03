@@ -1,0 +1,11 @@
+CREATE TABLE t (a INTEGER, b TEXT)
+;
+INSERT INTO t VALUES (1, 'Apple'), (2, 'banana'), (NULL, NULL)
+;
+SELECT 'a' || 'b', 'x' || NULL
+;
+SELECT 'n' || 1
+;
+SELECT 1 || 2
+;
+SELECT 'r' || 2.5

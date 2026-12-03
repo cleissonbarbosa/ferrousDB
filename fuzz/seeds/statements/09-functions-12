@@ -1,0 +1,5 @@
+SELECT max(1, 5, 3), min(1, 5, 3)
+;
+SELECT max(3, 2.5)
+;
+SELECT min(2, 3.5)

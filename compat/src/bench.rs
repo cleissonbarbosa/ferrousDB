@@ -2,9 +2,9 @@
 //!
 //! Both get the same tables and rows. SQLite runs with its defaults, a
 //! rollback journal and `synchronous = FULL`, and with foreign keys on, as
-//! FerrousDB always has them. SQLite's statements are prepared once and kept,
-//! as a program would keep them; FerrousDB has no prepared statements, so it
-//! reads each one again.
+//! FerrousDB always has them. In both the statements are prepared once and
+//! kept, as a program would keep them: with `prepare_cached` in SQLite and
+//! `FerrousDB::prepare` in FerrousDB.
 
 use std::{
     fmt::Write as _,
@@ -179,6 +179,7 @@ fn time_size(
     for (operation, sql, values) in queries {
         let mut sqlite_times = Vec::new();
         let mut ferrous_times = Vec::new();
+        let prepared = ferrous.prepare(sql).map_err(|err| error(&err))?;
         for run in 0..repeats {
             let values = values(run, size);
             let started = Instant::now();
@@ -191,8 +192,8 @@ fn time_size(
 
             let started = Instant::now();
             black_box(
-                ferrous
-                    .query_with(sql, values.iter().copied())
+                prepared
+                    .query(&ferrous, values.iter().copied())
                     .map_err(|err| error(&err))?,
             );
             ferrous_times.push(started.elapsed());
@@ -225,6 +226,7 @@ fn time_size(
     for (index, (operation, sql)) in changes.into_iter().enumerate() {
         let mut sqlite_times = Vec::new();
         let mut ferrous_times = Vec::new();
+        let prepared = ferrous.prepare(sql).map_err(|err| error(&err))?;
         for run in 0..repeats {
             let id = if index == 1 { key(run) } else { new_id(run) };
             let started = Instant::now();
@@ -233,8 +235,8 @@ fn time_size(
             sqlite_times.push(started.elapsed());
 
             let started = Instant::now();
-            ferrous
-                .execute_with(sql, params![id])
+            prepared
+                .execute(&mut ferrous, params![id])
                 .map_err(|err| error(&err))?;
             ferrous_times.push(started.elapsed());
         }
@@ -331,13 +333,15 @@ fn load_ferrous(path: &Path, size: usize) -> Result<(), ferrous_db::FerrousDBErr
         db.execute(sql)?;
     }
     let customers = (size / 10).max(1);
+    let insert = db.prepare(CUSTOMER)?;
     for index in 1..=customers {
         let (id, name, city) = customer(index);
-        db.execute_with(CUSTOMER, params![id, name, city])?;
+        insert.execute(&mut db, params![id, name, city])?;
     }
+    let insert = db.prepare(ORDER)?;
     for index in 1..=size {
         let (id, customer, total, status) = order(index, customers);
-        db.execute_with(ORDER, params![id, customer, total, status])?;
+        insert.execute(&mut db, params![id, customer, total, status])?;
     }
     db.execute("COMMIT")?;
     Ok(())

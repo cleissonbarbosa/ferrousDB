@@ -3,15 +3,24 @@
 
 use std::{borrow::Cow, cmp::Ordering, collections::HashMap};
 
-use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator};
+use sqlparser::ast::{
+    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
+    UnaryOperator,
+};
 use sqlparser::tokenizer::Token;
 
 use super::{
     error_handling::FerrousDBError,
-    like::is_like,
-    parser::limits::{parse_within_limits, parser_error},
+    like::{is_glob as is_glob_of, is_like},
+    names,
+    parser::{
+        dialect::{is_written, GLOB},
+        limits::{parse_within_limits, parser_error},
+    },
     row::Real,
-    scalar::{self, AsWritten, Column, Columns, Kind, Names, Record, Scalar, Unqualified},
+    scalar::{
+        self, AsWritten, Collation, Column, Columns, Kind, Names, Record, Scalar, Unqualified,
+    },
 };
 use crate::DataType;
 
@@ -26,6 +35,20 @@ pub(crate) enum Condition {
     IsNull {
         operand: Scalar,
         negated: bool,
+    },
+    /// `left IS right`: they are equal or both NULL. `IS NOT` when `negated`.
+    /// It is never unknown. With `distinct` it is written `IS NOT DISTINCT
+    /// FROM`, or `IS DISTINCT FROM` when `negated`.
+    Is {
+        left: Scalar,
+        right: Scalar,
+        negated: bool,
+        distinct: bool,
+    },
+    /// `operand GLOB pattern`. It is negated with `NOT`.
+    Glob {
+        operand: Scalar,
+        pattern: Scalar,
     },
     /// `LIKE`, or `ILIKE` when not of `case`.
     Like {
@@ -107,7 +130,7 @@ impl Condition {
                     _ => Condition::Or(parts),
                 })
             }
-            Expr::BinaryOp { left, op, right } if is_condition(expr) => {
+            Expr::BinaryOp { left, op, right } if Comparison::from_operator(op).is_some() => {
                 let comparison = Comparison::from_operator(op).ok_or_else(|| unsupported(expr))?;
                 let (left, right) = (operand(left)?, operand(right)?);
                 Ok(Condition::Compare(left, comparison, right))
@@ -116,6 +139,73 @@ impl Condition {
                 operand: operand(inner)?,
                 negated: matches!(expr, Expr::IsNotNull(_)),
             }),
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Custom(written),
+                right,
+            } if is_is(written) => {
+                let negated = written == is_written(true);
+                Ok(match (operand(left)?, operand(right)?) {
+                    // As it is written, and as `a IS ?` is read with NULL.
+                    (operand, Scalar::Null) => Condition::IsNull { operand, negated },
+                    (left, right) => Condition::Is {
+                        left,
+                        right,
+                        negated,
+                        distinct: false,
+                    },
+                })
+            }
+            Expr::IsNotDistinctFrom(left, right) | Expr::IsDistinctFrom(left, right) => {
+                Ok(Condition::Is {
+                    left: operand(left)?,
+                    right: operand(right)?,
+                    negated: matches!(expr, Expr::IsDistinctFrom(..)),
+                    distinct: true,
+                })
+            }
+            Expr::Function(function) if is_glob(function) => {
+                let wrong = || {
+                    FerrousDBError::ParseError(format!(
+                        "GLOB takes a text and a pattern, as in name GLOB 'a*': {function}"
+                    ))
+                };
+                let sqlparser::ast::Function {
+                    name: _,
+                    parameters: FunctionArguments::None,
+                    args: FunctionArguments::List(list),
+                    filter: None,
+                    null_treatment: None,
+                    over: None,
+                    within_group,
+                } = function
+                else {
+                    return Err(wrong());
+                };
+                let (
+                    FunctionArgumentList {
+                        duplicate_treatment: None,
+                        args,
+                        clauses,
+                    },
+                    true,
+                ) = (list, within_group.is_empty())
+                else {
+                    return Err(wrong());
+                };
+                let [FunctionArg::Unnamed(FunctionArgExpr::Expr(pattern)), FunctionArg::Unnamed(FunctionArgExpr::Expr(text))] =
+                    args.as_slice()
+                else {
+                    return Err(wrong());
+                };
+                if !clauses.is_empty() {
+                    return Err(wrong());
+                }
+                Ok(Condition::Glob {
+                    operand: operand(text)?,
+                    pattern: operand(pattern)?,
+                })
+            }
             Expr::Like {
                 negated,
                 expr: inner,
@@ -180,9 +270,9 @@ impl Condition {
     /// Looks for the columns the condition names and checks the types in it.
     pub(crate) fn bind(&mut self, columns: &dyn Columns) -> Result<(), FerrousDBError> {
         match self {
-            Condition::Compare(left, _, right) => {
-                let left_kind = left.bind(columns)?;
-                let right_kind = right.bind(columns)?;
+            Condition::Compare(left, _, right) | Condition::Is { left, right, .. } => {
+                let left_kind = left.bind_collated(columns)?;
+                let right_kind = right.bind_collated(columns)?;
                 let right_kind = read_as_column(right, right_kind, left, left_kind)?;
                 let left_kind = read_as_column(left, left_kind, right, right_kind)?;
                 // Values of different types are never equal nor ordered, so a
@@ -202,6 +292,13 @@ impl Condition {
                 }),
             },
             Condition::IsNull { operand, .. } => operand.bind(columns).map(|_| ()),
+            Condition::Glob { operand, pattern } => {
+                for operand in [operand, pattern] {
+                    let kind = operand.bind(columns)?;
+                    scalar::needs(GLOB, operand, kind, &["TEXT"])?;
+                }
+                Ok(())
+            }
             Condition::Like {
                 operand,
                 pattern,
@@ -215,17 +312,23 @@ impl Condition {
                 }
                 Ok(())
             }
+            // What is looked for may have a collation, and not the list, as
+            // in SQLite.
             Condition::In { operand, list, .. } => {
-                let kind = operand.bind(columns)?;
+                let kind = operand.bind_collated(columns)?;
                 let mut items = list.iter_mut();
                 items.try_for_each(|item| bind_with(item, operand, kind, columns))
             }
             Condition::Between {
                 operand, low, high, ..
             } => {
-                let kind = operand.bind(columns)?;
-                bind_with(low, operand, kind, columns)?;
-                bind_with(high, operand, kind, columns)
+                let kind = operand.bind_collated(columns)?;
+                for limit in [low, high] {
+                    let own_kind = limit.bind_collated(columns)?;
+                    let own_kind = read_as_column(limit, own_kind, operand, kind)?;
+                    scalar::check_comparable(operand, kind, limit, own_kind)?;
+                }
+                Ok(())
             }
             Condition::And(parts) | Condition::Or(parts) => {
                 parts.iter_mut().try_for_each(|part| part.bind(columns))
@@ -269,6 +372,37 @@ impl Condition {
             Condition::IsNull { operand, negated } => {
                 operand.write(text, sql_name);
                 text.push_str(if *negated { " IS NOT NULL" } else { " IS NULL" });
+            }
+            Condition::Is {
+                left,
+                right,
+                negated,
+                distinct,
+            } => {
+                left.write(text, sql_name);
+                text.push_str(match (*distinct, *negated) {
+                    (false, false) => " IS ",
+                    (false, true) => " IS NOT ",
+                    (true, false) => " IS NOT DISTINCT FROM ",
+                    (true, true) => " IS DISTINCT FROM ",
+                });
+                // `IS TRUE` and `IS NULL` are other conditions.
+                let mut written = String::new();
+                right.write(&mut written, sql_name);
+                let first = written
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next();
+                let is_word =
+                    |word: &str| first.is_some_and(|first| first.eq_ignore_ascii_case(word));
+                match ["NULL", "TRUE", "FALSE"].into_iter().any(is_word) {
+                    true => text.push_str(&format!("({written})")),
+                    false => text.push_str(&written),
+                }
+            }
+            Condition::Glob { operand, pattern } => {
+                operand.write(text, sql_name);
+                text.push_str(" GLOB ");
+                pattern.write(text, sql_name);
             }
             Condition::Like {
                 operand,
@@ -380,9 +514,13 @@ impl Condition {
                 }
             }
             Condition::Not(inner) => inner.visit(visit),
-            Condition::Compare(left, _, right) => {
+            Condition::Compare(left, _, right) | Condition::Is { left, right, .. } => {
                 left.visit(visit);
                 right.visit(visit);
+            }
+            Condition::Glob { operand, pattern } => {
+                operand.visit(visit);
+                pattern.visit(visit);
             }
             Condition::Test(operand) | Condition::IsNull { operand, .. } => operand.visit(visit),
             Condition::Like {
@@ -426,9 +564,13 @@ impl Condition {
                 parts.iter_mut().try_for_each(|part| part.change(change))
             }
             Condition::Not(inner) => inner.change(change),
-            Condition::Compare(left, _, right) => {
+            Condition::Compare(left, _, right) | Condition::Is { left, right, .. } => {
                 left.change(change)?;
                 right.change(change)
+            }
+            Condition::Glob { operand, pattern } => {
+                operand.change(change)?;
+                pattern.change(change)
             }
             Condition::Test(operand) | Condition::IsNull { operand, .. } => operand.change(change),
             Condition::Like {
@@ -501,7 +643,12 @@ impl Condition {
     /// [`Scalar::never_fails`].
     pub(crate) fn never_fails(&self) -> bool {
         match self {
-            Condition::Compare(left, _, right) => left.never_fails() && right.never_fails(),
+            Condition::Compare(left, _, right) | Condition::Is { left, right, .. } => {
+                left.never_fails() && right.never_fails()
+            }
+            // A pattern of a GLOB with a `[` that is not closed matches
+            // nothing.
+            Condition::Glob { operand, pattern } => operand.never_fails() && pattern.never_fails(),
             Condition::Test(operand) | Condition::IsNull { operand, .. } => operand.never_fails(),
             Condition::Like {
                 operand,
@@ -581,13 +728,37 @@ impl Condition {
     pub(crate) fn test<'r, R: Record<'r>>(&self, row: R) -> Result<Option<bool>, FerrousDBError> {
         Ok(match self {
             Condition::Compare(left, comparison, right) => {
+                let collation = Collation::of(left, right);
                 let (left, right) = match (left.simple(row), right.simple(row)) {
                     (Some(left), Some(right)) => (left, right),
                     _ => (left.eval(row)?, right.eval(row)?),
                 };
                 match (left, right) {
+                    (Some(left), Some(right)) => Collation::compare(collation, &left, &right)
+                        .map(|ordering| comparison.holds(ordering)),
+                    _ => None,
+                }
+            }
+            Condition::Is {
+                left,
+                right,
+                negated,
+                ..
+            } => {
+                let collation = Collation::of(left, right);
+                let is_same = match (left.eval(row)?, right.eval(row)?) {
+                    (None, None) => true,
                     (Some(left), Some(right)) => {
-                        compare(&left, &right).map(|ordering| comparison.holds(ordering))
+                        Collation::compare(collation, &left, &right) == Some(Ordering::Equal)
+                    }
+                    _ => false,
+                };
+                Some(is_same != *negated)
+            }
+            Condition::Glob { operand, pattern } => {
+                match (operand.eval(row)?.as_deref(), pattern.eval(row)?.as_deref()) {
+                    (Some(DataType::Text(text)), Some(DataType::Text(pattern))) => {
+                        Some(is_glob_of(text, pattern))
                     }
                     _ => None,
                 }
@@ -621,13 +792,15 @@ impl Condition {
                 list,
                 negated,
             } => {
+                let collation = operand.collation();
                 let Some(value) = operand.eval(row)? else {
                     return Ok(None);
                 };
                 let mut unknown = false;
                 for item in list {
                     let is_equal = item.eval(row)?;
-                    let is_equal = is_equal.and_then(|item| compare(&value, &item));
+                    let is_equal =
+                        is_equal.and_then(|item| Collation::compare(collation, &value, &item));
                     match is_equal.map(Ordering::is_eq) {
                         Some(true) => return Ok(Some(!negated)),
                         Some(false) => {}
@@ -643,12 +816,14 @@ impl Condition {
                 negated,
             } => {
                 let value = operand.eval(row)?;
-                let holds = |limit: Option<Cow<DataType>>, wrong: Ordering| {
-                    let ordering = compare(value.as_deref()?, limit.as_deref()?)?;
+                let holds = |limit: &Scalar, found: Option<Cow<DataType>>, wrong: Ordering| {
+                    let collation = Collation::of(operand, limit);
+                    let ordering =
+                        Collation::compare(collation, value.as_deref()?, found.as_deref()?)?;
                     Some(ordering != wrong)
                 };
-                let low = holds(low.eval(row)?, Ordering::Less);
-                let high = holds(high.eval(row)?, Ordering::Greater);
+                let low = holds(low, low.eval(row)?, Ordering::Less);
+                let high = holds(high, high.eval(row)?, Ordering::Greater);
                 let within = match (low, high) {
                     (Some(false), _) | (_, Some(false)) => Some(false),
                     (Some(true), Some(true)) => Some(true),
@@ -689,6 +864,7 @@ pub(crate) fn is_condition(expr: &Expr) -> bool {
     match expr {
         Expr::BinaryOp { op, .. } => {
             matches!(op, BinaryOperator::And | BinaryOperator::Or)
+                || matches!(op, BinaryOperator::Custom(written) if is_is(written))
                 || Comparison::from_operator(op).is_some()
         }
         Expr::UnaryOp {
@@ -716,8 +892,19 @@ pub(crate) fn is_condition(expr: &Expr) -> bool {
         | Expr::AnyOp { .. }
         | Expr::AllOp { .. }
         | Expr::Exists { .. } => true,
+        Expr::Function(function) => is_glob(function),
         _ => false,
     }
+}
+
+/// Whether an operator is `IS` or `IS NOT`, as the parser reads them.
+fn is_is(written: &str) -> bool {
+    written == is_written(false) || written == is_written(true)
+}
+
+/// Whether a call is of `GLOB`, as the parser reads `a GLOB b`.
+fn is_glob(function: &sqlparser::ast::Function) -> bool {
+    matches!(function.name.0.as_slice(), [name] if name.value.eq_ignore_ascii_case(GLOB))
 }
 
 fn escape(written: &str) -> Result<char, FerrousDBError> {
@@ -746,7 +933,8 @@ fn sql_name(name: &str, always_quoted: bool) -> String {
         && name
             .chars()
             .enumerate()
-            .all(|(position, c)| c == '_' || c.is_alphabetic() || (position > 0 && c.is_numeric()));
+            .all(|(position, c)| c == '_' || c.is_alphabetic() || (position > 0 && c.is_numeric()))
+        && !names::is_operator(name);
     if is_plain && !always_quoted {
         name.to_string()
     } else {
@@ -909,7 +1097,7 @@ pub(crate) fn converted(declared: &str, value: DataType) -> Option<DataType> {
 fn unsupported(expr: &Expr) -> FerrousDBError {
     FerrousDBError::ParseError(format!(
         "Unsupported condition \"{}\": use =, !=, <, <=, >, >=, LIKE, ILIKE, IN, BETWEEN, \
-         IS NULL, AND, OR, NOT and parentheses",
+         IS NULL, IS, IS NOT, GLOB, AND, OR, NOT and parentheses",
         expr
     ))
 }
@@ -1105,7 +1293,6 @@ mod tests {
             "age = x'0'",
             "age + 1",
             "age IS TRUE",
-            "age IS DISTINCT FROM 1",
             "age IN ()",
             "age IN (SELECT 1)",
             "age = (SELECT 1)",
@@ -1119,7 +1306,6 @@ mod tests {
             "age::TEXT = '1'",
             "TRY_CAST(age AS TEXT) = '1'",
             "CAST(age AS DATE) = 1",
-            "+age = 1",
             "nothing(age) = 1",
             "LOWER() = 'a'",
             "LOWER(name, name) = 'a'",
@@ -1475,8 +1661,8 @@ mod tests {
         }
 
         fn scalar(&mut self, depth: usize) -> Scalar {
-            use scalar::{Function, Operator::*};
-            match self.below(if depth == 0 { 8 } else { 14 }) {
+            use scalar::{Collation, Function, Operator::*, Unary};
+            match self.below(if depth == 0 { 8 } else { 17 }) {
                 0 => Scalar::Null,
                 1..=4 => Scalar::Column(self.column()),
                 5..=7 => Scalar::Value(self.value()),
@@ -1489,9 +1675,10 @@ mod tests {
                     inner => Scalar::Negative(Box::new(inner)),
                 },
                 9 | 10 => {
-                    let operators = match self.below(2) {
+                    let operators = match self.below(3) {
                         0 => vec![Add, Subtract],
-                        _ => vec![Multiply, Divide, Remainder, Concatenate],
+                        1 => vec![Multiply, Divide, Remainder, Concatenate, Json, JsonValue],
+                        _ => vec![BitAnd, BitOr, ShiftLeft, ShiftRight],
                     };
                     let first = Box::new(self.scalar(depth - 1));
                     let links = (0..1 + self.below(3)).map(|_| {
@@ -1518,9 +1705,30 @@ mod tests {
                         (Function::Coalesce, 2),
                         (Function::Coalesce, 4),
                         (Function::NullIf, 2),
-                    ][self.below(11)];
+                        (Function::LTrim, 2),
+                        (Function::Instr, 2),
+                        (Function::Max, 3),
+                        (Function::IfNull, 2),
+                        (Function::Iif, 3),
+                        (Function::TypeOf, 1),
+                        (Function::Quote, 1),
+                        (Function::Concat, 2),
+                        (Function::Round, 2),
+                        (Function::Char, 2),
+                        (Function::JsonObject, 2),
+                        (Function::Date, 2),
+                    ][self.below(23)];
                     let arguments = (0..most).map(|_| self.scalar(depth - 1));
                     Scalar::Call(function, arguments.collect())
+                }
+                13 => {
+                    let unary = [Unary::Plus, Unary::Complement][self.below(2)];
+                    Scalar::Unary(unary, Box::new(self.scalar(depth - 1)))
+                }
+                14 => {
+                    let collation = [Collation::Binary, Collation::NoCase, Collation::RTrim];
+                    let collation = collation[self.below(3)];
+                    Scalar::Collate(Box::new(self.scalar(depth - 1)), collation)
                 }
                 _ => match self.condition(depth - 1) {
                     // One on its own is the value itself.
@@ -1538,7 +1746,7 @@ mod tests {
             };
             let inside = depth.saturating_sub(1);
             let negated = self.below(2) == 0;
-            match self.below(if depth == 0 { 7 } else { 12 }) {
+            match self.below(if depth == 0 { 9 } else { 14 }) {
                 0 => match self.scalar(inside) {
                     Scalar::Condition(condition) => *condition,
                     scalar => Condition::Test(scalar),
@@ -1573,8 +1781,22 @@ mod tests {
                     high: self.scalar(inside),
                     negated,
                 },
-                7 | 8 => Condition::And(parts(self)),
-                9 | 10 => Condition::Or(parts(self)),
+                // `a IS NULL` is read as what it is.
+                7 => match (self.scalar(inside), self.scalar(inside), self.below(2) == 0) {
+                    (operand, Scalar::Null, false) => Condition::IsNull { operand, negated },
+                    (left, right, distinct) => Condition::Is {
+                        left,
+                        right,
+                        negated,
+                        distinct,
+                    },
+                },
+                8 => Condition::Glob {
+                    operand: self.scalar(inside),
+                    pattern: self.scalar(inside),
+                },
+                9 | 10 => Condition::And(parts(self)),
+                11 | 12 => Condition::Or(parts(self)),
                 _ => Condition::Not(Box::new(self.condition(depth - 1))),
             }
         }
@@ -1664,7 +1886,7 @@ mod tests {
             ("a ilike '''' escape ''''", "a ILIKE '''' ESCAPE ''''"),
             ("not (a like 'x')", "NOT a LIKE 'x'"),
             ("(a) = ((b = c))", "a = (b = c)"),
-            ("coalesce(a = 1, (b or c))", "COALESCE((a = 1), (b OR c))"),
+            ("coalesce(a = 1, (b or c))", "COALESCE(a = 1, b OR c)"),
             ("((a + 1) is null)", "a + 1 IS NULL"),
             ("\"lower\" = lower(\"lower\")", "lower = LOWER(lower)"),
             ("t.a = \"t u\".b", "t.a = \"t u\".b"),
@@ -1777,6 +1999,30 @@ mod tests {
             "JSON_VALID(s)",
             "s < CURRENT_TIMESTAMP",
             "n = 1 AND (s = 'a' OR NOT b)",
+            "n & m = 1",
+            "n | m << 2 >> n = 0",
+            "~n = 1",
+            "+n = 1 AND +x > 1",
+            "s GLOB 'a*'",
+            "s NOT GLOB t",
+            "s GLOB '['",
+            "n IS m",
+            "s IS NOT t",
+            "NULL IS n",
+            "s COLLATE NOCASE = 'a'",
+            "s = t COLLATE RTRIM",
+            "s COLLATE NOCASE IN ('a', t)",
+            "s BETWEEN 'a' COLLATE NOCASE AND t",
+            "LTRIM(s) = RTRIM(t, 'x') AND TRIM(s, t) = ''",
+            "INSTR(s, t) = 1",
+            "TYPEOF(n) = 'integer' AND TYPEOF(NULL) = 'null'",
+            "IFNULL(n, m) = 1",
+            "IIF(b, n, m) = 1 AND IIF(b, s) = 'a'",
+            "MAX(n, m, 1) = 1 AND MIN(s, t) = 'a'",
+            "SIGN(x) = 1 AND SIGN(n) = 0",
+            "CEIL(x) > 1 AND CEILING(n) = 1 AND FLOOR(x) < 1",
+            "ROUND(x) = 1 AND ROUND(n, 2) = 1",
+            "CURRENT_DATE < s AND CURRENT_TIME < t",
         ] {
             assert!(never_fails(condition), "{condition}");
         }
@@ -1809,6 +2055,39 @@ mod tests {
             "NOT (n / m = 1)",
             "(n / m = 1) = b",
             "CASE WHEN n / m = 1 THEN 1 END = 1",
+            "n + m & 1 = 1",
+            "n & (m + 1) = 1",
+            "~(n * 2) = 1",
+            "s -> '$.a' = '1'",
+            "s ->> 'a' = '1'",
+            "ROUND(x, n) = 1",
+            "SQRT(x) = 1",
+            "POWER(n, m) = 1",
+            "POW(n, 2) = 1",
+            "MOD(n, m) = 1",
+            "CHAR(n) = 'a'",
+            "UNICODE(s) = 1",
+            "QUOTE(s) = 'a'",
+            "CONCAT(s, t) = 'a'",
+            "CONCAT_WS(s, t) = 'a'",
+            "PRINTF('%d', n) = '1'",
+            "FORMAT(s) = '1'",
+            "DATE(s) = 'a'",
+            "STRFTIME('%Y', s) = '2024'",
+            "JULIANDAY(x) > 1",
+            "UNIXEPOCH(s) > 1",
+            "TIME(s, t) = 'a'",
+            "DATETIME('2024-01-01') = s",
+            "JSON(s) = '{}'",
+            "JSON_OBJECT('a', s) = '{}'",
+            "JSON_ARRAY(s) = '[]'",
+            "JSON_ARRAY_LENGTH(s) = 1",
+            "IIF(b, n / m, 1) = 1",
+            "MAX(n, m + 1) = 1",
+            "s GLOB t || 'a'",
+            "n IS m / 2",
+            "s COLLATE NOCASE = t || 'a'",
+            "RANDOM() = 1",
         ] {
             assert!(!never_fails(condition), "{condition}");
         }
@@ -1848,6 +2127,28 @@ mod tests {
                         self.whole(depth)
                     )
                 }
+                8 => {
+                    let operator = self.pick(&["&", "|", "<<", ">>"]);
+                    let left = self.whole(depth);
+                    format!("({left}) {operator} ({})", self.whole(depth))
+                }
+                9 => {
+                    let unary = self.pick(&["~", "+"]);
+                    format!("{unary}({})", self.whole(depth))
+                }
+                10 => match self.below(8) {
+                    0 => format!("INSTR({}, {})", self.words(depth), self.words(depth)),
+                    1 => format!("UNICODE({})", self.words(depth)),
+                    2 => format!("MAX({}, {})", self.whole(depth), self.whole(depth)),
+                    3 => format!("IFNULL({}, {})", self.whole(depth), self.whole(depth)),
+                    4 => {
+                        let when = self.holds(depth);
+                        format!("IIF({when}, {}, {})", self.whole(depth), self.whole(depth))
+                    }
+                    5 => format!("SIGN({}) + CEIL({})", self.whole(depth), self.whole(depth)),
+                    6 => format!("UNIXEPOCH({})", self.words(depth)),
+                    _ => format!("JSON_ARRAY_LENGTH({})", self.words(depth)),
+                },
                 _ => self.pick(&LEAVES).to_string(),
             }
         }
@@ -1857,11 +2158,33 @@ mod tests {
             let Some(depth) = depth.checked_sub(1) else {
                 return self.pick(&LEAVES).to_string();
             };
-            match self.below(16) {
+            match self.below(18) {
                 0 => {
                     let function = self.pick(&["LOWER", "UPPER", "TRIM", "HEX"]);
                     format!("{function}({})", self.words(depth))
                 }
+                16 => match self.below(8) {
+                    0 => {
+                        let function = self.pick(&["LTRIM", "RTRIM", "TRIM"]);
+                        format!("{function}({}, {})", self.words(depth), self.words(depth))
+                    }
+                    1 => format!("QUOTE({})", self.whole(depth)),
+                    2 => format!("TYPEOF({})", self.whole(depth)),
+                    3 => format!("CONCAT({}, {})", self.words(depth), self.words(depth)),
+                    4 => {
+                        let (between, first) = (self.words(depth), self.words(depth));
+                        format!("CONCAT_WS({between}, {first}, {})", self.words(depth))
+                    }
+                    5 => format!("CHAR({})", self.whole(depth)),
+                    6 => format!("PRINTF('%d', {})", self.whole(depth)),
+                    _ => format!("DATE({})", self.words(depth)),
+                },
+                17 => match self.below(4) {
+                    0 => format!("({}) -> '$.a'", self.words(depth)),
+                    1 => format!("({}) ->> 'a'", self.words(depth)),
+                    2 => format!("JSON({})", self.words(depth)),
+                    _ => format!("JSON_OBJECT({}, {})", self.words(depth), self.words(depth)),
+                },
                 1 => {
                     let start = self.pick(&["1", "2", "-1", "-3", "0"]);
                     format!("SUBSTR({}, {start})", self.words(depth))
@@ -1904,10 +2227,29 @@ mod tests {
                 return self.pick(&LEAVES).to_string();
             };
             let compared = self.pick(&["=", "<>", "<", "<=", ">", ">="]);
-            match self.below(18) {
+            match self.below(21) {
                 0 | 1 => {
                     let left = self.whole(depth);
                     format!("{left} {compared} {}", self.whole(depth))
+                }
+                18 => {
+                    let glob = self.pick(&["GLOB", "NOT GLOB"]);
+                    format!("({}) {glob} ({})", self.words(depth), self.words(depth))
+                }
+                19 => {
+                    let is = self.pick(&["IS", "IS NOT"]);
+                    match self.below(2) {
+                        0 => format!("({}) {is} ({})", self.whole(depth), self.whole(depth)),
+                        _ => format!("({}) {is} ({})", self.words(depth), self.words(depth)),
+                    }
+                }
+                20 => {
+                    let collation = self.pick(&["NOCASE", "RTRIM", "BINARY"]);
+                    let left = self.words(depth);
+                    format!(
+                        "({left}) COLLATE {collation} {compared} {}",
+                        self.words(depth)
+                    )
                 }
                 2 | 3 => {
                     let left = self.words(depth);

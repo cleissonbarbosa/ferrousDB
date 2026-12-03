@@ -6,12 +6,15 @@
 //! - [`import`]: a SQLite database copied into FerrousDB, with a report of
 //!   what was refused.
 //! - [`bench`]: the same work timed in both.
+//! - [`random`]: random statements run in both, cut down to the fewest that
+//!   differ when they do.
 
 pub mod bench;
 pub mod cases;
 pub mod compare;
 pub mod import;
 pub mod outcome;
+pub mod random;
 pub mod report;
 pub mod split;
 

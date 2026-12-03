@@ -602,8 +602,12 @@ fn one_that_cannot_be_is_refused() {
                 "Unsupported call",
             ),
             (
-                "CREATE TABLE u (a TEXT DEFAULT CURRENT_DATE)",
-                "Unknown function CURRENT_DATE",
+                "CREATE TABLE u (a TEXT DEFAULT CURRENT_DATE())",
+                "Unsupported call",
+            ),
+            (
+                "CREATE TABLE u (a TEXT DEFAULT CURRENT_DATE, CHECK (a <= date('now')))",
+                "A CHECK cannot use 'now', which is not the same each time",
             ),
             (
                 "ALTER TABLE t ADD COLUMN b INT NOT NULL DEFAULT (CAST(CURRENT_TIMESTAMP AS INT))",

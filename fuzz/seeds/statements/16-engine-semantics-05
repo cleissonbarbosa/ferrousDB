@@ -1,0 +1,11 @@
+CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT)
+;
+CREATE TABLE b (id INTEGER PRIMARY KEY, name TEXT)
+;
+INSERT INTO a VALUES (1, 'z'), (2, 'x')
+;
+INSERT INTO b VALUES (1, 'b'), (2, 'a')
+;
+CREATE TABLE generated_only (a REAL, b TEXT GENERATED ALWAYS AS ('') VIRTUAL)
+;
+ALTER TABLE generated_only DROP COLUMN a

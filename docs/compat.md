@@ -8,32 +8,33 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Kind | Statements | What it means |
 |---|---:|---|
-| Same | 368 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
-| Other names | 9 | The same values, under other column names. SQLite promises names only for columns with `AS`. |
-| Not supported | 142 | SQLite runs it; FerrousDB refuses it as something it does not support. |
-| Stricter | 57 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
-| Different | 20 | Both run it, and the rows, the count or the tables after it differ. |
-| Looser | 3 | FerrousDB runs what SQLite refuses. |
+| Same | 506 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
+| Other names | 11 | The same values, under other column names. SQLite promises names only for columns with `AS`. |
+| Not supported | 93 | SQLite runs it; FerrousDB refuses it as something it does not support. |
+| Stricter | 66 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
+| Different | 40 | Both run it, and the rows, the count or the tables after it differ. |
+| Looser | 8 | FerrousDB runs what SQLite refuses. |
 | Crashed | 0 | FerrousDB panicked. |
-| **All** | **599** | |
+| **All** | **724** | |
 
 | Case | Statements | Same | Not the same |
 |---|---:|---:|---:|
 | [Tables and columns](#tables-and-columns) | 69 | 34 | 35 |
 | [Values and types](#values-and-types) | 30 | 12 | 18 |
 | [Constraints](#constraints) | 69 | 57 | 12 |
-| [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 40 | 22 | 18 |
-| [SELECT](#select) | 50 | 35 | 15 |
+| [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 41 | 25 | 16 |
+| [SELECT](#select) | 53 | 42 | 11 |
 | [Joins](#joins) | 25 | 19 | 6 |
 | [Subqueries, WITH and compound SELECT](#subqueries-with-and-compound-select) | 19 | 2 | 17 |
-| [Expressions](#expressions) | 51 | 23 | 28 |
-| [Functions](#functions) | 52 | 17 | 35 |
+| [Expressions](#expressions) | 63 | 46 | 17 |
+| [Functions](#functions) | 116 | 83 | 33 |
 | [Indexes](#indexes) | 30 | 25 | 5 |
 | [Views](#views) | 36 | 33 | 3 |
 | [Triggers](#triggers) | 41 | 33 | 8 |
-| [Transactions](#transactions) | 41 | 30 | 11 |
+| [Transactions](#transactions) | 58 | 52 | 6 |
 | [ALTER TABLE](#alter-table) | 23 | 20 | 3 |
-| [PRAGMA, the schema and other statements](#pragma-the-schema-and-other-statements) | 23 | 6 | 17 |
+| [PRAGMA, the schema and other statements](#pragma-the-schema-and-other-statements) | 28 | 9 | 19 |
+| [Deliberate differences in engine semantics](#deliberate-differences-in-engine-semantics) | 23 | 14 | 9 |
 
 ## Tables and columns
 
@@ -185,7 +186,7 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 |---|---|---:|---:|
 | INSERT ... VALUES | Same | 5 | 0 |
 | INSERT ... DEFAULT VALUES | Same | 2 | 0 |
-| INSERT ... SELECT | Not supported | 0 | 2 |
+| INSERT ... SELECT | Same | 3 | 0 |
 | INSERT OR IGNORE | Not supported | 0 | 2 |
 | INSERT OR REPLACE and REPLACE | Not supported | 0 | 3 |
 | INSERT ... ON CONFLICT | Not supported | 0 | 4 |
@@ -197,24 +198,22 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
-| [25](../compat/cases/04-changes.sql#L25) | `INSERT INTO u SELECT id, name FROM t WHERE n > 10;` | `ran, 2 rows changed` | **Not supported** `Parse error: INSERT without VALUES, as in INSERT ... SELECT, is not supported` |
-| [26](../compat/cases/04-changes.sql#L26) | `SELECT * FROM u;` | `[id, name] (2, 'b'), (3, 'c')` | **Different**, after one above `[id, name] no rows` |
-| [30](../compat/cases/04-changes.sql#L30) | `INSERT OR IGNORE INTO t VALUES (1, 'x', 0), (9, 'y', 90);` | `ran, 1 row changed` | **Not supported** `Parse error: sql parser error: Expected: SELECT, VALUES, or a subquery in the query body, found: IGNORE at Lin…` |
-| [31](../compat/cases/04-changes.sql#L31) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30) and 1 more` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
-| [35](../compat/cases/04-changes.sql#L35) | `INSERT OR REPLACE INTO t VALUES (1, 'x', 0);` | `ran, 1 row changed` | **Not supported** `Parse error: sql parser error: Expected: SELECT, VALUES, or a subquery in the query body, found: REPLACE at Li…` |
-| [36](../compat/cases/04-changes.sql#L36) | `REPLACE INTO t VALUES (2, 'y', 0);` | `ran, 1 row changed` | **Not supported**, after one above `Parse error: REPLACE in INSERT is not supported` |
-| [37](../compat/cases/04-changes.sql#L37) | `SELECT * FROM t;` | `[id, name, n] (1, 'x', 0), (2, 'y', 0), (3, 'c', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
-| [41](../compat/cases/04-changes.sql#L41) | `INSERT INTO t VALUES (1, 'x', 0) ON CONFLICT (id) DO UPDATE SET n = n + 1;` | `ran, 1 row changed` | **Not supported** `Parse error: ON CONFLICT in INSERT is not supported` |
-| [42](../compat/cases/04-changes.sql#L42) | `INSERT INTO t VALUES (2, 'y', 0) ON CONFLICT DO NOTHING;` | `ran, 0 rows changed` | **Not supported**, after one above `Parse error: ON CONFLICT in INSERT is not supported` |
-| [43](../compat/cases/04-changes.sql#L43) | `INSERT INTO t VALUES (3, 'z', 5) ON CONFLICT (id) DO UPDATE SET name = excluded.name;` | `ran, 1 row changed` | **Not supported**, after one above `Parse error: ON CONFLICT in INSERT is not supported` |
-| [44](../compat/cases/04-changes.sql#L44) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 11), (2, 'b', 20), (3, 'z', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
-| [48](../compat/cases/04-changes.sql#L48) | `INSERT INTO t VALUES (10, 'j', 100) RETURNING id, n * 2;` | `[id, n * 2] (10, 200)` | **Not supported** `Parse error: RETURNING in INSERT is not supported` |
-| [49](../compat/cases/04-changes.sql#L49) | `UPDATE t SET n = n + 1 WHERE id = 1 RETURNING n;` | `[n] (11)` | **Not supported**, after one above `Parse error: RETURNING in UPDATE is not supported` |
-| [50](../compat/cases/04-changes.sql#L50) | `DELETE FROM t WHERE id = 2 RETURNING name;` | `[name] ('b')` | **Not supported**, after one above `Parse error: RETURNING in DELETE is not supported` |
-| [61](../compat/cases/04-changes.sql#L61) | `UPDATE t SET n = changes.n FROM changes WHERE changes.id = t.id;` | `ran, 1 row changed` | **Not supported** `Parse error: FROM in UPDATE is not supported` |
-| [62](../compat/cases/04-changes.sql#L62) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 100), (2, 'b', 20), (3, 'c', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
-| [66](../compat/cases/04-changes.sql#L66) | `UPDATE t SET n = (SELECT max(n) FROM t) WHERE id = 1;` | `ran, 1 row changed` | **Not supported** `Parse error: Subqueries are not supported, as in (SELECT max(n) FROM t)` |
-| [67](../compat/cases/04-changes.sql#L67) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 30), (2, 'b', 20), (3, 'c', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
+| [31](../compat/cases/04-changes.sql#L31) | `INSERT OR IGNORE INTO t VALUES (1, 'x', 0), (9, 'y', 90);` | `ran, 1 row changed` | **Not supported** `Parse error: sql parser error: Expected: SELECT, VALUES, or a subquery in the query body, found: IGNORE at Lin…` |
+| [32](../compat/cases/04-changes.sql#L32) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30) and 1 more` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
+| [36](../compat/cases/04-changes.sql#L36) | `INSERT OR REPLACE INTO t VALUES (1, 'x', 0);` | `ran, 1 row changed` | **Not supported** `Parse error: sql parser error: Expected: SELECT, VALUES, or a subquery in the query body, found: REPLACE at Li…` |
+| [37](../compat/cases/04-changes.sql#L37) | `REPLACE INTO t VALUES (2, 'y', 0);` | `ran, 1 row changed` | **Not supported**, after one above `Parse error: REPLACE in INSERT is not supported` |
+| [38](../compat/cases/04-changes.sql#L38) | `SELECT * FROM t;` | `[id, name, n] (1, 'x', 0), (2, 'y', 0), (3, 'c', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
+| [42](../compat/cases/04-changes.sql#L42) | `INSERT INTO t VALUES (1, 'x', 0) ON CONFLICT (id) DO UPDATE SET n = n + 1;` | `ran, 1 row changed` | **Not supported** `Parse error: ON CONFLICT in INSERT is not supported` |
+| [43](../compat/cases/04-changes.sql#L43) | `INSERT INTO t VALUES (2, 'y', 0) ON CONFLICT DO NOTHING;` | `ran, 0 rows changed` | **Not supported**, after one above `Parse error: ON CONFLICT in INSERT is not supported` |
+| [44](../compat/cases/04-changes.sql#L44) | `INSERT INTO t VALUES (3, 'z', 5) ON CONFLICT (id) DO UPDATE SET name = excluded.name;` | `ran, 1 row changed` | **Not supported**, after one above `Parse error: ON CONFLICT in INSERT is not supported` |
+| [45](../compat/cases/04-changes.sql#L45) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 11), (2, 'b', 20), (3, 'z', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
+| [49](../compat/cases/04-changes.sql#L49) | `INSERT INTO t VALUES (10, 'j', 100) RETURNING id, n * 2;` | `[id, n * 2] (10, 200)` | **Not supported** `Parse error: RETURNING in INSERT is not supported` |
+| [50](../compat/cases/04-changes.sql#L50) | `UPDATE t SET n = n + 1 WHERE id = 1 RETURNING n;` | `[n] (11)` | **Not supported**, after one above `Parse error: RETURNING in UPDATE is not supported` |
+| [51](../compat/cases/04-changes.sql#L51) | `DELETE FROM t WHERE id = 2 RETURNING name;` | `[name] ('b')` | **Not supported**, after one above `Parse error: RETURNING in DELETE is not supported` |
+| [62](../compat/cases/04-changes.sql#L62) | `UPDATE t SET n = changes.n FROM changes WHERE changes.id = t.id;` | `ran, 1 row changed` | **Not supported** `Parse error: FROM in UPDATE is not supported` |
+| [63](../compat/cases/04-changes.sql#L63) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 100), (2, 'b', 20), (3, 'c', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
+| [67](../compat/cases/04-changes.sql#L67) | `UPDATE t SET n = (SELECT max(n) FROM t) WHERE id = 1;` | `ran, 1 row changed` | **Not supported** `Parse error: Subqueries are not supported, as in (SELECT max(n) FROM t)` |
+| [68](../compat/cases/04-changes.sql#L68) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 30), (2, 'b', 20), (3, 'c', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
 
 ## SELECT
 
@@ -231,11 +230,11 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | LIMIT and OFFSET | Stricter | 3 | 1 |
 | DISTINCT | Same | 2 | 0 |
 | Aggregates | Same | 5 | 0 |
-| total | Not supported | 0 | 1 |
+| total | Same | 2 | 0 |
 | GROUP BY | Same | 5 | 0 |
 | HAVING | Same | 2 | 0 |
 | A column that is not grouped | Stricter | 0 | 2 |
-| group_concat and string_agg | Not supported | 0 | 3 |
+| group_concat and string_agg | Same | 5 | 0 |
 | FILTER | Not supported | 0 | 1 |
 | Window functions | Not supported | 0 | 4 |
 | VALUES as a query | Not supported | 0 | 1 |
@@ -244,20 +243,16 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
 | [53](../compat/cases/05-select.sql#L53) | `SELECT id FROM sales ORDER BY id LIMIT -1 OFFSET 4;` | `[id] (5), (6)` | **Stricter** `Parse error: LIMIT needs a number of rows, not -1`<br>*A negative LIMIT is no limit in SQLite.* |
-| [70](../compat/cases/05-select.sql#L70) | `SELECT total(amount) FROM sales;` | `[total(amount)] (33.0)` | **Not supported** `Parse error: Unknown function total` |
-| [88](../compat/cases/05-select.sql#L88) | `SELECT region, product FROM sales WHERE product = 'apple' GROUP BY region;` | `[region, product] ('east', 'apple'), ('north', 'apple'), ('south', 'apple')` | **Stricter** `Parse error: Column 'product' has to be in GROUP BY or in an aggregate such as MIN(product)`<br>*SQLite takes it from one of the rows of the group.* |
-| [90](../compat/cases/05-select.sql#L90) | `SELECT region, product, max(amount) FROM sales GROUP BY region;` | `[region, product, max(amount)] ('east', 'pear', 8), ('north', 'apple', 10), ('south', 'apple', 7)` | **Stricter** `Parse error: Column 'product' has to be in GROUP BY or in an aggregate such as MIN(product)`<br>*With max, from the row that has the max.* |
-| [94](../compat/cases/05-select.sql#L94) | `SELECT group_concat(product) FROM sales WHERE region = 'north';` | `[group_concat(product)] ('apple,pear')` | **Not supported** `Parse error: Unknown function group_concat` |
-| [95](../compat/cases/05-select.sql#L95) | `SELECT region, group_concat(product, '/') FROM sales GROUP BY region;` | `[region, group_concat(product, '/')] ('east', 'apple/pear'), ('north', 'apple/pear'), ('south', 'apple/plum')` | **Not supported** `Parse error: Unknown function group_concat` |
-| [96](../compat/cases/05-select.sql#L96) | `SELECT string_agg(product, ',') FROM sales WHERE region = 'east';` | `[string_agg(product, ',')] ('apple,pear')` | **Not supported** `Parse error: Unknown function string_agg` |
-| [100](../compat/cases/05-select.sql#L100) | `SELECT count(*) FILTER (WHERE amount > 5) FROM sales;` | `[count(*) FILTER (WHERE amount > 5)] (3)` | **Not supported** `Parse error: sql parser error: Expected: end of statement, found: ( at Line: 1, Column: 24` |
-| [104](../compat/cases/05-select.sql#L104) | `SELECT id, row_number() OVER (ORDER BY price DESC, id) AS n FROM sales ORDER BY id;` | `[id, n] (1, 4), (2, 2), (3, 5) and 3 more` | **Not supported** `Parse error: SELECT does not support window functions (OVER)` |
-| [105](../compat/cases/05-select.sql#L105) | `SELECT id, sum(amount) OVER (PARTITION BY region) FROM sales;` | `[id, sum(amount) OVER (PARTITION BY region)] (1, 15), (2, 15), (3, 7) and 3 more` | **Not supported** `Parse error: SELECT does not support window functions (OVER)` |
-| [106](../compat/cases/05-select.sql#L106) | `SELECT id, rank() OVER (ORDER BY price) AS r FROM sales ORDER BY id;` | `[id, r] (1, 2), (2, 4), (3, 2) and 3 more` | **Not supported** `Parse error: SELECT does not support window functions (OVER)` |
-| [107](../compat/cases/05-select.sql#L107) | `SELECT id, lag(amount) OVER (ORDER BY id) AS before FROM sales ORDER BY id;` | `[id, before] (1, NULL), (2, 10), (3, 5) and 3 more` | **Not supported** `Parse error: SELECT does not support window functions (OVER)` |
-| [111](../compat/cases/05-select.sql#L111) | `VALUES (1, 'a'), (2, 'b');` | `[column1, column2] (1, 'a'), (2, 'b')` | **Not supported** `Parse error: Unsupported query type` |
-| [115](../compat/cases/05-select.sql#L115) | `SELECT rowid, id FROM sales WHERE id < 3;` | `[id, id] (1, 1), (2, 2)` | **Other names** `[rowid, id] (1, 1), (2, 2)` |
-| [116](../compat/cases/05-select.sql#L116) | `SELECT oid, _rowid_ FROM sales WHERE id = 1;` | `[id, id] (1, 1)` | **Stricter** `Column 'oid' not found` |
+| [89](../compat/cases/05-select.sql#L89) | `SELECT region, product FROM sales WHERE product = 'apple' GROUP BY region;` | `[region, product] ('east', 'apple'), ('north', 'apple'), ('south', 'apple')` | **Stricter** `Parse error: Column 'product' has to be in GROUP BY or in an aggregate such as MIN(product)`<br>*SQLite takes it from one of the rows of the group.* |
+| [91](../compat/cases/05-select.sql#L91) | `SELECT region, product, max(amount) FROM sales GROUP BY region;` | `[region, product, max(amount)] ('east', 'pear', 8), ('north', 'apple', 10), ('south', 'apple', 7)` | **Stricter** `Parse error: Column 'product' has to be in GROUP BY or in an aggregate such as MIN(product)`<br>*With max, from the row that has the max.* |
+| [103](../compat/cases/05-select.sql#L103) | `SELECT count(*) FILTER (WHERE amount > 5) FROM sales;` | `[count(*) FILTER (WHERE amount > 5)] (3)` | **Not supported** `Parse error: sql parser error: Expected: end of statement, found: ( at Line: 1, Column: 24` |
+| [107](../compat/cases/05-select.sql#L107) | `SELECT id, row_number() OVER (ORDER BY price DESC, id) AS n FROM sales ORDER BY id;` | `[id, n] (1, 4), (2, 2), (3, 5) and 3 more` | **Not supported** `Parse error: SELECT does not support window functions (OVER)` |
+| [108](../compat/cases/05-select.sql#L108) | `SELECT id, sum(amount) OVER (PARTITION BY region) FROM sales;` | `[id, sum(amount) OVER (PARTITION BY region)] (1, 15), (2, 15), (3, 7) and 3 more` | **Not supported** `Parse error: SELECT does not support window functions (OVER)` |
+| [109](../compat/cases/05-select.sql#L109) | `SELECT id, rank() OVER (ORDER BY price) AS r FROM sales ORDER BY id;` | `[id, r] (1, 2), (2, 4), (3, 2) and 3 more` | **Not supported** `Parse error: SELECT does not support window functions (OVER)` |
+| [110](../compat/cases/05-select.sql#L110) | `SELECT id, lag(amount) OVER (ORDER BY id) AS before FROM sales ORDER BY id;` | `[id, before] (1, NULL), (2, 10), (3, 5) and 3 more` | **Not supported** `Parse error: SELECT does not support window functions (OVER)` |
+| [114](../compat/cases/05-select.sql#L114) | `VALUES (1, 'a'), (2, 'b');` | `[column1, column2] (1, 'a'), (2, 'b')` | **Not supported** `Parse error: Unsupported query type` |
+| [118](../compat/cases/05-select.sql#L118) | `SELECT rowid, id FROM sales WHERE id < 3;` | `[id, id] (1, 1), (2, 2)` | **Other names** `[rowid, id] (1, 1), (2, 2)` |
+| [119](../compat/cases/05-select.sql#L119) | `SELECT oid, _rowid_ FROM sales WHERE id = 1;` | `[id, id] (1, 1)` | **Stricter** `Column 'oid' not found` |
 
 ## Joins
 
@@ -328,55 +323,45 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Feature | Status | Same | Not the same |
 |---|---|---:|---:|
-| Arithmetic | Partial | 2 | 1 |
+| Arithmetic | Different | 4 | 1 |
 | Integer overflow | Stricter | 1 | 2 |
 | Text joined with \|\| | Stricter | 1 | 3 |
 | Comparisons | Other names | 0 | 2 |
 | NULL and three-valued logic | Stricter | 2 | 1 |
 | IS NULL and IS NOT NULL | Same | 2 | 0 |
-| IS and IS NOT between values | Not supported | 0 | 2 |
-| IS DISTINCT FROM | Not supported | 0 | 1 |
-| ISNULL and NOTNULL | Different | 0 | 1 |
+| IS and IS NOT between values | Same | 4 | 0 |
+| IS DISTINCT FROM | Other names | 0 | 1 |
+| ISNULL and NOTNULL | Other names | 0 | 1 |
 | IN with a list | Same | 3 | 0 |
 | BETWEEN | Same | 2 | 0 |
 | CASE | Same | 2 | 0 |
 | LIKE | Different | 3 | 1 |
 | LIKE ... ESCAPE | Same | 1 | 0 |
-| GLOB | Not supported | 0 | 2 |
-| COLLATE | Not supported | 0 | 3 |
+| GLOB | Same | 3 | 0 |
+| COLLATE | Same | 5 | 0 |
+| COLLATE after a position in ORDER BY | Same | 3 | 0 |
 | CAST | Stricter | 2 | 5 |
-| Bitwise operators | Not supported | 0 | 4 |
+| Bitwise operators | Same | 6 | 0 |
 
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
-| [10](../compat/cases/08-expressions.sql#L10) | `SELECT +3;` | `[+3] (3)` | **Not supported** `Parse error: Unsupported expression, use values, columns, + - * / % \|\|, CASE, CAST and the functions LOWER, …` |
-| [15](../compat/cases/08-expressions.sql#L15) | `SELECT 9223372036854775807 + 1;` | `[9223372036854775807 + 1] (9.223372036854776e18)` | **Stricter** `Evaluation error: 9223372036854775807 + 1 does not fit an INTEGER`<br>*SQLite gives a real number.* |
-| [16](../compat/cases/08-expressions.sql#L16) | `SELECT 9223372036854775807 * 2;` | `[9223372036854775807 * 2] (1.8446744073709552e19)` | **Stricter** `Evaluation error: 9223372036854775807 * 2 does not fit an INTEGER` |
-| [24](../compat/cases/08-expressions.sql#L24) | `SELECT 'n' \|\| 1;` | `['n' \|\| 1] ('n1')` | **Stricter** `Parse error: \|\| takes TEXT, and 1 is INTEGER`<br>*SQLite writes the number as text.* |
-| [25](../compat/cases/08-expressions.sql#L25) | `SELECT 1 \|\| 2;` | `[1 \|\| 2] ('12')` | **Stricter** `Parse error: \|\| takes TEXT, and 1 is INTEGER` |
-| [26](../compat/cases/08-expressions.sql#L26) | `SELECT 'r' \|\| 2.5;` | `['r' \|\| 2.5] ('r2.5')` | **Stricter** `Parse error: \|\| takes TEXT, and 2.5 is REAL` |
-| [30](../compat/cases/08-expressions.sql#L30) | `SELECT 1 < 2, 2 <= 2, 3 > 4, 'a' < 'b', 'B' < 'a', 1 <> 2, 1 != 1;` | `[1 < 2, 2 <= 2, 3 > 4, 'a' < 'b', 'B' < 'a', 1 <> 2, 1 != 1] (1, 1, 0, 1, 1, 1, 0)` | **Other names** `[1 < 2, 2 <= 2, 3 > 4, 'a' < 'b', 'B' < 'a', 1 <> 2, 1 <> 1] (1, 1, 0, 1, 1, 1, 0)` |
-| [31](../compat/cases/08-expressions.sql#L31) | `SELECT 1 == 1;` | `[1 == 1] (1)` | **Other names** `[1 = 1] (1)` |
-| [38](../compat/cases/08-expressions.sql#L38) | `SELECT NULL AND 0, NULL OR 1;` | `[NULL AND 0, NULL OR 1] (0, 1)` | **Stricter** `Parse error: 0 is INTEGER, which is not a condition`<br>*SQLite takes 0 as false and other numbers as true.* |
-| [47](../compat/cases/08-expressions.sql#L47) | `SELECT 1 IS 1;` | `[1 IS 1] (1)` | **Not supported** `Parse error: sql parser error: Expected: [NOT] NULL or TRUE\|FALSE or [NOT] DISTINCT FROM after IS, found: 1 a…` |
-| [48](../compat/cases/08-expressions.sql#L48) | `SELECT NULL IS NOT 1;` | `[NULL IS NOT 1] (1)` | **Not supported** `Parse error: sql parser error: Expected: [NOT] NULL or TRUE\|FALSE or [NOT] DISTINCT FROM after IS, found: NOT…` |
-| [52](../compat/cases/08-expressions.sql#L52) | `SELECT 1 IS DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM NULL;` | `[1 IS DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM NULL] (1, 1)` | **Not supported** `Parse error: Unsupported condition "1 IS DISTINCT FROM NULL": use =, !=, <, <=, >, >=, LIKE, ILIKE, IN, BETWEE…` |
-| [56](../compat/cases/08-expressions.sql#L56) | `SELECT a ISNULL, a NOTNULL FROM t;` | `[a ISNULL, a NOTNULL] (0, 1), (0, 1), (1, 0)` | **Different** `[ISNULL, NOTNULL] (NULL, NULL), (1, 1), (2, 2)` |
-| [79](../compat/cases/08-expressions.sql#L79) | `SELECT b FROM t WHERE b LIKE 'a%';` | `[b] ('Apple')` | **Different** `[b] no rows`<br>*SQLite's LIKE does not tell ASCII capitals from small letters.* |
-| [88](../compat/cases/08-expressions.sql#L88) | `SELECT b FROM t WHERE b GLOB 'A*';` | `[b] ('Apple')` | **Not supported** `Parse error: sql parser error: Expected: end of statement, found: GLOB at Line: 1, Column: 25` |
-| [89](../compat/cases/08-expressions.sql#L89) | `SELECT 'abc' GLOB 'a?c';` | `['abc' GLOB 'a?c'] (1)` | **Not supported** `Parse error: sql parser error: Expected: end of statement, found: 'a?c' at Line: 1, Column: 19` |
-| [93](../compat/cases/08-expressions.sql#L93) | `SELECT b FROM t WHERE b = 'apple' COLLATE NOCASE;` | `[b] ('Apple')` | **Not supported** `Parse error: Unsupported expression, use values, columns, + - * / % \|\|, CASE, CAST and the functions LOWER, …` |
-| [94](../compat/cases/08-expressions.sql#L94) | `SELECT b FROM t ORDER BY b COLLATE NOCASE;` | `[b] (NULL), ('Apple'), ('banana')` | **Not supported** `Parse error: Unsupported expression, use values, columns, + - * / % \|\|, CASE, CAST and the functions LOWER, …` |
-| [95](../compat/cases/08-expressions.sql#L95) | `SELECT 'a ' = 'a' COLLATE RTRIM;` | `['a ' = 'a' COLLATE RTRIM] (1)` | **Not supported** `Parse error: Unsupported expression, use values, columns, + - * / % \|\|, CASE, CAST and the functions LOWER, …` |
-| [102](../compat/cases/08-expressions.sql#L102) | `SELECT CAST(3.9 AS INTEGER);` | `[CAST(3.9 AS INTEGER)] (3)` | **Stricter** `Evaluation error: 3.9 cannot be read as INTEGER`<br>*SQLite drops the fraction.* |
-| [104](../compat/cases/08-expressions.sql#L104) | `SELECT CAST('12abc' AS INTEGER);` | `[CAST('12abc' AS INTEGER)] (12)` | **Stricter** `Evaluation error: "12abc" cannot be read as INTEGER`<br>*SQLite takes the number at the start of the text, or 0.* |
-| [105](../compat/cases/08-expressions.sql#L105) | `SELECT CAST('abc' AS INTEGER);` | `[CAST('abc' AS INTEGER)] (0)` | **Stricter** `Evaluation error: "abc" cannot be read as INTEGER` |
-| [106](../compat/cases/08-expressions.sql#L106) | `SELECT CAST(X'41' AS TEXT);` | `[CAST(X'41' AS TEXT)] ('A')` | **Stricter** `Parse error: x'41' is BLOB, which is never read as TEXT` |
-| [107](../compat/cases/08-expressions.sql#L107) | `SELECT CAST('a' AS BLOB);` | `[CAST('a' AS BLOB)] (X'61')` | **Stricter** `Parse error: 'a' is TEXT, which is never read as BLOB` |
-| [111](../compat/cases/08-expressions.sql#L111) | `SELECT 6 & 3;` | `[6 & 3] (2)` | **Not supported** `Parse error: Unsupported expression, use values, columns, + - * / % \|\|, CASE, CAST and the functions LOWER, …` |
-| [112](../compat/cases/08-expressions.sql#L112) | `SELECT 6 \| 3;` | `[6 \| 3] (7)` | **Not supported** `Parse error: Unsupported expression, use values, columns, + - * / % \|\|, CASE, CAST and the functions LOWER, …` |
-| [113](../compat/cases/08-expressions.sql#L113) | `SELECT ~0;` | `[~0] (-1)` | **Not supported** `Parse error: sql parser error: Expected: an expression:, found: ~ at Line: 1, Column: 8` |
-| [114](../compat/cases/08-expressions.sql#L114) | `SELECT 1 << 4, 256 >> 2;` | `[1 << 4, 256 >> 2] (16, 64)` | **Not supported** `Parse error: Unsupported expression, use values, columns, + - * / % \|\|, CASE, CAST and the functions LOWER, …` |
+| [13](../compat/cases/08-expressions.sql#L13) | `SELECT 5.5 % 2;` | `[5.5 % 2] (1.0)` | **Different** `[5.5 % 2] (1.5)`<br>*SQLite takes the whole part of each number.* |
+| [18](../compat/cases/08-expressions.sql#L18) | `SELECT 9223372036854775807 + 1;` | `[9223372036854775807 + 1] (9.223372036854776e18)` | **Stricter** `Evaluation error: 9223372036854775807 + 1 does not fit an INTEGER`<br>*SQLite gives a real number.* |
+| [19](../compat/cases/08-expressions.sql#L19) | `SELECT 9223372036854775807 * 2;` | `[9223372036854775807 * 2] (1.8446744073709552e19)` | **Stricter** `Evaluation error: 9223372036854775807 * 2 does not fit an INTEGER` |
+| [27](../compat/cases/08-expressions.sql#L27) | `SELECT 'n' \|\| 1;` | `['n' \|\| 1] ('n1')` | **Stricter** `Parse error: \|\| takes TEXT, and 1 is INTEGER`<br>*SQLite writes the number as text.* |
+| [28](../compat/cases/08-expressions.sql#L28) | `SELECT 1 \|\| 2;` | `[1 \|\| 2] ('12')` | **Stricter** `Parse error: \|\| takes TEXT, and 1 is INTEGER` |
+| [29](../compat/cases/08-expressions.sql#L29) | `SELECT 'r' \|\| 2.5;` | `['r' \|\| 2.5] ('r2.5')` | **Stricter** `Parse error: \|\| takes TEXT, and 2.5 is REAL` |
+| [33](../compat/cases/08-expressions.sql#L33) | `SELECT 1 < 2, 2 <= 2, 3 > 4, 'a' < 'b', 'B' < 'a', 1 <> 2, 1 != 1;` | `[1 < 2, 2 <= 2, 3 > 4, 'a' < 'b', 'B' < 'a', 1 <> 2, 1 != 1] (1, 1, 0, 1, 1, 1, 0)` | **Other names** `[1 < 2, 2 <= 2, 3 > 4, 'a' < 'b', 'B' < 'a', 1 <> 2, 1 <> 1] (1, 1, 0, 1, 1, 1, 0)` |
+| [34](../compat/cases/08-expressions.sql#L34) | `SELECT 1 == 1;` | `[1 == 1] (1)` | **Other names** `[1 = 1] (1)` |
+| [41](../compat/cases/08-expressions.sql#L41) | `SELECT NULL AND 0, NULL OR 1;` | `[NULL AND 0, NULL OR 1] (0, 1)` | **Stricter** `Parse error: 0 is INTEGER, which is not a condition`<br>*SQLite takes 0 as false and other numbers as true.* |
+| [57](../compat/cases/08-expressions.sql#L57) | `SELECT 1 IS DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM NULL;` | `[1 IS DISTINCT FROM NULL, NULL IS NOT DISTINCT FROM NULL] (1, 1)` | **Other names** `[1 IS DISTINCT FROM (NULL), NULL IS NOT DISTINCT FROM (NULL)] (1, 1)` |
+| [61](../compat/cases/08-expressions.sql#L61) | `SELECT a ISNULL, a NOTNULL FROM t;` | `[a ISNULL, a NOTNULL] (0, 1), (0, 1), (1, 0)` | **Other names** `[a IS NULL, a IS NOT NULL] (0, 1), (0, 1), (1, 0)` |
+| [84](../compat/cases/08-expressions.sql#L84) | `SELECT b FROM t WHERE b LIKE 'a%';` | `[b] ('Apple')` | **Different** `[b] no rows`<br>*SQLite's LIKE does not tell ASCII capitals from small letters.* |
+| [116](../compat/cases/08-expressions.sql#L116) | `SELECT CAST(3.9 AS INTEGER);` | `[CAST(3.9 AS INTEGER)] (3)` | **Stricter** `Evaluation error: 3.9 cannot be read as INTEGER`<br>*SQLite drops the fraction.* |
+| [118](../compat/cases/08-expressions.sql#L118) | `SELECT CAST('12abc' AS INTEGER);` | `[CAST('12abc' AS INTEGER)] (12)` | **Stricter** `Evaluation error: "12abc" cannot be read as INTEGER`<br>*SQLite takes the number at the start of the text, or 0.* |
+| [119](../compat/cases/08-expressions.sql#L119) | `SELECT CAST('abc' AS INTEGER);` | `[CAST('abc' AS INTEGER)] (0)` | **Stricter** `Evaluation error: "abc" cannot be read as INTEGER` |
+| [120](../compat/cases/08-expressions.sql#L120) | `SELECT CAST(X'41' AS TEXT);` | `[CAST(X'41' AS TEXT)] ('A')` | **Stricter** `Parse error: x'41' is BLOB, which is never read as TEXT` |
+| [121](../compat/cases/08-expressions.sql#L121) | `SELECT CAST('a' AS BLOB);` | `[CAST('a' AS BLOB)] (X'61')` | **Stricter** `Parse error: 'a' is TEXT, which is never read as BLOB` |
 
 ## Functions
 
@@ -387,67 +372,65 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | lower, upper and length | Different | 2 | 1 |
 | substr and substring | Other names | 1 | 1 |
 | replace | Same | 1 | 0 |
-| trim, ltrim and rtrim | Partial | 1 | 2 |
-| instr | Not supported | 0 | 1 |
-| char and unicode | Not supported | 0 | 2 |
-| quote and hex | Partial | 1 | 1 |
-| concat and concat_ws | Not supported | 0 | 2 |
-| printf and format | Not supported | 0 | 2 |
+| trim, ltrim and rtrim | Same | 4 | 0 |
+| instr | Same | 1 | 0 |
+| char and unicode | Different | 2 | 2 |
+| quote and hex | Different | 3 | 2 |
+| concat and concat_ws | Stricter | 2 | 1 |
+| printf and format | Different | 9 | 5 |
 | abs | Same | 1 | 0 |
-| round | Not supported | 0 | 1 |
-| max and min of several values | Not supported | 0 | 1 |
-| Mathematical functions | Partial | 3 | 1 |
-| coalesce, ifnull and nullif | Partial | 2 | 1 |
-| iif | Not supported | 0 | 1 |
-| typeof | Not supported | 0 | 1 |
-| date, time and datetime | Not supported | 0 | 4 |
-| strftime, julianday and unixepoch | Not supported | 0 | 3 |
-| The current date and time | Partial | 1 | 1 |
+| round | Same | 6 | 0 |
+| max and min of several values | Different | 1 | 2 |
+| Mathematical functions | Different | 1 | 3 |
+| coalesce, ifnull and nullif | Different | 3 | 2 |
+| iif | Different | 1 | 1 |
+| typeof | Different | 1 | 1 |
+| date, time and datetime | Different | 19 | 4 |
+| strftime, julianday and unixepoch | Same | 9 | 0 |
+| The current date and time | Same | 2 | 0 |
 | json_extract | Different | 1 | 1 |
 | json_type and json_valid | Same | 2 | 0 |
-| json_object and json_array | Not supported | 0 | 2 |
-| json and json_array_length | Not supported | 0 | 2 |
-| -> and ->> | Not supported | 0 | 2 |
+| json_object and json_array | Different | 2 | 3 |
+| json and json_array_length | Same | 2 | 0 |
+| -> and ->> | Different | 5 | 3 |
 | json_each | Not supported | 0 | 1 |
-| randomblob and random | Partial | 1 | 1 |
+| randomblob and random | Same | 2 | 0 |
 
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
 | [8](../compat/cases/09-functions.sql#L8) | `SELECT upper('ção');` | `[upper('ção')] ('çãO')` | **Different** `[UPPER('ção')] ('ÇÃO')`<br>*SQLite's lower and upper change only ASCII letters.* |
 | [13](../compat/cases/09-functions.sql#L13) | `SELECT substring('hello', 2);` | `[substring('hello', 2)] ('ello')` | **Other names** `[SUBSTR('hello', 2)] ('ello')` |
-| [22](../compat/cases/09-functions.sql#L22) | `SELECT ltrim('xxa', 'x');` | `[ltrim('xxa', 'x')] ('a')` | **Not supported** `Parse error: Unknown function ltrim` |
-| [23](../compat/cases/09-functions.sql#L23) | `SELECT rtrim('a ');` | `[rtrim('a ')] ('a')` | **Not supported** `Parse error: Unknown function rtrim` |
-| [27](../compat/cases/09-functions.sql#L27) | `SELECT instr('hello', 'l'), instr('hello', 'z');` | `[instr('hello', 'l'), instr('hello', 'z')] (3, 0)` | **Not supported** `Parse error: Unknown function instr` |
-| [31](../compat/cases/09-functions.sql#L31) | `SELECT char(72, 105);` | `[char(72, 105)] ('Hi')` | **Not supported** `Parse error: Unknown function char` |
-| [32](../compat/cases/09-functions.sql#L32) | `SELECT unicode('A');` | `[unicode('A')] (65)` | **Not supported** `Parse error: Unknown function unicode` |
-| [36](../compat/cases/09-functions.sql#L36) | `SELECT quote('it''s'), quote(1), quote(NULL);` | `[quote('it''s'), quote(1), quote(NULL)] ('''it''''s''', '1', 'NULL')` | **Not supported** `Parse error: Unknown function quote` |
-| [41](../compat/cases/09-functions.sql#L41) | `SELECT concat('a', 1, NULL);` | `[concat('a', 1, NULL)] ('a1')` | **Not supported** `Parse error: Unknown function concat` |
-| [42](../compat/cases/09-functions.sql#L42) | `SELECT concat_ws('-', 'a', 'b');` | `[concat_ws('-', 'a', 'b')] ('a-b')` | **Not supported** `Parse error: Unknown function concat_ws` |
-| [46](../compat/cases/09-functions.sql#L46) | `SELECT printf('%05.2f\|%d\|%s', 3.14159, 42, 'x');` | `[printf('%05.2f\|%d\|%s', 3.14159, 42, 'x')] ('03.14\|42\|x')` | **Not supported** `Parse error: Unknown function printf` |
-| [47](../compat/cases/09-functions.sql#L47) | `SELECT format('%s!', 'hi');` | `[format('%s!', 'hi')] ('hi!')` | **Not supported** `Parse error: Unknown function format` |
-| [55](../compat/cases/09-functions.sql#L55) | `SELECT round(2.567, 2), round(2.5), round(-2.5);` | `[round(2.567, 2), round(2.5), round(-2.5)] (2.57, 3.0, -3.0)` | **Not supported** `Parse error: Unknown function round` |
-| [59](../compat/cases/09-functions.sql#L59) | `SELECT max(1, 5, 3), min(1, 5, 3);` | `[max(1, 5, 3), min(1, 5, 3)] (5, 1)` | **Not supported** `Parse error: SELECT does not support max(1, 5, 3)` |
-| [63](../compat/cases/09-functions.sql#L63) | `SELECT sign(-4);` | `[sign(-4)] (-1)` | **Not supported** `Parse error: Unknown function sign` |
-| [72](../compat/cases/09-functions.sql#L72) | `SELECT ifnull(NULL, 'x');` | `[ifnull(NULL, 'x')] ('x')` | **Not supported** `Parse error: Unknown function ifnull` |
-| [76](../compat/cases/09-functions.sql#L76) | `SELECT iif(1 > 0, 'yes', 'no');` | `[iif(1 > 0, 'yes', 'no')] ('yes')` | **Not supported** `Parse error: Unknown function iif` |
-| [80](../compat/cases/09-functions.sql#L80) | `SELECT typeof(1), typeof(1.5), typeof('a'), typeof(X'00'), typeof(NULL);` | `[typeof(1), typeof(1.5), typeof('a'), typeof(X'00'), typeof(NULL)] ('integer', 'real', 'text', 'blob', 'null')` | **Not supported** `Parse error: Unknown function typeof` |
-| [84](../compat/cases/09-functions.sql#L84) | `SELECT date('2024-03-15');` | `[date('2024-03-15')] ('2024-03-15')` | **Not supported** `Parse error: Unknown function date` |
-| [85](../compat/cases/09-functions.sql#L85) | `SELECT time('2024-03-15 10:20:30');` | `[time('2024-03-15 10:20:30')] ('10:20:30')` | **Not supported** `Parse error: Unknown function time` |
-| [86](../compat/cases/09-functions.sql#L86) | `SELECT datetime('2024-03-15 10:20:30');` | `[datetime('2024-03-15 10:20:30')] ('2024-03-15 10:20:30')` | **Not supported** `Parse error: Unknown function datetime` |
-| [87](../compat/cases/09-functions.sql#L87) | `SELECT date('2024-03-15', '+1 month');` | `[date('2024-03-15', '+1 month')] ('2024-04-15')` | **Not supported** `Parse error: Unknown function date` |
-| [91](../compat/cases/09-functions.sql#L91) | `SELECT strftime('%Y-%m', '2024-03-15');` | `[strftime('%Y-%m', '2024-03-15')] ('2024-03')` | **Not supported** `Parse error: Unknown function strftime` |
-| [92](../compat/cases/09-functions.sql#L92) | `SELECT julianday('2024-03-15');` | `[julianday('2024-03-15')] (2460384.5)` | **Not supported** `Parse error: Unknown function julianday` |
-| [93](../compat/cases/09-functions.sql#L93) | `SELECT unixepoch('2024-03-15');` | `[unixepoch('2024-03-15')] (1710460800)` | **Not supported** `Parse error: Unknown function unixepoch` |
-| [98](../compat/cases/09-functions.sql#L98) | `SELECT length(CURRENT_DATE), length(CURRENT_TIME);` | `[length(CURRENT_DATE), length(CURRENT_TIME)] (10, 8)` | **Not supported** `Parse error: Unknown function CURRENT_DATE` |
-| [103](../compat/cases/09-functions.sql#L103) | `SELECT json_extract('{"a": {"b": [1, 2]}}', '$.a.b[1]');` | `[json_extract('{"a": {"b": [1, 2]}}', '$.a.b[1]')] (2)` | **Different** `[JSON_EXTRACT('{"a": {"b": [1, 2]}}', '$.a.b[1]')] ('2')`<br>*SQLite gives the value with the type it has in the JSON.* |
-| [113](../compat/cases/09-functions.sql#L113) | `SELECT json_object('a', 1, 'b', 'x');` | `[json_object('a', 1, 'b', 'x')] ('{"a":1,"b":"x"}')` | **Not supported** `Parse error: Unknown function json_object` |
-| [114](../compat/cases/09-functions.sql#L114) | `SELECT json_array(1, 'two', NULL);` | `[json_array(1, 'two', NULL)] ('[1,"two",null]')` | **Not supported** `Parse error: Unknown function json_array` |
-| [118](../compat/cases/09-functions.sql#L118) | `SELECT json('{ "a" : 1 }');` | `[json('{ "a" : 1 }')] ('{"a":1}')` | **Not supported** `Parse error: Unknown function json` |
-| [119](../compat/cases/09-functions.sql#L119) | `SELECT json_array_length('[1, 2, 3]');` | `[json_array_length('[1, 2, 3]')] (3)` | **Not supported** `Parse error: Unknown function json_array_length` |
-| [123](../compat/cases/09-functions.sql#L123) | `SELECT '{"a": 2}' -> '$.a';` | `['{"a": 2}' -> '$.a'] ('2')` | **Not supported** `Parse error: Unsupported expression, use values, columns, + - * / % \|\|, CASE, CAST and the functions LOWER, …` |
-| [124](../compat/cases/09-functions.sql#L124) | `SELECT '{"a": "x"}' ->> '$.a';` | `['{"a": "x"}' ->> '$.a'] ('x')` | **Not supported** `Parse error: Unsupported expression, use values, columns, + - * / % \|\|, CASE, CAST and the functions LOWER, …` |
-| [128](../compat/cases/09-functions.sql#L128) | `SELECT value FROM json_each('[1, 2, 3]');` | `[value] (1), (2), (3)` | **Not supported** `Parse error: SELECT does not support a function in FROM` |
-| [133](../compat/cases/09-functions.sql#L133) | `SELECT random() BETWEEN -9223372036854775808 AND 9223372036854775807;` | `[random() BETWEEN -9223372036854775808 AND 9223372036854775807] (1)` | **Not supported** `Parse error: Unknown function random` |
+| [35](../compat/cases/09-functions.sql#L35) | `SELECT char(65, NULL);` | `[char(65, NULL)] ('A\0')` | **Different** `[CHAR(65, NULL)] (NULL)`<br>*FerrousDB gives NULL for what is made of NULL; SQLite takes it for the character 0.* |
+| [37](../compat/cases/09-functions.sql#L37) | `SELECT unicode(char(0));` | `[unicode(char(0))] (NULL)` | **Different** `[UNICODE(CHAR(0))] (0)`<br>*SQLite gives NULL for a text that starts with the character 0.* |
+| [44](../compat/cases/09-functions.sql#L44) | `SELECT quote(1 = 1);` | `[quote(1 = 1)] ('1')` | **Different** `[QUOTE(1 = 1)] ('true')`<br>*FerrousDB has a BOOLEAN type, which SQLite writes as 1 or 0.* |
+| [46](../compat/cases/09-functions.sql#L46) | `SELECT quote(1e100);` | `[quote(1e100)] ('1.0e+100')` | **Different** `[QUOTE(1e100)] ('1e100')`<br>*FerrousDB writes a REAL with the fewest digits that read back as the same number.* |
+| [52](../compat/cases/09-functions.sql#L52) | `SELECT concat('a', 1, NULL);` | `[concat('a', 1, NULL)] ('a1')` | **Stricter** `Parse error: CONCAT takes TEXT, and 1 is INTEGER`<br>*FerrousDB writes no number as text without CAST.* |
+| [62](../compat/cases/09-functions.sql#L62) | `SELECT printf('%s\|%d', NULL, NULL);` | `[printf('%s\|%d', NULL, NULL)] ('\|0')` | **Different** `[PRINTF('%s\|%d', NULL, NULL)] (NULL)`<br>*FerrousDB gives NULL for what is made of NULL.* |
+| [64](../compat/cases/09-functions.sql#L64) | `SELECT printf('%s', 12);` | `[printf('%s', 12)] ('12')` | **Stricter** `Parse error: PRINTF %s takes TEXT, and 12 is INTEGER`<br>*FerrousDB writes a number with %s only after CAST.* |
+| [72](../compat/cases/09-functions.sql#L72) | `SELECT hex(printf('%s', 'a' \|\| char(0) \|\| 'b'));` | `[hex(printf('%s', 'a' \|\| char(0) \|\| 'b'))] ('61')` | **Different** `[HEX(PRINTF('%s', 'a' \|\| CHAR(0) \|\| 'b'))] ('610062')`<br>*SQLite's %s stops at a character 0.* |
+| [73](../compat/cases/09-functions.sql#L73) | `SELECT printf('%c', 65);` | `[printf('%c', 65)] ('6')` | **Not supported** `Parse error: PRINTF does not support %c: use %d, %i, %f, %s, %x, %X, %o and %%, with the flags -, +, space and…` |
+| [75](../compat/cases/09-functions.sql#L75) | `SELECT printf('%F', 1.25);` | `[printf('%F', 1.25)] ('')` | **Not supported** `Parse error: PRINTF does not support %F: use %d, %i, %f, %s, %x, %X, %o and %%, with the flags -, +, space and…`<br>*SQLite gives an empty string for this conversion.* |
+| [94](../compat/cases/09-functions.sql#L94) | `SELECT max(3, 2.5);` | `[max(3, 2.5)] (3)` | **Different** `[MAX(3, 2.5)] (3.0)`<br>*FerrousDB makes whole numbers REAL among REALs.* |
+| [96](../compat/cases/09-functions.sql#L96) | `SELECT min(2, 3.5);` | `[min(2, 3.5)] (2)` | **Different** `[MIN(2, 3.5)] (2.0)`<br>*FerrousDB makes whole numbers REAL among REALs.* |
+| [102](../compat/cases/09-functions.sql#L102) | `SELECT ceil(1.2), floor(1.8);` | `no such function: ceil in SELECT ceil(1.2), floor(1.8); at offset 7` | **Looser** `[CEIL(1.2), FLOOR(1.8)] (2.0, 1.0)`<br>*This SQLite is built without its mathematical functions.* |
+| [104](../compat/cases/09-functions.sql#L104) | `SELECT sqrt(16), power(2, 10);` | `no such function: sqrt in SELECT sqrt(16), power(2, 10); at offset 7` | **Looser** `[SQRT(16), POWER(2, 10)] (4.0, 1024.0)`<br>*This SQLite is built without its mathematical functions.* |
+| [106](../compat/cases/09-functions.sql#L106) | `SELECT mod(7, 3);` | `no such function: mod in SELECT mod(7, 3); at offset 7` | **Looser** `[MOD(7, 3)] (1.0)`<br>*This SQLite is built without its mathematical functions.* |
+| [114](../compat/cases/09-functions.sql#L114) | `SELECT ifnull(1, 2.5);` | `[ifnull(1, 2.5)] (1)` | **Different** `[IFNULL(1, 2.5)] (1.0)`<br>*FerrousDB makes whole numbers REAL among REALs.* |
+| [116](../compat/cases/09-functions.sql#L116) | `SELECT coalesce(NULL, 1, 2.5);` | `[coalesce(NULL, 1, 2.5)] (1)` | **Different** `[COALESCE(NULL, 1, 2.5)] (1.0)`<br>*FerrousDB makes whole numbers REAL among REALs.* |
+| [122](../compat/cases/09-functions.sql#L122) | `SELECT iif(1 > 0, 1, 2.5);` | `[iif(1 > 0, 1, 2.5)] (1)` | **Different** `[IIF(1 > 0, 1, 2.5)] (1.0)`<br>*FerrousDB makes whole numbers REAL among REALs.* |
+| [128](../compat/cases/09-functions.sql#L128) | `SELECT typeof(1 > 0);` | `[typeof(1 > 0)] ('integer')` | **Different** `[TYPEOF(1 > 0)] ('boolean')`<br>*FerrousDB has a BOOLEAN type, which SQLite does not.* |
+| [146](../compat/cases/09-functions.sql#L146) | `SELECT date('9999-12-15', 'end of month');` | `[date('9999-12-15', 'end of month')] (NULL)` | **Different** `[DATE('9999-12-15', 'end of month')] ('9999-12-31')`<br>*FerrousDB uses the last day of December 9999. SQLite gives NULL.* |
+| [154](../compat/cases/09-functions.sql#L154) | `SELECT date('-4713-11-24', '-1 day');` | `[date('-4713-11-24', '-1 day')] (NULL)` | **Stricter** `Evaluation error: The time is before julian day 0, -4713-11-24 12:00:00, or after 9999-12-31`<br>*SQLite gives NULL for a time before julian day 0.* |
+| [156](../compat/cases/09-functions.sql#L156) | `SELECT date('2024-02-30');` | `[date('2024-02-30')] ('2024-03-01')` | **Stricter** `Evaluation error: '2024-02-30' is not a time: write it as 2024-03-15, 2024-03-15 10:20:30, 10:20 or a number o…`<br>*SQLite takes it for the first of March.* |
+| [158](../compat/cases/09-functions.sql#L158) | `SELECT date('2024-03-15', 'localtime');` | `[date('2024-03-15', 'localtime')] ('2024-03-14')` | **Stricter** `Parse error: 'localtime' cannot be computed: there is no time zone but UTC`<br>*FerrousDB has no time zone but UTC.* |
+| [180](../compat/cases/09-functions.sql#L180) | `SELECT json_extract('{"a": {"b": [1, 2]}}', '$.a.b[1]');` | `[json_extract('{"a": {"b": [1, 2]}}', '$.a.b[1]')] (2)` | **Different** `[JSON_EXTRACT('{"a": {"b": [1, 2]}}', '$.a.b[1]')] ('2')`<br>*SQLite gives the value with the type it has in the JSON.* |
+| [193](../compat/cases/09-functions.sql#L193) | `SELECT json_array(1 = 1);` | `[json_array(1 = 1)] ('[1]')` | **Different** `[JSON_ARRAY(1 = 1)] ('[true]')`<br>*FerrousDB has a BOOLEAN type, which SQLite writes as 1 or 0.* |
+| [195](../compat/cases/09-functions.sql#L195) | `SELECT json_object('a', 1 = 0);` | `[json_object('a', 1 = 0)] ('{"a":0}')` | **Different** `[JSON_OBJECT('a', 1 = 0)] ('{"a":false}')`<br>*FerrousDB has a BOOLEAN type, which SQLite writes as 1 or 0.* |
+| [197](../compat/cases/09-functions.sql#L197) | `SELECT json_array(1e-5);` | `[json_array(1e-5)] ('[1.0e-05]')` | **Different** `[JSON_ARRAY(1e-5)] ('[1e-5]')`<br>*FerrousDB writes a REAL with the fewest digits that read back as the same number.* |
+| [210](../compat/cases/09-functions.sql#L210) | `SELECT '{"a": 2}' ->> '$.a';` | `['{"a": 2}' ->> '$.a'] (2)` | **Different** `['{"a": 2}' ->> '$.a'] ('2')`<br>*FerrousDB gives TEXT, as JSON_EXTRACT does.* |
+| [212](../compat/cases/09-functions.sql#L212) | `SELECT max('{"n": 9}' ->> '$.n', '{"n": 10}' ->> '$.n');` | `[max('{"n": 9}' ->> '$.n', '{"n": 10}' ->> '$.n')] (10)` | **Different** `[MAX('{"n": 9}' ->> '$.n', '{"n": 10}' ->> '$.n')] ('9')`<br>*FerrousDB gives TEXT, so '9' is the larger.* |
+| [214](../compat/cases/09-functions.sql#L214) | `SELECT '{"a": [1, 2]}' ->> '$.a[1]' = '2';` | `['{"a": [1, 2]}' ->> '$.a[1]' = '2'] (0)` | **Different** `['{"a": [1, 2]}' ->> '$.a[1]' = '2'] (1)`<br>*FerrousDB gives TEXT, which is equal to '2'; SQLite's INTEGER 2 is not.* |
+| [220](../compat/cases/09-functions.sql#L220) | `SELECT value FROM json_each('[1, 2, 3]');` | `[value] (1), (2), (3)` | **Not supported** `Parse error: SELECT does not support a function in FROM` |
 
 ## Indexes
 
@@ -539,7 +522,8 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | A statement that fails in a transaction | Same | 6 | 0 |
 | Tables made in a transaction | Same | 5 | 0 |
 | BEGIN in a transaction, COMMIT outside one | Same | 5 | 0 |
-| SAVEPOINT, RELEASE and ROLLBACK TO | Not supported | 2 | 5 |
+| SAVEPOINT, RELEASE and ROLLBACK TO | Same | 12 | 0 |
+| Savepoints with the same name | Same | 12 | 0 |
 
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
@@ -549,11 +533,6 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | [27](../compat/cases/13-transactions.sql#L27) | `COMMIT;` | `ran` | **Stricter**, after one above `Parse error: There is no transaction to COMMIT` |
 | [28](../compat/cases/13-transactions.sql#L28) | `BEGIN EXCLUSIVE TRANSACTION;` | `ran` | **Not supported**, after one above `Parse error: A transaction mode in BEGIN is not supported` |
 | [29](../compat/cases/13-transactions.sql#L29) | `END TRANSACTION;` | `ran` | **Stricter**, after one above `Parse error: There is no transaction to COMMIT` |
-| [64](../compat/cases/13-transactions.sql#L64) | `SAVEPOINT s;` | `ran` | **Not supported** `Parse error: Unsupported SQL command: SAVEPOINT s`<br>*Outside a transaction, SQLite starts one.* |
-| [66](../compat/cases/13-transactions.sql#L66) | `SAVEPOINT inner_one;` | `ran` | **Not supported**, after one above `Parse error: Unsupported SQL command: SAVEPOINT inner_one` |
-| [68](../compat/cases/13-transactions.sql#L68) | `ROLLBACK TO inner_one;` | `ran` | **Not supported**, after one above `Parse error: TO a savepoint in ROLLBACK is not supported` |
-| [69](../compat/cases/13-transactions.sql#L69) | `RELEASE s;` | `ran` | **Not supported**, after one above `Parse error: Unsupported SQL command: RELEASE s` |
-| [70](../compat/cases/13-transactions.sql#L70) | `SELECT a FROM t;` | `[a] (1), (2)` | **Different**, after one above `[a] (1), (2), (3)` |
 
 ## ALTER TABLE
 
@@ -585,9 +564,10 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | PRAGMA user_version | Not supported | 0 | 2 |
 | Other PRAGMAs | Not supported | 0 | 3 |
 | sqlite_schema | Stricter | 0 | 2 |
-| EXPLAIN | Not supported | 0 | 1 |
+| EXPLAIN | Different | 0 | 1 |
 | ANALYZE and VACUUM | Not supported | 0 | 2 |
 | ATTACH | Not supported | 0 | 3 |
+| Schema-qualified names | Not supported | 3 | 2 |
 | Comments | Other names | 1 | 1 |
 
 | Line | Statement | SQLite | FerrousDB |
@@ -602,10 +582,38 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | [27](../compat/cases/15-schema.sql#L27) | `PRAGMA foreign_key_check;` | `[table, rowid, parent, fkid] no rows` | **Not supported**, after one above `Parse error: PRAGMA foreign_key_check is not supported` |
 | [31](../compat/cases/15-schema.sql#L31) | `SELECT type, name FROM sqlite_schema;` | `[type, name] ('index', 't_name'), ('table', 't')` | **Stricter** `Table 'sqlite_schema' not found` |
 | [32](../compat/cases/15-schema.sql#L32) | `SELECT name FROM sqlite_master WHERE type = 'table';` | `[name] ('t')` | **Stricter** `Table 'sqlite_master' not found` |
-| [36](../compat/cases/15-schema.sql#L36) | `EXPLAIN QUERY PLAN SELECT * FROM t WHERE name = 'a';` | `[id, parent, notused, detail] (2, 0, 56, 'SEARCH t USING COVERING INDEX t_name (na…')` | **Not supported** `Parse error: sql parser error: Expected: end of statement, found: PLAN at Line: 1, Column: 15` |
+| [36](../compat/cases/15-schema.sql#L36) | `EXPLAIN QUERY PLAN SELECT * FROM t WHERE name = 'a';` | `[id, parent, notused, detail] (2, 0, 56, 'SEARCH t USING COVERING INDEX t_name (na…')` | **Different** `[id, parent, detail] (1, 0, 'SEARCH t USING INDEX t_name (name = ?)')` |
 | [40](../compat/cases/15-schema.sql#L40) | `ANALYZE;` | `ran` | **Not supported** `Parse error: sql parser error: Expected: TABLE, found: ; at Line: 1, Column: 8` |
 | [41](../compat/cases/15-schema.sql#L41) | `VACUUM;` | `ran` | **Not supported**, after one above `Parse error: sql parser error: Expected: an SQL statement, found: VACUUM at Line: 1, Column: 1` |
 | [45](../compat/cases/15-schema.sql#L45) | `ATTACH DATABASE ':memory:' AS other;` | `ran` | **Not supported** `Parse error: Unsupported SQL command: ATTACH DATABASE` |
-| [46](../compat/cases/15-schema.sql#L46) | `CREATE TABLE other.x (a INTEGER);` | `ran`<br>then `other.x` has `no such table: other.x` | **Different**, after one above `ran`<br>then `other.x` has `[a] no rows` |
+| [46](../compat/cases/15-schema.sql#L46) | `CREATE TABLE other.x (a INTEGER);` | `ran` | **Not supported**, after one above `Parse error: A schema before the name of a table, as in other.x, is not supported` |
 | [47](../compat/cases/15-schema.sql#L47) | `DETACH other;` | `ran` | **Not supported**, after one above `Parse error: Unsupported SQL command: DETACH other` |
-| [51](../compat/cases/15-schema.sql#L51) | `SELECT 1 -- to the end of the line ;` | `[1 -- to the end of the line] (1)` | **Other names** `[1] (1)` |
+| [52](../compat/cases/15-schema.sql#L52) | `SELECT main.t.id FROM main.t;` | `[id] (1)` | **Not supported** `Parse error: A schema before the name of a table, as in main.t, is not supported`<br>*FerrousDB refuses an unquoted schema qualifier, even main.* |
+| [53](../compat/cases/15-schema.sql#L53) | `CREATE TABLE main.scoped (a INTEGER);` | `ran` | **Not supported** `Parse error: A schema before the name of a table, as in main.scoped, is not supported` |
+| [60](../compat/cases/15-schema.sql#L60) | `SELECT 1 -- to the end of the line ;` | `[1 -- to the end of the line] (1)` | **Other names** `[1] (1)` |
+
+## Deliberate differences in engine semantics
+
+[compat/cases/16-engine-semantics.sql](../compat/cases/16-engine-semantics.sql)
+
+| Feature | Status | Same | Not the same |
+|---|---|---:|---:|
+| REAL cast to TEXT | Different | 0 | 1 |
+| HEX of NULL | Different | 0 | 1 |
+| ORDER BY result-column name | Different | 1 | 1 |
+| Untyped view column | Stricter | 1 | 1 |
+| Dropping the last regular column | Different | 1 | 1 |
+| Constant SET with no matching row | Stricter | 3 | 2 |
+| Foreign keys inside a trigger | Stricter | 4 | 2 |
+
+| Line | Statement | SQLite | FerrousDB |
+|---|---|---|---|
+| [11](../compat/cases/16-engine-semantics.sql#L11) | `SELECT CAST(1e16 AS TEXT) AS written;` | `[written] ('10000000000000000.0')` | **Different** `[written] ('1e16')`<br>*FerrousDB uses the shortest representation that reads back as the same number.* |
+| [16](../compat/cases/16-engine-semantics.sql#L16) | `SELECT HEX(NULL) AS written;` | `[written] ('')` | **Different** `[written] (NULL)`<br>*FerrousDB propagates NULL and SQLite returns empty text.* |
+| [21](../compat/cases/16-engine-semantics.sql#L21) | `SELECT a.id AS id, b.name FROM a JOIN b ON a.id = b.id ORDER BY name;` | `ambiguous column name: name in SELECT a.id AS id, b.name FROM a JOIN b ON a.id = b.id ORDER BY name; at offset…` | **Looser** `[id, name] (2, 'a'), (1, 'b')`<br>*FerrousDB resolves name to the result column b.name even without AS.* |
+| [27](../compat/cases/16-engine-semantics.sql#L27) | `CREATE VIEW untyped AS SELECT NULL % 3 AS c FROM a;` | `ran` | **Stricter** `Parse error: Column c of view 'untyped' has no type: give it one with CAST`<br>*FerrousDB requires each view column to have a type.* |
+| [34](../compat/cases/16-engine-semantics.sql#L34) | `ALTER TABLE generated_only DROP COLUMN a;` | `error in table generated_only after drop column: must have at least one non-generated column` | **Looser** `ran`<br>*FerrousDB allows the table to keep only its generated column.* |
+| [41](../compat/cases/16-engine-semantics.sql#L41) | `UPDATE numbers SET i = CAST('x' AS INTEGER) WHERE 1 = 0;` | `ran, 0 rows changed` | **Stricter** `Evaluation error: "x" cannot be read as INTEGER`<br>*FerrousDB validates a constant SET value even for an empty result.* |
+| [43](../compat/cases/16-engine-semantics.sql#L43) | `UPDATE numbers SET r = 9007199254740993 WHERE 1 = 0;` | `ran, 0 rows changed` | **Stricter**, after one above `Type mismatch for column 'r'`<br>*This INTEGER is not representable exactly as a REAL.* |
+| [56](../compat/cases/16-engine-semantics.sql#L56) | `INSERT INTO events VALUES (19), (20), (3);` | `ran, 3 rows changed` | **Stricter** `Constraint violation: FOREIGN KEY constraint failed: parent references tree.id (in trigger 'store_event')`<br>*FerrousDB checks the foreign key after each trigger statement. SQLite sees parent 3 at the end of the outer INSERT.* |
+| [57](../compat/cases/16-engine-semantics.sql#L57) | `SELECT id, parent FROM tree ORDER BY id;` | `[id, parent] (3, 3), (19, 3), (20, 3)` | **Different**, after one above `[id, parent] no rows` |

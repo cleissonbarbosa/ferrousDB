@@ -1,0 +1,9 @@
+CREATE TABLE src (a INTEGER, b TEXT)
+;
+INSERT INTO src VALUES (1, 'x'), (2, 'y')
+;
+CREATE TABLE anything (a, b)
+;
+INSERT INTO anything VALUES (1, 'x')
+;
+SELECT * FROM anything

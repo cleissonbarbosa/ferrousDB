@@ -1,0 +1,9 @@
+CREATE TABLE t (a INTEGER, b TEXT)
+;
+INSERT INTO t VALUES (1, 'Apple'), (2, 'banana'), (NULL, NULL)
+;
+SELECT b FROM t WHERE b GLOB 'A*'
+;
+SELECT 'abc' GLOB 'a?c'
+;
+SELECT b FROM t WHERE b NOT GLOB '[A-Z]*'

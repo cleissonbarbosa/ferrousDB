@@ -1,0 +1,9 @@
+CREATE TABLE src (a INTEGER, b TEXT)
+;
+INSERT INTO src VALUES (1, 'x'), (2, 'y')
+;
+CREATE TABLE counted (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)
+;
+INSERT INTO counted (name) VALUES ('a')
+;
+SELECT id FROM counted

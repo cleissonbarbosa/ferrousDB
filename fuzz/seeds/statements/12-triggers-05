@@ -1,0 +1,17 @@
+CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER)
+;
+CREATE TABLE log (what TEXT, id INTEGER, value INTEGER)
+;
+INSERT INTO accounts VALUES (1, 100), (2, 50)
+;
+CREATE TABLE small (n INTEGER CHECK (n < 100))
+;
+CREATE VIEW rich AS SELECT id, balance FROM accounts WHERE balance > 60
+;
+CREATE TRIGGER big AFTER INSERT ON accounts WHEN NEW.balance > 500 BEGIN
+  INSERT INTO log VALUES ('big', NEW.id, NEW.balance);
+END
+;
+INSERT INTO accounts VALUES (5, 1000), (6, 1)
+;
+SELECT * FROM log

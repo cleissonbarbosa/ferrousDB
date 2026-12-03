@@ -46,6 +46,8 @@ commit `d1c4d81`.
   - `CreateTable` gained `if_not_exists` and `constraints`. New variants: `DropTable`,
     `CreateIndex`, `DropIndex`, `CreateTrigger`, `DropTrigger`, `PragmaForeignKeys`, `Begin`,
     `Commit`, `Rollback`. `Inserted` has `Expr`, for what is not always the same.
+  - `Savepoint { name }`, `RollbackTo { name }` and `Release { name }` are new variants.
+    Exhaustive matches on `SQLCommand` need to handle them.
   - The `to_string` method and the `FromStr` and `FromIterator<String>` impls
     are gone.
 - The database file has another format, with a version, checksums and a third of the
@@ -72,15 +74,103 @@ commit `d1c4d81`.
   dependency: neither the library nor the shell links GTK. The desktop program is
   `ferrousdb-gui`, in `gui/`. The `time`, `im` and `chrono` dependencies were
   removed.
+- `SQLCommand` has another variant, `ExplainQueryPlan(Select)`, and is `Clone`.
+- `a ISNULL` and `a NOTNULL` are `a IS NULL` and `a IS NOT NULL`, and `a GLOB b` is an operator,
+  as in SQLite. `a ISNULL` was read as a column `a` called `ISNULL`, so a column named `isnull`,
+  `notnull` or `glob` without `AS`, as in `SELECT a isnull FROM t`, needs `AS` now.
+- A condition that is given to a function has no brackets of its own in the name of a column:
+  `SELECT COALESCE(a = 1, b)` gives a column called `COALESCE(a = 1, b)`, which was
+  `COALESCE((a = 1), b)`. So does a column of a view without `AS`.
+- The names `TOTAL`, `GROUP_CONCAT` and `STRING_AGG` are of aggregates, and `MAX` and `MIN` of
+  two values or more are functions of them.
 
 ### Added
 
+- SQL supports `INSERT ... SELECT` with the ordinary SELECT clauses and parameters.
+  It reads the source before writing, even when it reads the destination table,
+  and inserts the result as one atomic statement. `Statement::execute` runs prepared
+  inserts of this form. `SQLCommand::InsertSelect { table, columns, query }` is
+  an additive public variant alongside `InsertInto` for `VALUES` and `DEFAULT VALUES`.
+- The functions and operators of SQLite that applications use, with FerrousDB's types: each
+  takes values of the types it says and refuses others before any row is read, and what SQLite
+  gives `NULL` for, such as `SQRT(-1)` or the date `2024-02-30`, is an error.
+  - Text: `LTRIM` and `RTRIM`, `TRIM` of other characters than spaces, `INSTR`, `CHAR`,
+    `UNICODE`, `QUOTE`, `CONCAT`, `CONCAT_WS`, and `PRINTF` and `FORMAT`, with `%d`, `%i`, `%f`,
+    `%s`, `%x`, `%X`, `%o` and `%%`, the flags `-`, `+`, space and `0`, a width and a precision,
+    which write what SQLite's `printf` writes: 16 significant digits for `%f`, the zeros of `0`
+    as digits of `%d`, `%x` and `%o`, and widths of `%s` in bytes.
+  - Numbers: `ROUND`, which rounds half away from zero from 18 significant digits, as SQLite
+    does, `SIGN`, `CEIL`, `CEILING`, `FLOOR`, `SQRT`, `POWER`, `POW`, `MOD`, and `MAX` and `MIN`
+    of two values or more.
+  - `IFNULL`, `IIF`, `TYPEOF` and `RANDOM`, which is not the same each time, as `RANDOMBLOB`.
+  - Dates and times, as SQLite writes them: `DATE`, `TIME`, `DATETIME`, `STRFTIME`, `JULIANDAY`
+    and `UNIXEPOCH`, with the modifiers `+N days`, `hours`, `minutes`, `seconds`, `months` and
+    `years`, `+HH:MM` and `+YYYY-MM-DD HH:MM`, `start of` and `end of` a day, a month and a year,
+    `weekday N`, `unixepoch`, `julianday`, `auto`, `subsec`, `ceiling` and `floor`, and
+    `CURRENT_DATE` and `CURRENT_TIME`. Times are read as SQLite reads them, from negative years
+    to `24:00` and fractions of a second kept to the millisecond. `'now'` is the time of the
+    statement, and is refused in a `CHECK`, a generated column and an index. There is no time
+    zone but UTC, so `localtime` and `utc` are refused.
+  - A function takes 1000 values at most, as in SQLite, and a text that it is given or makes
+    has 256 MiB at most.
+  - Where FerrousDB gives another answer than SQLite on purpose, `docs/sql.md` says so next to
+    the function and `docs/compat.md` shows it: `->>` is always `TEXT`, as `JSON_EXTRACT`, so
+    `MAX`, `ORDER BY` and comparisons of what it gives differ from SQLite's, where a number of
+    the JSON is a number; `MAX`, `MIN`, `COALESCE`, `IFNULL` and `IIF` make whole numbers `REAL`
+    among `REAL`s, where SQLite keeps the `INTEGER`; `CHAR` and `PRINTF` with a `NULL` are
+    `NULL`; a `BOOLEAN` is `true` or `false` in JSON and `QUOTE`, where SQLite writes 1 or 0; a
+    `REAL` is written with the fewest digits that read back as it, `1e100` where SQLite writes
+    `1.0e+100`; `%` of a `REAL` keeps its fraction; and a character 0 is a character like
+    another in `UNICODE` and `PRINTF`.
+  - Aggregates: `TOTAL`, `GROUP_CONCAT` and `STRING_AGG`.
+  - JSON: `JSON`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_ARRAY_LENGTH`, `->` and `->>`.
+  - Operators: `GLOB` and `NOT GLOB`; `IS`, `IS NOT` and `IS [NOT] DISTINCT FROM` between any
+    two values; the bits of `INTEGER`s with `&`, `|`, `~`, `<<` and `>>`, applied in SQLite's
+    order; `+a`; and `COLLATE NOCASE`, `RTRIM` and `BINARY` on what is compared and in
+    `ORDER BY`. A `COLLATE` where it would change nothing is refused.
+- Library: `dialect::FerrousDialect`, the dialect of `sqlparser` that the engine reads SQL in:
+  the generic one, with SQLite's `IS`, `GLOB`, `ISNULL`, `NOTNULL` and `~`, and SQLite's order
+  of `&`, `|`, `<<`, `>>`, `->` and `->>`. The shell tells where a statement ends with it. A
+  `CHECK`, a view or a trigger with `a IS b`, `a ISNULL` or `a NOTNULL` keeps the words it was
+  written with, so what `.schema` writes reads back.
 - `compat/`, the tool `ferrous-compat`, which runs the same SQL in SQLite and in FerrousDB.
-  `docs/compat.md` is written from its runs of the 599 statements of `compat/cases/`, and
+  `docs/compat.md` is written from its runs of `compat/cases/`, and
   says for each feature what is the same and what each engine gives where it is not; a test,
   run by CI, fails when the page is not what the engine gives. `ferrous-compat import` copies
   a SQLite database into a new FerrousDB file and lists what was refused, `run` compares a
   SQLite script, and `bench` times the same work in both.
+- A `PRIMARY KEY` and each `UNIQUE`, of one column or of several, have an index of their own,
+  which every change keeps up to date and which is made again when a file is opened. It is not
+  in the file, whose bytes are the same as they were. The checks of keys and of the foreign
+  keys that point to them read it, and so do `WHERE id = ?` and a `JOIN` on a key: finding an
+  order by its key among 100,000 took 1.2 ms and takes 14 µs, or 7 µs as a prepared
+  statement.
+- An index of one column answers ranges, `<`, `<=`, `>`, `>=` and `BETWEEN`, and what several
+  of them say of one column together. An `ORDER BY` whose first key is its column, with a
+  `LIMIT`, reads the rows in its order until it has enough, instead of sorting them all. Both
+  are so only where nothing in the `WHERE` or the `ORDER BY` can fail, as for `=`. Of the parts
+  of a `WHERE` that indexes answer, the one with the fewest rows is read, and a number of the
+  other type is looked up when it is exactly one of the column's, as `2` in a `REAL` column.
+- `EXPLAIN QUERY PLAN SELECT ...`: a row for each step, with an `id`, the `id` of the step it
+  is a part of, and what is read: every row of a table or a view (`SCAN`), or what an index is
+  asked (`SEARCH ... USING INDEX i (a > ?)`), and whether the rows are sorted. `query` and
+  `query_with` run it too.
+- Prepared statements: `FerrousDB::prepare` reads a statement once, and `Statement::execute`
+  and `Statement::query` run it with values for its parameters, as `execute_with` and
+  `query_with` run its text. `Statement::sql` and `Statement::parameter_count` tell what it is.
+  Finding a row by its key among 100,000 takes 5 µs with one and 15 µs without. `ferrous-compat
+  bench` uses them, as it uses those of SQLite.
+- Random statements run in SQLite and in FerrousDB, from a seed: tables with constraints,
+  changes, queries with joins and aggregates, indexes, views, triggers, `ALTER TABLE` and
+  transactions, in the part of SQL both read the same way. A test in `compat/` fails when
+  FerrousDB panics, runs what SQLite refuses, refuses what SQLite runs other than on purpose
+  (`random::Refusal`), or differs in rows, column names, counts, tables, index keys,
+  schema object names or transaction state. The test reduces each finding to a shorter script.
+  `ferrous-compat random` runs as many as asked, and `ferrous-compat run --twin` replays what
+  it prints. The differences that are known, and why, are `random::Known`.
+- `fuzz/`, `cargo fuzz` targets for the parser, for statements on a database in memory (a
+  statement that fails changes nothing, the integrity check finds nothing, a `ROLLBACK` gives
+  back the database there was at `BEGIN`), and for reading a file.
 - Indexes: ordered indexes, of kind `BTREE` (default) or `HASH`, kept up
   to date by every change; the index code supports range scans and ordered
   iteration. `CREATE INDEX [IF NOT EXISTS]
@@ -108,6 +198,9 @@ commit `d1c4d81`.
   table references it), `CREATE TABLE IF NOT EXISTS`, `DROP ... IF EXISTS`, and
   `BEGIN`, `COMMIT`, `ROLLBACK` (`START TRANSACTION`, `END` and the `WORK` and
   `TRANSACTION` words are read too).
+- SQL savepoints with `SAVEPOINT`, `ROLLBACK TO` and `RELEASE`, including named
+  nesting and transactions opened by a savepoint. Each savepoint keeps an
+  in-memory snapshot of the database contents.
 - Transactions in the library: `begin`, `commit`, `rollback`, `in_transaction`
   and `transaction`, which commits its closure's work or undoes it.
 - `WHERE` conditions with `=`, `!=`/`<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`,
@@ -218,6 +311,18 @@ commit `d1c4d81`.
 
 ### Fixed
 
+- Schema-qualified names such as `other.x` and `main.t` were taken as single names. FerrousDB
+  now refuses them with an error such as
+  `A schema before the name of a table, as in other.x, is not supported`. It also refuses a
+  schema before a qualified column, as in `other.x.a`. A dot inside quotes is part of the name.
+  To use a table previously created as `other.x`, write `"other.x"`.
+- Loading rows took a time that grew with the square of the rows. Each new row of a table
+  with a `PRIMARY KEY` or a `UNIQUE` was compared with every row of the table, and its foreign
+  keys with every row of the table they point to. Loading 100,000 orders in one transaction
+  took 449 s, and takes 2.7 s, or 1.85 s with prepared statements. Opening the file takes
+  longer, 35 ms instead of 27 ms, as the indexes of the keys are made again.
+- An `UPDATE` that set two columns to values they cannot have told one of the two errors, a
+  different one from run to run. It tells that of the first of them in the table.
 - A change to a table that foreign keys point to copied all of its keys, even if none of them
   changed. 10,000 updates by key on 10,000 rows of a table that points to itself took 16.9 s, and
   take 1.6 s.

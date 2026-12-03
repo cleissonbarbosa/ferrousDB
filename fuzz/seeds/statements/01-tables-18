@@ -1,0 +1,9 @@
+CREATE TABLE src (a INTEGER, b TEXT)
+;
+INSERT INTO src VALUES (1, 'x'), (2, 'y')
+;
+CREATE TABLE [Old Style] ([qty] INTEGER)
+;
+INSERT INTO [Old Style] VALUES (2)
+;
+SELECT [qty] FROM [Old Style]

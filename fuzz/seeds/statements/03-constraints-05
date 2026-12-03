@@ -1,0 +1,7 @@
+PRAGMA foreign_keys = ON
+;
+CREATE TABLE pairs (a INTEGER, b INTEGER, UNIQUE (a, b))
+;
+INSERT INTO pairs VALUES (1, 1), (1, 2)
+;
+INSERT INTO pairs VALUES (1, 1)

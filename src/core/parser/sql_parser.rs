@@ -1,20 +1,78 @@
 use crate::{core::error_handling::FerrousDBError, core::parser::command::SQLCommand, DataType};
-use sqlparser::ast::{Expr, Statement, UnaryOperator, Value};
+use sqlparser::ast::{DescribeAlias, Expr, SetExpr, Statement, UnaryOperator, Value};
 
 use super::statements::{self, Words};
 use super::triggers;
 use crate::core::condition::Condition;
 use crate::core::constraints::table_from_sql;
 use crate::core::names;
-use crate::core::params;
+use crate::core::params::{self, Marks, Shape};
 use crate::core::parser::limits::{parse_tokens, parse_with_values, parser_error};
-use crate::core::query::Select;
+use crate::core::query::{supported_select, Select};
 use crate::core::row::{hex, Real};
 use crate::core::trigger::{bind_row, RowValues};
-use sqlparser::{keywords::Keyword, parser::Parser, tokenizer::Token};
+use sqlparser::{
+    keywords::Keyword,
+    parser::Parser,
+    tokenizer::{Token, TokenWithLocation},
+};
 
 pub fn parse_sql(sql: &str) -> Result<SQLCommand, FerrousDBError> {
     parse_sql_with(sql, &[])
+}
+
+/// Reads a statement once, to be run many times with values for its
+/// parameters, which `shape` says it has. In the place of each there is a mark
+/// ([`params::Marks`]), which the value takes when the statement runs.
+///
+/// Fails where a mark cannot stand for every value, as where something is
+/// computed from a parameter as the statement is read: in a value of an
+/// `INSERT` or of a `SET` that is not the parameter alone.
+pub(crate) fn parse_marked(sql: &str, shape: &Shape) -> Result<SQLCommand, FerrousDBError> {
+    let mark = |mut tokens: Vec<TokenWithLocation>| {
+        let mut numbers = shape.numbers();
+        for TokenWithLocation { token, .. } in &mut tokens {
+            if let Token::Placeholder(_) = token {
+                let number = numbers.next().ok_or_else(|| {
+                    FerrousDBError::ParseError("The parameters changed".to_string())
+                })?;
+                *token = Marks::token(number);
+            }
+        }
+        Ok(tokens)
+    };
+    parse_tokens(sql, mark, |parser| {
+        read_command(parser, sql, !shape.is_empty(), true)
+    })
+}
+
+/// Whether the marks of the parameters in a statement are where they can be:
+/// only alone, in what an `INSERT` or a `SET` is given.
+fn marks_are_alone(statement: &Statement) -> bool {
+    fn is_alone(expr: &Expr) -> bool {
+        match expr {
+            Expr::Nested(inner) => is_alone(inner),
+            Expr::Value(Value::HexStringLiteral(digits)) => {
+                Marks::number_in_digits(digits).is_some()
+            }
+            _ => false,
+        }
+    }
+    let fits = |expr: &Expr| !Marks::are_in(&expr.to_string()) || is_alone(expr);
+    match statement {
+        Statement::Insert(insert) => match insert.source.as_deref() {
+            Some(query) => match query.body.as_ref() {
+                SetExpr::Values(values) => values.rows.iter().flatten().all(fits),
+                // SELECT keeps the expressions that take marks as text.
+                _ => true,
+            },
+            None => true,
+        },
+        Statement::Update { assignments, .. } => {
+            assignments.iter().all(|assignment| fits(&assignment.value))
+        }
+        _ => true,
+    }
 }
 
 /// Reads a statement with `values` for its parameters, where `None` is NULL.
@@ -23,7 +81,7 @@ pub fn parse_sql_with(
     values: &[Option<DataType>],
 ) -> Result<SQLCommand, FerrousDBError> {
     parse_with_values(sql, values, |parser| {
-        read_command(parser, sql, !values.is_empty())
+        read_command(parser, sql, !values.is_empty(), false)
     })
 }
 
@@ -36,21 +94,136 @@ pub(crate) fn parse_sql_for_row(
     parse_tokens(
         sql,
         |tokens| bind_row(tokens, value),
-        |parser| read_command(parser, sql, false),
+        |parser| match read_command(parser, sql, false, false)? {
+            SQLCommand::InsertSelect { .. } => Err(FerrousDBError::ParseError(
+                "INSERT ... SELECT in a trigger is not supported".to_string(),
+            )),
+            command => Ok(command),
+        },
     )
 }
 
+/// Fails if a statement with parameters, which are left as they are written,
+/// is wrong whatever their values are: if it is not SQL, or not one statement,
+/// or one of those that take no parameters.
+pub(crate) fn check_written(sql: &str, has_parameters: bool) -> Result<(), FerrousDBError> {
+    let check = |parser: &mut Parser| {
+        let words = Words::ahead_of(parser);
+        if words.trigger_verb().is_some() || words.is_pragma() {
+            return match has_parameters {
+                true => Err(no_parameters()),
+                false => Ok(()),
+            };
+        }
+        if words.is_explain_query_plan() {
+            for _ in 0..3 {
+                parser.next_token();
+            }
+            return supported_select(explained(&statements_of(parser)?)?).map(|_| ());
+        }
+        let ast = statements_of(parser)?;
+        match the_statement(&ast, has_parameters)? {
+            Statement::Query(query) => supported_select(query).map(|_| ()),
+            Statement::Update {
+                table,
+                from,
+                returning,
+                ..
+            } => {
+                statements::refuse(
+                    "UPDATE",
+                    &[(from.is_some(), "FROM"), (returning.is_some(), "RETURNING")],
+                )?;
+                statements::plain_table("UPDATE", table, &words, 1).map(|_| ())
+            }
+            Statement::Delete(delete) => statements::delete_target(delete, &words).map(|_| ()),
+            Statement::Insert(insert) => statements::check_insert_options(insert, &words),
+            _ => Ok(()),
+        }
+    };
+    match parse_tokens(sql, Ok, check) {
+        Err(FerrousDBError::ParseError(detail))
+            if detail.contains("Expected: literal int, found: ?") =>
+        {
+            // Type lengths accept only literal integer tokens in sqlparser.
+            // A later execution parses the actual values in those positions.
+            parse_tokens(
+                sql,
+                |mut tokens| {
+                    for token in &mut tokens {
+                        if matches!(&token.token, Token::Placeholder(_)) {
+                            token.token = Token::Number("1".to_string(), false);
+                        }
+                    }
+                    Ok(tokens)
+                },
+                check,
+            )
+        }
+        result => result,
+    }
+}
+
+fn no_parameters() -> FerrousDBError {
+    FerrousDBError::ParseError("Parameters are for SELECT, INSERT, UPDATE and DELETE".to_string())
+}
+
+/// The statements that are left, with nothing after them.
+fn statements_of(parser: &mut Parser) -> Result<Vec<Statement>, FerrousDBError> {
+    let ast = parser.parse_statements().map_err(parser_error)?;
+    // The parser takes END for the end of a block and leaves the rest unread,
+    // even if it is the WHERE of a DELETE.
+    let next = parser.peek_token();
+    if next.token != Token::EOF {
+        return Err(FerrousDBError::ParseError(format!(
+            "Unexpected {} after the statement",
+            next.token
+        )));
+    }
+    Ok(ast)
+}
+
+/// The only statement of `ast`, which has parameters if `has_parameters`.
+fn the_statement(ast: &[Statement], has_parameters: bool) -> Result<&Statement, FerrousDBError> {
+    let [statement] = ast else {
+        return Err(single_statements());
+    };
+    let takes_parameters = matches!(
+        statement,
+        Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update { .. }
+            | Statement::Delete(_)
+    );
+    match has_parameters && !takes_parameters {
+        true => Err(no_parameters()),
+        false => Ok(statement),
+    }
+}
+
+fn single_statements() -> FerrousDBError {
+    FerrousDBError::ParseError("Only single SQL statements are supported".to_string())
+}
+
+/// The `SELECT` that follows `EXPLAIN QUERY PLAN`.
+fn explained(ast: &[Statement]) -> Result<&sqlparser::ast::Query, FerrousDBError> {
+    match ast {
+        [Statement::Query(query)] => Ok(query),
+        [_] => Err(FerrousDBError::ParseError(
+            "EXPLAIN QUERY PLAN is supported only of a SELECT".to_string(),
+        )),
+        _ => Err(single_statements()),
+    }
+}
+
+/// Reads a statement, which has parameters or, with `marked`, marks for them.
 fn read_command(
     parser: &mut Parser,
     sql: &str,
     has_parameters: bool,
+    marked: bool,
 ) -> Result<SQLCommand, FerrousDBError> {
     let words = Words::ahead_of(parser);
-    let no_parameters = || {
-        FerrousDBError::ParseError(
-            "Parameters are for SELECT, INSERT, UPDATE and DELETE".to_string(),
-        )
-    };
     match words.trigger_verb() {
         Some(_) if has_parameters => return Err(no_parameters()),
         Some(Keyword::CREATE) => return triggers::create(parser),
@@ -63,37 +236,24 @@ fn read_command(
         }
         return statements::pragma(parser);
     }
-    let ast = parser.parse_statements().map_err(parser_error)?;
-    // The parser takes END for the end of a block and leaves the rest unread,
-    // even if it is the WHERE of a DELETE.
-    let next = parser.peek_token();
-    if next.token != Token::EOF {
-        return Err(FerrousDBError::ParseError(format!(
-            "Unexpected {} after the statement",
-            next.token
-        )));
+    if words.is_explain_query_plan() {
+        for _ in 0..3 {
+            parser.next_token();
+        }
+        let ast = statements_of(parser)?;
+        return Select::from_ast(explained(&ast)?).map(SQLCommand::ExplainQueryPlan);
     }
-
-    if ast.len() != 1 {
+    let ast = statements_of(parser)?;
+    let statement = the_statement(&ast, has_parameters)?;
+    if marked && !marks_are_alone(statement) {
         return Err(FerrousDBError::ParseError(
-            "Only single SQL statements are supported".to_string(),
+            "A value computed from a parameter as the statement is read".to_string(),
         ));
     }
 
-    let takes_parameters = matches!(
-        ast[0],
-        Statement::Query(_)
-            | Statement::Insert(_)
-            | Statement::Update { .. }
-            | Statement::Delete(_)
-    );
-    if has_parameters && !takes_parameters {
-        return Err(no_parameters());
-    }
-
-    match &ast[0] {
+    match statement {
         Statement::CreateTable(create_table) => {
-            let table_name = names::plain(&create_table.name);
+            let table_name = names::plain(&create_table.name, "a table")?;
             let (columns, constraints) = table_from_sql(create_table, sql)?;
             Ok(SQLCommand::CreateTable {
                 name: table_name,
@@ -130,8 +290,17 @@ fn read_command(
         statement @ Statement::AlterTable { .. } => statements::alter_table(statement, sql),
         statement @ (Statement::StartTransaction { .. }
         | Statement::Commit { .. }
-        | Statement::Rollback { .. }) => statements::transaction(statement),
+        | Statement::Rollback { .. }
+        | Statement::Savepoint { .. }
+        | Statement::ReleaseSavepoint { .. }) => statements::transaction(statement, &words),
         statement @ Statement::CreateView { .. } => statements::create_view(statement, sql),
+        Statement::Explain { .. }
+        | Statement::ExplainTable {
+            describe_alias: DescribeAlias::Explain,
+            ..
+        } => Err(FerrousDBError::ParseError(
+            "EXPLAIN is supported only as EXPLAIN QUERY PLAN, of a SELECT".to_string(),
+        )),
         _ => Err(FerrousDBError::ParseError(format!(
             "Unsupported SQL command: {}",
             words
@@ -303,14 +472,10 @@ mod tests {
             ("INSERT INTO t (a) VALUES (DEFAULT + 1)", "DEFAULT"),
             ("INSERT INTO t (a) VALUES (\"default\")", "\"default\""),
             ("INSERT INTO t (a) DEFAULT VALUES", "DEFAULT"),
-            ("INSERT INTO t (a) SELECT a FROM u", "INSERT ... SELECT"),
-            ("INSERT INTO t SELECT a FROM u", "INSERT ... SELECT"),
+            ("INSERT INTO t (a, a) SELECT a, a FROM u", "more than once"),
             ("INSERT INTO t (VALUES (1))", "found: ("),
-            (
-                "INSERT INTO t VALUES (1) UNION VALUES (2)",
-                "without VALUES",
-            ),
-            ("INSERT INTO t TABLE u", "without VALUES"),
+            ("INSERT INTO t VALUES (1) UNION VALUES (2)", "UNION"),
+            ("INSERT INTO t TABLE u", "Unsupported query type"),
             ("INSERT INTO t VALUES (1), (2) LIMIT 1", "LIMIT"),
             ("INSERT INTO t VALUES (1), (2) OFFSET 1", "OFFSET"),
             ("INSERT INTO t VALUES (1), (2) ORDER BY 1", "ORDER BY"),
@@ -680,7 +845,6 @@ mod tests {
             ("CREATE VIEW v AS VALUES (1)", "query"),
             ("ALTER INDEX i RENAME TO j", "ALTER INDEX"),
             ("TRUNCATE TABLE t", "TRUNCATE TABLE"),
-            ("SAVEPOINT s", "SAVEPOINT s"),
             ("; /* x */ alter index i RENAME TO j", "alter index"),
         ] {
             let err = parse_sql(sql).expect_err(sql).to_string();
@@ -689,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn transactions_are_plain_or_refused() {
+    fn transaction_control_is_read_or_refused() {
         for (sql, command) in [
             ("BEGIN", SQLCommand::Begin),
             ("begin transaction;", SQLCommand::Begin),
@@ -700,6 +864,32 @@ mod tests {
             ("END", SQLCommand::Commit),
             ("ROLLBACK", SQLCommand::Rollback),
             ("ROLLBACK WORK", SQLCommand::Rollback),
+            ("ROLLBACK AND NO CHAIN", SQLCommand::Rollback),
+            ("SAVEPOINT s", SQLCommand::Savepoint { name: "s".into() }),
+            (
+                r#"SAVEPOINT "A Space""#,
+                SQLCommand::Savepoint {
+                    name: "A Space".into(),
+                },
+            ),
+            ("RELEASE s", SQLCommand::Release { name: "s".into() }),
+            (
+                "release savepoint s;",
+                SQLCommand::Release { name: "s".into() },
+            ),
+            ("ROLLBACK TO s", SQLCommand::RollbackTo { name: "s".into() }),
+            (
+                "ROLLBACK TRANSACTION TO s",
+                SQLCommand::RollbackTo { name: "s".into() },
+            ),
+            (
+                "ROLLBACK TO SAVEPOINT s",
+                SQLCommand::RollbackTo { name: "s".into() },
+            ),
+            (
+                "ROLLBACK /* comment */ TRANSACTION TO SAVEPOINT s",
+                SQLCommand::RollbackTo { name: "s".into() },
+            ),
         ] {
             assert_eq!(parse_sql(sql).unwrap(), command, "{}", sql);
         }
@@ -710,8 +900,13 @@ mod tests {
             "START TRANSACTION READ ONLY",
             "COMMIT AND CHAIN",
             "ROLLBACK AND CHAIN",
-            "ROLLBACK TO s",
-            "ROLLBACK TO SAVEPOINT s",
+            "SAVEPOINT",
+            "RELEASE SAVEPOINT",
+            "ROLLBACK TO",
+            "ROLLBACK AND NO CHAIN TO s",
+            "ROLLBACK WORK TO s",
+            "SAVEPOINT s; RELEASE s",
+            "RELEASE s extra",
             "BEGIN; COMMIT",
         ] {
             assert!(parse_sql(sql).is_err(), "{}", sql);

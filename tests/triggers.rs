@@ -604,7 +604,10 @@ fn those_that_make_no_sense_are_refused() {
         (does("DROP TABLE log"), "DROP in a trigger is not supported"),
         (does("BEGIN"), "BEGIN in a trigger is not supported"),
         (does("COMMIT"), "COMMIT in a trigger is not supported"),
-        (does("INSERT INTO log SELECT 1"), "INSERT ... SELECT"),
+        (
+            does("INSERT INTO log SELECT 1"),
+            "INSERT ... SELECT in a trigger is not supported",
+        ),
         (
             does("INSERT INTO log (nope) VALUES (1)"),
             "Column 'nope' not found",

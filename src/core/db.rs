@@ -21,7 +21,7 @@ use super::{
     lock::{self, DatabaseLock},
     params::{self, Param},
     permissions::keep_permissions,
-    query::{self, Output, ResultSet},
+    query::{self, Output, ResultSet, Select},
     row::Row,
     scalar::{Kind, Scalar},
     table::{canonical_type, kept_as, ColumnSchema, Table, TableConstraint},
@@ -44,6 +44,11 @@ const DEFAULT_PATH: &str = "data.ferrous";
 
 /// Name of the statement log of [`DEFAULT_PATH`], kept in the same directory.
 const LOG_FILE_NAME: &str = "ferrousdb.log";
+
+pub(super) enum InsertSource<'a> {
+    Values(Vec<Vec<Inserted>>),
+    Select(&'a Select),
+}
 
 pub enum PageResult<'a> {
     TableNotFound,
@@ -203,6 +208,7 @@ impl FerrousDB {
         let mut table = Table::new(name.to_string(), columns);
         table.constraints = constraints;
         constraints::check_schema(&self.tables, &table)?;
+        table.rebuild_keys();
         self.tables.insert(name.to_string(), table);
         Ok(())
     }
@@ -260,7 +266,7 @@ impl FerrousDB {
         &self,
         table_name: &str,
         columns: Option<Vec<String>>,
-        rows: Vec<Vec<Inserted>>,
+        source: InsertSource<'_>,
     ) -> Result<Vec<Vec<Option<DataType>>>, FerrousDBError> {
         let table = self.table(table_name)?;
         let defaults = Defaults::of(table)?;
@@ -273,31 +279,49 @@ impl FerrousDB {
             }
             None => (0..table.schema.len()).collect(),
         };
-        let mut data = Vec::with_capacity(rows.len());
-        for row in rows {
-            if row.len() != columns.len() {
-                return Err(FerrousDBError::ParseError(format!(
-                    "Table '{}' has {} columns but a row has {} values",
-                    table_name,
-                    columns.len(),
-                    row.len()
-                )));
+        match source {
+            InsertSource::Values(rows) => fit_insert_rows(
+                table,
+                &defaults,
+                &columns,
+                rows.into_iter().map(Vec::into_iter),
+            ),
+            InsertSource::Select(select) => {
+                let reading = self.reading(select, true, 0)?;
+                let width = reading.width();
+                if width != columns.len() {
+                    return Err(FerrousDBError::ParseError(format!(
+                        "INSERT into table '{table_name}' has {} target columns but SELECT returns {width}",
+                        columns.len()
+                    )));
+                }
+                for &column in &columns {
+                    generated::refuse_value(&table.schema[column])?;
+                }
+                // Read all the source rows before the first write, even if it
+                // reads the target itself or a view of it.
+                let rows = reading.run()?.rows.into_iter();
+                let rows = rows.map(|row| row.into_iter().map(Inserted::Value));
+                fit_insert_rows(table, &defaults, &columns, rows)
             }
-            let mut given = Vec::with_capacity(columns.len());
-            for (&column, value) in columns.iter().zip(row) {
-                let value = match value {
-                    Inserted::Value(value) => value,
-                    Inserted::Expr(text) => Scalar::read(&text)?.constant()?,
-                    // It is what a generated column can be given.
-                    Inserted::Default => continue,
-                };
-                generated::refuse_value(&table.schema[column])?;
-                let value = value.map(|value| fitted_at(table, column, value));
-                given.push((column, value.transpose()?));
-            }
-            data.push(defaults.row(given)?);
         }
-        filled(table, data)
+    }
+
+    fn insert(
+        &mut self,
+        table: &str,
+        columns: Option<Vec<String>>,
+        source: InsertSource<'_>,
+    ) -> Result<Output, FerrousDBError> {
+        let rows = self.planned_insert(table, columns, source)?;
+        let count = self.attempt(|attempt| attempt.insert(table, rows))?;
+        Ok(Output::Affected {
+            rows: count,
+            message: match count {
+                1 => format!("Data inserted into table '{table}' successfully"),
+                _ => format!("{count} row(s) inserted into table '{table}'"),
+            },
+        })
     }
 
     /// The table called `name`.
@@ -368,6 +392,11 @@ impl FerrousDB {
         let mut expressions = Vec::new();
         // The generated columns that are set to DEFAULT.
         let mut asked = Vec::new();
+        // In the same order whatever the map, so that of two that are wrong it
+        // is always the same that is told: one the table does not have first,
+        // then those of the table in its order.
+        let mut assignments: Vec<(String, Assignment)> = assignments.into_iter().collect();
+        assignments.sort_by_cached_key(|(column, _)| (table.position(column), column.clone()));
         for (column, assignment) in assignments {
             match assignment {
                 Assignment::Value(value) => values.push(fitted(table, &column, value)?),
@@ -456,12 +485,16 @@ impl FerrousDB {
         matching_rows(self.table(table_name)?, &indexes, condition.as_deref())
     }
 
-    /// The indexes of a table, which tell where its rows are.
-    fn indexes_on(&self, table_name: &str) -> Vec<&Index> {
+    /// The indexes of a table, which tell where its rows are: those of its keys
+    /// and those of the database.
+    pub(super) fn indexes_on(&self, table_name: &str) -> Vec<&Index> {
+        let keys = self.tables.get(table_name);
+        let keys = keys
+            .into_iter()
+            .flat_map(|table| table.keys.single(&table.schema));
         let indexes = self.indexes.values();
-        indexes
-            .filter(|index| index.table_name() == table_name)
-            .collect()
+        let indexes = indexes.filter(|index| index.table_name() == table_name);
+        keys.chain(indexes).collect()
     }
 
     /// One page of the rows of `table_name`. Pages are numbered from 1.
@@ -562,6 +595,7 @@ impl FerrousDB {
     ) -> Result<ResultSet, FerrousDBError> {
         match parse_sql_with(sql, &params::values_of(params)?)? {
             SQLCommand::SelectFrom(select) => self.select(&select),
+            SQLCommand::ExplainQueryPlan(select) => self.explain(&select),
             _ => Err(FerrousDBError::ParseError(
                 "Only SELECT can be run as a query".to_string(),
             )),
@@ -605,9 +639,19 @@ impl FerrousDB {
         self.run(command)
     }
 
-    fn run(&mut self, command: SQLCommand) -> Result<Output, FerrousDBError> {
+    pub(super) fn run(&mut self, command: SQLCommand) -> Result<Output, FerrousDBError> {
+        self.run_logging(command, None)
+    }
+
+    /// The same, with what the log is to have of it, if that is not the
+    /// command itself.
+    pub(super) fn run_logging(
+        &mut self,
+        command: SQLCommand,
+        logged: Option<&SQLCommand>,
+    ) -> Result<Output, FerrousDBError> {
         let _running = clock::start();
-        self.log_command(&command)?;
+        self.log_command(logged.unwrap_or(&command))?;
         match command {
             SQLCommand::CreateTable {
                 name,
@@ -628,18 +672,14 @@ impl FerrousDB {
                 table,
                 columns,
                 rows,
-            } => {
-                let rows = self.planned_insert(&table, columns, rows)?;
-                let count = self.attempt(|attempt| attempt.insert(&table, rows))?;
-                Ok(Output::Affected {
-                    rows: count,
-                    message: match count {
-                        1 => format!("Data inserted into table '{}' successfully", table),
-                        _ => format!("{} row(s) inserted into table '{}'", count, table),
-                    },
-                })
-            }
+            } => self.insert(&table, columns, InsertSource::Values(rows)),
+            SQLCommand::InsertSelect {
+                table,
+                columns,
+                query,
+            } => self.insert(&table, columns, InsertSource::Select(&query)),
             SQLCommand::SelectFrom(select) => self.select(&select).map(Output::Rows),
+            SQLCommand::ExplainQueryPlan(select) => self.explain(&select).map(Output::Rows),
             SQLCommand::DeleteFrom { table, condition } => {
                 match self.delete_from(&table, condition) {
                     Ok(count) => Ok(Output::Affected {
@@ -759,6 +799,19 @@ impl FerrousDB {
                 self.rollback()?;
                 Ok(Output::Done("Transaction rolled back".to_string()))
             }
+            SQLCommand::Savepoint { name } => {
+                let message = format!("Savepoint '{name}' created");
+                self.savepoint(name);
+                Ok(Output::Done(message))
+            }
+            SQLCommand::RollbackTo { name } => {
+                self.rollback_to(&name)?;
+                Ok(Output::Done(format!("Rolled back to savepoint '{name}'")))
+            }
+            SQLCommand::Release { name } => {
+                self.release(&name)?;
+                Ok(Output::Done(format!("Savepoint '{name}' released")))
+            }
         }
     }
 
@@ -766,9 +819,8 @@ impl FerrousDB {
     /// A database that lives only in memory has no log.
     ///
     /// A change is refused if it cannot be logged, but nothing is ever read
-    /// back from the log, so a `SELECT` goes on without it. So do `COMMIT` and
-    /// `ROLLBACK`: refusing the first could lose a whole transaction, and the
-    /// second is the way out of one that cannot be committed.
+    /// back from the log, so a `SELECT` goes on without it. Committing or
+    /// rolling back a transaction or a savepoint also goes on without the log.
     fn log_command(&self, command: &SQLCommand) -> Result<(), FerrousDBError> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -776,9 +828,12 @@ impl FerrousDB {
         let logged = WriteAheadLog::new(&log_path(path), path).and_then(|mut wal| wal.log(command));
         match command {
             SQLCommand::SelectFrom { .. }
+            | SQLCommand::ExplainQueryPlan(_)
             | SQLCommand::PragmaForeignKeys { .. }
             | SQLCommand::Commit
-            | SQLCommand::Rollback => Ok(()),
+            | SQLCommand::Rollback
+            | SQLCommand::RollbackTo { .. }
+            | SQLCommand::Release { .. } => Ok(()),
             _ => Ok(logged?),
         }
     }
@@ -993,6 +1048,40 @@ fn matching_rows(
         }
     }
     Ok(matching)
+}
+
+/// Fits the input to the target columns and fills in defaults and generated values.
+fn fit_insert_rows(
+    table: &Table,
+    defaults: &Defaults,
+    columns: &[usize],
+    rows: impl ExactSizeIterator<Item = impl ExactSizeIterator<Item = Inserted>>,
+) -> Result<Vec<Vec<Option<DataType>>>, FerrousDBError> {
+    let mut data = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.len() != columns.len() {
+            return Err(FerrousDBError::ParseError(format!(
+                "Table '{}' has {} columns but a row has {} values",
+                table.name,
+                columns.len(),
+                row.len()
+            )));
+        }
+        let mut given = Vec::with_capacity(columns.len());
+        for (&column, value) in columns.iter().zip(row) {
+            let value = match value {
+                Inserted::Value(value) => value,
+                Inserted::Expr(text) => Scalar::read(&text)?.constant()?,
+                // It is what a generated column can be given.
+                Inserted::Default => continue,
+            };
+            generated::refuse_value(&table.schema[column])?;
+            let value = value.map(|value| fitted_at(table, column, value));
+            given.push((column, value.transpose()?));
+        }
+        data.push(defaults.row(given)?);
+    }
+    filled(table, data)
 }
 
 /// Rows of values in the order of the schema, with what the generated columns
