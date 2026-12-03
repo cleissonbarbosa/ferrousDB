@@ -23,7 +23,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.0-rc.2"
+version = "0.1.0-rc.3"
 edition = "2021"
 # The only line of this file that starts with `rust-version = "`: the CI job
 # `msrv` reads the version from it, and a second one gives it two.
