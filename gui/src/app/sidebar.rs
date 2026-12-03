@@ -8,7 +8,7 @@ use egui::{
 
 use super::{
     session::{Content, Session},
-    widgets::{focus_ring, list_key, moved, ListKey},
+    widgets::{focus_ring, list_key, moved, pill, ListKey},
 };
 use crate::{
     format::thousands,
@@ -17,6 +17,10 @@ use crate::{
 };
 
 const ROW: f32 = 28.0;
+/// Height of a section heading.
+const HEAD: f32 = 30.0;
+/// Where the name of a line starts, after its icon.
+const NAME_LEFT: f32 = 34.0;
 /// With more tables than these, a field to find one is shown.
 const MANY: usize = 12;
 
@@ -154,7 +158,7 @@ pub fn show(
             let mut position = 0;
             for (index, section) in sections.iter().enumerate() {
                 if index > 0 {
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
                 }
                 let add = section.add.as_ref();
                 if heading(ui, t, section, add.map(|(_, label)| *label)) {
@@ -193,10 +197,10 @@ pub fn show(
                     let (rect, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
                     ui.painter().text(
-                        rect.left_center() + vec2(22.0, 0.0),
+                        rect.left_center() + vec2(NAME_LEFT, 0.0),
                         Align2::LEFT_CENTER,
                         text,
-                        theme::body(),
+                        theme::small(),
                         t.muted,
                     );
                 }
@@ -356,40 +360,122 @@ fn typed(ui: &Ui, response: &egui::Response, lines: &[&Line], at: usize) -> Opti
 /// The name of a section, how many it has and what adds one. Returns whether
 /// one is to be added.
 fn heading(ui: &mut Ui, t: &Tokens, section: &Section, add: Option<&str>) -> bool {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEAD), Sense::hover());
     let painter = ui.painter();
     let name = painter.text(
-        rect.left_center() + vec2(12.0, 0.0),
+        rect.left_center() + vec2(14.0, 0.0),
         Align2::LEFT_CENTER,
-        section.name,
-        theme::body(),
+        section.name.to_uppercase(),
+        theme::tiny(),
         t.muted,
     );
-    painter.text(
-        name.right_center() + vec2(8.0, 0.0),
-        Align2::LEFT_CENTER,
-        thousands(section.total),
-        theme::body(),
-        t.muted,
+    let total = thousands(section.total);
+    let galley = painter.layout_no_wrap(total.clone(), theme::tiny(), t.muted);
+    let badge = Rect::from_center_size(
+        pos2(
+            name.right() + 8.0 + (galley.size().x + 10.0) / 2.0,
+            rect.center().y,
+        ),
+        vec2(galley.size().x + 10.0, 17.0),
     );
+    pill(painter, badge, &total, theme::tiny(), t.muted, t.badge_fill);
     let Some(label) = add else {
         return false;
     };
-    let text = "Nova";
-    let galley = painter.layout_no_wrap(text.to_string(), theme::body(), t.accent);
-    let width = galley.size().x + 24.0;
-    let button = Rect::from_min_max(pos2(rect.right() - width, rect.top()), rect.max);
+    // A small "+" button, which says what it adds when pointed at.
+    let button =
+        Rect::from_center_size(pos2(rect.right() - 20.0, rect.center().y), vec2(22.0, 22.0));
     let response = ui.interact(button, ui.scope_id().with(label), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-    let color = if response.hovered() { t.ink } else { t.accent };
-    let at = pos2(
-        button.left() + 12.0,
-        button.center().y - galley.size().y / 2.0,
-    );
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter().rect_filled(button, 5.0, t.hover);
+    }
+    let color = if hovered { t.ink } else { t.accent };
+    let stroke = Stroke::new(1.6, color);
+    let c = button.center();
     ui.painter()
-        .galley_with_override_text_color(at, galley, color);
-    focus_ring(ui, t, &response, button.shrink2(vec2(4.0, 2.0)));
+        .line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], stroke);
+    ui.painter()
+        .line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], stroke);
+    focus_ring(ui, t, &response, button);
+    let response = response.on_hover_text(label);
     response.clicked()
+}
+
+/// What kind of object a line is, to tell it by its icon.
+#[derive(Clone, Copy)]
+enum Kind {
+    Table,
+    View,
+    Index,
+    Query,
+}
+
+impl Kind {
+    fn of(object: &Object) -> Self {
+        match object {
+            Object::Table(_) => Kind::Table,
+            Object::View(_) => Kind::View,
+            Object::Index { .. } => Kind::Index,
+            Object::Query(_) | Object::Saved(_) => Kind::Query,
+        }
+    }
+}
+
+/// A small line drawing of what kind of object it is, 14 points wide.
+fn paint_icon(painter: &egui::Painter, center: Pos2, kind: Kind, color: egui::Color32) {
+    let stroke = Stroke::new(1.2, color);
+    match kind {
+        Kind::Table => {
+            let rect = Rect::from_center_size(center, vec2(13.0, 11.0));
+            painter.rect_stroke(rect, 2.0, stroke, StrokeKind::Inside);
+            let y = painter.round_to_pixel_center(rect.top() + 4.0);
+            painter.hline(rect.x_range(), y, stroke);
+            let x = painter.round_to_pixel_center(rect.left() + 5.0);
+            painter.vline(x, y..=rect.bottom(), stroke);
+        }
+        Kind::View => {
+            // An eye.
+            let w = 6.5;
+            let points: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let a = std::f32::consts::PI * i as f32 / 8.0;
+                    center + vec2(w * a.cos(), 3.6 * a.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::closed_line(points, stroke));
+            painter.circle_filled(center, 1.8, color);
+        }
+        Kind::Index => {
+            // Lines of falling length, as a sorted list.
+            for (i, w) in [11.0, 8.0, 5.0].into_iter().enumerate() {
+                let y = center.y - 4.0 + 4.0 * i as f32;
+                let left = center.x - 5.5;
+                painter.line_segment([pos2(left, y), pos2(left + w, y)], stroke);
+            }
+        }
+        Kind::Query => {
+            // A page with a folded corner.
+            let rect = Rect::from_center_size(center, vec2(10.0, 13.0));
+            let fold = 3.5;
+            let points = vec![
+                rect.left_top(),
+                pos2(rect.right() - fold, rect.top()),
+                pos2(rect.right(), rect.top() + fold),
+                rect.right_bottom(),
+                rect.left_bottom(),
+            ];
+            painter.add(egui::Shape::closed_line(points, stroke));
+            for i in 0..2 {
+                let y = rect.top() + 6.0 + 3.0 * i as f32;
+                painter.line_segment(
+                    [pos2(rect.left() + 2.5, y), pos2(rect.right() - 2.5, y)],
+                    stroke,
+                );
+            }
+        }
+    }
 }
 
 fn row(ui: &mut Ui, t: &Tokens, id: Id, line: &Line, marked: bool) -> (Rect, egui::Response) {
@@ -399,22 +485,38 @@ fn row(ui: &mut Ui, t: &Tokens, id: Id, line: &Line, marked: bool) -> (Rect, egu
     if !ui.is_rect_visible(rect) {
         return (rect, response);
     }
-    if line.on || response.hovered() {
-        ui.painter().rect_filled(rect, 0.0, t.selection);
+    let inner = Rect::from_min_max(rect.min + vec2(6.0, 1.0), rect.max - vec2(6.0, 1.0));
+    let hovered = response.hovered();
+    if line.on {
+        ui.painter().rect_filled(inner, 5.0, t.selection);
+        // A bar of the accent at the left, as a bookmark.
+        let bar = Rect::from_min_size(inner.min + vec2(0.0, 5.0), vec2(3.0, inner.height() - 10.0));
+        ui.painter().rect_filled(bar, 1.5, t.accent);
+    } else if hovered {
+        ui.painter().rect_filled(inner, 5.0, t.hover);
     }
     let note = ui
         .painter()
-        .layout_no_wrap(line.note.clone(), theme::body(), t.muted);
-    let right = rect.right() - 12.0 - note.size().x;
+        .layout_no_wrap(line.note.clone(), theme::small(), t.muted);
+    let right = inner.right() - 8.0 - note.size().x;
     let at = egui::pos2(right, rect.center().y - note.size().y / 2.0);
     ui.painter().galley(at, note, t.muted);
+
+    let kind = Kind::of(&line.object);
+    let icon_color = if line.on { t.accent } else { t.muted };
+    paint_icon(
+        ui.painter(),
+        pos2(rect.left() + 20.0, rect.center().y),
+        kind,
+        icon_color,
+    );
 
     let font = if line.on {
         theme::strong()
     } else {
         theme::body()
     };
-    let left = rect.left() + 22.0;
+    let left = rect.left() + NAME_LEFT;
     let mut job = egui::text::LayoutJob::simple_singleline(line.name.clone(), font, t.ink);
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - 10.0 - left).max(20.0));
     let name = ui.painter().layout_job(job);
@@ -423,7 +525,7 @@ fn row(ui: &mut Ui, t: &Tokens, id: Id, line: &Line, marked: bool) -> (Rect, egu
     if marked {
         let stroke = Stroke::new(2.0, t.accent);
         ui.painter()
-            .rect_stroke(rect, 0.0, stroke, StrokeKind::Inside);
+            .rect_stroke(inner, 5.0, stroke, StrokeKind::Inside);
     }
     (rect, response)
 }

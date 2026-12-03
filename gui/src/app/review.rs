@@ -9,7 +9,7 @@ use ferrous_db::FerrousDB;
 use super::{
     command::Command,
     table_tab::TableTab,
-    widgets::{list_key, moved, primary, ListKey},
+    widgets::{list_key, moved, pill, primary, ListKey},
 };
 use crate::{
     format::{count, thousands},
@@ -56,6 +56,12 @@ pub fn show(ui: &mut Ui, t: &Tokens, tab: &mut TableTab, db: &FerrousDB, busy: b
         .exact_size(height)
         .frame(Frame::NONE.fill(t.chrome))
         .show(ui, |ui| {
+            let panel_rect = ui.max_rect();
+            ui.painter().rect_filled(
+                Rect::from_min_size(panel_rect.min, vec2(panel_rect.width(), 2.0)),
+                0.0,
+                t.edited,
+            );
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             let head = vec2(ui.available_width(), 46.0);
             ui.allocate_ui_with_layout(head, Layout::left_to_right(Align::Center), |ui| {
@@ -174,16 +180,16 @@ fn row(ui: &mut Ui, t: &Tokens, id: Id, change: &Change, look: RowLook) -> Optio
     let hovered = response.contains_pointer();
     let fill = match (look.failed, hovered) {
         (true, _) => t.danger_fill,
-        (false, true) => t.selection,
+        (false, true) => t.hover,
         (false, false) => t.surface,
     };
     painter.rect_filled(rect, 0.0, fill);
     let top = painter.round_to_pixel_center(rect.top());
     painter.hline(rect.x_range(), top, Stroke::new(1.0, t.line));
-    let (word, color) = match change.kind {
-        ChangeKind::Edit => ("Editar", t.edited),
-        ChangeKind::Delete => ("Excluir", t.danger),
-        ChangeKind::Insert => ("Inserir", t.inserted),
+    let (word, color, bg) = match change.kind {
+        ChangeKind::Edit => ("Editar", t.edited, t.edited_fill),
+        ChangeKind::Delete => ("Excluir", t.danger, t.danger_fill),
+        ChangeKind::Insert => ("Inserir", t.inserted, t.inserted_fill),
     };
     let mut right = rect.right() - 14.0;
     let mut action = response.clicked().then(|| go_to(change));
@@ -206,7 +212,7 @@ fn row(ui: &mut Ui, t: &Tokens, id: Id, change: &Change, look: RowLook) -> Optio
     }
     if let Some(before) = &change.before {
         let text = format!("antes: {}", one_line(before));
-        let mut job = LayoutJob::simple_singleline(text, theme::body(), t.muted);
+        let mut job = LayoutJob::simple_singleline(text, theme::small(), t.muted);
         job.wrap = TextWrapping::truncate_at_width(rect.width() / 3.0);
         let galley = painter.layout_job(job);
         right -= galley.size().x;
@@ -214,13 +220,11 @@ fn row(ui: &mut Ui, t: &Tokens, id: Id, change: &Change, look: RowLook) -> Optio
         painter.galley(at, galley, t.muted);
         right -= 14.0;
     }
-    painter.text(
-        rect.left_center() + vec2(14.0, 0.0),
-        Align2::LEFT_CENTER,
-        word,
-        theme::body(),
-        color,
+    let badge = Rect::from_min_size(
+        pos2(rect.left() + 14.0, rect.center().y - 10.0),
+        vec2(62.0, 20.0),
     );
+    pill(&painter, badge, word, theme::tiny(), color, bg);
     let room = Rect::from_x_y_ranges(rect.left() + 90.0..=right, rect.y_range());
     painter.with_clip_rect(room).text(
         room.left_center(),

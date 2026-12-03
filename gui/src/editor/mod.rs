@@ -255,10 +255,26 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, catalog: &Catalog) -> Option<C
     let (output, clip, painter) = scroll.inner;
 
     let range = output.cursor_range;
+    let active_line = range.map(|r| {
+        let idx = usize::from(r.primary.index);
+        state.text.chars().take(idx).filter(|&c| c == '\n').count()
+    });
     if let Some(range) = range {
         let chars = range.as_sorted_char_range();
         state.selection = usize::from(chars.start)..usize::from(chars.end);
         state.cursor = usize::from(range.primary.index);
+        if chars.start == chars.end {
+            if let (Some(behind), Some(line_idx)) = (behind, active_line) {
+                if let Some(row) = output.galley.rows.get(line_idx) {
+                    let top = output.galley_pos.y + row.pos.y;
+                    let band = Rect::from_min_max(
+                        pos2(clip.left() + GUTTER, top),
+                        pos2(clip.right(), top + LINE_HEIGHT),
+                    );
+                    painter.set(behind, egui::Shape::rect_filled(band, 0.0, t.surface_alt));
+                }
+            }
+        }
     } else if let Some(behind) = behind {
         // It is what would run, so it is shown without the keyboard as well.
         let rects = selection_rects(&output, &state.selection);
@@ -267,7 +283,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, catalog: &Catalog) -> Option<C
         painter.set(behind, egui::Shape::Vec(shapes));
     }
     marks(&painter, t, state, &output);
-    gutter(&painter, t, clip, state, &output);
+    gutter(&painter, t, clip, state, &output, active_line);
 
     let focused = output.response.has_focus();
     if state.focus > 0 {
@@ -375,10 +391,13 @@ fn gutter(
     clip: Rect,
     state: &EditorState,
     output: &egui::text_edit::TextEditOutput,
+    active_line: Option<usize>,
 ) {
     let left = clip.left();
     let gutter = Rect::from_x_y_ranges(left..=left + GUTTER, clip.y_range());
-    painter.rect_filled(gutter, 0.0, t.surface);
+    painter.rect_filled(gutter, 0.0, t.surface_alt);
+    let edge = painter.round_to_pixel_center(gutter.right() - 0.5);
+    painter.vline(edge, gutter.y_range(), Stroke::new(1.0, t.line));
     let line = |place: usize| statements::line_of(&state.text, place) - 1;
     let wrong = state.error.as_ref().map(|error| line(error.start));
     let current = state.cache.as_ref().and_then(|cache| {
@@ -395,11 +414,13 @@ fn gutter(
             continue;
         }
         if current.as_ref().is_some_and(|lines| lines.contains(&index)) {
-            let bar = Rect::from_min_size(pos2(gutter.right() - 5.0, top), vec2(2.0, LINE_HEIGHT));
-            painter.rect_filled(bar, 0.0, t.accent);
+            let bar = Rect::from_min_size(pos2(gutter.right() - 4.0, top), vec2(2.5, LINE_HEIGHT));
+            painter.rect_filled(bar, 1.0, t.accent);
         }
         let color = if wrong == Some(index) {
             t.danger
+        } else if active_line == Some(index) {
+            t.ink
         } else {
             t.muted
         };
@@ -536,10 +557,20 @@ fn show_popup(ui: &Ui, t: &Tokens, state: &mut EditorState, below: egui::Pos2) -
         .fixed_pos(below + vec2(0.0, 4.0))
         .constrain(true)
         .show(ui.ctx(), |ui| {
-            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-            ui.painter().rect_filled(rect, 3.0, t.surface);
+            let inner_pad = 4.0;
+            let (rect, _) =
+                ui.allocate_exact_size(size + vec2(0.0, inner_pad * 2.0), egui::Sense::hover());
+            let shadow = egui::Shadow {
+                offset: [0, 4],
+                blur: 14,
+                spread: 0,
+                color: t.shadow,
+            };
+            ui.painter()
+                .add(shadow.as_shape(rect, egui::CornerRadius::same(6)));
+            ui.painter().rect_filled(rect, 6.0, t.surface);
             for (index, item) in items.iter().enumerate() {
-                let top = rect.top() + index as f32 * POPUP_ROW;
+                let top = rect.top() + inner_pad + index as f32 * POPUP_ROW;
                 let row = Rect::from_x_y_ranges(rect.x_range(), top..=top + POPUP_ROW);
                 let response = ui.interact(row, id.with(index), egui::Sense::CLICK);
                 response.widget_info(|| {
@@ -554,26 +585,33 @@ fn show_popup(ui: &Ui, t: &Tokens, state: &mut EditorState, below: egui::Pos2) -
                 }
                 let painter = ui.painter();
                 if index == chosen {
-                    painter.rect_filled(row.shrink(1.0), 2.0, t.selection);
+                    painter.rect_filled(row.shrink2(vec2(4.0, 1.0)), 4.0, t.selection);
                 }
                 let y = row.center().y;
                 painter.text(
-                    pos2(row.left() + 10.0, y),
+                    pos2(row.left() + 12.0, y),
                     Align2::LEFT_CENTER,
                     &item.text,
                     theme::mono(),
                     t.ink,
                 );
-                painter.text(
-                    pos2(row.right() - 10.0, y),
-                    Align2::RIGHT_CENTER,
-                    &item.note,
-                    theme::small(),
-                    t.muted,
-                );
+                if !item.note.is_empty() {
+                    let ng = painter.layout_no_wrap(item.note.clone(), theme::tiny(), t.muted);
+                    let pw = ng.size().x + 10.0;
+                    let badge = Rect::from_center_size(
+                        pos2(row.right() - 10.0 - pw / 2.0, y),
+                        vec2(pw, 17.0),
+                    );
+                    painter.rect_filled(badge, 4.0, t.badge_fill);
+                    painter.galley(badge.center() - ng.size() / 2.0, ng, t.muted);
+                }
             }
-            ui.painter()
-                .rect_stroke(rect, 3.0, Stroke::new(1.0, t.muted), StrokeKind::Inside);
+            ui.painter().rect_stroke(
+                rect,
+                6.0,
+                Stroke::new(1.0, t.line.lerp_to_gamma(t.muted, 0.35)),
+                StrokeKind::Inside,
+            );
             rect
         });
     popup.chosen = chosen;

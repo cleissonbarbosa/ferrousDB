@@ -89,10 +89,14 @@ pub fn toolbar(ui: &mut Ui, t: &Tokens, add: impl FnOnce(&mut Ui)) {
                 .inner_margin(Margin::symmetric(14, 0)),
         )
         .show(ui, |ui| {
+            let rect = ui.max_rect();
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 add(ui);
             });
+            let y = ui.painter().round_to_pixel_center(rect.bottom() - 0.5);
+            ui.painter()
+                .hline(rect.x_range(), y, Stroke::new(1.0, t.line));
         });
 }
 
@@ -103,8 +107,36 @@ pub fn primary(ui: &mut Ui, t: &Tokens, label: &str, enabled: bool) -> Response 
         .color(t.on_accent);
     let button = egui::Button::new(text)
         .fill(t.accent)
-        .corner_radius(egui::CornerRadius::same(3));
+        .stroke(Stroke::new(1.0, t.accent))
+        .corner_radius(egui::CornerRadius::same(5));
     ui.add_enabled(enabled, button)
+}
+
+/// Draws a compact rounded pill badge with `text` centered inside `rect`.
+pub fn pill(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    font: egui::FontId,
+    fg: egui::Color32,
+    bg: egui::Color32,
+) {
+    painter.rect_filled(rect, 4.0, bg);
+    painter.text(rect.center(), Align2::CENTER_CENTER, text, font, fg);
+}
+
+/// Draws a crisp keyboard shortcut chip (keycap style) inline in a toolbar/card.
+pub fn keycap(ui: &mut Ui, t: &Tokens, text: &str) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), theme::small(), t.muted);
+    let size = vec2(galley.size().x + 12.0, 22.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, 4.0, t.badge_fill);
+    ui.painter()
+        .rect_stroke(rect, 4.0, Stroke::new(1.0, t.line), StrokeKind::Inside);
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, t.muted);
 }
 
 /// A box that is on or off, in a cell. Returns whether it was changed.
@@ -121,14 +153,22 @@ pub fn bare_check(ui: &mut Ui, t: &Tokens, cell: Rect, id: Id, on: &mut bool, la
 }
 
 fn paint_check(ui: &Ui, t: &Tokens, square: Rect, on: bool, hovered: bool) {
-    let border = Stroke::new(1.0, if hovered { t.ink } else { t.muted });
-    ui.painter()
-        .rect_stroke(square, 3.0, border, StrokeKind::Inside);
     if on {
-        let tick = [vec2(-4.5, 0.0), vec2(-1.5, 3.5), vec2(5.0, -4.0)];
+        ui.painter().rect_filled(square, 4.0, t.accent);
+        if hovered {
+            ui.painter()
+                .rect_stroke(square, 4.0, Stroke::new(1.0, t.ink), StrokeKind::Inside);
+        }
+        let tick = [vec2(-4.2, 0.2), vec2(-1.2, 3.2), vec2(4.6, -3.6)];
         let points = tick.map(|offset| square.center() + offset).to_vec();
-        let stroke = Stroke::new(1.8, t.accent);
+        let stroke = Stroke::new(2.0, t.on_accent);
         ui.painter().add(egui::Shape::line(points, stroke));
+    } else {
+        let fill = if hovered { t.hover } else { t.surface };
+        ui.painter().rect_filled(square, 4.0, fill);
+        let border = Stroke::new(1.0, if hovered { t.ink } else { t.muted });
+        ui.painter()
+            .rect_stroke(square, 4.0, border, StrokeKind::Inside);
     }
 }
 
@@ -204,9 +244,9 @@ pub fn segments(
             picked = Some(at);
         }
     }
-    let border = Stroke::new(1.0, t.muted);
+    let border = Stroke::new(1.0, t.line.lerp_to_gamma(t.muted, 0.35));
     ui.painter()
-        .rect_stroke(rect, 3.0, border, StrokeKind::Inside);
+        .rect_stroke(rect, 5.0, border, StrokeKind::Inside);
     focus_ring(ui, t, &response, rect);
     response.widget_info(|| {
         let told = format!("{label}, {}", names[chosen]);

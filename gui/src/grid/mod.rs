@@ -403,9 +403,14 @@ pub fn show(
     // Scrolling moves the columns.
     let layout = self::layout(ui, outer, state, source);
 
+    let hovered_row = ui
+        .input(|i| i.pointer.hover_pos())
+        .filter(|pos| layout.body.contains(*pos))
+        .and_then(|pos| viewport::row_at(pos.y - layout.body.top(), state.scroll_y, rows));
+
     let painter = ui.painter_at(outer);
     painter.rect_filled(outer, 0.0, t.surface);
-    paint_rows(&painter, t, state, &layout, source);
+    paint_rows(&painter, t, state, &layout, source, hovered_row);
     paint_gutter(&painter, t, state, &layout, source);
     paint_header(&painter, t, state, &layout, outer, source);
     paint_cursor(&painter, t, state, &layout, &response, rows);
@@ -520,6 +525,7 @@ fn paint_rows(
     state: &GridState,
     layout: &Layout,
     source: &dyn RowSource,
+    hovered_row: Option<usize>,
 ) {
     let body = layout.body;
     let painter = painter.with_clip_rect(body);
@@ -533,7 +539,15 @@ fn paint_rows(
         let fill = match row_state {
             RowState::Deleted => Some(t.danger_fill),
             RowState::Inserted => Some(t.inserted_fill),
-            RowState::Stored | RowState::Edited => None,
+            RowState::Stored | RowState::Edited => {
+                if hovered_row == Some(row) {
+                    Some(t.hover)
+                } else if row % 2 == 1 {
+                    Some(t.surface_alt)
+                } else {
+                    None
+                }
+            }
         };
         if let Some(fill) = fill {
             let rect = Rect::from_x_y_ranges(body.left()..=layout.right(), top..=top + ROW_HEIGHT);
@@ -559,10 +573,14 @@ fn paint_rows(
                 painter.rect_stroke(inside, 2.0, stroke, StrokeKind::Inside);
             }
             let value = source.glimpse(row, c);
-            let color = if value.is_some() { t.ink } else { t.muted };
-            let text = value.as_deref().unwrap_or("NULL");
             let strike = row_state == RowState::Deleted;
-            cell_text(&painter, cell, column.align, text, color, strike);
+            match value.as_deref() {
+                None => cell_null(&painter, t, cell, column.align, strike),
+                Some(text) if column.data_type.eq_ignore_ascii_case("BOOLEAN") => {
+                    cell_bool(&painter, t, cell, column.align, text, strike);
+                }
+                Some(text) => cell_text(&painter, cell, column.align, text, t.ink, strike),
+            }
         }
         painter.hline(
             body.left()..=layout.right(),
@@ -571,12 +589,58 @@ fn paint_rows(
         );
     }
 
-    let last = layout.row_top(source.row_count(), state.scroll_y);
-    let bottom = last.clamp(body.top(), body.bottom());
-    for &edge in &layout.edges[1..] {
-        let x = painter.round_to_pixel_center(edge - 1.0);
-        painter.vline(x, body.top()..=bottom, hairline);
+    if body.bottom() > body.top() {
+        let last = layout.row_top(source.row_count(), state.scroll_y);
+        let bottom = last.clamp(body.top(), body.bottom());
+        for &edge in &layout.edges[1..] {
+            let x = painter.round_to_pixel_center(edge - 1.0);
+            painter.vline(x, body.top()..=bottom, hairline);
+        }
     }
+}
+
+/// Draws a subtle compact pill for `NULL` cells so missing values stand out at a glance.
+fn cell_null(painter: &Painter, t: &Tokens, cell: Rect, align: Align, strike: bool) {
+    let room = cell.width() - 2.0 * CELL_PADDING;
+    if room < 24.0 {
+        cell_text(painter, cell, align, "NULL", t.muted, strike);
+        return;
+    }
+    let galley = painter.layout_no_wrap("NULL".to_string(), theme::tiny(), t.muted);
+    let pw = (galley.size().x + 10.0).min(room);
+    let ph = 17.0;
+    let x = match align {
+        Align::Left => cell.left() + CELL_PADDING,
+        Align::Right => cell.right() - CELL_PADDING - pw,
+    };
+    let pill_rect = Rect::from_min_size(pos2(x, cell.center().y - ph / 2.0), vec2(pw, ph));
+    painter.rect_filled(pill_rect, 4.0, t.badge_fill);
+    let text_pos = pill_rect.center() - galley.size() / 2.0;
+    painter.galley(text_pos, galley, t.muted);
+    if strike {
+        let y = painter.round_to_pixel_center(pill_rect.center().y);
+        painter.hline(pill_rect.x_range(), y, Stroke::new(1.0, t.muted));
+    }
+}
+
+/// Draws a boolean cell with a crisp subtle status dot alongside `"true"` / `"false"`.
+fn cell_bool(painter: &Painter, t: &Tokens, cell: Rect, align: Align, text: &str, strike: bool) {
+    let room = cell.width() - 2.0 * CELL_PADDING;
+    if room < 44.0 || !matches!(text, "true" | "false") {
+        cell_text(painter, cell, align, text, t.ink, strike);
+        return;
+    }
+    let is_true = text == "true";
+    let color = if is_true { t.ink } else { t.muted };
+    let dot_x = cell.left() + CELL_PADDING + 3.5;
+    let cy = cell.center().y;
+    if is_true {
+        painter.circle_filled(pos2(dot_x, cy), 3.0, t.inserted);
+    } else {
+        painter.circle_stroke(pos2(dot_x, cy), 2.8, Stroke::new(1.2, t.muted));
+    }
+    let shifted = Rect::from_min_max(pos2(cell.left() + 12.0, cell.top()), cell.max);
+    cell_text(painter, shifted, align, text, color, strike);
 }
 
 /// Draws `text` in `cell`, cut with an ellipsis where it does not fit.
@@ -693,8 +757,15 @@ fn paint_header(
             continue;
         }
         let cell = Rect::from_x_y_ranges(left..=right, header.y_range());
-        if (selected.left..=selected.right).contains(&c) && source.row_count() > 0 {
+        let is_selected_col =
+            (selected.left..=selected.right).contains(&c) && source.row_count() > 0;
+        if is_selected_col {
             clipped.rect_filled(cell, 0.0, t.selection);
+        }
+        let sorted = source.sorted(c);
+        if is_selected_col || sorted.is_some() {
+            let bar = Rect::from_min_size(cell.min, vec2(cell.width(), 2.0));
+            clipped.rect_filled(bar, 0.0, t.accent);
         }
         let mut job = LayoutJob::default();
         job.append(
@@ -705,9 +776,8 @@ fn paint_header(
         job.append(
             &column.data_type,
             7.0,
-            TextFormat::simple(theme::small(), t.muted),
+            TextFormat::simple(theme::tiny(), t.muted),
         );
-        let sorted = source.sorted(c);
         // The mark takes the side the text does not start from.
         let mark = if sorted.is_some() { SORT_MARK } else { 0.0 };
         let room = cell.width() - 2.0 * CELL_PADDING - mark;

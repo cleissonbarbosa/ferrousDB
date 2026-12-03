@@ -197,10 +197,10 @@ impl App {
             ui.ctx().request_repaint_after(left);
         }
         let t = Tokens::of(ui);
-        let (fill, ink) = if notice.error {
-            (t.danger_fill, t.danger)
+        let (fill, ink, stripe) = if notice.error {
+            (t.danger_fill, t.danger, t.danger)
         } else {
-            (t.chrome, t.ink)
+            (t.chrome, t.ink, t.accent)
         };
         let mut close = false;
         Panel::top("notice")
@@ -210,6 +210,12 @@ impl App {
                     .inner_margin(Margin::symmetric(14, 7)),
             )
             .show(ui, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
+                    0.0,
+                    stripe,
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     close = ui.button("Dispensar").clicked();
                     ui.add_space(14.0);
@@ -222,6 +228,9 @@ impl App {
                         });
                     });
                 });
+                let y = ui.painter().round_to_pixel_center(rect.bottom() - 0.5);
+                ui.painter()
+                    .hline(rect.x_range(), y, egui::Stroke::new(1.0, t.line));
             });
         if close {
             self.notice = None;
@@ -320,12 +329,42 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                // Quick one-click theme toggle button.
+                let is_dark = ui.visuals().dark_mode;
+                let toggle_label = if is_dark { "Escuro" } else { "Claro" };
+                let toggle = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(toggle_label)
+                                .font(crate::theme::tiny())
+                                .color(t.muted),
+                        )
+                        .fill(t.badge_fill)
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .min_size(vec2(0.0, 20.0)),
+                    )
+                    .on_hover_text("Alternar tema claro e escuro");
+                if toggle.clicked() {
+                    let next = if is_dark {
+                        crate::settings::ThemeChoice::Light
+                    } else {
+                        crate::settings::ThemeChoice::Dark
+                    };
+                    self.settings.theme = next;
+                    ui.ctx().set_theme(next.preference());
+                }
                 if let Some(session) = &self.session {
                     let folder = files::folder(&session.path, self.home.as_deref());
                     let path = Path::new(&folder).join(files::name(&session.path));
                     ui.add(
-                        egui::Label::new(RichText::new(path.to_string_lossy()).color(t.muted))
-                            .truncate(),
+                        egui::Label::new(
+                            RichText::new(path.to_string_lossy())
+                                .font(crate::theme::small())
+                                .color(t.muted),
+                        )
+                        .truncate(),
                     )
                     .on_hover_text(session.path.to_string_lossy());
                 }
@@ -420,6 +459,7 @@ impl App {
                 }
             }
             Some(tabs::Action::Close(id)) => self.leave(&ctx, Then::CloseTab(id)),
+            Some(tabs::Action::NewQuery) => self.run(&ctx, Command::NewQuery),
             None => {}
         }
 

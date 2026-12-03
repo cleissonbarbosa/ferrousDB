@@ -4,15 +4,16 @@ use egui::{accesskit::Role, pos2, vec2, Id, Rect, Sense, Stroke, Ui, WidgetInfo}
 
 use super::{
     session::Session,
-    widgets::{focus_ring, list_key, moved, ListKey},
+    widgets::{focus_ring, list_key, moved, pill, ListKey},
 };
 use crate::{
     format::{count, thousands},
     theme::{self, Tokens},
 };
 
-const HEIGHT: f32 = 36.0;
+const HEIGHT: f32 = 38.0;
 const CLOSE: f32 = 20.0;
+const ADD: f32 = 34.0;
 const MORE: f32 = 62.0;
 
 #[derive(Default)]
@@ -33,6 +34,7 @@ pub enum Action {
         enter: bool,
     },
     Close(u64),
+    NewQuery,
 }
 
 struct Shape {
@@ -61,9 +63,11 @@ pub fn show(ui: &mut Ui, state: &mut TabsState, session: &Session) -> Option<Act
         .collect();
     let total: f32 = shapes.iter().map(|shape| shape.width).sum();
     let mut view = strip;
-    let overflows = total > strip.width();
+    let overflows = total + ADD > strip.width();
     if overflows {
-        view.max.x -= MORE;
+        view.max.x -= MORE + ADD;
+    } else {
+        view.max.x -= ADD;
     }
 
     // The whole strip takes the keyboard; the tabs in it take the mouse.
@@ -106,8 +110,11 @@ pub fn show(ui: &mut Ui, state: &mut TabsState, session: &Session) -> Option<Act
         tab.widget_info(|| WidgetInfo::selected(Role::Tab, true, on, &label));
         if on {
             painter.rect_filled(rect, 0.0, t.surface);
+            // Crisp top accent bar so the active tab stands out in both light & dark modes.
+            let bar = Rect::from_min_size(rect.min, vec2(rect.width(), 2.5));
+            painter.rect_filled(bar, 0.0, t.accent);
         } else if tab.contains_pointer() {
-            painter.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 0.0, t.selection);
+            painter.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 0.0, t.hover);
         }
         let mut x = rect.left() + 14.0;
         let y = |height: f32| rect.center().y - height / 2.0;
@@ -118,7 +125,17 @@ pub fn show(ui: &mut Ui, state: &mut TabsState, session: &Session) -> Option<Act
         );
         x += shape.galley.size().x;
         if let Some(note) = &shape.note {
-            painter.galley(pos2(x + 7.0, y(note.size().y)), note.clone(), t.edited);
+            let pw = note.size().x + 10.0;
+            let badge =
+                Rect::from_center_size(pos2(x + 7.0 + pw / 2.0, rect.center().y), vec2(pw, 18.0));
+            pill(
+                &painter,
+                badge,
+                &thousands(shape.changes),
+                theme::tiny(),
+                t.edited,
+                t.edited_fill,
+            );
         }
         let edge = painter.round_to_pixel_center(rect.right() - 1.0);
         painter.vline(edge, rect.y_range(), hairline);
@@ -145,8 +162,21 @@ pub fn show(ui: &mut Ui, state: &mut TabsState, session: &Session) -> Option<Act
         }
     }
     if overflows {
-        let more = Rect::from_min_max(pos2(view.right(), strip.top()), strip.max);
+        let more = Rect::from_min_max(
+            pos2(view.right(), strip.top()),
+            pos2(view.right() + MORE, strip.bottom()),
+        );
         action = more_tabs(ui, t, more, id, &shapes, active).or(action);
+        let add_rect = Rect::from_min_max(pos2(more.right(), strip.top()), strip.max);
+        if add_tab_button(ui, t, add_rect, id.with("add")) {
+            action = Some(Action::NewQuery);
+        }
+    } else {
+        let add_x = (strip.left() + total).min(strip.right() - ADD);
+        let add_rect = Rect::from_min_size(pos2(add_x, strip.top()), vec2(ADD, HEIGHT));
+        if add_tab_button(ui, t, add_rect, id.with("add")) {
+            action = Some(Action::NewQuery);
+        }
     }
 
     response.widget_info(|| {
@@ -183,8 +213,8 @@ fn shape(ui: &Ui, t: &Tokens, tab: &super::session::Tab, on: bool) -> Shape {
         (theme::body(), t.muted)
     };
     let galley = layout(tab.name().to_string(), font, color);
-    let note = (changes > 0).then(|| layout(thousands(changes), theme::body(), t.edited));
-    let note_width = note.as_ref().map_or(0.0, |note| note.size().x + 7.0);
+    let note = (changes > 0).then(|| layout(thousands(changes), theme::tiny(), t.edited));
+    let note_width = note.as_ref().map_or(0.0, |note| note.size().x + 17.0);
     Shape {
         id: tab.id,
         name: tab.name().to_string(),
@@ -193,6 +223,25 @@ fn shape(ui: &Ui, t: &Tokens, tab: &super::session::Tab, on: bool) -> Shape {
         galley,
         note,
     }
+}
+
+fn add_tab_button(ui: &mut Ui, t: &Tokens, rect: Rect, id: Id) -> bool {
+    let hit = Rect::from_center_size(rect.center(), vec2(24.0, 24.0));
+    let response = ui.interact(hit, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Abrir nova consulta"));
+    if response.hovered() {
+        ui.painter().rect_filled(hit, 5.0, t.hover);
+    }
+    let color = if response.hovered() { t.ink } else { t.muted };
+    let stroke = Stroke::new(1.5, color);
+    let c = hit.center();
+    ui.painter()
+        .line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], stroke);
+    ui.painter()
+        .line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], stroke);
+    focus_ring(ui, t, &response, hit);
+    let response = response.on_hover_text("Nova consulta (Ctrl+T)");
+    response.clicked()
 }
 
 fn close_button(ui: &Ui, t: &Tokens, rect: Rect, id: Id, visible: bool, name: &str) -> bool {

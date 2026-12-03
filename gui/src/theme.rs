@@ -24,8 +24,16 @@ const SEMIBOLD: &str = "semibold";
 pub struct Tokens {
     /// Background of data: the grid, the editor, text fields.
     pub surface: Color32,
-    /// Background of everything around the data.
+    /// Subtle alternating row / recessed surface tint.
+    pub surface_alt: Color32,
+    /// Background of everything around the data (sidebar, bars, headers).
     pub chrome: Color32,
+    /// Subtle neutral hover fill for rows, tabs, and list items.
+    pub hover: Color32,
+    /// Container fill for subtle badges, counters, and keycaps.
+    pub badge_fill: Color32,
+    /// Soft elevation shadow tint for floating menus, popups, and modals.
+    pub shadow: Color32,
     pub line: Color32,
     pub ink: Color32,
     pub muted: Color32,
@@ -43,36 +51,44 @@ pub struct Tokens {
 impl Tokens {
     pub const LIGHT: Tokens = Tokens {
         surface: Color32::from_rgb(0xff, 0xff, 0xff),
-        chrome: Color32::from_rgb(0xf1, 0xf4, 0xf5),
-        line: Color32::from_rgb(0xd9, 0xdf, 0xe2),
-        ink: Color32::from_rgb(0x1a, 0x20, 0x24),
-        muted: Color32::from_rgb(0x56, 0x62, 0x6a),
-        accent: Color32::from_rgb(0x0f, 0x4c, 0x75),
+        surface_alt: Color32::from_rgb(0xf7, 0xf9, 0xfa),
+        chrome: Color32::from_rgb(0xf0, 0xf3, 0xf5),
+        hover: Color32::from_rgb(0xe6, 0xed, 0xf1),
+        badge_fill: Color32::from_rgb(0xe3, 0xea, 0xee),
+        shadow: Color32::from_black_alpha(26),
+        line: Color32::from_rgb(0xd6, 0xdd, 0xe2),
+        ink: Color32::from_rgb(0x16, 0x1c, 0x20),
+        muted: Color32::from_rgb(0x50, 0x5d, 0x66),
+        accent: Color32::from_rgb(0x0e, 0x4d, 0x78),
         on_accent: Color32::from_rgb(0xff, 0xff, 0xff),
-        selection: Color32::from_rgb(0xd9, 0xe7, 0xf0),
+        selection: Color32::from_rgb(0xd8, 0xe8, 0xf3),
         danger: Color32::from_rgb(0x9b, 0x2c, 0x22),
-        danger_fill: Color32::from_rgb(0xf8, 0xe9, 0xe7),
-        edited: Color32::from_rgb(0x7a, 0x56, 0x00),
-        edited_fill: Color32::from_rgb(0xfb, 0xf1, 0xd8),
-        inserted: Color32::from_rgb(0x2f, 0x6b, 0x4f),
-        inserted_fill: Color32::from_rgb(0xe5, 0xf1, 0xea),
+        danger_fill: Color32::from_rgb(0xf9, 0xe8, 0xe6),
+        edited: Color32::from_rgb(0x7a, 0x54, 0x00),
+        edited_fill: Color32::from_rgb(0xfc, 0xf2, 0xd9),
+        inserted: Color32::from_rgb(0x28, 0x68, 0x4b),
+        inserted_fill: Color32::from_rgb(0xe4, 0xf2, 0xea),
     };
 
     pub const DARK: Tokens = Tokens {
-        surface: Color32::from_rgb(0x20, 0x27, 0x2b),
-        chrome: Color32::from_rgb(0x1a, 0x20, 0x23),
-        line: Color32::from_rgb(0x34, 0x3d, 0x43),
-        ink: Color32::from_rgb(0xe4, 0xea, 0xed),
-        muted: Color32::from_rgb(0xa8, 0xb4, 0xbb),
-        accent: Color32::from_rgb(0x86, 0xb9, 0xdb),
-        on_accent: Color32::from_rgb(0x10, 0x20, 0x2b),
-        selection: Color32::from_rgb(0x2b, 0x45, 0x57),
-        danger: Color32::from_rgb(0xee, 0x9a, 0x8f),
-        danger_fill: Color32::from_rgb(0x3d, 0x2a, 0x29),
-        edited: Color32::from_rgb(0xe0, 0xb6, 0x5c),
-        edited_fill: Color32::from_rgb(0x3a, 0x33, 0x1f),
-        inserted: Color32::from_rgb(0x8c, 0xc7, 0xa6),
-        inserted_fill: Color32::from_rgb(0x24, 0x38, 0x2f),
+        surface: Color32::from_rgb(0x1b, 0x21, 0x26),
+        surface_alt: Color32::from_rgb(0x1f, 0x26, 0x2c),
+        chrome: Color32::from_rgb(0x14, 0x19, 0x1d),
+        hover: Color32::from_rgb(0x25, 0x2f, 0x36),
+        badge_fill: Color32::from_rgb(0x26, 0x31, 0x39),
+        shadow: Color32::from_black_alpha(115),
+        line: Color32::from_rgb(0x2d, 0x37, 0x3f),
+        ink: Color32::from_rgb(0xe6, 0xed, 0xf1),
+        muted: Color32::from_rgb(0xa3, 0xb1, 0xba),
+        accent: Color32::from_rgb(0x7c, 0xb7, 0xde),
+        on_accent: Color32::from_rgb(0x0c, 0x1b, 0x26),
+        selection: Color32::from_rgb(0x24, 0x3d, 0x4f),
+        danger: Color32::from_rgb(0xf0, 0x99, 0x8e),
+        danger_fill: Color32::from_rgb(0x3a, 0x26, 0x26),
+        edited: Color32::from_rgb(0xe3, 0xb8, 0x5b),
+        edited_fill: Color32::from_rgb(0x36, 0x2f, 0x1d),
+        inserted: Color32::from_rgb(0x88, 0xc7, 0xa3),
+        inserted_fill: Color32::from_rgb(0x1f, 0x34, 0x2b),
     };
 
     /// The tokens of the theme `ui` is drawn in.
@@ -97,17 +113,26 @@ pub fn small() -> FontId {
     FontId::new(12.0, FontFamily::Proportional)
 }
 
+/// Compact font for subtle type tags, badges, and keycaps.
+pub fn tiny() -> FontId {
+    FontId::new(11.0, FontFamily::Name(SEMIBOLD.into()))
+}
+
 pub fn strong() -> FontId {
     FontId::new(14.0, FontFamily::Name(SEMIBOLD.into()))
 }
 
 /// For the few words that open a screen.
 pub fn title() -> FontId {
-    FontId::new(22.0, FontFamily::Name(SEMIBOLD.into()))
+    FontId::new(24.0, FontFamily::Name(SEMIBOLD.into()))
 }
 
 pub fn mono() -> FontId {
     FontId::new(14.0, FontFamily::Monospace)
+}
+
+pub fn mono_small() -> FontId {
+    FontId::new(12.0, FontFamily::Monospace)
 }
 
 /// Installs the fonts and both themes in `ctx`.
@@ -126,11 +151,11 @@ pub fn install(ctx: &egui::Context) {
             .into();
             let spacing = &mut style.spacing;
             spacing.item_spacing = egui::vec2(8.0, 6.0);
-            spacing.button_padding = egui::vec2(11.0, 4.0);
+            spacing.button_padding = egui::vec2(12.0, 4.0);
             spacing.interact_size.y = 28.0;
-            spacing.menu_margin = Margin::same(4);
+            spacing.menu_margin = Margin::same(5);
             spacing.scroll.floating = false;
-            spacing.scroll.bar_width = 10.0;
+            spacing.scroll.bar_width = 9.0;
             spacing.scroll.foreground_color = false;
             spacing.scroll.bar_outer_margin = 0.0;
             spacing.scroll.fade.strength = 0.0;
@@ -179,21 +204,33 @@ fn visuals(dark: bool, t: &Tokens) -> Visuals {
     } else {
         Visuals::light()
     };
-    let radius = CornerRadius::same(3);
+    let radius = CornerRadius::same(5);
     let hairline = Stroke::new(1.0, t.line);
+    let popup_shadow = egui::Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: t.shadow,
+    };
+    let window_shadow = egui::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: t.shadow,
+    };
 
     v.override_text_color = Some(t.ink);
     v.weak_text_color = Some(t.muted);
     v.panel_fill = t.chrome;
     v.window_fill = t.surface;
-    v.window_stroke = Stroke::new(1.0, t.muted);
-    v.window_corner_radius = radius;
-    v.menu_corner_radius = radius;
-    v.window_shadow = egui::Shadow::NONE;
-    v.popup_shadow = egui::Shadow::NONE;
+    v.window_stroke = Stroke::new(1.0, t.line.lerp_to_gamma(t.muted, 0.35));
+    v.window_corner_radius = CornerRadius::same(8);
+    v.menu_corner_radius = CornerRadius::same(6);
+    v.window_shadow = window_shadow;
+    v.popup_shadow = popup_shadow;
     v.extreme_bg_color = t.surface;
     v.text_edit_bg_color = Some(t.surface);
-    v.faint_bg_color = t.chrome;
+    v.faint_bg_color = t.surface_alt;
     v.code_bg_color = t.chrome;
     v.hyperlink_color = t.accent;
     v.error_fg_color = t.danger;
@@ -205,7 +242,7 @@ fn visuals(dark: bool, t: &Tokens) -> Visuals {
     for (state, fill, border) in [
         (&mut widgets.noninteractive, t.chrome, t.line),
         (&mut widgets.inactive, t.surface, t.line),
-        (&mut widgets.hovered, t.selection, t.muted),
+        (&mut widgets.hovered, t.hover, t.muted),
         (&mut widgets.active, t.selection, t.accent),
         (&mut widgets.open, t.selection, t.muted),
     ] {
@@ -252,25 +289,36 @@ mod tests {
         for (name, t) in [("light", &Tokens::LIGHT), ("dark", &Tokens::DARK)] {
             let pairs = [
                 ("ink/surface", t.ink, t.surface),
+                ("ink/surface_alt", t.ink, t.surface_alt),
                 ("ink/chrome", t.ink, t.chrome),
+                ("ink/hover", t.ink, t.hover),
+                ("ink/badge_fill", t.ink, t.badge_fill),
                 ("ink/selection", t.ink, t.selection),
                 ("ink/danger_fill", t.ink, t.danger_fill),
                 ("ink/edited_fill", t.ink, t.edited_fill),
                 ("ink/inserted_fill", t.ink, t.inserted_fill),
                 ("muted/surface", t.muted, t.surface),
+                ("muted/surface_alt", t.muted, t.surface_alt),
                 ("muted/chrome", t.muted, t.chrome),
+                ("muted/hover", t.muted, t.hover),
+                ("muted/badge_fill", t.muted, t.badge_fill),
                 ("muted/selection", t.muted, t.selection),
                 ("muted/edited_fill", t.muted, t.edited_fill),
                 ("muted/danger_fill", t.muted, t.danger_fill),
                 ("muted/inserted_fill", t.muted, t.inserted_fill),
                 ("accent/surface", t.accent, t.surface),
+                ("accent/chrome", t.accent, t.chrome),
+                ("accent/selection", t.accent, t.selection),
                 ("on_accent/accent", t.on_accent, t.accent),
                 ("danger/surface", t.danger, t.surface),
                 ("danger/chrome", t.danger, t.chrome),
+                ("danger/danger_fill", t.danger, t.danger_fill),
                 ("edited/surface", t.edited, t.surface),
                 ("edited/chrome", t.edited, t.chrome),
+                ("edited/edited_fill", t.edited, t.edited_fill),
                 ("inserted/surface", t.inserted, t.surface),
                 ("inserted/chrome", t.inserted, t.chrome),
+                ("inserted/inserted_fill", t.inserted, t.inserted_fill),
             ];
             for (pair, text, background) in pairs {
                 let ratio = contrast(text, background);

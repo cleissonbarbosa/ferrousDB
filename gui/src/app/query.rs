@@ -11,7 +11,7 @@ use super::{
     command::Command,
     session::QueryTab,
     table_tab::Copied,
-    widgets::{focus_ring, list_key, message, moved, primary, toolbar, ListKey},
+    widgets::{focus_ring, keycap, list_key, message, moved, primary, toolbar, ListKey},
 };
 use crate::{
     editor::{self, complete::Catalog},
@@ -76,7 +76,7 @@ pub fn show(
                 view.together = Some(together);
             }
         } else {
-            ui.label(RichText::new(Command::Run.shortcut_text()).color(t.muted));
+            keycap(ui, t, &Command::Run.shortcut_text());
         }
         if ui.available_width() < SAVE_AND_HISTORY {
             // They are in the menu as well.
@@ -100,8 +100,16 @@ pub fn show(
         .size_range(90.0..=most)
         .frame(Frame::NONE.fill(t.surface))
         .show(ui, |ui| {
+            let panel_rect = ui.max_rect();
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             results(ui, t, tab, copied, running, &mut view);
+            // Subtle centered grip pill at the top splitter edge.
+            let grip = Rect::from_center_size(
+                pos2(panel_rect.center().x, panel_rect.top() + 3.0),
+                vec2(34.0, 3.0),
+            );
+            ui.painter()
+                .rect_filled(grip, 1.5, t.line.lerp_to_gamma(t.muted, 0.35));
         });
     if matches!(view.command, Some(Command::Run | Command::RunAll)) {
         // A button took the keyboard, and the selection with it.
@@ -128,7 +136,26 @@ fn results(
         return message(ui, t, &format!("Executando há {}", duration(time)));
     }
     if tab.script.steps.is_empty() && tab.script.note.is_none() {
-        return message(ui, t, "O resultado aparece aqui.");
+        let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let cy = rect.center().y;
+        ui.painter().text(
+            pos2(rect.center().x, cy - 10.0),
+            egui::Align2::CENTER_CENTER,
+            "O resultado aparece aqui.",
+            theme::body(),
+            t.muted,
+        );
+        ui.painter().text(
+            pos2(rect.center().x, cy + 12.0),
+            egui::Align2::CENTER_CENTER,
+            format!(
+                "Pressione {} para executar o comando atual",
+                Command::Run.shortcut_text()
+            ),
+            theme::small(),
+            t.muted,
+        );
+        return;
     }
     tab.shown = tab.shown.min(tab.script.steps.len().saturating_sub(1));
     if tab.script.steps.len() > 1 {

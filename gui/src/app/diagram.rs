@@ -249,9 +249,9 @@ fn tag(primary: bool, foreign: bool) -> &'static str {
 fn tag_width(table: &TableBox) -> f32 {
     let both = table.lines.iter().any(|line| line.primary && line.foreign);
     if both {
-        44.0
+        50.0
     } else {
-        28.0
+        32.0
     }
 }
 
@@ -320,6 +320,7 @@ pub fn show(ui: &mut Ui, tab: &mut DiagramTab, places: &mut Places) -> Option<Ac
     }
     let painter = ui.painter_at(view);
     painter.rect_filled(view, 0.0, t.chrome);
+    paint_dot_grid(&painter, t, tab, view);
     let canvas = ui.interact(view, id, Sense::click_and_drag());
     // Enter is also a click, but not one on the background.
     let clicked = canvas.clicked_by(egui::PointerButton::Primary);
@@ -501,11 +502,38 @@ struct Look {
     zoom: f32,
 }
 
+fn paint_dot_grid(painter: &Painter, t: &Tokens, tab: &DiagramTab, view: Rect) {
+    let spacing = (24.0 * tab.zoom).max(12.0);
+    let dot_color = t.line.lerp_to_gamma(t.chrome, 0.25);
+    let ox = (-tab.origin.x * tab.zoom).rem_euclid(spacing);
+    let oy = (-tab.origin.y * tab.zoom).rem_euclid(spacing);
+    let mut y = view.top() + oy;
+    while y < view.bottom() {
+        let mut x = view.left() + ox;
+        while x < view.right() {
+            painter.circle_filled(pos2(x, y), 1.0, dot_color);
+            x += spacing;
+        }
+        y += spacing;
+    }
+}
+
 fn draw_table(painter: &Painter, t: &Tokens, table: &TableBox, rect: Rect, look: Look) {
     let zoom = look.zoom;
+    let radius = (6.0 * zoom).clamp(2.0, 8.0);
+    let corner = egui::CornerRadius::same(radius.round() as u8);
+    // Soft elevation shadow behind the card (drawn on parent painter before clipping to rect).
+    let shadow = egui::Shadow {
+        offset: [0, (3.0 * zoom).round() as i8],
+        blur: (10.0 * zoom).round() as u8,
+        spread: 0,
+        color: t.shadow,
+    };
+    painter.add(shadow.as_shape(rect, corner));
+
     let scaled = |font: FontId| FontId::new(font.size * zoom, font.family);
     let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-    painter.rect_filled(rect, 0.0, t.surface);
+    painter.rect_filled(rect, radius, t.surface);
     let left = rect.left() + PADDING * zoom;
     let right = rect.right() - PADDING * zoom;
     let room = Rect::from_x_y_ranges(left..=right, rect.y_range());
@@ -513,6 +541,19 @@ fn draw_table(painter: &Painter, t: &Tokens, table: &TableBox, rect: Rect, look:
     let readable = zoom >= READABLE;
     if readable {
         let head = rect.top() + HEAD * zoom;
+        let head_rect = Rect::from_min_max(rect.min, pos2(rect.right(), head));
+        let head_fill = if look.selected {
+            t.selection
+        } else {
+            t.surface_alt
+        };
+        let top_corner = egui::CornerRadius {
+            nw: radius.round() as u8,
+            ne: radius.round() as u8,
+            sw: 0,
+            se: 0,
+        };
+        painter.rect_filled(head_rect, top_corner, head_fill);
         inside.text(
             pos2(left, rect.top() + HEAD * zoom / 2.0),
             Align2::LEFT_CENTER,
@@ -538,15 +579,22 @@ fn draw_table(painter: &Painter, t: &Tokens, table: &TableBox, rect: Rect, look:
                 continue;
             }
             let line = &table.lines[index];
-            let tag = tag(line.primary, line.foreign);
+            let tag_str = tag(line.primary, line.foreign);
             let small = scaled(theme::small());
-            inside.text(
-                pos2(left, y),
-                Align2::LEFT_CENTER,
-                tag,
-                small.clone(),
-                t.muted,
-            );
+            if !tag_str.is_empty() {
+                let tiny = scaled(theme::tiny());
+                let tg = inside.layout_no_wrap(tag_str.to_string(), tiny.clone(), t.accent);
+                let pw = tg.size().x + 8.0 * zoom;
+                let ph = 15.0 * zoom;
+                let pill_rect = Rect::from_min_size(pos2(left, y - ph / 2.0), vec2(pw, ph));
+                let (fg, bg) = if line.primary {
+                    (t.accent, t.selection)
+                } else {
+                    (t.muted, t.badge_fill)
+                };
+                inside.rect_filled(pill_rect, 3.0 * zoom, bg);
+                inside.text(pill_rect.center(), Align2::CENTER_CENTER, tag_str, tiny, fg);
+            }
             let data_type = inside.text(
                 pos2(right, y),
                 Align2::RIGHT_CENTER,
@@ -575,11 +623,11 @@ fn draw_table(painter: &Painter, t: &Tokens, table: &TableBox, rect: Rect, look:
     let stroke = if look.selected {
         Stroke::new(2.0, t.accent)
     } else if look.hovered {
-        Stroke::new(1.0, t.muted)
+        Stroke::new(1.2, t.muted)
     } else {
-        Stroke::new(1.0, t.line.lerp_to_gamma(t.muted, 0.4))
+        Stroke::new(1.0, t.line.lerp_to_gamma(t.muted, 0.35))
     };
-    painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Inside);
+    painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
 }
 
 /// Where a link touches a table: a side of it, at the height of a column.

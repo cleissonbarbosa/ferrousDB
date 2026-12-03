@@ -30,7 +30,7 @@ pub fn show(
     events: &mut Vec<Event>,
     view: &mut View,
 ) {
-    let note = "Ficam em dia, mas as consultas do motor ainda não os usam.";
+    let note = "Mantidos automaticamente e usados pelo planejador de consultas.";
     section(ui, "Índices", note, t);
     if !tab.draft.indexes.is_empty() {
         header(

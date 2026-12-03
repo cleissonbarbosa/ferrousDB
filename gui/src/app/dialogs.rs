@@ -15,7 +15,12 @@ const WHAT: f32 = 230.0;
 const LINE: f32 = 24.0;
 
 fn modal(ui: &Ui, name: &str) -> egui::Modal {
-    let frame = Frame::popup(ui.style()).inner_margin(Margin::same(20));
+    let t = Tokens::of(ui);
+    let frame = Frame::popup(ui.style())
+        .fill(t.surface)
+        .corner_radius(egui::CornerRadius::same(8))
+        .stroke(egui::Stroke::new(1.0, t.line.lerp_to_gamma(t.muted, 0.35)))
+        .inner_margin(Margin::same(22));
     egui::Modal::new(Id::unique(name)).frame(frame)
 }
 
