@@ -23,7 +23,7 @@ use sqlparser::{
 };
 
 use super::{
-    command::{Assignment, Inserted, SQLCommand},
+    command::{Assignment, ConflictAction, Inserted, SQLCommand},
     limits::parser_error,
     statement_end::StatementEnd,
 };
@@ -35,7 +35,7 @@ use crate::core::{
     generated,
     index::{IndexKey, IndexType, IndexedValue},
     names,
-    query::Select,
+    query::{Select, SelectItem},
     scalar::{NoNames, Scalar, Unqualified},
 };
 
@@ -117,10 +117,14 @@ impl std::fmt::Display for Words {
     }
 }
 
-pub(super) fn insert(insert: &Insert, words: &Words) -> Result<SQLCommand, FerrousDBError> {
+pub(super) fn insert(
+    insert: &Insert,
+    words: &Words,
+    or_conflict: Option<ConflictAction>,
+) -> Result<SQLCommand, FerrousDBError> {
     let Insert {
-        or: _,
-        ignore: _,
+        or,
+        ignore,
         into: _,
         table_name,
         table_alias: _,
@@ -130,21 +134,45 @@ pub(super) fn insert(insert: &Insert, words: &Words) -> Result<SQLCommand, Ferro
         partitioned: _,
         after_columns: _,
         table: _,
-        on: _,
-        returning: _,
-        replace_into: _,
+        on,
+        returning,
+        replace_into,
         priority: _,
         insert_alias: _,
     } = insert;
     check_insert_options(insert, words)?;
+    let conflict = extract_insert_conflict(
+        or.as_ref(),
+        *ignore,
+        *replace_into,
+        on.as_ref(),
+        or_conflict,
+    )?;
+    let returning_items = returning
+        .as_deref()
+        .map(parse_returning_items)
+        .transpose()?;
     let Some(source) = source else {
         // DEFAULT VALUES, which names no columns.
         return match columns.is_empty() {
-            true => Ok(SQLCommand::InsertInto {
-                table: names::plain(table_name, "a table")?,
-                columns: Some(Vec::new()),
-                rows: vec![Vec::new()],
-            }),
+            true => {
+                let table = names::plain(table_name, "a table")?;
+                if conflict.is_some() || returning_items.is_some() {
+                    Ok(SQLCommand::InsertUpsert {
+                        table,
+                        columns: Some(Vec::new()),
+                        rows: vec![Vec::new()],
+                        conflict,
+                        returning: returning_items,
+                    })
+                } else {
+                    Ok(SQLCommand::InsertInto {
+                        table,
+                        columns: Some(Vec::new()),
+                        rows: vec![Vec::new()],
+                    })
+                }
+            }
             false => Err(unsupported("A list of columns with DEFAULT VALUES")),
         };
     };
@@ -163,6 +191,11 @@ pub(super) fn insert(insert: &Insert, words: &Words) -> Result<SQLCommand, Ferro
     let table = names::plain(table_name, "a table")?;
     let columns = Some(listed).filter(|columns| !columns.is_empty());
     let Some(rows) = rows_of(source)? else {
+        if conflict.is_some() || returning_items.is_some() {
+            return Err(unsupported(
+                "ON CONFLICT, OR IGNORE, OR REPLACE or RETURNING with INSERT ... SELECT",
+            ));
+        }
         let query = Select::from_ast(source)?;
         return Ok(SQLCommand::InsertSelect {
             table,
@@ -183,19 +216,40 @@ pub(super) fn insert(insert: &Insert, words: &Words) -> Result<SQLCommand, Ferro
             )));
         }
     }
-    Ok(SQLCommand::InsertInto {
-        table,
-        columns,
-        rows,
-    })
+    if conflict.is_some() || returning_items.is_some() {
+        Ok(SQLCommand::InsertUpsert {
+            table,
+            columns,
+            rows,
+            conflict,
+            returning: returning_items,
+        })
+    } else {
+        Ok(SQLCommand::InsertInto {
+            table,
+            columns,
+            rows,
+        })
+    }
 }
 
 pub(super) fn check_insert_options(insert: &Insert, words: &Words) -> Result<(), FerrousDBError> {
+    let unsupported_or = matches!(
+        insert.or,
+        Some(
+            ast::SqliteOnConflict::Abort
+                | ast::SqliteOnConflict::Fail
+                | ast::SqliteOnConflict::Rollback
+        )
+    );
+    let unsupported_on = insert
+        .on
+        .as_ref()
+        .is_some_and(|o| !matches!(o, ast::OnInsert::OnConflict(_)));
     refuse(
         "INSERT",
         &[
-            (insert.or.is_some(), "OR"),
-            (insert.ignore, "IGNORE"),
+            (unsupported_or, "OR"),
             (
                 insert.table_alias.is_some() || insert.insert_alias.is_some(),
                 "AS",
@@ -206,9 +260,7 @@ pub(super) fn check_insert_options(insert: &Insert, words: &Words) -> Result<(),
                 "PARTITION",
             ),
             (insert.table, "TABLE"),
-            (insert.on.is_some(), "ON CONFLICT"),
-            (insert.returning.is_some(), "RETURNING"),
-            (insert.replace_into, "REPLACE"),
+            (unsupported_on, "ON DUPLICATE KEY"),
             (insert.priority.is_some(), "A priority"),
             (
                 // INTO can be left out.
@@ -218,6 +270,142 @@ pub(super) fn check_insert_options(insert: &Insert, words: &Words) -> Result<(),
             ),
         ],
     )
+}
+
+fn extract_insert_conflict(
+    or: Option<&ast::SqliteOnConflict>,
+    ignore: bool,
+    replace_into: bool,
+    on: Option<&ast::OnInsert>,
+    or_conflict: Option<ConflictAction>,
+) -> Result<Option<ConflictAction>, FerrousDBError> {
+    if let Some(c) = or_conflict {
+        if on.is_some() {
+            return Err(unsupported("Combining OR conflict clause with ON CONFLICT"));
+        }
+        return Ok(Some(c));
+    }
+    if replace_into || matches!(or, Some(ast::SqliteOnConflict::Replace)) {
+        return Ok(Some(ConflictAction::Replace));
+    }
+    if ignore || matches!(or, Some(ast::SqliteOnConflict::Ignore)) {
+        return Ok(Some(ConflictAction::Ignore));
+    }
+    let Some(on_insert) = on else {
+        return Ok(None);
+    };
+    let ast::OnInsert::OnConflict(oc) = on_insert else {
+        return Err(unsupported("ON clause in INSERT"));
+    };
+    let target_cols: Vec<String> = match &oc.conflict_target {
+        None => Vec::new(),
+        Some(ast::ConflictTarget::Columns(cols)) => cols.iter().map(|c| c.value.clone()).collect(),
+        Some(ast::ConflictTarget::OnConstraint(_)) => {
+            return Err(unsupported("ON CONFLICT ON CONSTRAINT"));
+        }
+    };
+    match &oc.action {
+        ast::OnConflictAction::DoNothing => Ok(Some(ConflictAction::Ignore)),
+        ast::OnConflictAction::DoUpdate(do_update) => {
+            if do_update.selection.is_some() {
+                return Err(unsupported("WHERE in ON CONFLICT DO UPDATE"));
+            }
+            let mut assigns = HashMap::new();
+            for ast::Assignment {
+                target,
+                value: written,
+            } in &do_update.assignments
+            {
+                let column = match target {
+                    AssignmentTarget::ColumnName(ObjectName(names)) => match names.as_slice() {
+                        [name] => name.value.clone(),
+                        _ => return Err(unsupported(format!("{} as a column to SET", target))),
+                    },
+                    AssignmentTarget::Tuple(_) => {
+                        return Err(unsupported(format!("{} as a column to SET", target)));
+                    }
+                };
+                if assigns.contains_key(&column) {
+                    return Err(error(format!(
+                        "Column {} is assigned more than once",
+                        column
+                    )));
+                }
+                let assignment = match is_default(written) {
+                    true => Assignment::Default,
+                    false => {
+                        // Allow qualified `excluded.col` references inside DO UPDATE expressions.
+                        let scalar = Scalar::from_expr(written, &QualifiedNames)?;
+                        match scalar.is_constant() && scalar.volatile().is_none() {
+                            true => Assignment::Value(scalar.constant()?),
+                            false => Assignment::Expr(scalar.to_sql()?),
+                        }
+                    }
+                };
+                assigns.insert(column, assignment);
+            }
+            Ok(Some(ConflictAction::DoUpdate {
+                target_cols,
+                assignments: assigns,
+            }))
+        }
+    }
+}
+
+struct QualifiedNames;
+impl crate::core::scalar::Names for QualifiedNames {
+    fn column(&self, parts: &[ast::Ident]) -> Result<crate::core::scalar::Column, FerrousDBError> {
+        match parts {
+            [col] => Ok(crate::core::scalar::Column::named(&col.value)),
+            [qual, col] => Ok(crate::core::scalar::Column {
+                qualifier: Some(qual.value.clone()),
+                name: col.value.clone(),
+                slot: None,
+            }),
+            _ => Err(unsupported(format!(
+                "qualified column with {} parts",
+                parts.len()
+            ))),
+        }
+    }
+}
+
+pub(super) fn parse_returning_items(
+    items: &[ast::SelectItem],
+) -> Result<Vec<SelectItem>, FerrousDBError> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            ast::SelectItem::Wildcard(_) => out.push(SelectItem::Wildcard),
+            ast::SelectItem::UnnamedExpr(expr) => {
+                let scalar = Scalar::from_expr(expr, &Unqualified)?;
+                let term = match scalar {
+                    Scalar::Column(c) if c.qualifier.is_none() => {
+                        crate::core::query::Term::Column(c.name)
+                    }
+                    other => crate::core::query::Term::Expr(other.to_sql()?),
+                };
+                out.push(SelectItem::Term { term, alias: None });
+            }
+            ast::SelectItem::ExprWithAlias { expr, alias } => {
+                let scalar = Scalar::from_expr(expr, &Unqualified)?;
+                let term = match scalar {
+                    Scalar::Column(c) if c.qualifier.is_none() => {
+                        crate::core::query::Term::Column(c.name)
+                    }
+                    other => crate::core::query::Term::Expr(other.to_sql()?),
+                };
+                out.push(SelectItem::Term {
+                    term,
+                    alias: Some(alias.value.clone()),
+                });
+            }
+            ast::SelectItem::QualifiedWildcard(name, _) => {
+                out.push(SelectItem::TableWildcard(names::plain(name, "a table")?));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The rows written after VALUES, if this is an INSERT ... VALUES.
@@ -295,8 +483,11 @@ pub(super) fn assignments(
     Ok(values)
 }
 
-/// The name of the table a DELETE takes rows from.
-pub(super) fn delete_target(delete: &Delete, words: &Words) -> Result<String, FerrousDBError> {
+/// The name of the table a DELETE takes rows from, plus optional `RETURNING` items.
+pub(super) fn delete_target(
+    delete: &Delete,
+    words: &Words,
+) -> Result<(String, Option<Vec<SelectItem>>), FerrousDBError> {
     let Delete {
         tables,
         from,
@@ -310,11 +501,14 @@ pub(super) fn delete_target(delete: &Delete, words: &Words) -> Result<String, Fe
         "DELETE",
         &[
             (using.is_some(), "USING"),
-            (returning.is_some(), "RETURNING"),
             (!order_by.is_empty(), "ORDER BY"),
             (limit.is_some(), "LIMIT"),
         ],
     )?;
+    let returning_items = returning
+        .as_deref()
+        .map(parse_returning_items)
+        .transpose()?;
     let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = from;
     match from.as_slice() {
         [table] if tables.is_empty() => {
@@ -323,7 +517,10 @@ pub(super) fn delete_target(delete: &Delete, words: &Words) -> Result<String, Fe
                 Keyword::FROM => 2,
                 _ => 1,
             };
-            plain_table("DELETE", table, words, position)
+            Ok((
+                plain_table("DELETE", table, words, position)?,
+                returning_items,
+            ))
         }
         _ => Err(error("DELETE needs exactly one table")),
     }
@@ -387,15 +584,16 @@ pub(super) fn create_index(
         with,
         predicate,
     } = statement;
+    let valid_prefix = if *unique {
+        words.keyword(1) == Keyword::UNIQUE && words.keyword(2) == Keyword::INDEX
+    } else {
+        words.keyword(1) == Keyword::INDEX
+    };
     refuse(
         "CREATE INDEX",
         &[
-            (*unique, "UNIQUE"),
             // As in CREATE TEMPORARY INDEX, which would be there for good.
-            (
-                words.keyword(1) != Keyword::INDEX,
-                "Anything between CREATE and INDEX",
-            ),
+            (!valid_prefix, "Anything between CREATE and INDEX"),
             (*concurrently, "CONCURRENTLY"),
             (!include.is_empty(), "INCLUDE"),
             (nulls_distinct.is_some(), "NULLS DISTINCT"),
@@ -424,17 +622,30 @@ pub(super) fn create_index(
         Some(expr) => Some(Condition::unqualified(expr)?.to_sql()?),
         None => None,
     };
-    Ok(SQLCommand::CreateIndex {
-        name: name
-            .as_ref()
-            .map(|name| names::plain(name, "an index"))
-            .transpose()?,
-        table: names::plain(table_name, "a table")?,
-        keys,
-        condition,
-        index_type,
-        if_not_exists: *if_not_exists,
-    })
+    let idx_name = name
+        .as_ref()
+        .map(|name| names::plain(name, "an index"))
+        .transpose()?;
+    let table = names::plain(table_name, "a table")?;
+    if *unique {
+        Ok(SQLCommand::CreateUniqueIndex {
+            name: idx_name,
+            table,
+            keys,
+            condition,
+            index_type,
+            if_not_exists: *if_not_exists,
+        })
+    } else {
+        Ok(SQLCommand::CreateIndex {
+            name: idx_name,
+            table,
+            keys,
+            condition,
+            index_type,
+            if_not_exists: *if_not_exists,
+        })
+    }
 }
 
 fn index_key(written: &OrderByExpr) -> Result<IndexKey, FerrousDBError> {
@@ -728,24 +939,51 @@ pub(super) fn transaction(
     }
 }
 
-/// Reads a `PRAGMA`. The SQL parser takes only numbers and texts for the value
-/// of one, and the word `ON` is neither.
+/// Reads a `PRAGMA`. Supports `foreign_keys`, `table_info`, `index_list`,
+/// `user_version`, `journal_mode`, `integrity_check`, and `foreign_key_check`.
 pub(super) fn pragma(parser: &mut Parser) -> Result<SQLCommand, FerrousDBError> {
     parser.next_token();
     let name = parser.parse_object_name(false).map_err(parser_error)?;
-    let is_foreign_keys = |parts: &[ast::Ident]| match parts {
-        [only] => only.value.eq_ignore_ascii_case("foreign_keys"),
-        _ => false,
+    let [only] = name.0.as_slice() else {
+        return Err(unsupported(format!("PRAGMA {name}")));
     };
-    if !is_foreign_keys(&name.0) {
+    let lname = only.value.to_ascii_lowercase();
+    let supported = matches!(
+        lname.as_str(),
+        "foreign_keys"
+            | "table_info"
+            | "index_list"
+            | "user_version"
+            | "journal_mode"
+            | "integrity_check"
+            | "foreign_key_check"
+    );
+    if !supported {
         return Err(unsupported(format!("PRAGMA {name}")));
     }
     let value = match parser.next_token().token {
-        Token::Eq => Some(parser.next_token().token),
+        Token::Eq => {
+            let mut tok = parser.next_token().token;
+            if tok == Token::Minus {
+                if let Token::Number(digits, b) = parser.next_token().token {
+                    tok = Token::Number(format!("-{digits}"), b);
+                } else {
+                    return Err(error(format!("Expected integer after - in PRAGMA {name}")));
+                }
+            }
+            Some(tok)
+        }
         Token::LParen => {
-            let value = parser.next_token().token;
+            let mut tok = parser.next_token().token;
+            if tok == Token::Minus {
+                if let Token::Number(digits, b) = parser.next_token().token {
+                    tok = Token::Number(format!("-{digits}"), b);
+                } else {
+                    return Err(error(format!("Expected integer after - in PRAGMA {name}")));
+                }
+            }
             match parser.expect_token(&Token::RParen) {
-                Ok(()) => Some(value),
+                Ok(()) => Some(tok),
                 Err(err) => return Err(parser_error(err)),
             }
         }
@@ -760,19 +998,28 @@ pub(super) fn pragma(parser: &mut Parser) -> Result<SQLCommand, FerrousDBError> 
             next.token
         )));
     }
-    let is_on = match &value {
-        None => return Ok(SQLCommand::PragmaForeignKeys { set: false }),
-        Some(Token::Word(word)) => &word.value,
-        Some(Token::Number(digits, _)) => digits,
-        Some(Token::SingleQuotedString(text)) => text,
+    let arg_str = match &value {
+        None => None,
+        Some(Token::Word(word)) => Some(word.value.clone()),
+        Some(Token::Number(digits, _)) => Some(digits.clone()),
+        Some(Token::SingleQuotedString(text)) => Some(text.clone()),
         Some(other) => return Err(unsupported(format!("PRAGMA {name} = {other}"))),
     };
-    match is_on.to_ascii_lowercase().as_str() {
-        "on" | "true" | "yes" | "1" => Ok(SQLCommand::PragmaForeignKeys { set: true }),
-        _ => Err(unsupported(format!(
-            "PRAGMA {name} = {is_on}, as foreign keys are always enforced,"
-        ))),
+    if lname == "foreign_keys" {
+        let Some(is_on) = arg_str.as_deref() else {
+            return Ok(SQLCommand::PragmaForeignKeys { set: false });
+        };
+        return match is_on.to_ascii_lowercase().as_str() {
+            "on" | "true" | "yes" | "1" => Ok(SQLCommand::PragmaForeignKeys { set: true }),
+            _ => Err(unsupported(format!(
+                "PRAGMA {name} = {is_on}, as foreign keys are always enforced,"
+            ))),
+        };
     }
+    Ok(SQLCommand::Pragma {
+        name: lname,
+        arg: arg_str,
+    })
 }
 
 /// A value as written in the SQL text.

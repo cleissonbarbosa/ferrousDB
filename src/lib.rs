@@ -1,12 +1,12 @@
 mod core;
 
 pub use ferrous_storage::{
-    block_on, AsyncVfs, AsyncVfsFile, CheckpointMode, CheckpointStats, EncryptedVfs,
-    FaultInjectVfs, OpenOptions, PhysicalIntegrityReport, SyncMode, ThreadedAsyncVfs,
-    WalFrameRecord,
+    block_on, AsyncVfs, AsyncVfsFile, CheckpointMode, CheckpointStats, DynVfs, DynVfsBackend,
+    DynVfsFile, EncryptedVfs, FaultInjectVfs, OpenFlags, OpenOptions, PhysicalIntegrityReport,
+    SyncMode, ThreadedAsyncVfs, Vfs, VfsFile, WalFrameRecord,
 };
 
-pub use core::engine::cdc::{CdcEvent, CdcSubscription};
+pub use core::engine::cdc::{CdcEvent, CdcSubscription, DEFAULT_CDC_CAPACITY};
 pub use core::engine::database::{AsyncDatabase, Connection, Database};
 pub use core::engine::db::*;
 pub use core::engine::edits::{EditError, EditedRow, RowEdits, RowUpdate};

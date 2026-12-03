@@ -111,7 +111,7 @@ pub(crate) fn check_written(sql: &str, has_parameters: bool) -> Result<(), Ferro
         let words = Words::ahead_of(parser);
         if words.trigger_verb().is_some()
             || words.is_pragma()
-            || matches!(&parser.peek_token().token, Token::Word(w) if w.keyword == Keyword::ANALYZE)
+            || matches!(&parser.peek_token().token, Token::Word(w) if w.keyword == Keyword::ANALYZE || w.value.eq_ignore_ascii_case("VACUUM"))
             || is_begin_concurrent(parser)
             || is_create_special_index(parser)
         {
@@ -135,16 +135,8 @@ pub(crate) fn check_written(sql: &str, has_parameters: bool) -> Result<(), Ferro
                     supported_select(query).map(|_| ())
                 }
             }
-            Statement::Update {
-                table,
-                from,
-                returning,
-                ..
-            } => {
-                statements::refuse(
-                    "UPDATE",
-                    &[(from.is_some(), "FROM"), (returning.is_some(), "RETURNING")],
-                )?;
+            Statement::Update { table, from, .. } => {
+                statements::refuse("UPDATE", &[(from.is_some(), "FROM")])?;
                 statements::plain_table("UPDATE", table, &words, 1).map(|_| ())
             }
             Statement::Delete(delete) => statements::delete_target(delete, &words).map(|_| ()),
@@ -274,6 +266,23 @@ fn read_command(
         }
         return Ok(SQLCommand::BeginConcurrent);
     }
+    if matches!(&parser.peek_token().token, Token::Word(w) if w.value.eq_ignore_ascii_case("VACUUM"))
+    {
+        if has_parameters {
+            return Err(no_parameters());
+        }
+        parser.next_token();
+        while parser.peek_token().token == Token::SemiColon {
+            parser.next_token();
+        }
+        if parser.peek_token().token != Token::EOF {
+            return Err(FerrousDBError::ParseError(format!(
+                "Unexpected {} after VACUUM",
+                parser.peek_token().token
+            )));
+        }
+        return Ok(SQLCommand::Vacuum);
+    }
     if matches!(&parser.peek_token().token, Token::Word(w) if w.keyword == Keyword::ANALYZE) {
         if has_parameters {
             return Err(no_parameters());
@@ -304,6 +313,9 @@ fn read_command(
         let ast = statements_of(parser)?;
         return Select::from_ast(explained(&ast)?).map(SQLCommand::ExplainQueryPlan);
     }
+    // Handle SQLite `INSERT OR IGNORE INTO ...` and `INSERT OR REPLACE INTO ...`
+    // cleanly regardless of GenericDialect's insert-or rules.
+    let or_conflict = parse_insert_or_prefix(parser)?;
     let ast = statements_of(parser)?;
     let statement = the_statement(&ast, has_parameters)?;
     if marked && !marks_are_alone(statement) {
@@ -323,7 +335,7 @@ fn read_command(
                 if_not_exists: create_table.if_not_exists,
             })
         }
-        Statement::Insert(insert) => statements::insert(insert, &words),
+        Statement::Insert(insert) => statements::insert(insert, &words, or_conflict),
         Statement::Query(query) => {
             if crate::core::advanced_sql::is_advanced_query(query) {
                 crate::core::advanced_sql::validate_query(query)?;
@@ -339,20 +351,41 @@ fn read_command(
             selection,
             returning,
         } => {
-            statements::refuse(
-                "UPDATE",
-                &[(from.is_some(), "FROM"), (returning.is_some(), "RETURNING")],
-            )?;
-            Ok(SQLCommand::Update {
-                table: statements::plain_table("UPDATE", table, &words, 1)?,
-                assignments: statements::assignments(assignments)?,
-                condition: where_text(selection.as_ref())?,
-            })
+            statements::refuse("UPDATE", &[(from.is_some(), "FROM")])?;
+            let table_name = statements::plain_table("UPDATE", table, &words, 1)?;
+            let assigns = statements::assignments(assignments)?;
+            let cond = where_text(selection.as_ref())?;
+            if let Some(ret) = returning {
+                Ok(SQLCommand::UpdateReturning {
+                    table: table_name,
+                    assignments: assigns,
+                    condition: cond,
+                    returning: statements::parse_returning_items(ret)?,
+                })
+            } else {
+                Ok(SQLCommand::Update {
+                    table: table_name,
+                    assignments: assigns,
+                    condition: cond,
+                })
+            }
         }
-        Statement::Delete(delete) => Ok(SQLCommand::DeleteFrom {
-            table: statements::delete_target(delete, &words)?,
-            condition: where_text(delete.selection.as_ref())?,
-        }),
+        Statement::Delete(delete) => {
+            let (table_name, returning) = statements::delete_target(delete, &words)?;
+            let cond = where_text(delete.selection.as_ref())?;
+            if let Some(ret) = returning {
+                Ok(SQLCommand::DeleteReturning {
+                    table: table_name,
+                    condition: cond,
+                    returning: ret,
+                })
+            } else {
+                Ok(SQLCommand::DeleteFrom {
+                    table: table_name,
+                    condition: cond,
+                })
+            }
+        }
         Statement::CreateIndex(create_index) => statements::create_index(create_index, &words),
         statement @ Statement::Drop { .. } => statements::drop(statement),
         statement @ Statement::AlterTable { .. } => statements::alter_table(statement, sql),
@@ -441,6 +474,48 @@ fn parse_create_special_index(parser: &mut Parser) -> Result<SQLCommand, Ferrous
             if_not_exists,
         })
     }
+}
+
+/// Detects and consumes `OR IGNORE` / `OR REPLACE` immediately after `INSERT`
+/// by stepping past `OR <action>` when present so `sqlparser` parses the rest
+/// as a standard `INSERT ...` statement.
+fn parse_insert_or_prefix(
+    parser: &mut Parser,
+) -> Result<Option<crate::core::parser::command::ConflictAction>, FerrousDBError> {
+    let t0 =
+        matches!(&parser.peek_nth_token(0).token, Token::Word(w) if w.keyword == Keyword::INSERT);
+    let t1 = matches!(&parser.peek_nth_token(1).token, Token::Word(w) if w.keyword == Keyword::OR);
+    if !(t0 && t1) {
+        return Ok(None);
+    }
+    let action = match &parser.peek_nth_token(2).token {
+        Token::Word(w) if w.value.eq_ignore_ascii_case("IGNORE") => {
+            crate::core::parser::command::ConflictAction::Ignore
+        }
+        Token::Word(w) if w.value.eq_ignore_ascii_case("REPLACE") => {
+            crate::core::parser::command::ConflictAction::Replace
+        }
+        other => {
+            return Err(FerrousDBError::ParseError(format!(
+                "OR {other} in INSERT is not supported"
+            )));
+        }
+    };
+    // Rebuild parser token stream with `OR <action>` stripped out, preserving exact tokens.
+    let insert_tok = parser.next_token();
+    let _or_tok = parser.next_token();
+    let _act_tok = parser.next_token();
+    let mut rest = vec![insert_tok];
+    loop {
+        let tok = parser.next_token();
+        if tok.token == Token::EOF {
+            break;
+        }
+        rest.push(tok);
+    }
+    *parser =
+        Parser::new(&crate::core::parser::dialect::FerrousDialect).with_tokens_with_locations(rest);
+    Ok(Some(action))
 }
 
 /// Returns `true` when the next two tokens are `BEGIN CONCURRENT`.
@@ -630,25 +705,14 @@ mod tests {
             ("INSERT INTO t WITH u AS (SELECT 1) VALUES (1)", "WITH"),
             ("INSERT INTO t VALUES ROW (1)", "VALUES ROW"),
             (
-                "INSERT INTO t (a) VALUES (1) ON CONFLICT DO NOTHING",
-                "ON CONFLICT",
-            ),
-            (
-                "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = 2",
-                "ON CONFLICT",
-            ),
-            (
                 "INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE a = 2",
-                "ON CONFLICT",
+                "ON DUPLICATE KEY",
             ),
-            ("INSERT INTO t (a) VALUES (1) RETURNING a", "RETURNING"),
             ("INSERT INTO t (a) VALUES (1) AS new", "AS"),
-            ("INSERT IGNORE INTO t (a) VALUES (1)", "IGNORE"),
             ("INSERT LOW_PRIORITY INTO t (a) VALUES (1)", "priority"),
             ("INSERT OVERWRITE t (a) VALUES (1)", "OVERWRITE"),
             ("INSERT INTO TABLE t (a) VALUES (1)", "TABLE"),
             ("INSERT INTO t PARTITION (a = 1) VALUES (1)", "PARTITION"),
-            ("REPLACE INTO t (a) VALUES (1)", "REPLACE"),
             // The parser reads LOCAL and keeps no trace of it.
             ("INSERT INTO LOCAL t VALUES (1)", "LOCAL in INSERT"),
             ("INSERT local t (a) VALUES (1)", "LOCAL in INSERT"),
@@ -659,7 +723,6 @@ mod tests {
             ("INSERT OVERWRITE LOCAL t VALUES (1)", "OVERWRITE"),
             ("INSERT INTO local (a) VALUES (1)", "found: ("),
             // Syntax the parser itself does not know in this dialect.
-            ("INSERT OR REPLACE INTO t (a) VALUES (1)", "REPLACE"),
             ("INSERT INTO t AS u (a) VALUES (1)", "AS"),
             ("INSERT INTO t () VALUES ()", ")"),
         ] {
@@ -750,8 +813,6 @@ mod tests {
                 "UPDATE t SET a = 1 FROM u WHERE t.a = u.a",
                 "FROM in UPDATE",
             ),
-            ("UPDATE t SET a = 1 RETURNING a", "RETURNING in UPDATE"),
-            ("UPDATE t SET a = 1 WHERE a = 2 RETURNING *", "RETURNING"),
             ("UPDATE t JOIN u ON true SET a = 1", "JOIN in UPDATE"),
             ("UPDATE t AS x SET a = 1", "An alias in UPDATE"),
             ("UPDATE t x SET a = 1 WHERE a = 2", "An alias in UPDATE"),
@@ -764,10 +825,6 @@ mod tests {
             ("UPDATE t SET a = 1 ORDER BY a", "ORDER"),
             ("UPDATE t, u SET a = 1", ","),
             ("DELETE FROM t USING u WHERE a = 1", "USING in DELETE"),
-            (
-                "DELETE FROM t WHERE a = 1 RETURNING a",
-                "RETURNING in DELETE",
-            ),
             ("DELETE FROM t WHERE a = 1 ORDER BY a", "ORDER BY in DELETE"),
             ("DELETE FROM t LIMIT 1", "LIMIT in DELETE"),
             ("DELETE FROM t ORDER BY a LIMIT 1", "ORDER BY in DELETE"),
@@ -929,7 +986,6 @@ mod tests {
         }
 
         for (sql, expected) in [
-            ("CREATE UNIQUE INDEX x ON t (a)", "UNIQUE"),
             (
                 "CREATE INDEX x ON t USING HASH (a, b)",
                 "More than one column",

@@ -49,11 +49,11 @@ use crate::core::{
     },
     params::{self, Param},
     parser::{
-        command::{Assignment, Inserted, SQLCommand},
+        command::{Assignment, ConflictAction, Inserted, SQLCommand},
         sql_parser::{parse_sql, parse_sql_with},
     },
     prepared::Statement,
-    query::{self, Output, ResultSet, Select},
+    query::{self, Output, ResultSet, Select, SelectItem},
     row::{DataType, Row},
     scalar::Scalar,
     table::{ColumnSchema, Table, TableConstraint},
@@ -185,6 +185,17 @@ impl Database {
         Self::from_backend(backend)
     }
 
+    /// Opens a database backed by any custom pluggable [`ferrous_storage::DynVfsBackend`]
+    /// (e.g. browser OPFS `FileSystemSyncAccessHandle`, object storage, custom VFS).
+    pub fn open_with_vfs(
+        vfs: Arc<dyn ferrous_storage::DynVfsBackend>,
+        path: impl AsRef<Path>,
+        options: OpenOptions,
+    ) -> Result<Self, FerrousDBError> {
+        let backend = PagedBackend::open_custom(vfs, path.as_ref(), options)?;
+        Self::from_backend(backend)
+    }
+
     /// Opens an in-memory database seeded from raw v2 database file bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FerrousDBError> {
         let backend = PagedBackend::open_memory_bytes(bytes.to_vec(), OpenOptions::default())?;
@@ -226,14 +237,21 @@ impl Database {
         Connection {
             db: Arc::clone(&self.inner),
             active_tx: None,
-            concurrent_tx: None,
             firing_triggers: Vec::new(),
         }
     }
 
-    /// Subscribes to committed Change Data Capture (CDC) events on this database.
+    /// Subscribes to committed Change Data Capture (CDC) events on this database
+    /// using the default bounded queue capacity (`DEFAULT_CDC_CAPACITY`).
     pub fn subscribe_cdc(&self) -> CdcSubscription {
         self.inner.cdc.subscribe()
+    }
+
+    /// Subscribes to committed CDC events with an explicit bounded channel
+    /// capacity. When a slow consumer fills the queue, new events are dropped
+    /// non-blockingly and counted in [`CdcSubscription::dropped_count`].
+    pub fn subscribe_cdc_bounded(&self, capacity: usize) -> CdcSubscription {
+        self.inner.cdc.subscribe_bounded(capacity)
     }
 
     /// Exports committed WAL frames strictly after `after_frame` for incremental
@@ -378,17 +396,10 @@ struct ActiveTx {
     savepoints: Vec<(String, CatalogState, usize)>,
     pending_cdc: Vec<CdcEvent>,
     schema_changed: bool,
-}
-
-/// Optimistic MVCC concurrent transaction (`BEGIN CONCURRENT`) running on an
-/// isolated private snapshot without holding the writer lock until `COMMIT`.
-struct ConcurrentTx {
-    base_table_versions: HashMap<String, u64>,
-    base_schema_version: u64,
-    staging: FerrousDB,
-    queued: Vec<SQLCommand>,
-    touched_tables: HashSet<String>,
-    touched_schema: bool,
+    /// Present for `BEGIN CONCURRENT` optimistic MVCC transactions: captures
+    /// `(base_table_versions, base_schema_version)` at snapshot start so commit
+    /// validates First-Committer-Wins directly over paged `WriteTx::dirty`.
+    concurrent_base: Option<(HashMap<String, u64>, u64)>,
 }
 
 /// A session connected to a [`Database`].
@@ -401,7 +412,6 @@ struct ConcurrentTx {
 pub struct Connection {
     db: Arc<DatabaseInner>,
     active_tx: Option<ActiveTx>,
-    concurrent_tx: Option<ConcurrentTx>,
     firing_triggers: Vec<String>,
 }
 
@@ -419,7 +429,7 @@ impl Connection {
 
     /// Whether an explicit transaction (or concurrent/savepoint transaction) is active.
     pub fn in_transaction(&self) -> bool {
-        self.active_tx.is_some() || self.concurrent_tx.is_some()
+        self.active_tx.is_some()
     }
 
     /// Parses and runs one SQL statement.
@@ -481,96 +491,47 @@ impl Connection {
     // -----------------------------------------------------------------------
 
     pub fn begin(&mut self) -> Result<(), FerrousDBError> {
-        if self.concurrent_tx.is_some() {
-            return Err(FerrousDBError::ParseError(
-                "A transaction is already open".to_string(),
-            ));
-        }
         self.start_tx(TxOrigin::Begin)
     }
 
-    /// Starts an optimistic MVCC concurrent transaction (`BEGIN CONCURRENT`).
+    /// Starts an optimistic MVCC concurrent transaction (`BEGIN CONCURRENT`)
+    /// directly over the paged storage engine (`Pager::begin_concurrent_write`).
     ///
-    /// Does not block other writers during execution; conflicts are validated at
-    /// [`Connection::commit`] under First-Committer-Wins semantics, returning
-    /// [`FerrousDBError::Conflict`] if any modified table changed concurrently.
+    /// Does not block other writers or materialize the database in RAM.
+    /// Conflicts are validated at [`Connection::commit`] under
+    /// First-Committer-Wins (page-level + table/schema-level), returning
+    /// [`FerrousDBError::Conflict`] if any concurrent overlap is detected.
     pub fn begin_concurrent(&mut self) -> Result<(), FerrousDBError> {
-        if self.active_tx.is_some() || self.concurrent_tx.is_some() {
+        if self.active_tx.is_some() {
             return Err(FerrousDBError::ParseError(
                 "A transaction is already open".to_string(),
             ));
         }
         let base_table_versions = self.db.table_versions.read().unwrap().clone();
         let base_schema_version = self.db.schema_version.load(Ordering::SeqCst);
-        let view = self.db.backend.begin_read()?;
-        let path = self.db.backend.display_name().display().to_string();
-        let staging = crate::core::paged::materialize_all_from_reader(&view, &path)?;
-        self.concurrent_tx = Some(ConcurrentTx {
-            base_table_versions,
-            base_schema_version,
-            staging,
-            queued: Vec::new(),
-            touched_tables: HashSet::new(),
-            touched_schema: false,
+        let tx = self.db.backend.begin_concurrent_write()?;
+        let catalog = self.db.load_catalog(&tx)?;
+        self.active_tx = Some(ActiveTx {
+            tx,
+            catalog,
+            origin: TxOrigin::Begin,
+            savepoints: Vec::new(),
+            pending_cdc: Vec::new(),
+            schema_changed: false,
+            concurrent_base: Some((base_table_versions, base_schema_version)),
         });
         Ok(())
     }
 
     pub fn commit(&mut self) -> Result<(), FerrousDBError> {
-        if let Some(ctx) = self.concurrent_tx.take() {
-            return self.commit_concurrent_tx(ctx);
-        }
         self.check_can_end("COMMIT")?;
         self.commit_active_tx()
     }
 
     pub fn rollback(&mut self) -> Result<(), FerrousDBError> {
-        if self.concurrent_tx.take().is_some() {
-            return Ok(());
-        }
         self.check_can_end("ROLLBACK")?;
         self.rollback_active_tx();
         Ok(())
-    }
-
-    fn commit_concurrent_tx(&mut self, ctx: ConcurrentTx) -> Result<(), FerrousDBError> {
-        if ctx.queued.is_empty() {
-            return Ok(());
-        }
-        self.start_tx(TxOrigin::Begin)?;
-        let res = (|| -> Result<(), FerrousDBError> {
-            // First-Committer-Wins validation under exclusive commit lock.
-            if ctx.touched_schema
-                && self.db.schema_version.load(Ordering::SeqCst) != ctx.base_schema_version
-            {
-                return Err(FerrousDBError::Conflict(
-                    "schema was modified by a concurrent transaction".to_string(),
-                ));
-            }
-            {
-                let cur_vers = self.db.table_versions.read().unwrap();
-                for table in &ctx.touched_tables {
-                    let cur = cur_vers.get(table).copied().unwrap_or(0);
-                    let base = ctx.base_table_versions.get(table).copied().unwrap_or(0);
-                    if cur != base {
-                        return Err(FerrousDBError::Conflict(format!(
-                            "table '{table}' was modified by a concurrent transaction"
-                        )));
-                    }
-                }
-            }
-            for cmd in ctx.queued {
-                self.run_command(cmd)?;
-            }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => self.commit_active_tx(),
-            Err(err) => {
-                self.rollback_active_tx();
-                Err(err)
-            }
-        }
     }
 
     /// Runs `work` inside a scoped transaction that commits on `Ok` and rolls
@@ -661,6 +622,7 @@ impl Connection {
             savepoints: Vec::new(),
             pending_cdc: Vec::new(),
             schema_changed: false,
+            concurrent_base: None,
         });
         Ok(())
     }
@@ -689,12 +651,54 @@ impl Connection {
             .filter(|(_, m)| m.dirty)
             .map(|(k, _)| k.clone())
             .collect();
-        let schema_changed = active.schema_changed || !active.catalog.deleted_objects.is_empty();
+        let schema_changed = active.schema_changed
+            || !active.catalog.deleted_objects.is_empty()
+            || active.catalog.user_version_dirty;
         let mut pending_cdc = std::mem::take(&mut active.pending_cdc);
 
+        // Optimistic MVCC concurrent commit: acquire exclusive commit lock,
+        // validate page-level + table/schema-level First-Committer-Wins, and
+        // merge ONLY dirty catalog entries onto the latest Page 1!
+        let is_concurrent = active.concurrent_base.is_some();
+        if let Some((base_table_versions, base_schema_version)) = active.concurrent_base.take() {
+            if !active.tx.has_changes() && dirty_tables.is_empty() && !schema_changed {
+                active.tx.rollback();
+                return Ok(());
+            }
+            if let Err(err) = active.tx.prepare_concurrent_commit() {
+                active.tx.rollback();
+                return Err(err);
+            }
+            if schema_changed
+                && self.db.schema_version.load(Ordering::SeqCst) != base_schema_version
+            {
+                active.tx.rollback();
+                return Err(FerrousDBError::Conflict(
+                    "schema was modified by a concurrent transaction".to_string(),
+                ));
+            }
+            {
+                let cur_vers = self.db.table_versions.read().unwrap();
+                for table in &dirty_tables {
+                    let cur = cur_vers.get(table).copied().unwrap_or(0);
+                    let base = base_table_versions.get(table).copied().unwrap_or(0);
+                    if cur != base {
+                        active.tx.rollback();
+                        return Err(FerrousDBError::Conflict(format!(
+                            "table '{table}' was modified by a concurrent transaction"
+                        )));
+                    }
+                }
+            }
+        }
+
         if let Err(err) = active.catalog.flush(&mut active.tx) {
-            active.pending_cdc = pending_cdc;
-            self.active_tx = Some(active);
+            if is_concurrent {
+                active.tx.rollback();
+            } else {
+                active.pending_cdc = pending_cdc;
+                self.active_tx = Some(active);
+            }
             return Err(err);
         }
         let next_cc = active.tx.header().change_counter.wrapping_add(1);
@@ -702,7 +706,13 @@ impl Connection {
         let cat_copy = active.catalog.clone();
         match active.tx.commit() {
             Ok(()) => {
-                self.db.update_cached_catalog(next_cc, sc, cat_copy);
+                if is_concurrent {
+                    // Other concurrent commits may have updated sibling catalog entries
+                    // on Page 1; invalidate so next reader loads the merged catalog.
+                    self.db.invalidate_catalog_cache();
+                } else {
+                    self.db.update_cached_catalog(next_cc, sc, cat_copy);
+                }
                 if !dirty_tables.is_empty() {
                     let mut vers = self.db.table_versions.write().unwrap();
                     for t in dirty_tables {
@@ -775,6 +785,7 @@ impl Connection {
                 savepoints: Vec::new(),
                 pending_cdc: Vec::new(),
                 schema_changed: false,
+                concurrent_base: None,
             });
             let res = op(self);
             match res {
@@ -1072,25 +1083,28 @@ impl Connection {
         query: &[f32],
         k: usize,
     ) -> Result<Vec<(RowId, f64)>, FerrousDBError> {
-        let hnsw = if let Some(active) = &self.active_tx {
+        let ef = (k.saturating_mul(4)).max(64);
+        if let Some(active) = &self.active_tx {
             let vidx = active
                 .catalog
                 .vector_indexes
                 .get(index_name)
                 .ok_or_else(|| FerrousDBError::IndexNotFound(index_name.to_string()))?;
-            crate::core::vector::load_hnsw_from_btree(&active.tx, vidx.root_page)?
-        } else {
-            let view = self.db.backend.begin_read()?;
-            let cat = self.db.load_catalog(&view)?;
-            let vidx = cat
-                .vector_indexes
-                .get(index_name)
-                .ok_or_else(|| FerrousDBError::IndexNotFound(index_name.to_string()))?;
-            crate::core::vector::load_hnsw_from_btree(&view, vidx.root_page)?
-        };
-        let ef = (k * 4).max(64);
-        let hits = hnsw.search(query, k, ef)?;
-        Ok(hits.into_iter().map(|(id, d)| (id as RowId, d)).collect())
+            return crate::core::vector::hnsw_search_paged(
+                &active.tx,
+                vidx.root_page,
+                query,
+                k,
+                ef,
+            );
+        }
+        let view = self.db.backend.begin_read()?;
+        let cat = self.db.load_catalog(&view)?;
+        let vidx = cat
+            .vector_indexes
+            .get(index_name)
+            .ok_or_else(|| FerrousDBError::IndexNotFound(index_name.to_string()))?;
+        crate::core::vector::hnsw_search_paged(&view, vidx.root_page, query, k, ef)
     }
 
     /// Full physical + logical integrity check across the database.
@@ -1112,28 +1126,6 @@ impl Connection {
 
     pub(crate) fn run_command(&mut self, command: SQLCommand) -> Result<Output, FerrousDBError> {
         let _running = clock::start();
-        // If running inside an optimistic `BEGIN CONCURRENT` transaction, route
-        // statements to the private staging snapshot without acquiring the writer lock.
-        if self.concurrent_tx.is_some() {
-            match &command {
-                SQLCommand::Commit => {
-                    self.commit()?;
-                    return Ok(Output::Done("Transaction committed".to_string()));
-                }
-                SQLCommand::Rollback => {
-                    self.rollback()?;
-                    return Ok(Output::Done("Transaction rolled back".to_string()));
-                }
-                SQLCommand::Begin | SQLCommand::BeginConcurrent => {
-                    return Err(FerrousDBError::ParseError(
-                        "A transaction is already open".to_string(),
-                    ));
-                }
-                _ => {
-                    return self.run_in_concurrent_tx(command);
-                }
-            }
-        }
         match command {
             SQLCommand::SelectFrom(select) => self.run_select(&select).map(Output::Rows),
             SQLCommand::ExtendedQuery(sql) => self.run_extended_query(&sql).map(Output::Rows),
@@ -1203,7 +1195,54 @@ impl Connection {
                 condition,
                 index_type,
                 if_not_exists,
-            } => self.exec_create_index(name, table, keys, condition, index_type, if_not_exists),
+            } => self.exec_create_index(
+                name,
+                table,
+                keys,
+                condition,
+                index_type,
+                if_not_exists,
+                false,
+            ),
+            SQLCommand::CreateUniqueIndex {
+                name,
+                table,
+                keys,
+                condition,
+                index_type,
+                if_not_exists,
+            } => self.exec_create_index(
+                name,
+                table,
+                keys,
+                condition,
+                index_type,
+                if_not_exists,
+                true,
+            ),
+            SQLCommand::Vacuum => {
+                self.vacuum()?;
+                Ok(Output::Done("Database vacuumed".to_string()))
+            }
+            SQLCommand::Pragma { name, arg } => self.exec_pragma(&name, arg.as_deref()),
+            SQLCommand::InsertUpsert {
+                table,
+                columns,
+                rows,
+                conflict,
+                returning,
+            } => self.exec_insert_upsert(&table, columns, rows, conflict, returning),
+            SQLCommand::UpdateReturning {
+                table,
+                assignments,
+                condition,
+                returning,
+            } => self.exec_update_returning(&table, assignments, condition, returning),
+            SQLCommand::DeleteReturning {
+                table,
+                condition,
+                returning,
+            } => self.exec_delete_returning(&table, condition, returning),
             SQLCommand::DropIndex { name, if_exists } => self.exec_drop_index(name, if_exists),
             SQLCommand::CreateView {
                 name,
@@ -1236,66 +1275,42 @@ impl Connection {
         }
     }
 
-    fn run_in_concurrent_tx(&mut self, command: SQLCommand) -> Result<Output, FerrousDBError> {
-        let ctx = self.concurrent_tx.as_mut().unwrap();
-        let is_read = matches!(
-            command,
-            SQLCommand::SelectFrom(_)
-                | SQLCommand::ExtendedQuery(_)
-                | SQLCommand::ExplainQueryPlan(_)
-                | SQLCommand::PragmaForeignKeys { .. }
-        );
-        let out = ctx.staging.run(command.clone())?;
-        if !is_read {
-            match &command {
-                SQLCommand::InsertInto { table, .. }
-                | SQLCommand::InsertSelect { table, .. }
-                | SQLCommand::Update { table, .. }
-                | SQLCommand::DeleteFrom { table, .. } => {
-                    ctx.touched_tables.insert(table.clone());
-                }
-                SQLCommand::CreateTable { name, .. } | SQLCommand::DropTable { name, .. } => {
-                    ctx.touched_tables.insert(name.clone());
-                    ctx.touched_schema = true;
-                }
-                SQLCommand::AlterTable { table, .. } => {
-                    ctx.touched_tables.insert(table.clone());
-                    ctx.touched_schema = true;
-                }
-                _ => {
-                    ctx.touched_schema = true;
-                }
-            }
-            ctx.queued.push(command);
-        }
-        Ok(out)
-    }
-
     pub(crate) fn run_query_command(
         &self,
         command: SQLCommand,
     ) -> Result<ResultSet, FerrousDBError> {
+        self.run_query_command_ref(&command)
+    }
+
+    pub(crate) fn run_query_command_ref(
+        &self,
+        command: &SQLCommand,
+    ) -> Result<ResultSet, FerrousDBError> {
         let _running = clock::start();
-        if let Some(ctx) = &self.concurrent_tx {
-            return match command {
-                SQLCommand::SelectFrom(select) => ctx.staging.select(&select),
-                SQLCommand::ExtendedQuery(sql) => {
-                    crate::core::advanced_sql::execute_advanced_sql(&ctx.staging, &sql)
-                }
-                SQLCommand::ExplainQueryPlan(select) => ctx.staging.explain(&select),
-                _ => Err(FerrousDBError::ParseError(
-                    "Only SELECT queries are allowed in query()".to_string(),
-                )),
-            };
-        }
         match command {
-            SQLCommand::SelectFrom(select) => self.run_select(&select),
-            SQLCommand::ExtendedQuery(sql) => self.run_extended_query(&sql),
-            SQLCommand::ExplainQueryPlan(select) => self.run_explain(&select),
+            SQLCommand::SelectFrom(select) => self.run_select(select),
+            SQLCommand::ExtendedQuery(sql) => self.run_extended_query(sql),
+            SQLCommand::ExplainQueryPlan(select) => self.run_explain(select),
             _ => Err(FerrousDBError::ParseError(
                 "Only SELECT queries are allowed in query()".to_string(),
             )),
         }
+    }
+
+    /// Zero-reparse fast path for prepared point lookups
+    /// (`SELECT <cols|*> FROM t WHERE indexed_col = ?`). Returns `Ok(None)` when
+    /// any schema/type/index condition requires falling back to the full engine.
+    pub(crate) fn try_fast_point_select(
+        &self,
+        spec: &crate::core::prepared::FastPointSpec,
+        values: &[Option<DataType>],
+    ) -> Result<Option<ResultSet>, FerrousDBError> {
+        if let Some(active) = &self.active_tx {
+            return exec_fast_point_select(&active.tx, &active.catalog, spec, values);
+        }
+        let view = self.db.backend.begin_read()?;
+        let cat = self.db.load_catalog(&view)?;
+        exec_fast_point_select(&view, &cat, spec, values)
     }
 
     // -----------------------------------------------------------------------
@@ -1325,12 +1340,14 @@ impl Connection {
 
     fn run_extended_query(&self, sql: &str) -> Result<ResultSet, FerrousDBError> {
         if let Some(active) = &self.active_tx {
-            let temp = materialize_full_for_integrity(&active.tx, &active.catalog)?;
+            let needed = referenced_tables_in_sql(&active.catalog, sql);
+            let temp = materialize_subset(&active.tx, &active.catalog, &needed, &needed)?;
             return crate::core::advanced_sql::execute_advanced_sql(&temp, sql);
         }
         let view = self.db.backend.begin_read()?;
         let cat = self.db.load_catalog(&view)?;
-        let temp = materialize_full_for_integrity(&view, &cat)?;
+        let needed = referenced_tables_in_sql(&cat, sql);
+        let temp = materialize_subset(&view, &cat, &needed, &needed)?;
         crate::core::advanced_sql::execute_advanced_sql(&temp, sql)
     }
 
@@ -1973,6 +1990,7 @@ impl Connection {
                         condition: idx.condition().map(str::to_string),
                         index_type: *idx.index_type(),
                         is_internal_key: false,
+                        unique: false,
                         key_columns: Vec::new(),
                         entry_count: 0,
                         dirty: true,
@@ -2007,6 +2025,7 @@ impl Connection {
         Ok(Output::Done(format!("Table '{table_name}' altered")))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_create_index(
         &mut self,
         name: Option<String>,
@@ -2015,6 +2034,7 @@ impl Connection {
         condition: Option<String>,
         index_type: IndexType,
         if_not_exists: bool,
+        unique: bool,
     ) -> Result<Output, FerrousDBError> {
         let index = Index::on(table.clone(), keys.clone(), condition.clone(), index_type);
         let on = match index.column_name() {
@@ -2066,6 +2086,7 @@ impl Connection {
                 condition,
                 index_type,
                 is_internal_key: false,
+                unique,
                 key_columns: Vec::new(),
                 entry_count: 0,
                 dirty: true,
@@ -2190,15 +2211,19 @@ impl Connection {
                 )));
             }
 
-            let mut hnsw = crate::core::vector::HnswIndex::new(parsed_metric);
-            let rows = crate::core::paged::table_scan_all(&active.tx, &tmeta)?;
-            for row in rows {
-                if let Some(Some(DataType::Blob(bytes))) = row.values.get(col_idx) {
-                    let vec = crate::core::vector::decode_vector(bytes)?;
-                    hnsw.insert(row.id as u64, vec)?;
+            let root = if tmeta.row_count == 0 {
+                crate::core::vector::hnsw_init_paged(&mut active.tx, parsed_metric)?
+            } else {
+                let mut hnsw = crate::core::vector::HnswIndex::new(parsed_metric);
+                let rows = crate::core::paged::table_scan_all(&active.tx, &tmeta)?;
+                for row in rows {
+                    if let Some(Some(DataType::Blob(bytes))) = row.values.get(col_idx) {
+                        let vec = crate::core::vector::decode_vector(bytes)?;
+                        hnsw.insert(row.id as u64, vec)?;
+                    }
                 }
-            }
-            let root = crate::core::vector::save_hnsw_to_btree(&mut active.tx, None, &hnsw)?;
+                crate::core::vector::save_hnsw_to_btree(&mut active.tx, None, &hnsw)?
+            };
             let oid = active.tx.next_object_id();
             active.catalog.vector_indexes.insert(
                 name.clone(),
@@ -2372,6 +2397,958 @@ impl Connection {
         };
         Ok(Output::Done(msg))
     }
+
+    // -----------------------------------------------------------------------
+    // VACUUM, Extended PRAGMAs, UPSERT, and RETURNING
+    // -----------------------------------------------------------------------
+
+    /// Compacts the database into a freshly built contiguous Format v2 image,
+    /// eliminating freelist fragmentation and truncating unused trailing pages.
+    pub fn vacuum(&mut self) -> Result<(), FerrousDBError> {
+        if self.active_tx.is_some() {
+            return Err(FerrousDBError::ParseError(
+                "Cannot VACUUM from within a transaction".to_string(),
+            ));
+        }
+        let compacted = {
+            let view = self.db.backend.begin_read()?;
+            let cat = self.db.load_catalog(&view)?;
+            let fresh = PagedBackend::open_memory(OpenOptions::default())?;
+            {
+                let mut tx = fresh.begin_write()?;
+                let mut new_cat = CatalogState::default();
+
+                // 1. Copy every table + its rows + its derived key indexes.
+                let mut tnames: Vec<&String> = cat.tables.keys().collect();
+                tnames.sort_unstable();
+                for tname in tnames {
+                    let old_t = &cat.tables[tname];
+                    let oid = tx.next_object_id();
+                    let mut root = tx.create_table_tree()?;
+                    let rows = table_scan_all(&view, old_t)?;
+                    for row in &rows {
+                        let bytes = encode_table_row(&old_t.schema, row);
+                        tx.table_put(&mut root, row.id, &bytes)?;
+                    }
+                    let tmeta = TableMeta {
+                        object_id: oid,
+                        name: old_t.name.clone(),
+                        root_page: root,
+                        next_id: old_t.next_id,
+                        row_count: rows.len() as u64,
+                        schema: old_t.schema.clone(),
+                        constraints: old_t.constraints.clone(),
+                        dirty: true,
+                    };
+                    let mut keys = create_key_indexes_for_table(&mut tx, &tmeta)?;
+                    for kidx in &mut keys {
+                        populate_key_index(&mut tx, &tmeta, kidx)?;
+                    }
+                    for kidx in keys {
+                        new_cat.key_indexes.insert(kidx.object_id, kidx);
+                    }
+                    new_cat.tables.insert(tname.clone(), tmeta);
+                }
+
+                // 2. Copy named indexes (preserving `unique` flag).
+                let mut inames: Vec<&String> = cat.indexes.keys().collect();
+                inames.sort_unstable();
+                for iname in inames {
+                    let old_i = &cat.indexes[iname];
+                    let tmeta = &new_cat.tables[&old_i.table_name];
+                    let oid = tx.next_object_id();
+                    let root = tx.create_index_tree()?;
+                    let mut imeta = IndexMeta {
+                        object_id: oid,
+                        name: old_i.name.clone(),
+                        table_name: old_i.table_name.clone(),
+                        root_page: root,
+                        keys: old_i.keys.clone(),
+                        condition: old_i.condition.clone(),
+                        index_type: old_i.index_type,
+                        is_internal_key: false,
+                        unique: old_i.unique,
+                        key_columns: Vec::new(),
+                        entry_count: 0,
+                        dirty: true,
+                    };
+                    populate_named_index(&mut tx, tmeta, &mut imeta)?;
+                    new_cat.indexes.insert(iname.clone(), imeta);
+                }
+
+                // 3. Copy views, triggers, stats, FTS indexes, vector indexes, user_version.
+                for (vname, vmeta) in &cat.views {
+                    let oid = tx.next_object_id();
+                    new_cat.views.insert(
+                        vname.clone(),
+                        ViewMeta {
+                            object_id: oid,
+                            view: vmeta.view.clone(),
+                            dirty: true,
+                        },
+                    );
+                }
+                for (trname, trmeta) in &cat.triggers {
+                    let oid = tx.next_object_id();
+                    new_cat.triggers.insert(
+                        trname.clone(),
+                        TriggerMeta {
+                            object_id: oid,
+                            trigger: trmeta.trigger.clone(),
+                            dirty: true,
+                        },
+                    );
+                }
+                for (sname, st) in &cat.stats {
+                    let mut cloned = st.clone();
+                    cloned.object_id = tx.next_object_id();
+                    cloned.dirty = true;
+                    new_cat.stats.insert(sname.clone(), cloned);
+                }
+                for (fname, fmeta) in &cat.fts_indexes {
+                    let tmeta = &new_cat.tables[&fmeta.table];
+                    let col_idx = tmeta
+                        .schema
+                        .iter()
+                        .position(|c| c.name == fmeta.column)
+                        .unwrap_or(0);
+                    let mut root = tx.create_index_tree()?;
+                    for row in table_scan_all(&tx, tmeta)? {
+                        if let Some(Some(DataType::Text(text))) = row.values.get(col_idx) {
+                            crate::core::fts::index_document(&mut tx, &mut root, row.id, text)?;
+                        }
+                    }
+                    let oid = tx.next_object_id();
+                    new_cat.fts_indexes.insert(
+                        fname.clone(),
+                        crate::core::fts::FullTextIndexMeta {
+                            object_id: oid,
+                            name: fmeta.name.clone(),
+                            table: fmeta.table.clone(),
+                            column: fmeta.column.clone(),
+                            root_page: root,
+                            dirty: true,
+                        },
+                    );
+                }
+                for (vname, vmeta) in &cat.vector_indexes {
+                    let hnsw = crate::core::vector::load_hnsw_from_btree(&view, vmeta.root_page)?;
+                    let root = crate::core::vector::save_hnsw_to_btree(&mut tx, None, &hnsw)?;
+                    let oid = tx.next_object_id();
+                    new_cat.vector_indexes.insert(
+                        vname.clone(),
+                        crate::core::vector::VectorIndexMeta {
+                            object_id: oid,
+                            name: vmeta.name.clone(),
+                            table: vmeta.table.clone(),
+                            column: vmeta.column.clone(),
+                            metric: vmeta.metric,
+                            root_page: root,
+                            dirty: true,
+                        },
+                    );
+                }
+                if cat.user_version != 0 {
+                    new_cat.user_version = cat.user_version;
+                    new_cat.user_version_dirty = true;
+                }
+
+                new_cat.flush(&mut tx)?;
+                tx.commit()?;
+            }
+            fresh.checkpoint(CheckpointMode::Truncate)?;
+            fresh.to_bytes()?
+        };
+
+        self.db.backend.replace_from_bytes(&compacted)?;
+        self.db.invalidate_catalog_cache();
+        Ok(())
+    }
+
+    fn exec_pragma(&mut self, name: &str, arg: Option<&str>) -> Result<Output, FerrousDBError> {
+        match name {
+            "table_info" => {
+                let table = arg.ok_or_else(|| {
+                    FerrousDBError::ParseError("PRAGMA table_info requires a table name".into())
+                })?;
+                let rs = self.with_read_context(|_reader, cat| {
+                    let Some(tmeta) = cat.tables.get(table) else {
+                        return Ok(ResultSet {
+                            columns: vec![
+                                "cid".into(),
+                                "name".into(),
+                                "type".into(),
+                                "notnull".into(),
+                                "dflt_value".into(),
+                                "pk".into(),
+                            ],
+                            rows: Vec::new(),
+                        });
+                    };
+                    let mut rows = Vec::with_capacity(tmeta.schema.len());
+                    for (cid, col) in tmeta.schema.iter().enumerate() {
+                        let notnull = i64::from(col.constraints.iter().any(|c| {
+                            matches!(
+                                c,
+                                crate::core::table::Constraint::NotNull
+                                    | crate::core::table::Constraint::PrimaryKey
+                            )
+                        }));
+                        let pk = i64::from(
+                            col.constraints
+                                .iter()
+                                .any(|c| matches!(c, crate::core::table::Constraint::PrimaryKey)),
+                        );
+                        let dflt = col.constraints.iter().find_map(|c| match c {
+                            crate::core::table::Constraint::Default(v) => Some(v.to_sql()),
+                            crate::core::table::Constraint::DefaultExpression(s) => Some(s.clone()),
+                            _ => None,
+                        });
+                        rows.push(vec![
+                            Some(DataType::Integer(cid as i64)),
+                            Some(DataType::Text(col.name.clone())),
+                            Some(DataType::Text(col.data_type.clone())),
+                            Some(DataType::Integer(notnull)),
+                            dflt.map(DataType::Text),
+                            Some(DataType::Integer(pk)),
+                        ]);
+                    }
+                    Ok(ResultSet {
+                        columns: vec![
+                            "cid".into(),
+                            "name".into(),
+                            "type".into(),
+                            "notnull".into(),
+                            "dflt_value".into(),
+                            "pk".into(),
+                        ],
+                        rows,
+                    })
+                })?;
+                Ok(Output::Rows(rs))
+            }
+            "index_list" => {
+                let table = arg.ok_or_else(|| {
+                    FerrousDBError::ParseError("PRAGMA index_list requires a table name".into())
+                })?;
+                let rs = self.with_read_context(|_reader, cat| {
+                    let mut idxs: Vec<&IndexMeta> = cat
+                        .indexes
+                        .values()
+                        .filter(|i| i.table_name == table)
+                        .collect();
+                    idxs.sort_by(|a, b| a.name.cmp(&b.name));
+                    let mut rows = Vec::with_capacity(idxs.len());
+                    for (seq, idx) in idxs.iter().enumerate() {
+                        rows.push(vec![
+                            Some(DataType::Integer(seq as i64)),
+                            Some(DataType::Text(idx.name.clone())),
+                            Some(DataType::Integer(i64::from(idx.unique))),
+                            Some(DataType::Text("c".to_string())),
+                            Some(DataType::Integer(i64::from(idx.condition.is_some()))),
+                        ]);
+                    }
+                    Ok(ResultSet {
+                        columns: vec![
+                            "seq".into(),
+                            "name".into(),
+                            "unique".into(),
+                            "origin".into(),
+                            "partial".into(),
+                        ],
+                        rows,
+                    })
+                })?;
+                Ok(Output::Rows(rs))
+            }
+            "user_version" => {
+                if let Some(val_str) = arg {
+                    let version: i64 = val_str.parse().map_err(|_| {
+                        FerrousDBError::ParseError(format!(
+                            "PRAGMA user_version expects an integer, got '{val_str}'"
+                        ))
+                    })?;
+                    self.with_atomic_write(|conn| {
+                        let active = conn.active_tx.as_mut().unwrap();
+                        active.catalog.user_version = version;
+                        active.catalog.user_version_dirty = true;
+                        Ok(())
+                    })?;
+                    Ok(Output::Done(format!("user_version set to {version}")))
+                } else {
+                    let v = self.with_read_context(|_r, cat| Ok(cat.user_version))?;
+                    Ok(Output::Rows(ResultSet {
+                        columns: vec!["user_version".into()],
+                        rows: vec![vec![Some(DataType::Integer(v))]],
+                    }))
+                }
+            }
+            "journal_mode" => {
+                let mode = if self.path().is_some() {
+                    "wal"
+                } else {
+                    "memory"
+                };
+                Ok(Output::Rows(ResultSet {
+                    columns: vec!["journal_mode".into()],
+                    rows: vec![vec![Some(DataType::Text(mode.to_string()))]],
+                }))
+            }
+            "integrity_check" => {
+                let integrity = self.check_integrity()?;
+                let rows = if integrity.problems.is_empty() {
+                    vec![vec![Some(DataType::Text("ok".to_string()))]]
+                } else {
+                    integrity
+                        .problems
+                        .iter()
+                        .map(|p| vec![Some(DataType::Text(format!("{:?}", p.fault)))])
+                        .collect()
+                };
+                Ok(Output::Rows(ResultSet {
+                    columns: vec!["integrity_check".into()],
+                    rows,
+                }))
+            }
+            "foreign_key_check" => {
+                // Foreign keys are always enforced on every write; verify logical integrity.
+                let integrity = self.check_integrity()?;
+                let mut rows = Vec::new();
+                for p in &integrity.problems {
+                    let msg = format!("{:?}", p.fault);
+                    if msg.contains("Reference") || msg.contains("ForeignKey") {
+                        rows.push(vec![
+                            p.table.clone().map(DataType::Text),
+                            p.rows.first().map(|&r| DataType::Integer(r as i64)),
+                            None,
+                            Some(DataType::Integer(0)),
+                        ]);
+                    }
+                }
+                Ok(Output::Rows(ResultSet {
+                    columns: vec![
+                        "table".into(),
+                        "rowid".into(),
+                        "parent".into(),
+                        "fkid".into(),
+                    ],
+                    rows,
+                }))
+            }
+            other => Err(FerrousDBError::ParseError(format!(
+                "PRAGMA {other} is not supported"
+            ))),
+        }
+    }
+
+    fn exec_insert_upsert(
+        &mut self,
+        table_name: &str,
+        columns: Option<Vec<String>>,
+        rows: Vec<Vec<Inserted>>,
+        conflict: Option<ConflictAction>,
+        returning: Option<Vec<SelectItem>>,
+    ) -> Result<Output, FerrousDBError> {
+        let (affected, returned_rows, schema_cols) = self.with_atomic_write(|conn| {
+            let mut done = PagedDone::with_cdc(conn.db.cdc.has_subscribers());
+            let mut affected_rows: Vec<Row> = Vec::new();
+            let mut affected_count = 0usize;
+            let schema_cols = {
+                let active = conn.active_tx.as_mut().unwrap();
+                let tmeta = active
+                    .catalog
+                    .tables
+                    .get(table_name)
+                    .ok_or_else(|| table_or_view_err(&active.catalog, table_name))?;
+                let empty_table = tmeta.empty_table();
+                let defaults = Defaults::of(&empty_table)?;
+                let target_cols = resolve_insert_columns(&empty_table, columns.as_deref())?;
+                let fitted = fit_insert_rows(
+                    &empty_table,
+                    &defaults,
+                    &target_cols,
+                    rows.into_iter().map(IntoIterator::into_iter),
+                )?;
+                let schema_cols = empty_table.schema.clone();
+
+                for candidate_vals in fitted {
+                    // Build a tentative row with computed generated columns to check conflicts.
+                    let generated = Generated::of(&empty_table)?;
+                    let mut full_vals = candidate_vals.clone();
+                    full_vals.resize(empty_table.schema.len(), None);
+                    let mut probe_row = Row {
+                        id: 0,
+                        values: full_vals,
+                    };
+                    let all_cols: Vec<usize> = (0..empty_table.schema.len()).collect();
+                    for g in generated.following(&all_cols, &[]) {
+                        let v = g.value(&probe_row)?;
+                        probe_row.values[g.position()] = v;
+                    }
+
+                    let conflicting_ids = if let Some(ref action) = conflict {
+                        find_conflicting_row_ids(
+                            &active.tx,
+                            &active.catalog,
+                            table_name,
+                            &probe_row,
+                            action,
+                        )?
+                    } else {
+                        Vec::new()
+                    };
+
+                    if conflicting_ids.is_empty() {
+                        let before_next = active.catalog.tables[table_name].next_id;
+                        paged_add_rows(
+                            &mut active.tx,
+                            &mut active.catalog,
+                            table_name,
+                            vec![candidate_vals],
+                            &mut done,
+                        )?;
+                        paged_check_constraints(&active.tx, &active.catalog, &done)?;
+                        affected_count += 1;
+                        if returning.is_some() {
+                            if let Some(inserted_row) = table_get_row(
+                                &active.tx,
+                                &active.catalog.tables[table_name],
+                                before_next,
+                            )? {
+                                affected_rows.push(inserted_row);
+                            }
+                        }
+                    } else {
+                        match conflict.as_ref().unwrap() {
+                            ConflictAction::Ignore => {
+                                // Skip conflicting row cleanly.
+                            }
+                            ConflictAction::Replace => {
+                                let moved = paged_delete_rows(
+                                    &mut active.tx,
+                                    &mut active.catalog,
+                                    table_name,
+                                    &conflicting_ids,
+                                    &mut done,
+                                )?;
+                                paged_follow_fks(
+                                    &mut active.tx,
+                                    &mut active.catalog,
+                                    moved,
+                                    &mut done,
+                                )?;
+                                let before_next = active.catalog.tables[table_name].next_id;
+                                paged_add_rows(
+                                    &mut active.tx,
+                                    &mut active.catalog,
+                                    table_name,
+                                    vec![candidate_vals],
+                                    &mut done,
+                                )?;
+                                paged_check_constraints(&active.tx, &active.catalog, &done)?;
+                                affected_count += 1;
+                                if returning.is_some() {
+                                    if let Some(inserted_row) = table_get_row(
+                                        &active.tx,
+                                        &active.catalog.tables[table_name],
+                                        before_next,
+                                    )? {
+                                        affected_rows.push(inserted_row);
+                                    }
+                                }
+                            }
+                            ConflictAction::DoUpdate { assignments, .. } => {
+                                let target_rid = conflicting_ids[0];
+                                let existing_row = table_get_row(
+                                    &active.tx,
+                                    &active.catalog.tables[table_name],
+                                    target_rid,
+                                )?
+                                .ok_or_else(|| {
+                                    FerrousDBError::ParseError(
+                                        "conflicting row disappeared during ON CONFLICT".into(),
+                                    )
+                                })?;
+
+                                // Evaluate assignments supporting `excluded.<col>` references!
+                                let mut set_cols = Vec::with_capacity(assignments.len());
+                                let mut row_vals: RowValues = Vec::with_capacity(assignments.len());
+                                for (col_name, assign) in assignments {
+                                    let col_idx = query::check_column(&empty_table, col_name)?;
+                                    crate::core::generated::refuse_value(
+                                        &empty_table.schema[col_idx],
+                                    )?;
+                                    set_cols.push(col_idx);
+                                    let new_val = match assign {
+                                        Assignment::Value(v) => v
+                                            .clone()
+                                            .map(|v| fitted_at(&empty_table, col_idx, v))
+                                            .transpose()?,
+                                        Assignment::Default => defaults.value(col_idx)?,
+                                        Assignment::Expr(expr_sql) => {
+                                            let replaced = substitute_excluded_refs(
+                                                expr_sql,
+                                                &empty_table.schema,
+                                                &probe_row.values,
+                                            );
+                                            let mut scalar = Scalar::read(&replaced)?;
+                                            let kind = scalar.bind(&empty_table)?;
+                                            check_fits(&empty_table, col_idx, kind)?;
+                                            scalar
+                                                .eval(&existing_row)?
+                                                .map(|cow| {
+                                                    fitted_at(
+                                                        &empty_table,
+                                                        col_idx,
+                                                        cow.into_owned(),
+                                                    )
+                                                })
+                                                .transpose()?
+                                        }
+                                    };
+                                    row_vals.push((col_idx, new_val));
+                                }
+                                set_cols.sort_unstable();
+                                let dependent = generated.following(&set_cols, &[]);
+                                if !dependent.is_empty() {
+                                    let mut merged = existing_row.values.clone();
+                                    merged.resize(empty_table.schema.len(), None);
+                                    for (c, v) in &row_vals {
+                                        merged[*c].clone_from(v);
+                                    }
+                                    let mut temp = Row {
+                                        id: existing_row.id,
+                                        values: merged,
+                                    };
+                                    for one in &dependent {
+                                        let v = one.value(&temp)?;
+                                        temp.values[one.position()].clone_from(&v);
+                                        row_vals.push((one.position(), v));
+                                    }
+                                }
+                                let moved = paged_write_rows(
+                                    &mut active.tx,
+                                    &mut active.catalog,
+                                    table_name,
+                                    &[target_rid],
+                                    &PagedNewValues::Each(vec![row_vals]),
+                                    &set_cols,
+                                    &mut done,
+                                )?;
+                                paged_follow_fks(
+                                    &mut active.tx,
+                                    &mut active.catalog,
+                                    moved,
+                                    &mut done,
+                                )?;
+                                paged_check_constraints(&active.tx, &active.catalog, &done)?;
+                                affected_count += 1;
+                                if returning.is_some() {
+                                    if let Some(updated_row) = table_get_row(
+                                        &active.tx,
+                                        &active.catalog.tables[table_name],
+                                        target_rid,
+                                    )? {
+                                        affected_rows.push(updated_row);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                schema_cols
+            };
+            conn.fire_triggers(done.events)?;
+            Ok((affected_count, affected_rows, schema_cols))
+        })?;
+
+        if let Some(items) = returning {
+            let rs = evaluate_returning(table_name, schema_cols, returned_rows, items)?;
+            return Ok(Output::Rows(rs));
+        }
+        Ok(Output::Affected {
+            rows: affected,
+            message: insert_message(table_name, affected),
+        })
+    }
+
+    fn exec_update_returning(
+        &mut self,
+        table_name: &str,
+        assignments: HashMap<String, Assignment>,
+        condition: Option<String>,
+        returning: Vec<SelectItem>,
+    ) -> Result<Output, FerrousDBError> {
+        let (returned_rows, schema_cols) = self.with_atomic_write(|conn| {
+            let mut done = PagedDone::with_cdc(conn.db.cdc.has_subscribers());
+            let (updated_rows, schema_cols) = {
+                let active = conn.active_tx.as_mut().unwrap();
+                let tmeta = active
+                    .catalog
+                    .tables
+                    .get(table_name)
+                    .ok_or_else(|| table_or_view_err(&active.catalog, table_name))?;
+                let empty_table = tmeta.empty_table();
+                let schema_cols = empty_table.schema.clone();
+                let defaults = Defaults::of(&empty_table)?;
+                let generated = Generated::of(&empty_table)?;
+
+                enum BoundAssign {
+                    Value(usize, Option<DataType>),
+                    Default(usize),
+                    Expr(usize, Scalar),
+                }
+                let mut bound = Vec::with_capacity(assignments.len());
+                let mut set_cols = Vec::with_capacity(assignments.len());
+                for (col_name, assign) in assignments {
+                    let col_idx = query::check_column(&empty_table, &col_name)?;
+                    crate::core::generated::refuse_value(&empty_table.schema[col_idx])?;
+                    set_cols.push(col_idx);
+                    match assign {
+                        Assignment::Value(val) => {
+                            let val = val
+                                .map(|v| fitted_at(&empty_table, col_idx, v))
+                                .transpose()?;
+                            bound.push(BoundAssign::Value(col_idx, val));
+                        }
+                        Assignment::Default => bound.push(BoundAssign::Default(col_idx)),
+                        Assignment::Expr(text) => {
+                            let mut scalar = Scalar::read(&text)?;
+                            let kind = scalar.bind(&empty_table)?;
+                            check_fits(&empty_table, col_idx, kind)?;
+                            bound.push(BoundAssign::Expr(col_idx, scalar));
+                        }
+                    }
+                }
+                set_cols.sort_unstable();
+
+                let matched_rows = paged_matching_rows(
+                    &active.tx,
+                    &active.catalog,
+                    table_name,
+                    condition.as_deref(),
+                )?;
+                if matched_rows.is_empty() {
+                    return Ok((Vec::new(), schema_cols));
+                }
+                let row_ids: Vec<RowId> = matched_rows.iter().map(|r| r.id).collect();
+                let dependent = generated.following(&set_cols, &[]);
+                let mut each = Vec::with_capacity(matched_rows.len());
+                for row in &matched_rows {
+                    let mut vals: RowValues = Vec::with_capacity(bound.len() + dependent.len());
+                    for b in &bound {
+                        let (c, v) = match b {
+                            BoundAssign::Value(c, v) => (*c, v.clone()),
+                            BoundAssign::Default(c) => (*c, defaults.value(*c)?),
+                            BoundAssign::Expr(c, scalar) => {
+                                let ev = scalar
+                                    .eval(row)?
+                                    .map(|cow| fitted_at(&empty_table, *c, cow.into_owned()))
+                                    .transpose()?;
+                                (*c, ev)
+                            }
+                        };
+                        vals.push((c, v));
+                    }
+                    if !dependent.is_empty() {
+                        let mut merged = row.values.clone();
+                        merged.resize(empty_table.schema.len(), None);
+                        for (c, v) in &vals {
+                            merged[*c].clone_from(v);
+                        }
+                        let mut temp = Row {
+                            id: row.id,
+                            values: merged,
+                        };
+                        for one in &dependent {
+                            let v = one.value(&temp)?;
+                            temp.values[one.position()].clone_from(&v);
+                            vals.push((one.position(), v));
+                        }
+                    }
+                    each.push(vals);
+                }
+                let moved = paged_write_rows(
+                    &mut active.tx,
+                    &mut active.catalog,
+                    table_name,
+                    &row_ids,
+                    &PagedNewValues::Each(each),
+                    &set_cols,
+                    &mut done,
+                )?;
+                paged_follow_fks(&mut active.tx, &mut active.catalog, moved, &mut done)?;
+                paged_check_constraints(&active.tx, &active.catalog, &done)?;
+                let mut out_rows = Vec::with_capacity(row_ids.len());
+                for rid in &row_ids {
+                    if let Some(r) =
+                        table_get_row(&active.tx, &active.catalog.tables[table_name], *rid)?
+                    {
+                        out_rows.push(r);
+                    }
+                }
+                (out_rows, schema_cols)
+            };
+            conn.fire_triggers(done.events)?;
+            Ok((updated_rows, schema_cols))
+        })?;
+        let rs = evaluate_returning(table_name, schema_cols, returned_rows, returning)?;
+        Ok(Output::Rows(rs))
+    }
+
+    fn exec_delete_returning(
+        &mut self,
+        table_name: &str,
+        condition: Option<String>,
+        returning: Vec<SelectItem>,
+    ) -> Result<Output, FerrousDBError> {
+        let (deleted_rows, schema_cols) = self.with_atomic_write(|conn| {
+            let mut done = PagedDone::with_cdc(conn.db.cdc.has_subscribers());
+            let (matched, schema_cols) = {
+                let active = conn.active_tx.as_mut().unwrap();
+                let tmeta = active
+                    .catalog
+                    .tables
+                    .get(table_name)
+                    .ok_or_else(|| table_or_view_err(&active.catalog, table_name))?;
+                let schema_cols = tmeta.schema.clone();
+                let matched = paged_matching_rows(
+                    &active.tx,
+                    &active.catalog,
+                    table_name,
+                    condition.as_deref(),
+                )?;
+                let row_ids: Vec<RowId> = matched.iter().map(|r| r.id).collect();
+                let moved = paged_delete_rows(
+                    &mut active.tx,
+                    &mut active.catalog,
+                    table_name,
+                    &row_ids,
+                    &mut done,
+                )?;
+                paged_follow_fks(&mut active.tx, &mut active.catalog, moved, &mut done)?;
+                paged_check_constraints(&active.tx, &active.catalog, &done)?;
+                (matched, schema_cols)
+            };
+            conn.fire_triggers(done.events)?;
+            Ok((matched, schema_cols))
+        })?;
+        let rs = evaluate_returning(table_name, schema_cols, deleted_rows, returning)?;
+        Ok(Output::Rows(rs))
+    }
+}
+
+/// Evaluates a `RETURNING <items>` projection over the rows affected by an
+/// `INSERT`, `UPDATE`, or `DELETE`.
+fn evaluate_returning(
+    table_name: &str,
+    schema: Vec<ColumnSchema>,
+    rows: Vec<Row>,
+    items: Vec<SelectItem>,
+) -> Result<ResultSet, FerrousDBError> {
+    let mut table = Table::new(table_name.to_string(), schema);
+    table.rows = rows;
+    let select = Select {
+        from: Some(crate::core::query::Relation {
+            table: table_name.to_string(),
+            alias: None,
+        }),
+        joins: Vec::new(),
+        condition: None,
+        distinct: false,
+        items,
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+    };
+    let sources = crate::core::join::Sources::new(vec![crate::core::join::Source {
+        qualifier: table_name.to_string(),
+        table: std::borrow::Cow::Owned(table),
+        indexes: Vec::new(),
+        rows_known: true,
+    }]);
+    let prepared = crate::core::query::Prepared::new(&select, &sources)?;
+    prepared.run(sources)
+}
+
+/// Finds existing `RowId`s in `table_name` that conflict with `probe_row` on
+/// any `PRIMARY KEY`, `UNIQUE` constraint, or `CREATE UNIQUE INDEX` (scoped to
+/// `target_cols` when specified by `ON CONFLICT (cols)`).
+fn find_conflicting_row_ids<R: PageReader>(
+    reader: &R,
+    catalog: &CatalogState,
+    table_name: &str,
+    probe_row: &Row,
+    action: &ConflictAction,
+) -> Result<Vec<RowId>, FerrousDBError> {
+    let tmeta = &catalog.tables[table_name];
+    let target_filter: Option<Vec<usize>> = match action {
+        ConflictAction::DoUpdate { target_cols, .. } if !target_cols.is_empty() => Some(
+            target_cols
+                .iter()
+                .map(|c| {
+                    tmeta
+                        .position(c)
+                        .ok_or_else(|| FerrousDBError::ColumnNotFound(c.clone()))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        _ => None,
+    };
+
+    let mut found: Vec<RowId> = Vec::new();
+    // 1. Check derived PK/UNIQUE key indexes.
+    for kidx in catalog.key_indexes.values() {
+        if kidx.table_name != table_name {
+            continue;
+        }
+        if let Some(target) = &target_filter {
+            if &kidx.key_columns != target {
+                continue;
+            }
+        }
+        if let Some(place) = crate::core::paged::key_place_for_row(&kidx.key_columns, probe_row) {
+            let (lo, hi) = crate::core::paged::encode_place_bounds(&place);
+            let rids = crate::core::paged::index_scan_raw_range(
+                reader,
+                kidx.root_page,
+                Some(&lo),
+                Some(&hi),
+                false,
+                usize::MAX,
+            )?;
+            found.extend(rids);
+        }
+    }
+
+    // 2. Check named UNIQUE indexes.
+    let empty_table = tmeta.empty_table();
+    for imeta in catalog.indexes.values() {
+        if imeta.table_name != table_name || !imeta.unique {
+            continue;
+        }
+        if let Some(target) = &target_filter {
+            let matches_target = imeta.plain_columns().is_some_and(|cols| {
+                cols.len() == target.len()
+                    && cols
+                        .iter()
+                        .zip(target.iter())
+                        .all(|((cname, _), &cidx)| tmeta.schema[cidx].name == *cname)
+            });
+            if !matches_target {
+                continue;
+            }
+        }
+        let empty_idx = imeta.empty_index();
+        let idx_reader = IndexReader::of(&empty_idx, &empty_table)?;
+        if let Some(place) = idx_reader.place(probe_row)? {
+            if crate::core::paged::place_has_no_nulls(&place) {
+                let (lo, hi) = crate::core::paged::encode_place_bounds(&place);
+                let rids = crate::core::paged::index_scan_raw_range(
+                    reader,
+                    imeta.root_page,
+                    Some(&lo),
+                    Some(&hi),
+                    false,
+                    usize::MAX,
+                )?;
+                found.extend(rids);
+            }
+        }
+    }
+
+    found.sort_unstable();
+    found.dedup();
+    Ok(found)
+}
+
+/// Replaces `excluded.<col>` (case-insensitive `excluded` qualifier) with the
+/// incoming row's SQL literal value for `ON CONFLICT ... DO UPDATE SET`.
+fn substitute_excluded_refs(
+    expr_sql: &str,
+    schema: &[ColumnSchema],
+    incoming: &[Option<DataType>],
+) -> String {
+    let mut out = expr_sql.to_string();
+    for (idx, col) in schema.iter().enumerate() {
+        let val_sql = match incoming.get(idx).and_then(|v| v.as_ref()) {
+            Some(dt) => dt.to_sql(),
+            None => "NULL".to_string(),
+        };
+        for prefix in ["excluded.", "EXCLUDED.", "Excluded."] {
+            let needle = format!("{prefix}{}", col.name);
+            if out.contains(&needle) {
+                out = out.replace(&needle, &val_sql);
+            }
+            let quoted = format!("{prefix}\"{}\"", col.name);
+            if out.contains(&quoted) {
+                out = out.replace(&quoted, &val_sql);
+            }
+        }
+    }
+    out
+}
+
+/// Builds a virtual read-only `sqlite_schema` / `sqlite_master` table from `catalog`.
+fn build_virtual_sqlite_schema(catalog: &CatalogState, table_name: &str) -> Table {
+    let schema = vec![
+        ColumnSchema::new("type".to_string(), "TEXT".to_string()),
+        ColumnSchema::new("name".to_string(), "TEXT".to_string()),
+        ColumnSchema::new("tbl_name".to_string(), "TEXT".to_string()),
+        ColumnSchema::new("rootpage".to_string(), "INTEGER".to_string()),
+        ColumnSchema::new("sql".to_string(), "TEXT".to_string()),
+    ];
+    let mut table = Table::new(table_name.to_string(), schema);
+    let mut entries: Vec<(String, String, String, i64, String)> = Vec::new();
+    for (name, tmeta) in &catalog.tables {
+        entries.push((
+            "table".to_string(),
+            name.clone(),
+            name.clone(),
+            i64::from(tmeta.root_page),
+            tmeta.empty_table().to_sql(),
+        ));
+    }
+    for (name, imeta) in &catalog.indexes {
+        entries.push((
+            "index".to_string(),
+            name.clone(),
+            imeta.table_name.clone(),
+            i64::from(imeta.root_page),
+            imeta.empty_index().to_sql(name),
+        ));
+    }
+    for (name, vmeta) in &catalog.views {
+        entries.push((
+            "view".to_string(),
+            name.clone(),
+            name.clone(),
+            0,
+            vmeta.view.to_sql(),
+        ));
+    }
+    for (name, trmeta) in &catalog.triggers {
+        entries.push((
+            "trigger".to_string(),
+            name.clone(),
+            trmeta.trigger.table.clone(),
+            0,
+            trmeta.trigger.to_sql(),
+        ));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (kind, name, tbl, root, sql) in entries {
+        let _ = table.add_row(vec![
+            Some(DataType::Text(kind)),
+            Some(DataType::Text(name)),
+            Some(DataType::Text(tbl)),
+            Some(DataType::Integer(root)),
+            Some(DataType::Text(sql)),
+        ]);
+    }
+    table
 }
 
 // ===========================================================================
@@ -2428,7 +3405,50 @@ fn referenced_tables(catalog: &CatalogState, select: &Select) -> HashSet<String>
     let mut queue: Vec<String> = select.relations().map(|r| r.table.clone()).collect();
     let mut seen_views = HashSet::new();
     while let Some(name) = queue.pop() {
-        if catalog.tables.contains_key(&name) {
+        if catalog.tables.contains_key(&name)
+            || name.eq_ignore_ascii_case("sqlite_schema")
+            || name.eq_ignore_ascii_case("sqlite_master")
+        {
+            out.insert(name);
+        } else if let Some(vmeta) = catalog.views.get(&name) {
+            if seen_views.insert(name) {
+                if let Ok(SQLCommand::SelectFrom(vsel)) = parse_sql(&vmeta.view.query) {
+                    queue.extend(vsel.relations().map(|r| r.table.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Conservatively extracts only the tables (and transitive view tables) whose
+/// names appear as identifier tokens in an extended SQL query, avoiding loading
+/// unrelated tables from disk.
+fn referenced_tables_in_sql(catalog: &CatalogState, sql: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut queue: Vec<String> = Vec::new();
+    if let Ok(tokens) =
+        sqlparser::tokenizer::Tokenizer::new(&crate::core::parser::dialect::FerrousDialect, sql)
+            .tokenize()
+    {
+        for tok in tokens {
+            if let sqlparser::tokenizer::Token::Word(w) = tok {
+                let name = w.value;
+                if catalog.tables.contains_key(&name) || catalog.views.contains_key(&name) {
+                    queue.push(name);
+                }
+            }
+        }
+    } else {
+        // Fallback: load all catalog tables if tokenization fails.
+        return catalog.tables.keys().cloned().collect();
+    }
+    let mut seen_views = HashSet::new();
+    while let Some(name) = queue.pop() {
+        if catalog.tables.contains_key(&name)
+            || name.eq_ignore_ascii_case("sqlite_schema")
+            || name.eq_ignore_ascii_case("sqlite_master")
+        {
             out.insert(name);
         } else if let Some(vmeta) = catalog.views.get(&name) {
             if seen_views.insert(name) {
@@ -2481,6 +3501,11 @@ fn materialize_subset<R: PageReader>(
                 table.rebuild_keys();
             }
             db.tables.insert(tname.clone(), table);
+        } else if tname.eq_ignore_ascii_case("sqlite_schema")
+            || tname.eq_ignore_ascii_case("sqlite_master")
+        {
+            db.tables
+                .insert(tname.clone(), build_virtual_sqlite_schema(catalog, tname));
         }
     }
     db.indexes
@@ -2617,6 +3642,119 @@ fn in_trigger(name: &str, err: FerrousDBError) -> FerrousDBError {
         }
         other => other,
     }
+}
+
+fn exec_fast_point_select<R: PageReader>(
+    reader: &R,
+    catalog: &CatalogState,
+    spec: &crate::core::prepared::FastPointSpec,
+    values: &[Option<DataType>],
+) -> Result<Option<ResultSet>, FerrousDBError> {
+    use crate::core::prepared::FastProjItem;
+
+    let Some(tmeta) = catalog.tables.get(&spec.table) else {
+        return Ok(None);
+    };
+    let Some(filter_idx) = tmeta.position(&spec.filter_col) else {
+        return Ok(None);
+    };
+    let Some((idx_root, idx_desc)) = catalog
+        .key_indexes
+        .values()
+        .chain(catalog.indexes.values())
+        .find_map(|idx| {
+            if idx.table_name != tmeta.name {
+                return None;
+            }
+            let cols = idx.plain_columns()?;
+            let &(first, desc) = cols.first()?;
+            (first == spec.filter_col).then_some((idx.root_page, desc))
+        })
+    else {
+        return Ok(None);
+    };
+
+    let mut out_columns = Vec::with_capacity(spec.projections.len());
+    let mut out_indices = Vec::with_capacity(spec.projections.len());
+    for item in &spec.projections {
+        match item {
+            FastProjItem::All => {
+                for (i, col) in tmeta.schema.iter().enumerate() {
+                    out_columns.push(col.name.clone());
+                    out_indices.push(i);
+                }
+            }
+            FastProjItem::Column { name, alias } => {
+                let Some(pos) = tmeta.position(name) else {
+                    return Ok(None);
+                };
+                out_columns.push(alias.clone().unwrap_or_else(|| name.clone()));
+                out_indices.push(pos);
+            }
+        }
+    }
+
+    let Some(param_opt) = values.get(spec.param_idx) else {
+        return Ok(None);
+    };
+    let Some(raw_val) = param_opt else {
+        // `col = NULL` is UNKNOWN in SQL three-valued logic -> 0 rows.
+        return Ok(Some(ResultSet {
+            columns: out_columns,
+            rows: Vec::new(),
+        }));
+    };
+
+    let Some(col_kind) = crate::core::table::canonical_type(&tmeta.schema[filter_idx].data_type)
+    else {
+        return Ok(None);
+    };
+    let typed_val = match (col_kind, raw_val) {
+        ("INTEGER", DataType::Integer(_))
+        | ("TEXT", DataType::Text(_))
+        | ("BOOLEAN", DataType::Boolean(_))
+        | ("BLOB", DataType::Blob(_)) => raw_val.clone(),
+        ("REAL", DataType::Real(r)) if r.get() != 0.0 => raw_val.clone(),
+        ("REAL", DataType::Integer(n)) => {
+            let Some(r) = crate::core::row::Real::new(*n as f64) else {
+                return Ok(None);
+            };
+            if r.get() == 0.0 {
+                return Ok(None);
+            }
+            DataType::Real(r)
+        }
+        _ => return Ok(None),
+    };
+
+    let sv = crate::core::paged::to_storage_value(Some(&typed_val));
+    let lo = ferrous_storage::encode_index_prefix_low(&[(&sv, idx_desc)]);
+    let hi = ferrous_storage::encode_index_prefix_high(&[(&sv, idx_desc)]);
+    let mut rids = crate::core::paged::index_scan_raw_range(
+        reader,
+        idx_root,
+        Some(&lo),
+        Some(&hi),
+        false,
+        usize::MAX,
+    )?;
+    rids.sort_unstable();
+    rids.dedup();
+
+    let mut rows = Vec::with_capacity(rids.len());
+    for rid in rids {
+        if let Some(row) = crate::core::paged::table_get_row(reader, tmeta, rid)? {
+            let projected = out_indices
+                .iter()
+                .map(|&i| row.values.get(i).cloned().flatten())
+                .collect();
+            rows.push(projected);
+        }
+    }
+    Ok(Some(ResultSet {
+        columns: out_columns,
+        rows,
+    }))
 }
 
 #[cfg(test)]

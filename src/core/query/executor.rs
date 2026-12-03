@@ -5,10 +5,15 @@
 //! index-only range counts, composite/single-column index scans, indexed
 //! `ORDER BY ... LIMIT`, unindexed Top-N heap scans, and streaming filter+limit.
 
-use std::{borrow::Cow, cmp::Ordering, collections::BinaryHeap};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap},
+};
 
 use ferrous_storage::{
-    decode_index_entry_rowid, IndexBTree, PageId, PageReader, RowId, TableBTree,
+    decode_index_entry_rowid, encode_index_prefix_high, encode_index_prefix_low, IndexBTree,
+    PageId, PageReader, RowId, TableBTree,
 };
 
 use crate::core::{
@@ -17,7 +22,8 @@ use crate::core::{
     generated::Generated,
     join::{Source, Sources},
     paged::{
-        decode_table_row_with_gen, index_scan_raw_range, table_get_row, CatalogState, TableMeta,
+        decode_table_row_with_gen, index_scan_raw_range, table_get_row, to_storage_value,
+        CatalogState, TableMeta,
     },
     planner::PhysicalPlan,
     query::{Prepared, ResultSet, Select},
@@ -308,6 +314,250 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
                     let Some(row) = stream.next_row()? else {
                         break;
                     };
+                    mini.rows.push(row);
+                }
+            }
+            Ok(Some(finish_single_table(select, qualifier, mini)?))
+        }
+
+        PhysicalPlan::StreamingTableScan {
+            table, qualifier, ..
+        } => {
+            let tmeta = &catalog.tables[table];
+            let sources = Sources::new(vec![Source {
+                qualifier: qualifier.clone(),
+                table: Cow::Owned(tmeta.empty_table()),
+                indexes: Vec::new(),
+                rows_known: true,
+            }]);
+            let prepared = Prepared::new(select, &sources)?;
+            let mut stream = TableScanStream::new(reader, tmeta)?;
+            Ok(Some(prepared.run_streaming_rows(|| stream.next_row())?))
+        }
+
+        PhysicalPlan::PagedHashJoin {
+            left_table,
+            left_qualifier,
+            right_table,
+            right_qualifier,
+            left_col,
+            right_col,
+            is_left_join,
+            ..
+        } => {
+            let left_meta = &catalog.tables[left_table];
+            let right_meta = &catalog.tables[right_table];
+            let sources = Sources::new(vec![
+                Source {
+                    qualifier: left_qualifier.clone(),
+                    table: Cow::Owned(left_meta.empty_table()),
+                    indexes: Vec::new(),
+                    rows_known: true,
+                },
+                Source {
+                    qualifier: right_qualifier.clone(),
+                    table: Cow::Owned(right_meta.empty_table()),
+                    indexes: Vec::new(),
+                    rows_known: true,
+                },
+            ]);
+            let prepared = Prepared::new(select, &sources)?;
+
+            // Build hash table on the inner (right) table by streaming pages once.
+            let mut build: HashMap<DataType, Vec<Vec<Option<DataType>>>> = HashMap::new();
+            let mut right_stream = TableScanStream::new(reader, right_meta)?;
+            while let Some(rrow) = right_stream.next_row()? {
+                if let Some(Some(key)) = rrow.values.get(*right_col) {
+                    build.entry(key.clone()).or_default().push(rrow.values);
+                }
+            }
+
+            let right_width = right_meta.schema.len();
+            let mut left_stream = TableScanStream::new(reader, left_meta)?;
+            let mut cur_left: Option<Vec<Option<DataType>>> = None;
+            let mut cur_matches: Vec<Vec<Option<DataType>>> = Vec::new();
+            let mut match_idx: usize = 0;
+
+            let rs = prepared.run_streaming_rows(|| loop {
+                if match_idx < cur_matches.len() {
+                    let lvals = cur_left.as_ref().unwrap();
+                    let rvals = &cur_matches[match_idx];
+                    match_idx += 1;
+                    let mut combined = Vec::with_capacity(lvals.len() + right_width);
+                    combined.extend(lvals.iter().cloned());
+                    combined.extend(rvals.iter().cloned());
+                    return Ok(Some(Row {
+                        id: 0,
+                        values: combined,
+                    }));
+                }
+                let Some(lrow) = left_stream.next_row()? else {
+                    return Ok(None);
+                };
+                if let Some(Some(key)) = lrow.values.get(*left_col) {
+                    if let Some(hits) = build.get(key) {
+                        cur_matches = hits.clone();
+                        cur_left = Some(lrow.values);
+                        match_idx = 0;
+                        continue;
+                    }
+                }
+                if *is_left_join {
+                    let mut combined = Vec::with_capacity(lrow.values.len() + right_width);
+                    combined.extend(lrow.values);
+                    combined.resize(combined.len() + right_width, None);
+                    return Ok(Some(Row {
+                        id: 0,
+                        values: combined,
+                    }));
+                }
+            })?;
+            Ok(Some(rs))
+        }
+
+        PhysicalPlan::PagedIndexNestedLoopJoin {
+            left_table,
+            left_qualifier,
+            right_table,
+            right_qualifier,
+            left_col,
+            right_index_root,
+            right_index_desc,
+            is_left_join,
+            ..
+        } => {
+            let left_meta = &catalog.tables[left_table];
+            let right_meta = &catalog.tables[right_table];
+            let sources = Sources::new(vec![
+                Source {
+                    qualifier: left_qualifier.clone(),
+                    table: Cow::Owned(left_meta.empty_table()),
+                    indexes: Vec::new(),
+                    rows_known: true,
+                },
+                Source {
+                    qualifier: right_qualifier.clone(),
+                    table: Cow::Owned(right_meta.empty_table()),
+                    indexes: Vec::new(),
+                    rows_known: true,
+                },
+            ]);
+            let prepared = Prepared::new(select, &sources)?;
+
+            let right_width = right_meta.schema.len();
+            let mut left_stream = TableScanStream::new(reader, left_meta)?;
+            let mut cur_left: Option<Vec<Option<DataType>>> = None;
+            let mut cur_rids: Vec<RowId> = Vec::new();
+            let mut rid_idx: usize = 0;
+
+            let rs = prepared.run_streaming_rows(|| loop {
+                while rid_idx < cur_rids.len() {
+                    let rid = cur_rids[rid_idx];
+                    rid_idx += 1;
+                    if let Some(rrow) = table_get_row(reader, right_meta, rid)? {
+                        let lvals = cur_left.as_ref().unwrap();
+                        let mut combined = Vec::with_capacity(lvals.len() + right_width);
+                        combined.extend(lvals.iter().cloned());
+                        combined.extend(rrow.values);
+                        return Ok(Some(Row {
+                            id: 0,
+                            values: combined,
+                        }));
+                    }
+                }
+                let Some(lrow) = left_stream.next_row()? else {
+                    return Ok(None);
+                };
+                if let Some(Some(key)) = lrow.values.get(*left_col) {
+                    let sv = to_storage_value(Some(key));
+                    let lo = encode_index_prefix_low(&[(&sv, *right_index_desc)]);
+                    let hi = encode_index_prefix_high(&[(&sv, *right_index_desc)]);
+                    let mut rids = index_scan_raw_range(
+                        reader,
+                        *right_index_root,
+                        Some(&lo),
+                        Some(&hi),
+                        false,
+                        usize::MAX,
+                    )?;
+                    if !rids.is_empty() {
+                        rids.sort_unstable();
+                        rids.dedup();
+                        cur_rids = rids;
+                        cur_left = Some(lrow.values);
+                        rid_idx = 0;
+                        continue;
+                    }
+                }
+                if *is_left_join {
+                    let mut combined = Vec::with_capacity(lrow.values.len() + right_width);
+                    combined.extend(lrow.values);
+                    combined.resize(combined.len() + right_width, None);
+                    return Ok(Some(Row {
+                        id: 0,
+                        values: combined,
+                    }));
+                }
+            })?;
+            Ok(Some(rs))
+        }
+
+        PhysicalPlan::FullTextIndexScan {
+            table,
+            qualifier,
+            fts_root,
+            query,
+            ..
+        } => {
+            let tmeta = &catalog.tables[table];
+            let rids = crate::core::fts::match_fts_index_row_ids(reader, *fts_root, query)?;
+            let mut mini = tmeta.empty_table();
+            mini.rows.reserve(rids.len());
+            for rid in rids {
+                if let Some(row) = table_get_row(reader, tmeta, rid)? {
+                    mini.rows.push(row);
+                }
+            }
+            Ok(Some(finish_single_table(select, qualifier, mini)?))
+        }
+
+        PhysicalPlan::VectorKnnScan {
+            table,
+            qualifier,
+            vector_root,
+            query_vec,
+            needed,
+            nulls_first,
+            col_not_null,
+            ..
+        } => {
+            let tmeta = &catalog.tables[table];
+            if *nulls_first && !*col_not_null {
+                let indexed = crate::core::vector::hnsw_paged_node_count(reader, *vector_root)?;
+                if indexed != Some(tmeta.row_count) {
+                    let sources = Sources::new(vec![Source {
+                        qualifier: qualifier.clone(),
+                        table: Cow::Owned(tmeta.empty_table()),
+                        indexes: Vec::new(),
+                        rows_known: true,
+                    }]);
+                    let prepared = Prepared::new(select, &sources)?;
+                    let mut stream = TableScanStream::new(reader, tmeta)?;
+                    return Ok(Some(prepared.run_streaming_rows(|| stream.next_row())?));
+                }
+            }
+            let ef = needed.saturating_mul(4).max(64);
+            let hits = crate::core::vector::hnsw_search_paged(
+                reader,
+                *vector_root,
+                query_vec,
+                *needed,
+                ef,
+            )?;
+            let mut mini = tmeta.empty_table();
+            mini.rows.reserve(hits.len());
+            for (rid, _) in hits {
+                if let Some(row) = table_get_row(reader, tmeta, rid)? {
                     mini.rows.push(row);
                 }
             }

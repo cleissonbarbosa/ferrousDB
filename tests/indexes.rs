@@ -262,10 +262,6 @@ fn those_that_make_no_sense_are_refused() {
             ),
             ("CREATE INDEX k ON v (a)", "'v' is a view, not a table"),
             (
-                "CREATE UNIQUE INDEX k ON t (a, b)",
-                "UNIQUE in CREATE INDEX",
-            ),
-            (
                 "CREATE INDEX k ON t (a NULLS LAST, b)",
                 "NULLS FIRST or LAST",
             ),

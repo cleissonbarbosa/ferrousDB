@@ -201,7 +201,6 @@ fn what_is_wrong_whatever_the_values_is_told_when_it_is_prepared() {
         "CREATE TABLE t (a INT DEFAULT ?)",
         "SELECT 1; SELECT 2",
         "SELECT ? FETCH FIRST 1 ROWS ONLY",
-        "UPDATE people SET score = ? RETURNING id",
     ] {
         assert!(db.prepare(sql).is_err(), "{sql}");
     }

@@ -19,13 +19,13 @@ use sqlparser::{
         ObjectName, Query, SelectItem as AstSelectItem, SetExpr, SetOperator, SetQuantifier,
         Statement, TableAlias, TableFactor, Value, WindowType,
     },
-    dialect::GenericDialect,
     parser::Parser,
 };
 
 use crate::core::{
     db::FerrousDB,
     error_handling::FerrousDBError,
+    parser::dialect::FerrousDialect,
     query::{ResultSet, Select},
     row::{DataType, Real},
     table::{ColumnSchema, Table},
@@ -277,24 +277,24 @@ fn validate_table_factor(tf: &TableFactor, depth: usize) -> Result<(), FerrousDB
 pub(crate) fn execute_advanced_sql(db: &FerrousDB, sql: &str) -> Result<ResultSet, FerrousDBError> {
     #[cfg(not(target_arch = "wasm32"))]
     if sql.len() > 128 {
-        let db_owned = db.clone();
-        let sql_owned = sql.to_string();
-        return std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
-            .spawn(move || execute_advanced_sql_inner(&db_owned, &sql_owned))
-            .map_err(FerrousDBError::IoError)?
-            .join()
-            .unwrap_or_else(|_| {
-                Err(FerrousDBError::Evaluation(
-                    "Advanced query evaluation aborted".to_string(),
-                ))
-            });
+        return std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(s, || execute_advanced_sql_inner(db, sql))
+                .map_err(FerrousDBError::IoError)?
+                .join()
+                .unwrap_or_else(|_| {
+                    Err(FerrousDBError::Evaluation(
+                        "Advanced query evaluation aborted".to_string(),
+                    ))
+                })
+        });
     }
     execute_advanced_sql_inner(db, sql)
 }
 
 fn execute_advanced_sql_inner(db: &FerrousDB, sql: &str) -> Result<ResultSet, FerrousDBError> {
-    let dialect = GenericDialect {};
+    let dialect = FerrousDialect;
     let stmts = Parser::new(&dialect)
         .with_recursion_limit(64)
         .try_with_sql(sql)
@@ -553,6 +553,18 @@ impl EvalCtx {
             for j in &mut twj.joins {
                 self.rewrite_table_factor(&mut j.relation)?;
             }
+        }
+
+        // 1b. Handle correlated subqueries (`EXISTS`, `IN (SELECT ...)`, scalar
+        //     subqueries referencing an outer FROM qualifier) per outer row!
+        if sel.from.len() == 1
+            && sel.from[0].joins.is_empty()
+            && !has_window_functions(&sel)
+            && sel.group_by == ast::GroupByExpr::Expressions(Vec::new(), Vec::new())
+            && sel.having.is_none()
+            && has_correlated_subquery(&sel)
+        {
+            return self.eval_correlated_select(&sel, outer_query);
         }
 
         // 2. Rewrite uncorrelated subqueries (`EXISTS`, `IN (SELECT ...)`, scalar `(SELECT ...)`)
@@ -1994,5 +2006,669 @@ fn eval_window_agg(
             Ok(best.cloned())
         }
         _ => unreachable!(),
+    }
+}
+
+// ===========================================================================
+// Correlated Subquery Support (`EXISTS`, `IN (SELECT ...)`, Scalar)
+// ===========================================================================
+
+/// Returns `true` if `sel` contains a subquery (`EXISTS`, `IN (SELECT ...)`,
+/// or scalar `(SELECT ...)`) in its `WHERE` or projection that references the
+/// outer `FROM` qualifier (or an outer table column not defined inside the
+/// subquery's own `FROM`).
+fn has_correlated_subquery(sel: &ast::Select) -> bool {
+    let Some((outer_table, outer_alias)) = single_from_target(sel) else {
+        return false;
+    };
+    let outer_qual = outer_alias.as_deref().unwrap_or(&outer_table);
+    let check_expr = |e: &Expr| expr_has_correlated_subquery(e, outer_qual);
+    if sel.selection.as_ref().is_some_and(check_expr) {
+        return true;
+    }
+    for item in &sel.projection {
+        match item {
+            AstSelectItem::UnnamedExpr(e) | AstSelectItem::ExprWithAlias { expr: e, .. }
+                if check_expr(e) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn single_from_target(sel: &ast::Select) -> Option<(String, Option<String>)> {
+    if sel.from.len() != 1 || !sel.from[0].joins.is_empty() {
+        return None;
+    }
+    if let TableFactor::Table { name, alias, .. } = &sel.from[0].relation {
+        let tname = name.0.last()?.value.clone();
+        let aname = alias.as_ref().map(|a| a.name.value.clone());
+        return Some((tname, aname));
+    }
+    None
+}
+
+fn expr_has_correlated_subquery(expr: &Expr, outer_qual: &str) -> bool {
+    match expr {
+        Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => {
+            query_references_qualifier(subquery, outer_qual)
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            expr_has_correlated_subquery(expr, outer_qual)
+                || query_references_qualifier(subquery, outer_qual)
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            expr_has_correlated_subquery(left, outer_qual)
+                || expr_has_correlated_subquery(right, outer_qual)
+        }
+        Expr::UnaryOp { expr: e, .. }
+        | Expr::Nested(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsNotTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsNotFalse(e) => expr_has_correlated_subquery(e, outer_qual),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_correlated_subquery(expr, outer_qual)
+                || expr_has_correlated_subquery(low, outer_qual)
+                || expr_has_correlated_subquery(high, outer_qual)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_has_correlated_subquery(expr, outer_qual)
+                || list
+                    .iter()
+                    .any(|e| expr_has_correlated_subquery(e, outer_qual))
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| expr_has_correlated_subquery(e, outer_qual))
+                || conditions
+                    .iter()
+                    .any(|e| expr_has_correlated_subquery(e, outer_qual))
+                || results
+                    .iter()
+                    .any(|e| expr_has_correlated_subquery(e, outer_qual))
+                || else_result
+                    .as_deref()
+                    .is_some_and(|e| expr_has_correlated_subquery(e, outer_qual))
+        }
+        Expr::Function(f) => {
+            if let FunctionArguments::List(list) = &f.args {
+                for arg in &list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(e),
+                        ..
+                    } = arg
+                    {
+                        if expr_has_correlated_subquery(e, outer_qual) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn query_references_qualifier(q: &Query, outer_qual: &str) -> bool {
+    match q.body.as_ref() {
+        SetExpr::Select(sel) => {
+            // If inner FROM re-declares the exact same qualifier, it shadows the outer one.
+            for twj in &sel.from {
+                if table_factor_qual(&twj.relation).as_deref() == Some(outer_qual) {
+                    return false;
+                }
+                for j in &twj.joins {
+                    if table_factor_qual(&j.relation).as_deref() == Some(outer_qual) {
+                        return false;
+                    }
+                }
+            }
+            if sel
+                .selection
+                .as_ref()
+                .is_some_and(|e| expr_references_qual(e, outer_qual))
+            {
+                return true;
+            }
+            if sel
+                .having
+                .as_ref()
+                .is_some_and(|e| expr_references_qual(e, outer_qual))
+            {
+                return true;
+            }
+            for item in &sel.projection {
+                match item {
+                    AstSelectItem::UnnamedExpr(e)
+                    | AstSelectItem::ExprWithAlias { expr: e, .. }
+                        if expr_references_qual(e, outer_qual) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        SetExpr::Query(inner) => query_references_qualifier(inner, outer_qual),
+        SetExpr::SetOperation { left, right, .. } => {
+            let lq = Query {
+                with: None,
+                body: left.clone(),
+                order_by: None,
+                limit: None,
+                limit_by: Vec::new(),
+                offset: None,
+                fetch: None,
+                locks: Vec::new(),
+                for_clause: None,
+                settings: None,
+                format_clause: None,
+            };
+            let rq = Query {
+                with: None,
+                body: right.clone(),
+                order_by: None,
+                limit: None,
+                limit_by: Vec::new(),
+                offset: None,
+                fetch: None,
+                locks: Vec::new(),
+                for_clause: None,
+                settings: None,
+                format_clause: None,
+            };
+            query_references_qualifier(&lq, outer_qual)
+                || query_references_qualifier(&rq, outer_qual)
+        }
+        _ => false,
+    }
+}
+
+fn table_factor_qual(tf: &TableFactor) -> Option<String> {
+    match tf {
+        TableFactor::Table { name, alias, .. } => alias
+            .as_ref()
+            .map(|a| a.name.value.clone())
+            .or_else(|| name.0.last().map(|i| i.value.clone())),
+        TableFactor::Derived { alias, .. } => alias.as_ref().map(|a| a.name.value.clone()),
+        _ => None,
+    }
+}
+
+fn expr_references_qual(expr: &Expr, outer_qual: &str) -> bool {
+    match expr {
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 => parts[0].value == outer_qual,
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            expr_references_qual(left, outer_qual) || expr_references_qual(right, outer_qual)
+        }
+        Expr::UnaryOp { expr: e, .. }
+        | Expr::Nested(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsNotTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsNotFalse(e) => expr_references_qual(e, outer_qual),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_qual(expr, outer_qual)
+                || expr_references_qual(low, outer_qual)
+                || expr_references_qual(high, outer_qual)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_references_qual(expr, outer_qual)
+                || list.iter().any(|e| expr_references_qual(e, outer_qual))
+        }
+        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
+            expr_references_qual(expr, outer_qual) || expr_references_qual(pattern, outer_qual)
+        }
+        Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => {
+            query_references_qualifier(subquery, outer_qual)
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            expr_references_qual(expr, outer_qual)
+                || query_references_qualifier(subquery, outer_qual)
+        }
+        Expr::Function(f) => {
+            if let FunctionArguments::List(list) = &f.args {
+                for arg in &list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(e),
+                        ..
+                    } = arg
+                    {
+                        if expr_references_qual(e, outer_qual) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| expr_references_qual(e, outer_qual))
+                || conditions
+                    .iter()
+                    .any(|e| expr_references_qual(e, outer_qual))
+                || results.iter().any(|e| expr_references_qual(e, outer_qual))
+                || else_result
+                    .as_deref()
+                    .is_some_and(|e| expr_references_qual(e, outer_qual))
+        }
+        _ => false,
+    }
+}
+
+fn subst_outer_in_query(
+    q: &mut Query,
+    outer_qual: &str,
+    row_map: &HashMap<String, Option<DataType>>,
+) {
+    if let SetExpr::Select(sel) = q.body.as_mut() {
+        for twj in &sel.from {
+            if table_factor_qual(&twj.relation).as_deref() == Some(outer_qual) {
+                return;
+            }
+            for j in &twj.joins {
+                if table_factor_qual(&j.relation).as_deref() == Some(outer_qual) {
+                    return;
+                }
+            }
+        }
+        if let Some(w) = &mut sel.selection {
+            subst_outer_in_expr(w, outer_qual, row_map);
+        }
+        if let Some(h) = &mut sel.having {
+            subst_outer_in_expr(h, outer_qual, row_map);
+        }
+        for item in &mut sel.projection {
+            match item {
+                AstSelectItem::UnnamedExpr(e) | AstSelectItem::ExprWithAlias { expr: e, .. } => {
+                    subst_outer_in_expr(e, outer_qual, row_map);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn subst_outer_in_expr(
+    expr: &mut Expr,
+    outer_qual: &str,
+    row_map: &HashMap<String, Option<DataType>>,
+) {
+    match expr {
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 && parts[0].value == outer_qual => {
+            if let Some(val) = row_map.get(&parts[1].value) {
+                *expr = datum_to_ast_expr(val.clone());
+            }
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            subst_outer_in_expr(left, outer_qual, row_map);
+            subst_outer_in_expr(right, outer_qual, row_map);
+        }
+        Expr::UnaryOp { expr: e, .. }
+        | Expr::Nested(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsNotTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsNotFalse(e) => subst_outer_in_expr(e, outer_qual, row_map),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            subst_outer_in_expr(e, outer_qual, row_map);
+            subst_outer_in_expr(low, outer_qual, row_map);
+            subst_outer_in_expr(high, outer_qual, row_map);
+        }
+        Expr::InList { expr: e, list, .. } => {
+            subst_outer_in_expr(e, outer_qual, row_map);
+            for item in list {
+                subst_outer_in_expr(item, outer_qual, row_map);
+            }
+        }
+        Expr::Like {
+            expr: e, pattern, ..
+        }
+        | Expr::ILike {
+            expr: e, pattern, ..
+        } => {
+            subst_outer_in_expr(e, outer_qual, row_map);
+            subst_outer_in_expr(pattern, outer_qual, row_map);
+        }
+        Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => {
+            subst_outer_in_query(subquery, outer_qual, row_map);
+        }
+        Expr::InSubquery {
+            expr: e, subquery, ..
+        } => {
+            subst_outer_in_expr(e, outer_qual, row_map);
+            subst_outer_in_query(subquery, outer_qual, row_map);
+        }
+        Expr::Function(f) => {
+            if let FunctionArguments::List(list) = &mut f.args {
+                for arg in &mut list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(e),
+                        ..
+                    } = arg
+                    {
+                        subst_outer_in_expr(e, outer_qual, row_map);
+                    }
+                }
+            }
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            if let Some(op) = operand {
+                subst_outer_in_expr(op, outer_qual, row_map);
+            }
+            for c in conditions {
+                subst_outer_in_expr(c, outer_qual, row_map);
+            }
+            for r in results {
+                subst_outer_in_expr(r, outer_qual, row_map);
+            }
+            if let Some(el) = else_result {
+                subst_outer_in_expr(el, outer_qual, row_map);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl EvalCtx {
+    fn eval_correlated_select(
+        &mut self,
+        sel: &ast::Select,
+        outer_query: &Query,
+    ) -> Result<ResultSet, FerrousDBError> {
+        let (outer_table, outer_alias) = single_from_target(sel).ok_or_else(|| {
+            FerrousDBError::ParseError("Correlated subquery requires a table in FROM".to_string())
+        })?;
+        let outer_qual = outer_alias.as_deref().unwrap_or(&outer_table).to_string();
+
+        // Read all rows of the outer table (or view).
+        let outer_rs = if let Some(tbl) = self.db.tables.get(&outer_table) {
+            ResultSet {
+                columns: tbl.schema.iter().map(|c| c.name.clone()).collect(),
+                rows: tbl.rows.iter().map(|r| r.values.clone()).collect(),
+            }
+        } else {
+            let scan_q = format!(
+                "SELECT * FROM {}",
+                crate::core::expr::names::sql_name(&outer_table)
+            );
+            let parsed = crate::core::parser::sql_parser::parse_sql(&scan_q)?;
+            if let crate::core::parser::command::SQLCommand::SelectFrom(s) = parsed {
+                self.db.select(&s)?
+            } else {
+                return Err(FerrousDBError::TableNotFound(outer_table));
+            }
+        };
+
+        let mut out_cols: Option<Vec<String>> = None;
+        let mut out_rows: Vec<Vec<Option<DataType>>> = Vec::new();
+        let single_row_table = self.next_temp_name("corr");
+
+        // Build column schema for the single-row ephemeral table.
+        let schema: Vec<ColumnSchema> = if let Some(tbl) = self.db.tables.get(&outer_table) {
+            tbl.schema.clone()
+        } else {
+            outer_rs
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    ColumnSchema::new(c.clone(), infer_col_type(&outer_rs.rows, i).to_string())
+                })
+                .collect()
+        };
+
+        // Determine output column names from projection if zero outer rows exist.
+        if outer_rs.rows.is_empty() {
+            let mut cols = Vec::new();
+            for item in &sel.projection {
+                match item {
+                    AstSelectItem::Wildcard(_) | AstSelectItem::QualifiedWildcard(_, _) => {
+                        cols.extend(outer_rs.columns.iter().cloned());
+                    }
+                    AstSelectItem::UnnamedExpr(e) => cols.push(e.to_string()),
+                    AstSelectItem::ExprWithAlias { alias, .. } => cols.push(alias.value.clone()),
+                }
+            }
+            return Ok(ResultSet {
+                columns: cols,
+                rows: Vec::new(),
+            });
+        }
+
+        for row_vals in &outer_rs.rows {
+            let mut row_map: HashMap<String, Option<DataType>> = HashMap::new();
+            for (cname, val) in outer_rs.columns.iter().zip(row_vals.iter()) {
+                row_map.insert(cname.clone(), val.clone());
+            }
+
+            let mut row_sel = sel.clone();
+            // Point outer FROM to our 1-row temp table while keeping its alias!
+            row_sel.from[0].relation = TableFactor::Table {
+                name: ObjectName(vec![ast::Ident::new(single_row_table.clone())]),
+                alias: Some(TableAlias {
+                    name: ast::Ident::new(outer_qual.clone()),
+                    columns: Vec::new(),
+                }),
+                args: None,
+                with_hints: Vec::new(),
+                version: None,
+                with_ordinality: false,
+                partitions: Vec::new(),
+            };
+
+            // Substitute outer references inside every subquery in WHERE and projection,
+            // then evaluate those subqueries!
+            if let Some(w) = &mut row_sel.selection {
+                subst_subqueries_outer(w, &outer_qual, &row_map);
+                self.rewrite_subqueries_in_expr(w)?;
+            }
+            for item in &mut row_sel.projection {
+                match item {
+                    AstSelectItem::UnnamedExpr(e)
+                    | AstSelectItem::ExprWithAlias { expr: e, .. } => {
+                        subst_subqueries_outer(e, &outer_qual, &row_map);
+                        self.rewrite_subqueries_in_expr(e)?;
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut tmp_tbl = Table::new(single_row_table.clone(), schema.clone());
+            tmp_tbl.add_row(row_vals.clone())?;
+            self.db.tables.insert(single_row_table.clone(), tmp_tbl);
+
+            let plain_q = Query {
+                with: None,
+                body: Box::new(SetExpr::Select(Box::new(row_sel))),
+                order_by: None,
+                limit: None,
+                limit_by: Vec::new(),
+                offset: None,
+                fetch: None,
+                locks: Vec::new(),
+                for_clause: None,
+                settings: None,
+                format_clause: None,
+            };
+            let parsed = Select::from_ast(&plain_q)?;
+            let row_rs = self.db.select(&parsed)?;
+            if out_cols.is_none() {
+                // Use original SQL text for unnamed subquery columns for SQLite compatibility.
+                let mut cols = Vec::with_capacity(row_rs.columns.len());
+                let mut col_idx = 0usize;
+                for item in &sel.projection {
+                    match item {
+                        AstSelectItem::Wildcard(_) | AstSelectItem::QualifiedWildcard(_, _) => {
+                            for c in &outer_rs.columns {
+                                cols.push(c.clone());
+                                col_idx += 1;
+                            }
+                        }
+                        AstSelectItem::UnnamedExpr(e) if expr_has_advanced(e) => {
+                            cols.push(e.to_string());
+                            col_idx += 1;
+                        }
+                        _ => {
+                            if let Some(c) = row_rs.columns.get(col_idx) {
+                                cols.push(c.clone());
+                            }
+                            col_idx += 1;
+                        }
+                    }
+                }
+                out_cols = Some(cols);
+            }
+            out_rows.extend(row_rs.rows);
+        }
+        self.db.tables.remove(&single_row_table);
+
+        let mut out = ResultSet {
+            columns: out_cols.unwrap_or_default(),
+            rows: out_rows,
+        };
+        if sel.distinct.is_some() {
+            let mut seen = HashSet::new();
+            out.rows.retain(|r| seen.insert(r.clone()));
+        }
+        if let Some(ob) = &outer_query.order_by {
+            apply_result_order_by(&mut out, &ob.exprs)?;
+        }
+        apply_limit_offset(
+            &mut out,
+            outer_query.limit.as_ref(),
+            outer_query.offset.as_ref(),
+        )?;
+        Ok(out)
+    }
+}
+
+/// Substitutes outer-row references ONLY inside nested subqueries within `expr`
+/// (leaving references in the outer expression itself intact for normal binding).
+fn subst_subqueries_outer(
+    expr: &mut Expr,
+    outer_qual: &str,
+    row_map: &HashMap<String, Option<DataType>>,
+) {
+    match expr {
+        Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => {
+            subst_outer_in_query(subquery, outer_qual, row_map);
+        }
+        Expr::InSubquery {
+            expr: e, subquery, ..
+        } => {
+            subst_subqueries_outer(e, outer_qual, row_map);
+            subst_outer_in_query(subquery, outer_qual, row_map);
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            subst_subqueries_outer(left, outer_qual, row_map);
+            subst_subqueries_outer(right, outer_qual, row_map);
+        }
+        Expr::UnaryOp { expr: e, .. }
+        | Expr::Nested(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsNotTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsNotFalse(e) => subst_subqueries_outer(e, outer_qual, row_map),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            subst_subqueries_outer(e, outer_qual, row_map);
+            subst_subqueries_outer(low, outer_qual, row_map);
+            subst_subqueries_outer(high, outer_qual, row_map);
+        }
+        Expr::InList { expr: e, list, .. } => {
+            subst_subqueries_outer(e, outer_qual, row_map);
+            for item in list {
+                subst_subqueries_outer(item, outer_qual, row_map);
+            }
+        }
+        Expr::Function(f) => {
+            if let FunctionArguments::List(list) = &mut f.args {
+                for arg in &mut list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(e),
+                        ..
+                    } = arg
+                    {
+                        subst_subqueries_outer(e, outer_qual, row_map);
+                    }
+                }
+            }
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            if let Some(op) = operand {
+                subst_subqueries_outer(op, outer_qual, row_map);
+            }
+            for c in conditions {
+                subst_subqueries_outer(c, outer_qual, row_map);
+            }
+            for r in results {
+                subst_subqueries_outer(r, outer_qual, row_map);
+            }
+            if let Some(el) = else_result {
+                subst_subqueries_outer(el, outer_qual, row_map);
+            }
+        }
+        _ => {}
     }
 }

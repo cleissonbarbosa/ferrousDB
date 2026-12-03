@@ -18,41 +18,72 @@ extern "C" {
 typedef struct FerrousDbHandle FerrousDbHandle;
 typedef struct FerrousConnHandle FerrousConnHandle;
 typedef struct FerrousResultHandle FerrousResultHandle;
+typedef struct FerrousStmtHandle FerrousStmtHandle;
 
-/* Status codes */
-#define FERROUS_OK 0
-#define FERROUS_ERR 1
+/* Status & granular error codes */
+#define FERROUS_OK             0
+#define FERROUS_ERR            1
+#define FERROUS_ERR_SYNTAX     2
+#define FERROUS_ERR_CONSTRAINT 3
+#define FERROUS_ERR_TYPE       4
+#define FERROUS_ERR_NOT_FOUND  5
+#define FERROUS_ERR_BUSY       6
+#define FERROUS_ERR_READONLY   7
+#define FERROUS_ERR_CONFLICT   8
+#define FERROUS_ERR_IO         9
 
 /* Cell value types */
-#define FERROUS_TYPE_NULL 0
+#define FERROUS_TYPE_NULL    0
 #define FERROUS_TYPE_INTEGER 1
-#define FERROUS_TYPE_REAL 2
-#define FERROUS_TYPE_TEXT 3
+#define FERROUS_TYPE_REAL    2
+#define FERROUS_TYPE_TEXT    3
 #define FERROUS_TYPE_BOOLEAN 4
-#define FERROUS_TYPE_BLOB 5
+#define FERROUS_TYPE_BLOB    5
 
 /* Version string (static, do not free) */
 const char *ferrous_version(void);
 
-/* Thread-local last error message (owned C string, free with ferrous_string_free; NULL if none) */
+/* Thread-local last error message & typed code */
 char *ferrous_last_error(void);
+int32_t ferrous_last_error_code(void);
 void ferrous_string_free(char *s);
 
-/* Database lifecycle */
+/* Database lifecycle & WAL maintenance */
 FerrousDbHandle *ferrous_open(const char *path);
 FerrousDbHandle *ferrous_open_in_memory(void);
 FerrousDbHandle *ferrous_open_encrypted(const char *path, const uint8_t key[32]);
+int32_t ferrous_checkpoint(const FerrousDbHandle *db, int32_t truncate);
 void ferrous_close(FerrousDbHandle *db);
 
-/* Connections */
+/* Connections & transactions */
 FerrousConnHandle *ferrous_connect(const FerrousDbHandle *db);
+int32_t ferrous_begin(FerrousConnHandle *conn);
+int32_t ferrous_begin_concurrent(FerrousConnHandle *conn);
+int32_t ferrous_commit(FerrousConnHandle *conn);
+int32_t ferrous_rollback(FerrousConnHandle *conn);
 void ferrous_conn_close(FerrousConnHandle *conn);
 
-/* Statement execution (returns FERROUS_OK or FERROUS_ERR; optional out_affected) */
+/* Ad-hoc statement execution (returns FERROUS_OK or FERROUS_ERR_*; optional out_affected) */
 int32_t ferrous_execute(FerrousConnHandle *conn, const char *sql, int64_t *out_affected);
 
-/* Queries (returns NULL on error; check ferrous_last_error) */
+/* Ad-hoc queries (returns NULL on error; check ferrous_last_error / ferrous_last_error_code) */
 FerrousResultHandle *ferrous_query(const FerrousConnHandle *conn, const char *sql);
+
+/* Prepared statements (1-based parameter indices matching ?1, ?2, ...) */
+FerrousStmtHandle *ferrous_prepare(const FerrousConnHandle *conn, const char *sql);
+size_t ferrous_stmt_param_count(const FerrousStmtHandle *stmt);
+int32_t ferrous_stmt_bind_null(FerrousStmtHandle *stmt, size_t index);
+int32_t ferrous_stmt_bind_int(FerrousStmtHandle *stmt, size_t index, int64_t val);
+int32_t ferrous_stmt_bind_real(FerrousStmtHandle *stmt, size_t index, double val);
+int32_t ferrous_stmt_bind_bool(FerrousStmtHandle *stmt, size_t index, int32_t val);
+int32_t ferrous_stmt_bind_text(FerrousStmtHandle *stmt, size_t index, const char *val, size_t len);
+int32_t ferrous_stmt_bind_blob(FerrousStmtHandle *stmt, size_t index, const uint8_t *val, size_t len);
+void ferrous_stmt_clear_bindings(FerrousStmtHandle *stmt);
+int32_t ferrous_stmt_execute(FerrousStmtHandle *stmt, FerrousConnHandle *conn, int64_t *out_affected);
+FerrousResultHandle *ferrous_stmt_query(const FerrousStmtHandle *stmt, const FerrousConnHandle *conn);
+void ferrous_stmt_free(FerrousStmtHandle *stmt);
+
+/* Result set inspection */
 size_t ferrous_result_row_count(const FerrousResultHandle *res);
 size_t ferrous_result_col_count(const FerrousResultHandle *res);
 char *ferrous_result_col_name(const FerrousResultHandle *res, size_t col);
@@ -61,6 +92,8 @@ int64_t ferrous_result_cell_int(const FerrousResultHandle *res, size_t row, size
 double ferrous_result_cell_real(const FerrousResultHandle *res, size_t row, size_t col);
 int32_t ferrous_result_cell_bool(const FerrousResultHandle *res, size_t row, size_t col);
 char *ferrous_result_cell_text(const FerrousResultHandle *res, size_t row, size_t col);
+/* Borrowed pointer into ResultSet (valid until ferrous_result_free); NULL if cell is not a BLOB. */
+const uint8_t *ferrous_result_cell_blob(const FerrousResultHandle *res, size_t row, size_t col, size_t *out_len);
 void ferrous_result_free(FerrousResultHandle *res);
 
 #ifdef __cplusplus

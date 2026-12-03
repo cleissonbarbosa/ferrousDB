@@ -13,7 +13,8 @@ pub mod vfs;
 pub mod wal;
 
 pub use async_io::{
-    block_on, spawn_blocking_future, AsyncVfs, AsyncVfsFile, BoxFuture, ThreadedAsyncVfs,
+    block_on, io_worker_count, spawn_blocking_future, AsyncVfs, AsyncVfsFile, BoxFuture,
+    ThreadedAsyncVfs,
 };
 pub use btree::{IndexBTree, IndexCursor, TableBTree, TableCursor};
 pub use catalog::{
@@ -30,5 +31,7 @@ pub use record::{
     decode_index_entry_rowid, decode_record, encode_index_entry, encode_index_prefix_high,
     encode_index_prefix_low, encode_index_prefix_raw, encode_record, RowId, StorageValue,
 };
-pub use vfs::{FaultInjectVfs, MemoryVfs, OpenFlags, OsVfs, Vfs, VfsFile};
+pub use vfs::{
+    DynVfs, DynVfsBackend, DynVfsFile, FaultInjectVfs, MemoryVfs, OpenFlags, OsVfs, Vfs, VfsFile,
+};
 pub use wal::{CheckpointMode, CheckpointStats, ReadSnapshot, SyncMode, Wal, WalFrameRecord};

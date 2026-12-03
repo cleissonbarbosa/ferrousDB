@@ -304,6 +304,14 @@ impl<V: Vfs> Pager<V> {
 
     /// Acquires a point-in-time read snapshot. Multiple readers run concurrently.
     pub fn begin_read(self: &Arc<Self>) -> Result<ReadView<V>> {
+        // Check for external-process WAL commits ONLY when no in-process writer
+        // or checkpoint holds the write slot and no active readers exist,
+        // avoiding any race with concurrent in-process commits or checkpoints.
+        if let Ok(busy) = self.write_busy.try_lock() {
+            if !*busy && self.wal.refresh_if_changed_idle()? {
+                self.pool.lock().unwrap().clear();
+            }
+        }
         let snapshot = self.wal.begin_read();
         let page0 = self.read_page_under_snapshot(&snapshot, 0)?;
         let header = DbHeader::decode(&page0)?;
@@ -363,10 +371,14 @@ impl<V: Vfs> Pager<V> {
         }
 
         // Refresh WAL index only if another process appended/reset frames since our last write.
-        if let Err(err) = self.wal.refresh_if_changed() {
-            let _ = self.db_file.unlock();
-            self.release_write_slot();
-            return Err(err);
+        match self.wal.refresh_if_changed() {
+            Ok(true) => self.pool.lock().unwrap().clear(),
+            Ok(false) => {}
+            Err(err) => {
+                let _ = self.db_file.unlock();
+                self.release_write_slot();
+                return Err(err);
+            }
         }
 
         let snapshot = self.wal.begin_read();
@@ -421,7 +433,9 @@ impl<V: Vfs> Pager<V> {
         if self.options.read_only {
             return Err(StorageError::ReadOnly);
         }
-        let _ = self.wal.refresh_if_changed();
+        if self.wal.refresh_if_changed()? {
+            self.pool.lock().unwrap().clear();
+        }
         let snapshot = self.wal.begin_read();
         let page0 = self.read_page_under_snapshot(&snapshot, 0)?;
         let header = DbHeader::decode(&page0)?;
@@ -511,6 +525,70 @@ impl<V: Vfs> Pager<V> {
         }
         self.release_write_slot();
         res
+    }
+
+    /// Atomically replaces the entire main database image with a freshly
+    /// compacted v2 byte slice (used by `VACUUM`), truncating trailing pages,
+    /// resetting the WAL, and clearing the buffer pool.
+    pub fn replace_from_bytes(&self, compacted: &[u8]) -> Result<()> {
+        if self.options.read_only {
+            return Err(StorageError::ReadOnly);
+        }
+        let header = DbHeader::decode(compacted)?;
+        if header.page_size as usize != self.page_size {
+            return Err(StorageError::Corrupt(format!(
+                "vacuum image page size mismatch ({} != {})",
+                header.page_size, self.page_size
+            )));
+        }
+        let expected_len = (header.total_pages as usize) * self.page_size;
+        if compacted.len() != expected_len {
+            return Err(StorageError::Corrupt(format!(
+                "vacuum image length mismatch ({} != {expected_len})",
+                compacted.len()
+            )));
+        }
+
+        let deadline = Deadline::after(self.options.busy_timeout);
+        self.acquire_write_slot(deadline)?;
+        loop {
+            match self.db_file.try_lock_exclusive() {
+                Ok(true) => break,
+                Ok(false) => {
+                    if deadline.expired() {
+                        self.release_write_slot();
+                        return Err(StorageError::Busy);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => {
+                    self.release_write_slot();
+                    return Err(err.into());
+                }
+            }
+        }
+
+        let result = (|| {
+            // Ensure no active readers before overwriting the main DB file & resetting WAL.
+            self.wal.reset_empty()?;
+            for pid in 0..header.total_pages {
+                let start = (pid as usize) * self.page_size;
+                let page_slice = &compacted[start..start + self.page_size];
+                self.db_file
+                    .write_all_at(u64::from(pid) * self.page_size as u64, page_slice)?;
+            }
+            self.db_file.set_len(compacted.len() as u64)?;
+            if self.options.sync_mode != SyncMode::Off {
+                self.db_file.sync_all()?;
+                let _ = self.vfs.sync_dir(&self.db_path);
+            }
+            self.pool.lock().unwrap().clear();
+            Ok(())
+        })();
+
+        let _ = self.db_file.unlock();
+        self.release_write_slot();
+        result
     }
 
     /// Copies a consistent database image (post-checkpoint) to `dest`.
@@ -824,6 +902,88 @@ impl<V: Vfs> WriteTx<V> {
         !self.dirty.is_empty()
     }
 
+    /// Acquires the exclusive commit slot for an optimistic concurrent
+    /// transaction ([`Pager::begin_concurrent_write`]), validates page-level
+    /// and allocation-level First-Committer-Wins conflicts, and advances the
+    /// underlying snapshot to the latest committed WAL state so non-conflicting
+    /// catalog entries can be merged onto the latest Page 1 before [`WriteTx::commit`].
+    pub fn prepare_concurrent_commit(&mut self) -> Result<()> {
+        if !self.concurrent || self.holds_write_lock {
+            return Ok(());
+        }
+        let deadline = Deadline::after(self.pager.options.busy_timeout);
+        self.pager.acquire_write_slot(deadline)?;
+        loop {
+            match self.pager.db_file.try_lock_exclusive() {
+                Ok(true) => break,
+                Ok(false) => {
+                    if deadline.expired() {
+                        self.pager.release_write_slot();
+                        return Err(StorageError::Busy);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => {
+                    self.pager.release_write_slot();
+                    return Err(err.into());
+                }
+            }
+        }
+        self.holds_write_lock = true;
+        if self.pager.wal.refresh_if_changed()? {
+            self.pager.pool.lock().unwrap().clear();
+        }
+
+        // Validate First-Committer-Wins page conflict detection!
+        let Some(modified) = self
+            .pager
+            .wal
+            .pages_modified_since(self.begin_generation, self.begin_frame)
+        else {
+            return Err(StorageError::Conflict(
+                "WAL was checkpointed/reset during concurrent transaction".into(),
+            ));
+        };
+        if !modified.is_empty() {
+            let latest_snap = self.pager.wal.begin_read();
+            let latest_p0 = self.pager.read_page_under_snapshot(&latest_snap, 0)?;
+            let latest_hdr = DbHeader::decode(&latest_p0)?;
+
+            // Check direct page overlap (excluding Page 0 header which we merge).
+            for &pid in self.dirty.keys() {
+                if pid != 0 && modified.contains(&pid) {
+                    return Err(StorageError::Conflict(format!(
+                        "page {pid} was modified by a concurrent transaction"
+                    )));
+                }
+            }
+            // Check conflicting page allocations or freelist/schema mutations.
+            let i_allocated = self.header.total_pages > self.begin_total_pages;
+            let they_allocated = latest_hdr.total_pages > self.begin_total_pages;
+            if i_allocated && they_allocated {
+                return Err(StorageError::Conflict(
+                    "concurrent page allocation conflict".into(),
+                ));
+            }
+            if self.header.freelist_head != latest_hdr.freelist_head
+                && self.header.freelist_head != self.snapshot_header()?.freelist_head
+            {
+                return Err(StorageError::Conflict(
+                    "concurrent freelist modification conflict".into(),
+                ));
+            }
+            // Carry forward latest header counters and advance snapshot so
+            // subsequent catalog flush merges cleanly onto the latest Page 1.
+            self.header.total_pages = self.header.total_pages.max(latest_hdr.total_pages);
+            self.header.change_counter = latest_hdr.change_counter;
+            self.header.next_object_id = self.header.next_object_id.max(latest_hdr.next_object_id);
+            self.header.schema_cookie = self.header.schema_cookie.max(latest_hdr.schema_cookie);
+            self.header.catalog_root = latest_hdr.catalog_root;
+            self.snapshot = Some(latest_snap);
+        }
+        Ok(())
+    }
+
     /// Commits all dirty pages and the updated Page 0 header atomically to the
     /// WAL and triggers passive auto-checkpoint if the threshold is reached.
     ///
@@ -837,73 +997,7 @@ impl<V: Vfs> WriteTx<V> {
         }
 
         if self.concurrent && !self.holds_write_lock {
-            let deadline = Deadline::after(self.pager.options.busy_timeout);
-            self.pager.acquire_write_slot(deadline)?;
-            loop {
-                match self.pager.db_file.try_lock_exclusive() {
-                    Ok(true) => break,
-                    Ok(false) => {
-                        if deadline.expired() {
-                            self.pager.release_write_slot();
-                            return Err(StorageError::Busy);
-                        }
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(err) => {
-                        self.pager.release_write_slot();
-                        return Err(err.into());
-                    }
-                }
-            }
-            self.holds_write_lock = true;
-            self.pager.wal.refresh_if_changed()?;
-
-            // Validate First-Committer-Wins page conflict detection!
-            let Some(modified) = self
-                .pager
-                .wal
-                .pages_modified_since(self.begin_generation, self.begin_frame)
-            else {
-                return Err(StorageError::Conflict(
-                    "WAL was checkpointed/reset during concurrent transaction".into(),
-                ));
-            };
-            if !modified.is_empty() {
-                // Read latest committed header to merge non-conflicting metadata.
-                let latest_snap = self.pager.wal.begin_read();
-                let latest_p0 = self.pager.read_page_under_snapshot(&latest_snap, 0)?;
-                let latest_hdr = DbHeader::decode(&latest_p0)?;
-
-                // Check direct page overlap (excluding Page 0 header which we merge).
-                for &pid in self.dirty.keys() {
-                    if pid != 0 && modified.contains(&pid) {
-                        return Err(StorageError::Conflict(format!(
-                            "page {pid} was modified by a concurrent transaction"
-                        )));
-                    }
-                }
-                // Check conflicting page allocations or freelist/schema mutations.
-                let i_allocated = self.header.total_pages > self.begin_total_pages;
-                let they_allocated = latest_hdr.total_pages > self.begin_total_pages;
-                if i_allocated && they_allocated {
-                    return Err(StorageError::Conflict(
-                        "concurrent page allocation conflict".into(),
-                    ));
-                }
-                if self.header.freelist_head != latest_hdr.freelist_head
-                    && self.header.freelist_head != self.snapshot_header()?.freelist_head
-                {
-                    return Err(StorageError::Conflict(
-                        "concurrent freelist modification conflict".into(),
-                    ));
-                }
-                // Carry forward latest header counters when non-conflicting.
-                self.header.total_pages = self.header.total_pages.max(latest_hdr.total_pages);
-                self.header.change_counter = latest_hdr.change_counter;
-                self.header.next_object_id =
-                    self.header.next_object_id.max(latest_hdr.next_object_id);
-                self.header.schema_cookie = self.header.schema_cookie.max(latest_hdr.schema_cookie);
-            }
+            self.prepare_concurrent_commit()?;
         }
 
         self.header.change_counter = self.header.change_counter.wrapping_add(1);
@@ -1091,5 +1185,28 @@ mod tests {
             let _ = view.read_page(p).unwrap();
         }
         assert!(pager.cached_pages() <= 32);
+    }
+
+    #[test]
+    fn external_wal_commit_is_observed_by_other_pager_readers() {
+        let vfs = Arc::new(MemoryVfs::new());
+        let p1 = Pager::open(Arc::clone(&vfs), "shared.ferrous", OpenOptions::default()).unwrap();
+        let p2 = Pager::open(Arc::clone(&vfs), "shared.ferrous", OpenOptions::default()).unwrap();
+
+        let initial_pages = p2.begin_read().unwrap().header().total_pages;
+        assert_eq!(initial_pages, 2);
+
+        // Writer on p1 allocates a new page and commits to WAL.
+        {
+            let mut tx = p1.begin_write().unwrap();
+            let pid = tx.allocate_page().unwrap();
+            let buf = tx.page_mut(pid).unwrap();
+            SlottedPageMut::init(buf, PageKind::TableLeaf);
+            tx.commit().unwrap();
+        }
+
+        // Independent pager handle p2 refreshes WAL automatically on begin_read().
+        let view2 = p2.begin_read().unwrap();
+        assert_eq!(view2.header().total_pages, 3);
     }
 }

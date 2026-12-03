@@ -1,6 +1,6 @@
 use crate::core::alter::Alteration;
 use crate::core::index::{IndexKey, IndexType};
-use crate::core::query::Select;
+use crate::core::query::{Select, SelectItem};
 use crate::{
     core::{
         table::{ColumnSchema, TableConstraint},
@@ -10,6 +10,18 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+/// Conflict resolution action for `INSERT OR IGNORE`, `INSERT OR REPLACE` /
+/// `REPLACE INTO`, and `INSERT ... ON CONFLICT (...) DO NOTHING | DO UPDATE`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConflictAction {
+    Ignore,
+    Replace,
+    DoUpdate {
+        target_cols: Vec<String>,
+        assignments: HashMap<String, Assignment>,
+    },
+}
 
 /// What an UPDATE sets a column to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,5 +168,45 @@ pub enum SQLCommand {
         column: String,
         metric: String,
         if_not_exists: bool,
+    },
+    /// `VACUUM`: compacts the database file, removing freelist fragmentation.
+    Vacuum,
+    /// Extended `PRAGMA` introspection/configuration commands (`table_info`,
+    /// `index_list`, `user_version`, `journal_mode`, `integrity_check`,
+    /// `foreign_key_check`).
+    Pragma {
+        name: String,
+        arg: Option<String>,
+    },
+    /// `CREATE UNIQUE INDEX [IF NOT EXISTS] [name] ON table [USING ...] (...) [WHERE ...]`.
+    CreateUniqueIndex {
+        name: Option<String>,
+        table: String,
+        keys: Vec<IndexKey>,
+        condition: Option<String>,
+        index_type: IndexType,
+        if_not_exists: bool,
+    },
+    /// `INSERT` with `OR IGNORE`, `OR REPLACE` / `REPLACE INTO`, `ON CONFLICT`,
+    /// and/or `RETURNING`.
+    InsertUpsert {
+        table: String,
+        columns: Option<Vec<String>>,
+        rows: Vec<Vec<Inserted>>,
+        conflict: Option<ConflictAction>,
+        returning: Option<Vec<SelectItem>>,
+    },
+    /// `UPDATE ... RETURNING ...`.
+    UpdateReturning {
+        table: String,
+        assignments: HashMap<String, Assignment>,
+        condition: Option<String>,
+        returning: Vec<SelectItem>,
+    },
+    /// `DELETE ... RETURNING ...`.
+    DeleteReturning {
+        table: String,
+        condition: Option<String>,
+        returning: Vec<SelectItem>,
     },
 }

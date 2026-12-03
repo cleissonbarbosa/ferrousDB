@@ -297,7 +297,7 @@ mod tests {
             // NULL in SQLite.
             "SELECT 1/0",
             "SELECT 'a' ILIKE 'A'",
-            "INSERT INTO t VALUES (3, 'z') ON CONFLICT DO NOTHING",
+            "INSERT OR FAIL INTO t VALUES (3, 'z')",
             "SELECT count(*) FROM t",
         ]
         .iter()
@@ -335,10 +335,10 @@ mod tests {
         // Once the tables differ, later statements are not blamed for it.
         assert_eq!(pair.run("INSERT INTO t VALUES ('c')").kind, Kind::Same);
 
-        // RETURNING gives rows in SQLite, and changes the table all the same.
+        // INSERT ... SELECT ... RETURNING gives rows in SQLite, and changes the table all the same.
         let mut pair = Pair::in_memory();
         pair.run("CREATE TABLE t (a INTEGER)");
-        let returning = pair.run("INSERT INTO t VALUES (1) RETURNING a");
+        let returning = pair.run("INSERT INTO t SELECT 1 RETURNING a");
         assert_eq!(returning.kind, Kind::Unsupported);
         let after = pair.run("INSERT INTO t VALUES (2)");
         assert_eq!(after.kind, Kind::Same, "{after:?}");

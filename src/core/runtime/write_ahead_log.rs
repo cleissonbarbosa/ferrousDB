@@ -191,6 +191,37 @@ impl WriteAheadLog {
                     sql_name(column)
                 ))
             }
+            SQLCommand::Vacuum => LogEntry::Command("VACUUM".to_string()),
+            SQLCommand::Pragma { name, arg } => LogEntry::Command(match arg {
+                Some(v) => format!("PRAGMA {name} = {v}"),
+                None => format!("PRAGMA {name}"),
+            }),
+            SQLCommand::CreateUniqueIndex {
+                name,
+                table,
+                keys,
+                condition,
+                index_type,
+                ..
+            } => {
+                let mut text = String::from("CREATE UNIQUE INDEX ");
+                if let Some(name) = name {
+                    text.push_str(name);
+                    text.push(' ');
+                }
+                let index = Index::on(table.clone(), keys.clone(), condition.clone(), *index_type);
+                text.push_str(&format!("ON {table} {}", index.on_sql()));
+                LogEntry::Command(text)
+            }
+            SQLCommand::InsertUpsert { table, .. } => {
+                LogEntry::Command(format!("INSERT (UPSERT/RETURNING) INTO {table}"))
+            }
+            SQLCommand::UpdateReturning { table, .. } => {
+                LogEntry::Command(format!("UPDATE {table} RETURNING"))
+            }
+            SQLCommand::DeleteReturning { table, .. } => {
+                LogEntry::Command(format!("DELETE FROM {table} RETURNING"))
+            }
         };
 
         let entry_str = serde_json::to_string(&entry)?;

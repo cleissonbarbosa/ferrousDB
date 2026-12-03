@@ -20,31 +20,39 @@ paged B+Tree + Write-Ahead Log (WAL) storage engine. Organized as a Cargo worksp
   are `INTEGER`, `REAL`, `TEXT`, `BOOLEAN`, `BLOB`, and `VECTOR`.
 - **Triggers:** `AFTER INSERT`, `UPDATE` or `DELETE`, for each row.
 - **Views:** `CREATE` and `DROP VIEW`. They are read-only.
-- **Data:** `INSERT` of one or many rows, `UPDATE`, `DELETE`, `NULL`, and generated columns
-  (`GENERATED ALWAYS AS (...)`, `STORED` or `VIRTUAL`).
+- **Data:** `INSERT` of one or many rows, `INSERT OR IGNORE`, `INSERT OR REPLACE` / `REPLACE INTO`,
+  `INSERT ... ON CONFLICT (...) DO NOTHING | DO UPDATE SET ...` (`excluded.<col>`), `UPDATE`,
+  `DELETE`, `RETURNING`, `NULL`, and generated columns (`GENERATED ALWAYS AS (...)`, `STORED` or `VIRTUAL`).
 - **Queries:** `JOIN`, `LEFT JOIN`, `RIGHT JOIN`, `FULL OUTER JOIN` and `CROSS JOIN`, `WHERE`,
   `DISTINCT`, `GROUP BY`, `HAVING`, `ORDER BY` (with `COLLATE`), `LIMIT`, `OFFSET`, `COUNT`,
   `SUM`, `AVG`, `TOTAL`, `MIN`, `MAX`, `GROUP_CONCAT`, `STRING_AGG`, `rowid`, CTEs
   (`WITH` and `WITH RECURSIVE`), set operations (`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`),
-  subqueries (`FROM (SELECT ...)`, `IN (SELECT ...)`, `EXISTS`, scalar), and window functions
-  (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, window
-  `SUM`/`COUNT`/`AVG`/`MIN`/`MAX`).
+  uncorrelated & correlated subqueries (`FROM (SELECT ...)`, `IN (SELECT ...)`, `EXISTS`, scalar),
+  and window functions (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`,
+  window `SUM`/`COUNT`/`AVG`/`MIN`/`MAX`).
 - **Expressions:** arithmetic, the bits of numbers, `||`, `LIKE`, `GLOB`, `IS`, `IN`, `BETWEEN`,
   `COLLATE`, `CASE`, `CAST`, `->` and `->>`, SQLite's functions of text (`TRIM`, `INSTR`,
   `PRINTF`, ...), numbers (`ROUND`, `MOD`, ...), dates (`DATE`, `STRFTIME`, ...) and JSON
-  (`JSON_OBJECT`, `JSON_EXTRACT`, ...), plus Full-Text (`FTS_MATCH`, `FTS_SCORE`) and Vector
-  (`VEC`, `VEC_DIMS`, `VEC_NORM`, `VEC_COSINE_DISTANCE`, `VEC_L2_DISTANCE`, `VEC_DOT`) functions.
-- **Transactions & Concurrency:** `BEGIN`, `BEGIN CONCURRENT` (optimistic MVCC with
+  (`JSON_OBJECT`, `JSON_EXTRACT`, ...), plus Full-Text (`FTS_MATCH` with prefix `*` & `-negation`,
+  `FTS_SCORE`) and Vector (`VEC`, `VEC_DIMS`, `VEC_NORM`, `VEC_COSINE_DISTANCE`, `VEC_L2_DISTANCE`,
+  `VEC_DOT`) functions.
+- **Transactions & Concurrency:** `BEGIN`, `BEGIN CONCURRENT` (paged optimistic MVCC with
   First-Committer-Wins conflict detection), `COMMIT`, `ROLLBACK` and named savepoints.
-- **Indexes & Optimizer:** `CREATE INDEX` (single & composite), `CREATE FULLTEXT INDEX` (persisted
-  BM25 inverted index), `CREATE VECTOR INDEX` (persisted HNSW graph with cosine/L2 metrics),
-  `ANALYZE` statistics, cost-based query planner, streaming Top-N executor, and `EXPLAIN QUERY PLAN`.
+- **Indexes, Maintenance & Optimizer:** `CREATE [UNIQUE] INDEX` (single & composite),
+  `CREATE FULLTEXT INDEX` (persisted zero-row-fetch BM25 inverted index), `CREATE VECTOR INDEX`
+  (incremental binary per-node HNSW graph with cosine/L2 metrics), `ANALYZE` statistics,
+  `VACUUM`, `PRAGMA` introspection (`table_info`, `index_list`, `user_version`, `journal_mode`,
+  `integrity_check`, `foreign_key_check`), virtual `sqlite_schema`/`sqlite_master`, cost-based
+  query planner (streaming scans, paged Hash/Index joins, Top-N heap, FTS & HNSW KNN routing),
+  and `EXPLAIN QUERY PLAN`.
 - **Security, Replication & Async:** transparent XChaCha20-Poly1305 encryption at rest
-  (`Database::open_encrypted`), Change Data Capture (`Database::subscribe_cdc`), physical WAL
-  frame replication (`export_wal_frames_since` / `apply_wal_frames`), and runtime-agnostic
+  (`Database::open_encrypted`), bounded Change Data Capture (`Database::subscribe_cdc` /
+  `subscribe_cdc_bounded`), physical WAL frame replication (`export_wal_frames_since` /
+  `apply_wal_frames`), pluggable `DynVfsBackend` (`Database::open_with_vfs`), and runtime-agnostic
   `AsyncDatabase` + `AsyncVfs`.
-- **Ecosystem & Library:** C-ABI (`crates/ferrous-ffi`), WebAssembly (`crates/ferrous-wasm`),
-  statement parameters, prepared statements, batch row edits, integrity check and database copy.
+- **Ecosystem & Library:** C-ABI (`crates/ferrous-ffi`, with prepared statements, BLOBs & typed error
+  codes), paged WebAssembly runtime (`crates/ferrous-wasm`, with OPFS random-access backend),
+  statement parameters, fast-path prepared statements, batch row edits, integrity check and database copy.
 - **GUI:** grid to sort, filter and edit rows, with changes reviewed as SQL before they
   are written; SQL editor; schema editor and diagram; views; import and export of CSV,
   JSON and SQL.

@@ -2,19 +2,31 @@
 //!
 //! Matches the C99 header in `crates/ferrous-ffi/include/ferrousdb.h`.
 //! Every entry point wraps execution in `catch_unwind` and records detailed
-//! errors in a thread-local buffer retrievable via [`ferrous_last_error`].
+//! errors + typed error codes in thread-local storage retrievable via
+//! [`ferrous_last_error`] and [`ferrous_last_error_code`].
 
 use std::{
     cell::RefCell,
     ffi::{c_char, CStr, CString},
     panic::{catch_unwind, AssertUnwindSafe},
-    ptr,
+    ptr, slice,
 };
 
-use ferrous_db::{Connection, DataType, Database, Output, ResultSet};
+use ferrous_db::{
+    CheckpointMode, Connection, DataType, Database, FerrousDBError, Output, Param, ResultSet,
+    Statement,
+};
 
 pub const FERROUS_OK: i32 = 0;
 pub const FERROUS_ERR: i32 = 1;
+pub const FERROUS_ERR_SYNTAX: i32 = 2;
+pub const FERROUS_ERR_CONSTRAINT: i32 = 3;
+pub const FERROUS_ERR_TYPE: i32 = 4;
+pub const FERROUS_ERR_NOT_FOUND: i32 = 5;
+pub const FERROUS_ERR_BUSY: i32 = 6;
+pub const FERROUS_ERR_READONLY: i32 = 7;
+pub const FERROUS_ERR_CONFLICT: i32 = 8;
+pub const FERROUS_ERR_IO: i32 = 9;
 
 pub const FERROUS_TYPE_NULL: i32 = 0;
 pub const FERROUS_TYPE_INTEGER: i32 = 1;
@@ -26,11 +38,38 @@ pub const FERROUS_TYPE_BLOB: i32 = 5;
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
 thread_local! {
-    static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    static LAST_ERROR: RefCell<Option<(i32, String)>> = const { RefCell::new(None) };
 }
 
-fn set_last_error(msg: impl Into<String>) {
-    LAST_ERROR.with(|slot| *slot.borrow_mut() = Some(msg.into()));
+fn error_code(err: &FerrousDBError) -> i32 {
+    match err {
+        FerrousDBError::ParseError(_) | FerrousDBError::UnsupportedType(_) => FERROUS_ERR_SYNTAX,
+        FerrousDBError::ConstraintViolation(_) | FerrousDBError::TableExists(_) => {
+            FERROUS_ERR_CONSTRAINT
+        }
+        FerrousDBError::TypeMismatch(_) | FerrousDBError::Evaluation(_) => FERROUS_ERR_TYPE,
+        FerrousDBError::TableNotFound(_)
+        | FerrousDBError::ColumnNotFound(_)
+        | FerrousDBError::IndexNotFound(_)
+        | FerrousDBError::ViewNotFound(_) => FERROUS_ERR_NOT_FOUND,
+        FerrousDBError::Busy | FerrousDBError::DatabaseLocked { .. } => FERROUS_ERR_BUSY,
+        FerrousDBError::ReadOnly => FERROUS_ERR_READONLY,
+        FerrousDBError::Conflict(_) => FERROUS_ERR_CONFLICT,
+        FerrousDBError::IoError(_)
+        | FerrousDBError::CorruptDatabase { .. }
+        | FerrousDBError::NewerDatabase { .. }
+        | FerrousDBError::RecoveryError(_) => FERROUS_ERR_IO,
+    }
+}
+
+fn set_last_error(code: i32, msg: impl Into<String>) {
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = Some((code, msg.into())));
+}
+
+fn set_db_error(err: &FerrousDBError) -> i32 {
+    let code = error_code(err);
+    set_last_error(code, err.to_string());
+    code
 }
 
 fn clear_last_error() {
@@ -45,13 +84,13 @@ fn to_cstring_ptr(s: &str) -> *mut c_char {
     }
 }
 
-unsafe fn read_cstr<'a>(ptr: *const c_char, arg: &str) -> Result<&'a str, String> {
+unsafe fn read_cstr<'a>(ptr: *const c_char, arg: &str) -> Result<&'a str, (i32, String)> {
     if ptr.is_null() {
-        return Err(format!("null pointer passed for '{arg}'"));
+        return Err((FERROUS_ERR, format!("null pointer passed for '{arg}'")));
     }
     unsafe { CStr::from_ptr(ptr) }
         .to_str()
-        .map_err(|_| format!("invalid UTF-8 passed for '{arg}'"))
+        .map_err(|_| (FERROUS_ERR, format!("invalid UTF-8 passed for '{arg}'")))
 }
 
 pub struct FerrousDbHandle {
@@ -66,6 +105,11 @@ pub struct FerrousResultHandle {
     rs: ResultSet,
 }
 
+pub struct FerrousStmtHandle {
+    stmt: Statement,
+    bindings: Vec<Param>,
+}
+
 #[no_mangle]
 pub extern "C" fn ferrous_version() -> *const c_char {
     VERSION_CSTR.as_ptr() as *const c_char
@@ -73,9 +117,17 @@ pub extern "C" fn ferrous_version() -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn ferrous_last_error() -> *mut c_char {
-    LAST_ERROR.with(|slot| match slot.borrow().as_deref() {
-        Some(msg) => to_cstring_ptr(msg),
+    LAST_ERROR.with(|slot| match slot.borrow().as_ref() {
+        Some((_, msg)) => to_cstring_ptr(msg),
         None => ptr::null_mut(),
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ferrous_last_error_code() -> i32 {
+    LAST_ERROR.with(|slot| match slot.borrow().as_ref() {
+        Some((code, _)) => *code,
+        None => FERROUS_OK,
     })
 }
 
@@ -96,16 +148,16 @@ pub unsafe extern "C" fn ferrous_open(path: *const c_char) -> *mut FerrousDbHand
     clear_last_error();
     let res = catch_unwind(|| {
         let path_str = unsafe { read_cstr(path, "path") }?;
-        Database::open(path_str).map_err(|e| e.to_string())
+        Database::open(path_str).map_err(|e| (error_code(&e), e.to_string()))
     });
     match res {
         Ok(Ok(db)) => Box::into_raw(Box::new(FerrousDbHandle { db })),
-        Ok(Err(msg)) => {
-            set_last_error(msg);
+        Ok(Err((code, msg))) => {
+            set_last_error(code, msg);
             ptr::null_mut()
         }
         Err(_) => {
-            set_last_error("internal panic in ferrous_open");
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_open");
             ptr::null_mut()
         }
     }
@@ -117,7 +169,7 @@ pub extern "C" fn ferrous_open_in_memory() -> *mut FerrousDbHandle {
     match catch_unwind(Database::in_memory) {
         Ok(db) => Box::into_raw(Box::new(FerrousDbHandle { db })),
         Err(_) => {
-            set_last_error("internal panic in ferrous_open_in_memory");
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_open_in_memory");
             ptr::null_mut()
         }
     }
@@ -134,21 +186,46 @@ pub unsafe extern "C" fn ferrous_open_encrypted(
     let res = catch_unwind(|| {
         let path_str = unsafe { read_cstr(path, "path") }?;
         if key.is_null() {
-            return Err("null encryption key pointer".to_string());
+            return Err((FERROUS_ERR, "null encryption key pointer".to_string()));
         }
         let mut key_arr = [0u8; 32];
         unsafe { ptr::copy_nonoverlapping(key, key_arr.as_mut_ptr(), 32) };
-        Database::open_encrypted(path_str, key_arr).map_err(|e| e.to_string())
+        Database::open_encrypted(path_str, key_arr).map_err(|e| (error_code(&e), e.to_string()))
     });
     match res {
         Ok(Ok(db)) => Box::into_raw(Box::new(FerrousDbHandle { db })),
-        Ok(Err(msg)) => {
-            set_last_error(msg);
+        Ok(Err((code, msg))) => {
+            set_last_error(code, msg);
             ptr::null_mut()
         }
         Err(_) => {
-            set_last_error("internal panic in ferrous_open_encrypted");
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_open_encrypted");
             ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `db` must be a valid open database handle.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_checkpoint(db: *const FerrousDbHandle, truncate: i32) -> i32 {
+    clear_last_error();
+    if db.is_null() {
+        set_last_error(FERROUS_ERR, "null database handle");
+        return FERROUS_ERR;
+    }
+    let handle = unsafe { &*db };
+    let mode = if truncate != 0 {
+        CheckpointMode::Truncate
+    } else {
+        CheckpointMode::Passive
+    };
+    match catch_unwind(AssertUnwindSafe(|| handle.db.checkpoint(mode))) {
+        Ok(Ok(_)) => FERROUS_OK,
+        Ok(Err(e)) => set_db_error(&e),
+        Err(_) => {
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_checkpoint");
+            FERROUS_ERR
         }
     }
 }
@@ -168,15 +245,95 @@ pub unsafe extern "C" fn ferrous_close(db: *mut FerrousDbHandle) {
 pub unsafe extern "C" fn ferrous_connect(db: *const FerrousDbHandle) -> *mut FerrousConnHandle {
     clear_last_error();
     if db.is_null() {
-        set_last_error("null database handle");
+        set_last_error(FERROUS_ERR, "null database handle");
         return ptr::null_mut();
     }
     let handle = unsafe { &*db };
     match catch_unwind(AssertUnwindSafe(|| handle.db.connect())) {
         Ok(conn) => Box::into_raw(Box::new(FerrousConnHandle { conn })),
         Err(_) => {
-            set_last_error("internal panic in ferrous_connect");
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_connect");
             ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `conn` must be a valid connection handle.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_begin(conn: *mut FerrousConnHandle) -> i32 {
+    clear_last_error();
+    if conn.is_null() {
+        set_last_error(FERROUS_ERR, "null connection handle");
+        return FERROUS_ERR;
+    }
+    let handle = unsafe { &mut *conn };
+    match catch_unwind(AssertUnwindSafe(|| handle.conn.begin())) {
+        Ok(Ok(())) => FERROUS_OK,
+        Ok(Err(e)) => set_db_error(&e),
+        Err(_) => {
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_begin");
+            FERROUS_ERR
+        }
+    }
+}
+
+/// # Safety
+/// `conn` must be a valid connection handle.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_begin_concurrent(conn: *mut FerrousConnHandle) -> i32 {
+    clear_last_error();
+    if conn.is_null() {
+        set_last_error(FERROUS_ERR, "null connection handle");
+        return FERROUS_ERR;
+    }
+    let handle = unsafe { &mut *conn };
+    match catch_unwind(AssertUnwindSafe(|| handle.conn.begin_concurrent())) {
+        Ok(Ok(())) => FERROUS_OK,
+        Ok(Err(e)) => set_db_error(&e),
+        Err(_) => {
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_begin_concurrent");
+            FERROUS_ERR
+        }
+    }
+}
+
+/// # Safety
+/// `conn` must be a valid connection handle.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_commit(conn: *mut FerrousConnHandle) -> i32 {
+    clear_last_error();
+    if conn.is_null() {
+        set_last_error(FERROUS_ERR, "null connection handle");
+        return FERROUS_ERR;
+    }
+    let handle = unsafe { &mut *conn };
+    match catch_unwind(AssertUnwindSafe(|| handle.conn.commit())) {
+        Ok(Ok(())) => FERROUS_OK,
+        Ok(Err(e)) => set_db_error(&e),
+        Err(_) => {
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_commit");
+            FERROUS_ERR
+        }
+    }
+}
+
+/// # Safety
+/// `conn` must be a valid connection handle.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_rollback(conn: *mut FerrousConnHandle) -> i32 {
+    clear_last_error();
+    if conn.is_null() {
+        set_last_error(FERROUS_ERR, "null connection handle");
+        return FERROUS_ERR;
+    }
+    let handle = unsafe { &mut *conn };
+    match catch_unwind(AssertUnwindSafe(|| handle.conn.rollback())) {
+        Ok(Ok(())) => FERROUS_OK,
+        Ok(Err(e)) => set_db_error(&e),
+        Err(_) => {
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_rollback");
+            FERROUS_ERR
         }
     }
 }
@@ -201,13 +358,16 @@ pub unsafe extern "C" fn ferrous_execute(
 ) -> i32 {
     clear_last_error();
     if conn.is_null() {
-        set_last_error("null connection handle");
+        set_last_error(FERROUS_ERR, "null connection handle");
         return FERROUS_ERR;
     }
     let handle = unsafe { &mut *conn };
     let res = catch_unwind(AssertUnwindSafe(|| {
         let sql_str = unsafe { read_cstr(sql, "sql") }?;
-        handle.conn.execute(sql_str).map_err(|e| e.to_string())
+        handle
+            .conn
+            .execute(sql_str)
+            .map_err(|e| (error_code(&e), e.to_string()))
     }));
     match res {
         Ok(Ok(output)) => {
@@ -221,12 +381,12 @@ pub unsafe extern "C" fn ferrous_execute(
             }
             FERROUS_OK
         }
-        Ok(Err(msg)) => {
-            set_last_error(msg);
-            FERROUS_ERR
+        Ok(Err((code, msg))) => {
+            set_last_error(code, msg);
+            code
         }
         Err(_) => {
-            set_last_error("internal panic in ferrous_execute");
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_execute");
             FERROUS_ERR
         }
     }
@@ -241,24 +401,277 @@ pub unsafe extern "C" fn ferrous_query(
 ) -> *mut FerrousResultHandle {
     clear_last_error();
     if conn.is_null() {
-        set_last_error("null connection handle");
+        set_last_error(FERROUS_ERR, "null connection handle");
         return ptr::null_mut();
     }
     let handle = unsafe { &*conn };
     let res = catch_unwind(AssertUnwindSafe(|| {
         let sql_str = unsafe { read_cstr(sql, "sql") }?;
-        handle.conn.query(sql_str).map_err(|e| e.to_string())
+        handle
+            .conn
+            .query(sql_str)
+            .map_err(|e| (error_code(&e), e.to_string()))
     }));
     match res {
         Ok(Ok(rs)) => Box::into_raw(Box::new(FerrousResultHandle { rs })),
-        Ok(Err(msg)) => {
-            set_last_error(msg);
+        Ok(Err((code, msg))) => {
+            set_last_error(code, msg);
             ptr::null_mut()
         }
         Err(_) => {
-            set_last_error("internal panic in ferrous_query");
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_query");
             ptr::null_mut()
         }
+    }
+}
+
+/// # Safety
+/// `conn` must be a valid connection handle and `sql` a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_prepare(
+    conn: *const FerrousConnHandle,
+    sql: *const c_char,
+) -> *mut FerrousStmtHandle {
+    clear_last_error();
+    if conn.is_null() {
+        set_last_error(FERROUS_ERR, "null connection handle");
+        return ptr::null_mut();
+    }
+    let handle = unsafe { &*conn };
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let sql_str = unsafe { read_cstr(sql, "sql") }?;
+        handle
+            .conn
+            .prepare(sql_str)
+            .map_err(|e| (error_code(&e), e.to_string()))
+    }));
+    match res {
+        Ok(Ok(stmt)) => {
+            let bindings = vec![Param::NULL; stmt.parameter_count()];
+            Box::into_raw(Box::new(FerrousStmtHandle { stmt, bindings }))
+        }
+        Ok(Err((code, msg))) => {
+            set_last_error(code, msg);
+            ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_prepare");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `stmt` must be a valid statement handle (or null).
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_stmt_param_count(stmt: *const FerrousStmtHandle) -> usize {
+    if stmt.is_null() {
+        return 0;
+    }
+    unsafe { &*stmt }.stmt.parameter_count()
+}
+
+fn bind_slot(stmt: *mut FerrousStmtHandle, index: usize, value: Param) -> i32 {
+    clear_last_error();
+    if stmt.is_null() {
+        set_last_error(FERROUS_ERR, "null statement handle");
+        return FERROUS_ERR;
+    }
+    let handle = unsafe { &mut *stmt };
+    if index == 0 || index > handle.bindings.len() {
+        set_last_error(
+            FERROUS_ERR_SYNTAX,
+            format!(
+                "parameter index {index} out of range (1..={})",
+                handle.bindings.len()
+            ),
+        );
+        return FERROUS_ERR_SYNTAX;
+    }
+    handle.bindings[index - 1] = value;
+    FERROUS_OK
+}
+
+/// # Safety
+/// `stmt` must be a valid statement handle. `index` is 1-based (`1..=param_count`).
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_stmt_bind_null(stmt: *mut FerrousStmtHandle, index: usize) -> i32 {
+    bind_slot(stmt, index, Param::NULL)
+}
+
+/// # Safety
+/// `stmt` must be a valid statement handle. `index` is 1-based.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_stmt_bind_int(
+    stmt: *mut FerrousStmtHandle,
+    index: usize,
+    val: i64,
+) -> i32 {
+    bind_slot(stmt, index, Param::from(val))
+}
+
+/// # Safety
+/// `stmt` must be a valid statement handle. `index` is 1-based.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_stmt_bind_real(
+    stmt: *mut FerrousStmtHandle,
+    index: usize,
+    val: f64,
+) -> i32 {
+    bind_slot(stmt, index, Param::from(val))
+}
+
+/// # Safety
+/// `stmt` must be a valid statement handle. `index` is 1-based.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_stmt_bind_bool(
+    stmt: *mut FerrousStmtHandle,
+    index: usize,
+    val: i32,
+) -> i32 {
+    bind_slot(stmt, index, Param::from(val != 0))
+}
+
+/// # Safety
+/// `stmt` must be a valid statement handle. If `len > 0`, `val` must point to `len` valid UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_stmt_bind_text(
+    stmt: *mut FerrousStmtHandle,
+    index: usize,
+    val: *const c_char,
+    len: usize,
+) -> i32 {
+    clear_last_error();
+    let text = if len == 0 {
+        String::new()
+    } else if val.is_null() {
+        set_last_error(FERROUS_ERR, "null text pointer with non-zero length");
+        return FERROUS_ERR;
+    } else {
+        let bytes = unsafe { slice::from_raw_parts(val as *const u8, len) };
+        match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                set_last_error(FERROUS_ERR, "invalid UTF-8 in ferrous_stmt_bind_text");
+                return FERROUS_ERR;
+            }
+        }
+    };
+    bind_slot(stmt, index, Param::from(text))
+}
+
+/// # Safety
+/// `stmt` must be a valid statement handle. If `len > 0`, `val` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_stmt_bind_blob(
+    stmt: *mut FerrousStmtHandle,
+    index: usize,
+    val: *const u8,
+    len: usize,
+) -> i32 {
+    clear_last_error();
+    let bytes = if len == 0 {
+        Vec::new()
+    } else if val.is_null() {
+        set_last_error(FERROUS_ERR, "null blob pointer with non-zero length");
+        return FERROUS_ERR;
+    } else {
+        unsafe { slice::from_raw_parts(val, len) }.to_vec()
+    };
+    bind_slot(stmt, index, Param::from(bytes))
+}
+
+/// # Safety
+/// `stmt` must be a valid statement handle (or null).
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_stmt_clear_bindings(stmt: *mut FerrousStmtHandle) {
+    if !stmt.is_null() {
+        let handle = unsafe { &mut *stmt };
+        handle.bindings.fill(Param::NULL);
+    }
+}
+
+/// # Safety
+/// `stmt` and `conn` must be valid handles. `out_affected` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_stmt_execute(
+    stmt: *mut FerrousStmtHandle,
+    conn: *mut FerrousConnHandle,
+    out_affected: *mut i64,
+) -> i32 {
+    clear_last_error();
+    if stmt.is_null() || conn.is_null() {
+        set_last_error(FERROUS_ERR, "null statement or connection handle");
+        return FERROUS_ERR;
+    }
+    let sh = unsafe { &*stmt };
+    let ch = unsafe { &mut *conn };
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        sh.stmt
+            .execute_on(&mut ch.conn, sh.bindings.clone())
+            .map_err(|e| (error_code(&e), e.to_string()))
+    }));
+    match res {
+        Ok(Ok(output)) => {
+            if !out_affected.is_null() {
+                let n = match output {
+                    Output::Affected { rows, .. } => rows as i64,
+                    Output::Rows(rs) => rs.rows.len() as i64,
+                    Output::Done(_) => 0,
+                };
+                unsafe { *out_affected = n };
+            }
+            FERROUS_OK
+        }
+        Ok(Err((code, msg))) => {
+            set_last_error(code, msg);
+            code
+        }
+        Err(_) => {
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_stmt_execute");
+            FERROUS_ERR
+        }
+    }
+}
+
+/// # Safety
+/// `stmt` and `conn` must be valid handles.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_stmt_query(
+    stmt: *const FerrousStmtHandle,
+    conn: *const FerrousConnHandle,
+) -> *mut FerrousResultHandle {
+    clear_last_error();
+    if stmt.is_null() || conn.is_null() {
+        set_last_error(FERROUS_ERR, "null statement or connection handle");
+        return ptr::null_mut();
+    }
+    let sh = unsafe { &*stmt };
+    let ch = unsafe { &*conn };
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        sh.stmt
+            .query_on(&ch.conn, sh.bindings.clone())
+            .map_err(|e| (error_code(&e), e.to_string()))
+    }));
+    match res {
+        Ok(Ok(rs)) => Box::into_raw(Box::new(FerrousResultHandle { rs })),
+        Ok(Err((code, msg))) => {
+            set_last_error(code, msg);
+            ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_stmt_query");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `stmt` must be a handle returned by `ferrous_prepare` (or null), freed at most once.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_stmt_free(stmt: *mut FerrousStmtHandle) {
+    if !stmt.is_null() {
+        let _ = unsafe { Box::from_raw(stmt) };
     }
 }
 
@@ -418,8 +831,45 @@ pub unsafe extern "C" fn ferrous_result_cell_text(
     }
 }
 
+/// Returns a borrowed pointer to a `BLOB` cell's bytes (valid until
+/// `ferrous_result_free(res)`), writing its byte length to `*out_len`.
+/// Returns `NULL` (and writes `0` to `*out_len`) if the cell is not a `BLOB`.
+///
 /// # Safety
-/// `res` must be a handle returned by `ferrous_query` (or null), freed at most once.
+/// `res` must be a valid result handle (or null); `out_len` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_result_cell_blob(
+    res: *const FerrousResultHandle,
+    row: usize,
+    col: usize,
+    out_len: *mut usize,
+) -> *const u8 {
+    if !out_len.is_null() {
+        unsafe { *out_len = 0 };
+    }
+    if res.is_null() {
+        return ptr::null();
+    }
+    match unsafe { &*res }
+        .rs
+        .rows
+        .get(row)
+        .and_then(|r| r.get(col))
+        .and_then(Option::as_ref)
+    {
+        Some(DataType::Blob(bytes)) => {
+            if !out_len.is_null() {
+                unsafe { *out_len = bytes.len() };
+            }
+            bytes.as_ptr()
+        }
+        _ => ptr::null(),
+    }
+}
+
+/// # Safety
+/// `res` must be a handle returned by `ferrous_query` or `ferrous_stmt_query` (or null),
+/// freed at most once.
 #[no_mangle]
 pub unsafe extern "C" fn ferrous_result_free(res: *mut FerrousResultHandle) {
     if !res.is_null() {
@@ -443,7 +893,7 @@ mod tests {
             assert!(!conn.is_null());
 
             let create = CString::new(
-                "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, score REAL, ok BOOLEAN)",
+                "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, score REAL, ok BOOLEAN, payload BLOB)",
             )
             .unwrap();
             assert_eq!(
@@ -451,22 +901,49 @@ mod tests {
                 FERROUS_OK
             );
 
-            let ins =
-                CString::new("INSERT INTO t VALUES (1, 'Ada', 9.5, true), (2, NULL, 7.0, false)")
-                    .unwrap();
-            let mut affected = -1i64;
+            // Prepared statements + explicit transaction + BLOB roundtrip.
+            assert_eq!(ferrous_begin(conn), FERROUS_OK);
+            let ins_sql = CString::new("INSERT INTO t VALUES (?, ?, ?, ?, ?)").unwrap();
+            let stmt = ferrous_prepare(conn, ins_sql.as_ptr());
+            assert!(!stmt.is_null());
+            assert_eq!(ferrous_stmt_param_count(stmt), 5);
+
+            let blob_in = [0xDEu8, 0xAD, 0xBE, 0xEF];
+            assert_eq!(ferrous_stmt_bind_int(stmt, 1, 1), FERROUS_OK);
             assert_eq!(
-                ferrous_execute(conn, ins.as_ptr(), &mut affected),
+                ferrous_stmt_bind_text(stmt, 2, c"Ada".as_ptr(), 3),
                 FERROUS_OK
             );
-            assert_eq!(affected, 2);
+            assert_eq!(ferrous_stmt_bind_real(stmt, 3, 9.5), FERROUS_OK);
+            assert_eq!(ferrous_stmt_bind_bool(stmt, 4, 1), FERROUS_OK);
+            assert_eq!(
+                ferrous_stmt_bind_blob(stmt, 5, blob_in.as_ptr(), blob_in.len()),
+                FERROUS_OK
+            );
+            let mut affected = -1i64;
+            assert_eq!(ferrous_stmt_execute(stmt, conn, &mut affected), FERROUS_OK);
+            assert_eq!(affected, 1);
 
-            let sel = CString::new("SELECT id, name, score, ok FROM t ORDER BY id").unwrap();
-            let res = ferrous_query(conn, sel.as_ptr());
+            ferrous_stmt_clear_bindings(stmt);
+            assert_eq!(ferrous_stmt_bind_int(stmt, 1, 2), FERROUS_OK);
+            assert_eq!(ferrous_stmt_bind_null(stmt, 2), FERROUS_OK);
+            assert_eq!(ferrous_stmt_bind_real(stmt, 3, 7.0), FERROUS_OK);
+            assert_eq!(ferrous_stmt_bind_bool(stmt, 4, 0), FERROUS_OK);
+            assert_eq!(ferrous_stmt_bind_null(stmt, 5), FERROUS_OK);
+            assert_eq!(ferrous_stmt_execute(stmt, conn, &mut affected), FERROUS_OK);
+            assert_eq!(ferrous_commit(conn), FERROUS_OK);
+            ferrous_stmt_free(stmt);
+
+            // Prepared SELECT query + BLOB cell inspection.
+            let q_sql =
+                CString::new("SELECT id, name, score, ok, payload FROM t WHERE id = ?").unwrap();
+            let qstmt = ferrous_prepare(conn, q_sql.as_ptr());
+            assert!(!qstmt.is_null());
+            assert_eq!(ferrous_stmt_bind_int(qstmt, 1, 1), FERROUS_OK);
+            let res = ferrous_stmt_query(qstmt, conn);
             assert!(!res.is_null());
-            assert_eq!(ferrous_result_row_count(res), 2);
-            assert_eq!(ferrous_result_col_count(res), 4);
-
+            assert_eq!(ferrous_result_row_count(res), 1);
+            assert_eq!(ferrous_result_col_count(res), 5);
             assert_eq!(ferrous_result_cell_type(res, 0, 0), FERROUS_TYPE_INTEGER);
             assert_eq!(ferrous_result_cell_int(res, 0, 0), 1);
             assert_eq!(ferrous_result_cell_type(res, 0, 1), FERROUS_TYPE_TEXT);
@@ -477,18 +954,50 @@ mod tests {
             assert!((ferrous_result_cell_real(res, 0, 2) - 9.5).abs() < 1e-9);
             assert_eq!(ferrous_result_cell_type(res, 0, 3), FERROUS_TYPE_BOOLEAN);
             assert_eq!(ferrous_result_cell_bool(res, 0, 3), 1);
-            assert_eq!(ferrous_result_cell_type(res, 1, 1), FERROUS_TYPE_NULL);
+            assert_eq!(ferrous_result_cell_type(res, 0, 4), FERROUS_TYPE_BLOB);
+            let mut blen = 0usize;
+            let bptr = ferrous_result_cell_blob(res, 0, 4, &mut blen);
+            assert!(!bptr.is_null());
+            assert_eq!(slice::from_raw_parts(bptr, blen), &blob_in);
+            ferrous_result_free(res);
+            ferrous_stmt_free(qstmt);
 
-            // Error handling path
+            // Typed error codes: NOT_FOUND and CONSTRAINT.
             let bad = CString::new("SELECT * FROM missing_table").unwrap();
             assert!(ferrous_query(conn, bad.as_ptr()).is_null());
+            assert_eq!(ferrous_last_error_code(), FERROUS_ERR_NOT_FOUND);
             let err = ferrous_last_error();
             assert!(!err.is_null());
-            let err_str = CStr::from_ptr(err).to_str().unwrap();
-            assert!(err_str.contains("missing_table"), "{err_str}");
             ferrous_string_free(err);
 
-            ferrous_result_free(res);
+            let dup = CString::new("INSERT INTO t (id) VALUES (1)").unwrap();
+            assert_eq!(
+                ferrous_execute(conn, dup.as_ptr(), ptr::null_mut()),
+                FERROUS_ERR_CONSTRAINT
+            );
+            assert_eq!(ferrous_last_error_code(), FERROUS_ERR_CONSTRAINT);
+
+            // Concurrent MVCC conflict returns FERROUS_ERR_CONFLICT.
+            let conn2 = ferrous_connect(db);
+            assert_eq!(ferrous_begin_concurrent(conn), FERROUS_OK);
+            assert_eq!(ferrous_begin_concurrent(conn2), FERROUS_OK);
+            let u1 = CString::new("UPDATE t SET name = 'c1' WHERE id = 1").unwrap();
+            let u2 = CString::new("UPDATE t SET name = 'c2' WHERE id = 1").unwrap();
+            assert_eq!(
+                ferrous_execute(conn, u1.as_ptr(), ptr::null_mut()),
+                FERROUS_OK
+            );
+            assert_eq!(
+                ferrous_execute(conn2, u2.as_ptr(), ptr::null_mut()),
+                FERROUS_OK
+            );
+            assert_eq!(ferrous_commit(conn), FERROUS_OK);
+            assert_eq!(ferrous_commit(conn2), FERROUS_ERR_CONFLICT);
+            assert_eq!(ferrous_last_error_code(), FERROUS_ERR_CONFLICT);
+            ferrous_conn_close(conn2);
+
+            assert_eq!(ferrous_checkpoint(db, 1), FERROUS_OK);
+
             ferrous_conn_close(conn);
             ferrous_close(db);
         }

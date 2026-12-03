@@ -8,13 +8,19 @@
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
-        Mutex,
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
+        Arc, Mutex,
     },
     time::Duration,
 };
 
 use crate::core::row::DataType;
+
+/// Default bounded channel capacity per CDC subscriber (events).
+/// When a slow consumer falls behind by more than this many events, new events
+/// are dropped non-blockingly and counted in [`CdcSubscription::dropped_count`]
+/// so writers are never stalled and memory stays bounded.
+pub const DEFAULT_CDC_CAPACITY: usize = 4096;
 
 /// One committed database mutation emitted to CDC subscribers.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,9 +53,12 @@ pub enum CdcEvent {
     },
 }
 
-/// Active CDC subscriber handle returned by `Database::subscribe_cdc()`.
+/// Active CDC subscriber handle returned by `Database::subscribe_cdc()` or
+/// `Database::subscribe_cdc_bounded()`.
 pub struct CdcSubscription {
     rx: Receiver<CdcEvent>,
+    dropped: Arc<AtomicU64>,
+    capacity: usize,
 }
 
 impl CdcSubscription {
@@ -65,6 +74,16 @@ impl CdcSubscription {
         self.rx.recv_timeout(timeout)
     }
 
+    /// Number of CDC events dropped because this subscriber's bounded queue was full.
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Configured bounded queue capacity (in events) for this subscriber.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Drains all currently queued CDC events without blocking.
     pub fn drain(&self) -> Vec<CdcEvent> {
         let mut out = Vec::new();
@@ -75,18 +94,36 @@ impl CdcSubscription {
     }
 }
 
+struct SubscriberSlot {
+    tx: SyncSender<CdcEvent>,
+    dropped: Arc<AtomicU64>,
+}
+
 /// Thread-safe multi-subscriber CDC broadcaster owned by `DatabaseInner`.
 #[derive(Default)]
 pub(crate) struct CdcHub {
     next_lsn: AtomicU64,
-    subscribers: Mutex<Vec<Sender<CdcEvent>>>,
+    subscribers: Mutex<Vec<SubscriberSlot>>,
 }
 
 impl CdcHub {
     pub(crate) fn subscribe(&self) -> CdcSubscription {
-        let (tx, rx) = mpsc::channel();
-        self.subscribers.lock().unwrap().push(tx);
-        CdcSubscription { rx }
+        self.subscribe_bounded(DEFAULT_CDC_CAPACITY)
+    }
+
+    pub(crate) fn subscribe_bounded(&self, capacity: usize) -> CdcSubscription {
+        let cap = capacity.max(1);
+        let (tx, rx) = mpsc::sync_channel(cap);
+        let dropped = Arc::new(AtomicU64::new(0));
+        self.subscribers.lock().unwrap().push(SubscriberSlot {
+            tx,
+            dropped: Arc::clone(&dropped),
+        });
+        CdcSubscription {
+            rx,
+            dropped,
+            capacity: cap,
+        }
     }
 
     pub(crate) fn has_subscribers(&self) -> bool {
@@ -105,10 +142,16 @@ impl CdcHub {
         if subs.is_empty() {
             return;
         }
-        subs.retain(|tx| {
+        subs.retain(|slot| {
             for ev in events {
-                if tx.send(ev.clone()).is_err() {
-                    return false;
+                match slot.tx.try_send(ev.clone()) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        slot.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        return false;
+                    }
                 }
             }
             true

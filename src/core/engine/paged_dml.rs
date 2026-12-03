@@ -708,19 +708,17 @@ fn maintain_special_indexes_insert(
         let Some(col_idx) = table.schema.iter().position(|c| c.name == vidx.column) else {
             continue;
         };
-        let mut hnsw = crate::core::vector::load_hnsw_from_btree(tx, vidx.root_page)?;
-        let mut changed = false;
         for row in rows {
             if let Some(Some(DataType::Blob(bytes))) = row.values.get(col_idx) {
                 let vec = crate::core::vector::decode_vector(bytes)?;
-                hnsw.insert(row.id as u64, vec)?;
-                changed = true;
+                crate::core::vector::hnsw_insert_paged(
+                    tx,
+                    &mut vidx.root_page,
+                    row.id as u64,
+                    vec,
+                )?;
+                vidx.dirty = true;
             }
-        }
-        if changed {
-            vidx.root_page =
-                crate::core::vector::save_hnsw_to_btree(tx, Some(vidx.root_page), &hnsw)?;
-            vidx.dirty = true;
         }
     }
     Ok(())
@@ -771,13 +769,11 @@ fn maintain_special_indexes_update(
         if old_val == new_val {
             continue;
         }
-        let mut hnsw = crate::core::vector::load_hnsw_from_btree(tx, vidx.root_page)?;
-        let _ = hnsw.remove(row_id as u64);
+        let _ = crate::core::vector::hnsw_remove_paged(tx, &mut vidx.root_page, row_id as u64)?;
         if let Some(Some(DataType::Blob(bytes))) = new_val {
             let vec = crate::core::vector::decode_vector(bytes)?;
-            hnsw.insert(row_id as u64, vec)?;
+            crate::core::vector::hnsw_insert_paged(tx, &mut vidx.root_page, row_id as u64, vec)?;
         }
-        vidx.root_page = crate::core::vector::save_hnsw_to_btree(tx, Some(vidx.root_page), &hnsw)?;
         vidx.dirty = true;
     }
     Ok(())
@@ -813,13 +809,10 @@ fn maintain_special_indexes_delete(
         let Some(col_idx) = table.schema.iter().position(|c| c.name == vidx.column) else {
             continue;
         };
-        if matches!(row.values.get(col_idx), Some(Some(DataType::Blob(_)))) {
-            let mut hnsw = crate::core::vector::load_hnsw_from_btree(tx, vidx.root_page)?;
-            if hnsw.remove(row_id as u64) {
-                vidx.root_page =
-                    crate::core::vector::save_hnsw_to_btree(tx, Some(vidx.root_page), &hnsw)?;
-                vidx.dirty = true;
-            }
+        if matches!(row.values.get(col_idx), Some(Some(DataType::Blob(_))))
+            && crate::core::vector::hnsw_remove_paged(tx, &mut vidx.root_page, row_id as u64)?
+        {
+            vidx.dirty = true;
         }
     }
     Ok(())
@@ -1155,6 +1148,24 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
                         && !check_fk_paged(reader, catalog, to, &rows, col_idx)?
                     {
                         return Err(violation("FOREIGN KEY", tc.told()));
+                    }
+                }
+            }
+        }
+
+        // 2b. Named UNIQUE indexes (`CREATE UNIQUE INDEX`).
+        for imeta in catalog.indexes.values() {
+            if imeta.table_name != table_name || !imeta.unique {
+                continue;
+            }
+            let empty_idx = imeta.empty_index();
+            let idx_reader = crate::core::index::Reader::of(&empty_idx, &empty_table)?;
+            for row in &rows {
+                if let Some(place) = idx_reader.place(row)? {
+                    if crate::core::paged::place_has_no_nulls(&place)
+                        && index_place_exists(reader, imeta.root_page, &place, Some(row.id))?
+                    {
+                        return Err(violation("UNIQUE", &imeta.name));
                     }
                 }
             }

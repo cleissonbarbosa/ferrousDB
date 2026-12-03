@@ -4,7 +4,7 @@
 //! `IndexBTree` metadata (single-column and composite) to select the lowest-cost
 //! physical access path for `SELECT` statements.
 
-use std::ops::Bound;
+use std::{borrow::Cow, ops::Bound};
 
 use ferrous_storage::{encode_index_prefix_high, encode_index_prefix_low, PageId, StorageValue};
 
@@ -12,12 +12,14 @@ use crate::core::{
     condition::{Comparison, Condition},
     error_handling::FerrousDBError,
     index::IndexType,
+    join::{Source, Sources},
     paged::{to_storage_value, CatalogState, IndexMeta, TableMeta},
-    query::{Key, OrderBy, Select, SelectItem, Term},
-    row::{DataType, Slot},
-    scalar::Scalar,
+    query::{JoinKind, Key, OrderBy, Select, SelectItem, Term},
+    row::{DataType, Row, Slot},
+    scalar::{AsWritten, Function, Scalar},
     stats::TableStats,
     table::{canonical_type, kept_as, Constraint, Table},
+    vector::{decode_vector, VectorMetric},
 };
 
 /// Estimated I/O + CPU execution cost of a physical plan (lower is better).
@@ -150,8 +152,65 @@ pub enum PhysicalPlan {
         needed: usize,
         filter_sql: Option<String>,
     },
-    /// General fallback (multi-table joins, views, GROUP BY, HAVING, DISTINCT,
-    /// complex expressions).
+    /// Streaming single-table scan (with optional `WHERE`, `GROUP BY`, `HAVING`,
+    /// `DISTINCT`, `ORDER BY`, `LIMIT`, `OFFSET`) directly over `TableScanStream`
+    /// without full-table materialization or in-memory index rebuilds.
+    StreamingTableScan {
+        table: String,
+        qualifier: String,
+        grouped: bool,
+        cost: PlanCost,
+    },
+    /// Streaming 2-table equi-join using a hash table on the inner (right) table
+    /// and a page-by-page `TableScanStream` on the outer (left) table, feeding
+    /// joined rows directly into streaming `WHERE`/`GROUP BY`/projection.
+    PagedHashJoin {
+        left_table: String,
+        left_qualifier: String,
+        right_table: String,
+        right_qualifier: String,
+        left_col: usize,
+        right_col: usize,
+        is_left_join: bool,
+        cost: PlanCost,
+    },
+    /// Streaming 2-table equi-join probing an on-disk `IndexBTree` on the inner
+    /// (right) table for each streamed row of the outer (left) table.
+    PagedIndexNestedLoopJoin {
+        left_table: String,
+        left_qualifier: String,
+        right_table: String,
+        right_qualifier: String,
+        left_col: usize,
+        right_index_name: String,
+        right_index_root: PageId,
+        right_index_desc: bool,
+        is_left_join: bool,
+        cost: PlanCost,
+    },
+    /// Persisted Full-Text Search inverted index probe for `WHERE FTS_MATCH(col, '...')`.
+    FullTextIndexScan {
+        table: String,
+        qualifier: String,
+        index_name: String,
+        fts_root: PageId,
+        query: String,
+        cost: PlanCost,
+    },
+    /// Persisted HNSW vector index KNN search for
+    /// `ORDER BY VEC_COSINE_DISTANCE(col, VEC('...')) [ASC] LIMIT k` (or `VEC_L2_DISTANCE`).
+    VectorKnnScan {
+        table: String,
+        qualifier: String,
+        index_name: String,
+        vector_root: PageId,
+        query_vec: Vec<f32>,
+        needed: usize,
+        nulls_first: bool,
+        col_not_null: bool,
+        cost: PlanCost,
+    },
+    /// General fallback (3+ table joins, non-equi joins, views, cross-type joins).
     GeneralFallback,
 }
 
@@ -193,6 +252,66 @@ impl PhysicalPlan {
             Self::StreamingFilterLimit { table, needed, .. } => {
                 format!("STREAMING TABLE SCAN ON {table} (LIMIT {needed})")
             }
+            Self::StreamingTableScan {
+                table,
+                grouped,
+                cost,
+                ..
+            } => {
+                if *grouped {
+                    format!(
+                        "STREAMING GROUP BY ON {table} (cost={:.1})",
+                        cost.total_cost
+                    )
+                } else {
+                    format!(
+                        "STREAMING TABLE SCAN ON {table} (cost={:.1})",
+                        cost.total_cost
+                    )
+                }
+            }
+            Self::PagedHashJoin {
+                left_table,
+                right_table,
+                is_left_join,
+                cost,
+                ..
+            } => format!(
+                "PAGED HASH {}JOIN {left_table} -> {right_table} (cost={:.1})",
+                if *is_left_join { "LEFT " } else { "" },
+                cost.total_cost
+            ),
+            Self::PagedIndexNestedLoopJoin {
+                left_table,
+                right_table,
+                right_index_name,
+                is_left_join,
+                cost,
+                ..
+            } => format!(
+                "PAGED INDEX {}JOIN {left_table} -> {right_table} USING {right_index_name} (cost={:.1})",
+                if *is_left_join { "LEFT " } else { "" },
+                cost.total_cost
+            ),
+            Self::FullTextIndexScan {
+                table,
+                index_name,
+                cost,
+                ..
+            } => format!(
+                "FULLTEXT INDEX SCAN ON {table} USING {index_name} (cost={:.1})",
+                cost.total_cost
+            ),
+            Self::VectorKnnScan {
+                table,
+                index_name,
+                needed,
+                cost,
+                ..
+            } => format!(
+                "HNSW VECTOR KNN SCAN ON {table} USING {index_name} (k={needed}, cost={:.1})",
+                cost.total_cost
+            ),
             Self::GeneralFallback => "GENERAL PLAN".to_string(),
         }
     }
@@ -207,16 +326,21 @@ impl CostBasedPlanner {
         catalog: &CatalogState,
         select: &Select,
     ) -> Result<PhysicalPlan, FerrousDBError> {
-        // Multi-table, CTE, set-op, or view queries use the general path for now.
-        if !select.joins.is_empty() {
-            return Ok(PhysicalPlan::GeneralFallback);
-        }
         let Some(rel) = &select.from else {
             return Ok(PhysicalPlan::GeneralFallback);
         };
         let Some(tmeta) = catalog.tables.get(&rel.table) else {
             return Ok(PhysicalPlan::GeneralFallback);
         };
+
+        // 0. Two-table equi-join planning (PagedIndexNestedLoopJoin / PagedHashJoin).
+        if !select.joins.is_empty() {
+            if let Some(join_plan) = plan_two_table_join(catalog, select, rel, tmeta) {
+                return Ok(join_plan);
+            }
+            return Ok(PhysicalPlan::GeneralFallback);
+        }
+
         let qualifier = rel.qualifier().to_string();
         let stats = catalog.stats.get(&tmeta.name);
 
@@ -234,12 +358,18 @@ impl CostBasedPlanner {
         }
 
         let empty_table = tmeta.empty_table();
+        let single_sources = Sources::new(vec![Source {
+            qualifier: qualifier.clone(),
+            table: Cow::Borrowed(&empty_table),
+            indexes: Vec::new(),
+            rows_known: true,
+        }]);
         let parsed_filter = match &select.condition {
-            Some(sql) => Some(Condition::parse(&empty_table, sql)?),
+            Some(sql) => Some(Condition::parse(&single_sources, sql)?),
             None => None,
         };
 
-        // 2. Analyze WHERE predicates against ALL single-column and composite indexes.
+        // 2. Analyze WHERE predicates against ALL single-column, composite, and FTS indexes.
         if let Some(filter) = &parsed_filter {
             if filter.never_fails() {
                 if let Some(plan) = plan_indexed_where(
@@ -251,6 +381,11 @@ impl CostBasedPlanner {
                     filter,
                     is_count_star.as_deref(),
                 ) {
+                    return Ok(plan);
+                }
+                if let Some(plan) =
+                    plan_fts_where(catalog, tmeta, &single_sources, &qualifier, filter)
+                {
                     return Ok(plan);
                 }
             }
@@ -269,6 +404,21 @@ impl CostBasedPlanner {
                     ascending,
                     nulls_first,
                 } = &select.order_by[0];
+                // 3v. Vector HNSW KNN scan: ORDER BY VEC_COSINE_DISTANCE / VEC_L2_DISTANCE ASC LIMIT k.
+                if *ascending && select.condition.is_none() && needed > 0 && needed <= 4096 {
+                    if let Some(plan) = plan_vector_knn(
+                        catalog,
+                        tmeta,
+                        select,
+                        &single_sources,
+                        &qualifier,
+                        key,
+                        needed,
+                        *nulls_first,
+                    ) {
+                        return Ok(plan);
+                    }
+                }
                 if let Key::Name(name) = key {
                     let col_name = name.rsplit('.').next().unwrap_or(name);
                     if let Some(col_idx) = tmeta.position(col_name) {
@@ -331,8 +481,152 @@ impl CostBasedPlanner {
             }
         }
 
-        Ok(PhysicalPlan::GeneralFallback)
+        // 5. General single-table streaming scan (handles GROUP BY, HAVING,
+        //    DISTINCT, ORDER BY, projections & filters directly over `PageReader`
+        //    without materializing the table or rebuilding indexes in memory!).
+        let grouped = !select.group_by.is_empty() || select.having.is_some();
+        Ok(PhysicalPlan::StreamingTableScan {
+            table: tmeta.name.clone(),
+            qualifier,
+            grouped,
+            cost: PlanCost::table_scan(tmeta.row_count),
+        })
     }
+}
+
+/// Plans a 2-table `INNER JOIN` or `LEFT JOIN` with a pure equi-join `ON`
+/// predicate (`a.col = b.col`, same canonical type) into either
+/// [`PhysicalPlan::PagedIndexNestedLoopJoin`] or [`PhysicalPlan::PagedHashJoin`].
+fn plan_two_table_join(
+    catalog: &CatalogState,
+    select: &Select,
+    left_rel: &crate::core::query::Relation,
+    left_meta: &TableMeta,
+) -> Option<PhysicalPlan> {
+    if select.joins.len() != 1 {
+        return None;
+    }
+    let join = &select.joins[0];
+    let is_left_join = match join.kind {
+        JoinKind::Inner => false,
+        JoinKind::Left => true,
+        JoinKind::Cross => return None,
+    };
+    let on_sql = join.on.as_deref()?;
+    let right_meta = catalog.tables.get(&join.relation.table)?;
+
+    let left_empty = left_meta.empty_table();
+    let right_empty = right_meta.empty_table();
+    let left_qual = left_rel.qualifier().to_string();
+    let right_qual = join.relation.qualifier().to_string();
+    let sources = Sources::new(vec![
+        Source {
+            qualifier: left_qual.clone(),
+            table: Cow::Borrowed(&left_empty),
+            indexes: Vec::new(),
+            rows_known: true,
+        },
+        Source {
+            qualifier: right_qual.clone(),
+            table: Cow::Borrowed(&right_empty),
+            indexes: Vec::new(),
+            rows_known: true,
+        },
+    ]);
+
+    let on_cond = Condition::parse(&sources, on_sql).ok()?;
+    if !on_cond.never_fails() {
+        return None;
+    }
+    let Condition::Compare(Scalar::Column(c1), Comparison::Eq, Scalar::Column(c2)) = on_cond else {
+        return None;
+    };
+    let (s1, p1) = sources.place(c1.slot?)?;
+    let (s2, p2) = sources.place(c2.slot?)?;
+    let (left_col, right_col) = match (s1, s2) {
+        (0, 1) => (p1, p2),
+        (1, 0) => (p2, p1),
+        _ => return None,
+    };
+
+    // Require identical canonical column types so Rust `DataType` equality/hash
+    // matches SQL equality exactly without cross-type coercion ambiguity.
+    let left_kind = canonical_type(&left_meta.schema[left_col].data_type)?;
+    let right_kind = canonical_type(&right_meta.schema[right_col].data_type)?;
+    if left_kind != right_kind {
+        return None;
+    }
+
+    let left_rows = left_meta.row_count;
+    let right_rows = right_meta.row_count;
+    let right_col_name = &right_meta.schema[right_col].name;
+
+    // Choose between Index Nested Loop Join (when right has an on-disk index
+    // and probing it is cheaper than hashing the entire right table) and
+    // Paged Hash Join (when building a hash table on right is cheaper).
+    let hash_cost = PlanCost::table_scan(left_rows).total_cost
+        + PlanCost::table_scan(right_rows).total_cost * 1.15;
+
+    if let Some((idx, idx_desc)) = find_leading_eq_index(catalog, &right_meta.name, right_col_name)
+    {
+        let tree_h = ((right_rows.max(2) as f64).log2() / 6.0).clamp(1.0, 5.0);
+        let inlj_cost = PlanCost::table_scan(left_rows).total_cost
+            + (left_rows as f64) * (tree_h * 0.35 + 0.15);
+        // Prefer Index Nested Loop Join when outer table is smaller than inner
+        // or the estimated index probe cost beats building the right hash table.
+        if inlj_cost < hash_cost && left_rows * 4 <= right_rows.max(1) {
+            return Some(PhysicalPlan::PagedIndexNestedLoopJoin {
+                left_table: left_meta.name.clone(),
+                left_qualifier: left_qual,
+                right_table: right_meta.name.clone(),
+                right_qualifier: right_qual,
+                left_col,
+                right_index_name: idx.name.clone(),
+                right_index_root: idx.root_page,
+                right_index_desc: idx_desc,
+                is_left_join,
+                cost: PlanCost {
+                    estimated_rows: left_rows.max(1) as f64,
+                    total_cost: inlj_cost,
+                },
+            });
+        }
+    }
+
+    Some(PhysicalPlan::PagedHashJoin {
+        left_table: left_meta.name.clone(),
+        left_qualifier: left_qual,
+        right_table: right_meta.name.clone(),
+        right_qualifier: right_qual,
+        left_col,
+        right_col,
+        is_left_join,
+        cost: PlanCost {
+            estimated_rows: left_rows.max(1) as f64,
+            total_cost: hash_cost,
+        },
+    })
+}
+
+/// Finds a non-partial BTree or Hash index whose leading column is `col_name`.
+fn find_leading_eq_index<'a>(
+    catalog: &'a CatalogState,
+    table: &str,
+    col_name: &str,
+) -> Option<(&'a IndexMeta, bool)> {
+    for idx in catalog.key_indexes.values().chain(catalog.indexes.values()) {
+        if idx.table_name != table {
+            continue;
+        }
+        if let Some(cols) = idx.plain_columns() {
+            if let Some(&(first, desc)) = cols.first() {
+                if first == col_name {
+                    return Some((idx, desc));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Checks if `select` is a pure `SELECT COUNT(*) FROM ...` (with optional alias).
@@ -899,5 +1193,208 @@ fn build_prefix_range_keys(
 
             Some((low_key, high_key))
         }
+    }
+}
+
+/// Checks whether `WHERE` contains a top-level `AND` conjunct of the form
+/// `FTS_MATCH(col, 'literal')` (or `FTS_MATCH(col, 'literal') = TRUE`) where
+/// `col` has a persisted `CREATE FULLTEXT INDEX`.
+fn plan_fts_where(
+    catalog: &CatalogState,
+    tmeta: &TableMeta,
+    sources: &Sources,
+    qualifier: &str,
+    filter: &Condition,
+) -> Option<PhysicalPlan> {
+    if catalog.fts_indexes.is_empty() {
+        return None;
+    }
+    let mut conjuncts = Vec::new();
+    flatten_and(filter, &mut conjuncts);
+
+    for cond in conjuncts {
+        let call = match cond {
+            Condition::Test(s) => Some(s),
+            Condition::Compare(s, Comparison::Eq, Scalar::Value(DataType::Boolean(true)))
+            | Condition::Compare(Scalar::Value(DataType::Boolean(true)), Comparison::Eq, s) => {
+                Some(s)
+            }
+            _ => None,
+        };
+        let Some(Scalar::Call(Function::FtsMatch, args)) = call else {
+            continue;
+        };
+        if args.len() != 2 {
+            continue;
+        }
+        let Scalar::Column(col) = &args[0] else {
+            continue;
+        };
+        let Some((_, col_idx)) = col.slot.and_then(|s| sources.place(s)) else {
+            continue;
+        };
+        let col_name = &tmeta.schema[col_idx].name;
+        let query = match &args[1] {
+            Scalar::Value(DataType::Text(q)) => q.clone(),
+            other if scalar_is_constant(other) => {
+                let empty_row = Row {
+                    id: 0,
+                    values: Vec::new(),
+                };
+                match other.eval(&empty_row).ok().flatten().map(Cow::into_owned) {
+                    Some(DataType::Text(q)) => q,
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        if let Some(fts) = catalog
+            .fts_indexes
+            .values()
+            .find(|f| f.table == tmeta.name && f.column == *col_name)
+        {
+            let est_rows = ((tmeta.row_count as f64) * 0.1).max(1.0);
+            return Some(PhysicalPlan::FullTextIndexScan {
+                table: tmeta.name.clone(),
+                qualifier: qualifier.to_string(),
+                index_name: fts.name.clone(),
+                fts_root: fts.root_page,
+                query,
+                cost: PlanCost::index_scan(est_rows, 2.0),
+            });
+        }
+    }
+    None
+}
+
+/// Checks whether `ORDER BY expr [ASC] LIMIT k` computes `VEC_COSINE_DISTANCE`
+/// or `VEC_L2_DISTANCE` between an HNSW-indexed column and a constant vector.
+#[allow(clippy::too_many_arguments)]
+fn plan_vector_knn(
+    catalog: &CatalogState,
+    tmeta: &TableMeta,
+    select: &Select,
+    sources: &Sources,
+    qualifier: &str,
+    order_key: &Key,
+    needed: usize,
+    nulls_first: bool,
+) -> Option<PhysicalPlan> {
+    if catalog.vector_indexes.is_empty() {
+        return None;
+    }
+    let expr_sql: &str = match order_key {
+        Key::Term(Term::Expr(sql)) => sql.as_str(),
+        Key::Name(alias) => select.items.iter().find_map(|item| match item {
+            SelectItem::Term {
+                term: Term::Expr(sql),
+                alias: Some(a),
+            } if a == alias => Some(sql.as_str()),
+            _ => None,
+        })?,
+        Key::Position(pos) => {
+            if *pos == 0 {
+                return None;
+            }
+            match select.items.get(pos - 1)? {
+                SelectItem::Term {
+                    term: Term::Expr(sql),
+                    ..
+                } => sql.as_str(),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+
+    let mut scalar = Scalar::read_with(expr_sql, &AsWritten { groups: false }).ok()?;
+    scalar.bind(sources).ok()?;
+
+    let Scalar::Call(func, args) = &scalar else {
+        return None;
+    };
+    let metric = match func {
+        Function::VecCosineDistance => VectorMetric::Cosine,
+        Function::VecL2Distance => VectorMetric::L2,
+        _ => return None,
+    };
+    if args.len() != 2 {
+        return None;
+    }
+
+    let (col_idx, const_expr) = match (&args[0], &args[1]) {
+        (Scalar::Column(c), other) if scalar_is_constant(other) => {
+            let (_, idx) = c.slot.and_then(|s| sources.place(s))?;
+            (idx, other)
+        }
+        (other, Scalar::Column(c)) if scalar_is_constant(other) => {
+            let (_, idx) = c.slot.and_then(|s| sources.place(s))?;
+            (idx, other)
+        }
+        _ => return None,
+    };
+
+    let col_name = &tmeta.schema[col_idx].name;
+    let vidx = catalog
+        .vector_indexes
+        .values()
+        .find(|v| v.table == tmeta.name && v.column == *col_name && v.metric == metric)?;
+
+    let empty_row = Row {
+        id: 0,
+        values: Vec::new(),
+    };
+    let Some(DataType::Blob(bytes)) = const_expr
+        .eval(&empty_row)
+        .ok()
+        .flatten()
+        .map(Cow::into_owned)
+    else {
+        return None;
+    };
+    let query_vec = decode_vector(&bytes).ok()?;
+    let col_not_null = tmeta.schema[col_idx]
+        .constraints
+        .iter()
+        .any(|c| matches!(c, Constraint::NotNull | Constraint::PrimaryKey));
+
+    let log_n = (tmeta.row_count.max(2) as f64).log2().max(1.0);
+    Some(PhysicalPlan::VectorKnnScan {
+        table: tmeta.name.clone(),
+        qualifier: qualifier.to_string(),
+        index_name: vidx.name.clone(),
+        vector_root: vidx.root_page,
+        query_vec,
+        needed,
+        nulls_first,
+        col_not_null,
+        cost: PlanCost::index_scan(needed as f64, log_n),
+    })
+}
+
+/// Returns `true` when `scalar` references no columns or aggregates and can be
+/// evaluated independently of any row.
+fn scalar_is_constant(scalar: &Scalar) -> bool {
+    match scalar {
+        Scalar::Value(_) | Scalar::Null => true,
+        Scalar::Column(_) | Scalar::Aggregate(_) | Scalar::Condition(_) => false,
+        Scalar::Negative(inner)
+        | Scalar::Unary(_, inner)
+        | Scalar::Cast(inner, _)
+        | Scalar::Collate(inner, _) => scalar_is_constant(inner),
+        Scalar::Chain(head, tail) => {
+            scalar_is_constant(head) && tail.iter().all(|(_, rhs)| scalar_is_constant(rhs))
+        }
+        Scalar::Call(func, args) => {
+            !matches!(
+                func,
+                Function::Random
+                    | Function::CurrentTimestamp
+                    | Function::CurrentDate
+                    | Function::CurrentTime
+                    | Function::Now
+            ) && args.iter().all(scalar_is_constant)
+        }
+        Scalar::Case(_) => false,
     }
 }

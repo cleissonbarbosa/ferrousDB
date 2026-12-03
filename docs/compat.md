@@ -8,12 +8,12 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Kind | Statements | What it means |
 |---|---:|---|
-| Same | 525 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
+| Same | 551 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
 | Other names | 12 | The same values, under other column names. SQLite promises names only for columns with `AS`. |
-| Not supported | 70 | SQLite runs it; FerrousDB refuses it as something it does not support. |
-| Stricter | 69 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
-| Different | 40 | Both run it, and the rows, the count or the tables after it differ. |
-| Looser | 8 | FerrousDB runs what SQLite refuses. |
+| Not supported | 52 | SQLite runs it; FerrousDB refuses it as something it does not support. |
+| Stricter | 64 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
+| Different | 38 | Both run it, and the rows, the count or the tables after it differ. |
+| Looser | 7 | FerrousDB runs what SQLite refuses. |
 | Crashed | 0 | FerrousDB panicked. |
 | **All** | **724** | |
 
@@ -22,18 +22,18 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | [Tables and columns](#tables-and-columns) | 69 | 34 | 35 |
 | [Values and types](#values-and-types) | 30 | 12 | 18 |
 | [Constraints](#constraints) | 69 | 57 | 12 |
-| [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 41 | 25 | 16 |
+| [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 41 | 37 | 4 |
 | [SELECT](#select) | 53 | 46 | 7 |
 | [Joins](#joins) | 25 | 21 | 4 |
-| [Subqueries, WITH and compound SELECT](#subqueries-with-and-compound-select) | 19 | 14 | 5 |
+| [Subqueries, WITH and compound SELECT](#subqueries-with-and-compound-select) | 19 | 17 | 2 |
 | [Expressions](#expressions) | 63 | 46 | 17 |
 | [Functions](#functions) | 116 | 83 | 33 |
-| [Indexes](#indexes) | 30 | 25 | 5 |
+| [Indexes](#indexes) | 30 | 27 | 3 |
 | [Views](#views) | 36 | 33 | 3 |
 | [Triggers](#triggers) | 41 | 33 | 8 |
 | [Transactions](#transactions) | 58 | 52 | 6 |
 | [ALTER TABLE](#alter-table) | 23 | 20 | 3 |
-| [PRAGMA, the schema and other statements](#pragma-the-schema-and-other-statements) | 28 | 10 | 18 |
+| [PRAGMA, the schema and other statements](#pragma-the-schema-and-other-statements) | 28 | 19 | 9 |
 | [Deliberate differences in engine semantics](#deliberate-differences-in-engine-semantics) | 23 | 14 | 9 |
 
 ## Tables and columns
@@ -187,10 +187,10 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | INSERT ... VALUES | Same | 5 | 0 |
 | INSERT ... DEFAULT VALUES | Same | 2 | 0 |
 | INSERT ... SELECT | Same | 3 | 0 |
-| INSERT OR IGNORE | Not supported | 0 | 2 |
-| INSERT OR REPLACE and REPLACE | Not supported | 0 | 3 |
-| INSERT ... ON CONFLICT | Not supported | 0 | 4 |
-| RETURNING | Not supported | 0 | 3 |
+| INSERT OR IGNORE | Same | 2 | 0 |
+| INSERT OR REPLACE and REPLACE | Same | 3 | 0 |
+| INSERT ... ON CONFLICT | Same | 4 | 0 |
+| RETURNING | Same | 3 | 0 |
 | UPDATE | Same | 4 | 0 |
 | UPDATE ... FROM | Not supported | 0 | 2 |
 | UPDATE with a subquery | Not supported | 0 | 2 |
@@ -198,18 +198,6 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
-| [31](../compat/cases/04-changes.sql#L31) | `INSERT OR IGNORE INTO t VALUES (1, 'x', 0), (9, 'y', 90);` | `ran, 1 row changed` | **Not supported** `Parse error: sql parser error: Expected: SELECT, VALUES, or a subquery in the query body, found: IGNORE at Lin…` |
-| [32](../compat/cases/04-changes.sql#L32) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30) and 1 more` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
-| [36](../compat/cases/04-changes.sql#L36) | `INSERT OR REPLACE INTO t VALUES (1, 'x', 0);` | `ran, 1 row changed` | **Not supported** `Parse error: sql parser error: Expected: SELECT, VALUES, or a subquery in the query body, found: REPLACE at Li…` |
-| [37](../compat/cases/04-changes.sql#L37) | `REPLACE INTO t VALUES (2, 'y', 0);` | `ran, 1 row changed` | **Not supported**, after one above `Parse error: REPLACE in INSERT is not supported` |
-| [38](../compat/cases/04-changes.sql#L38) | `SELECT * FROM t;` | `[id, name, n] (1, 'x', 0), (2, 'y', 0), (3, 'c', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
-| [42](../compat/cases/04-changes.sql#L42) | `INSERT INTO t VALUES (1, 'x', 0) ON CONFLICT (id) DO UPDATE SET n = n + 1;` | `ran, 1 row changed` | **Not supported** `Parse error: ON CONFLICT in INSERT is not supported` |
-| [43](../compat/cases/04-changes.sql#L43) | `INSERT INTO t VALUES (2, 'y', 0) ON CONFLICT DO NOTHING;` | `ran, 0 rows changed` | **Not supported**, after one above `Parse error: ON CONFLICT in INSERT is not supported` |
-| [44](../compat/cases/04-changes.sql#L44) | `INSERT INTO t VALUES (3, 'z', 5) ON CONFLICT (id) DO UPDATE SET name = excluded.name;` | `ran, 1 row changed` | **Not supported**, after one above `Parse error: ON CONFLICT in INSERT is not supported` |
-| [45](../compat/cases/04-changes.sql#L45) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 11), (2, 'b', 20), (3, 'z', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
-| [49](../compat/cases/04-changes.sql#L49) | `INSERT INTO t VALUES (10, 'j', 100) RETURNING id, n * 2;` | `[id, n * 2] (10, 200)` | **Not supported** `Parse error: RETURNING in INSERT is not supported` |
-| [50](../compat/cases/04-changes.sql#L50) | `UPDATE t SET n = n + 1 WHERE id = 1 RETURNING n;` | `[n] (11)` | **Not supported**, after one above `Parse error: RETURNING in UPDATE is not supported` |
-| [51](../compat/cases/04-changes.sql#L51) | `DELETE FROM t WHERE id = 2 RETURNING name;` | `[name] ('b')` | **Not supported**, after one above `Parse error: RETURNING in DELETE is not supported` |
 | [62](../compat/cases/04-changes.sql#L62) | `UPDATE t SET n = changes.n FROM changes WHERE changes.id = t.id;` | `ran, 1 row changed` | **Not supported** `Parse error: FROM in UPDATE is not supported` |
 | [63](../compat/cases/04-changes.sql#L63) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 100), (2, 'b', 20), (3, 'c', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
 | [67](../compat/cases/04-changes.sql#L67) | `UPDATE t SET n = (SELECT max(n) FROM t) WHERE id = 1;` | `ran, 1 row changed` | **Not supported** `Parse error: Subqueries are not supported, as in (SELECT max(n) FROM t)` |
@@ -283,8 +271,8 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 |---|---|---:|---:|
 | Scalar subqueries | Other names | 1 | 1 |
 | IN (SELECT ...) | Same | 2 | 0 |
-| EXISTS | Stricter | 0 | 2 |
-| Correlated subqueries | Stricter | 0 | 1 |
+| EXISTS | Same | 2 | 0 |
+| Correlated subqueries | Same | 1 | 0 |
 | Subqueries in FROM | Partial | 1 | 1 |
 | WITH | Same | 2 | 0 |
 | WITH RECURSIVE | Same | 1 | 0 |
@@ -294,9 +282,6 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
 | [8](../compat/cases/07-subqueries.sql#L8) | `SELECT id, (SELECT max(n) FROM t) FROM t;` | `[id, (SELECT max(n) FROM t)] (1, 30), (2, 30), (3, 30) and 1 more` | **Other names** `[id, 30] (1, 30), (2, 30), (3, 30) and 1 more` |
-| [18](../compat/cases/07-subqueries.sql#L18) | `SELECT id FROM t AS x WHERE EXISTS (SELECT 1 FROM t AS y WHERE y.grp = x.grp AND y.id <> x.id);` | `[id] (1), (2)` | **Stricter** `Column 'x.grp' not found` |
-| [19](../compat/cases/07-subqueries.sql#L19) | `SELECT id FROM t AS x WHERE NOT EXISTS (SELECT 1 FROM t AS y WHERE y.n > x.n);` | `[id] (3), (4)` | **Stricter** `Column 'x.n' not found` |
-| [23](../compat/cases/07-subqueries.sql#L23) | `SELECT id, (SELECT count(*) FROM t AS y WHERE y.grp = x.grp) FROM t AS x;` | `[id, (SELECT count(*) FROM t AS y WHERE y.grp = x.grp)] (1, 2), (2, 2), (3, 1) and 1 more` | **Stricter** `Column 'x.grp' not found` |
 | [28](../compat/cases/07-subqueries.sql#L28) | `SELECT * FROM (VALUES (1), (2));` | `[column1] (1), (2)` | **Not supported** `Parse error: Unsupported query body` |
 
 ## Expressions
@@ -422,7 +407,7 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 |---|---|---:|---:|
 | CREATE INDEX | Same | 4 | 0 |
 | Indexes of several columns, and DESC | Same | 2 | 0 |
-| CREATE UNIQUE INDEX | Not supported | 0 | 2 |
+| CREATE UNIQUE INDEX | Same | 2 | 0 |
 | A UNIQUE index on values that repeat | Same | 1 | 0 |
 | Partial indexes | Same | 2 | 0 |
 | Indexes on expressions | Same | 2 | 0 |
@@ -433,8 +418,6 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
-| [24](../compat/cases/10-indexes.sql#L24) | `CREATE UNIQUE INDEX t_b ON t (b);` | `ran` | **Not supported** `Parse error: UNIQUE in CREATE INDEX is not supported` |
-| [26](../compat/cases/10-indexes.sql#L26) | `INSERT INTO t VALUES (4, 30, 'x');` | `UNIQUE constraint failed: t.b` | **Looser**, after one above `ran, 1 row changed`<br>*SQLite refuses it.* |
 | [61](../compat/cases/10-indexes.sql#L61) | `REINDEX kept_k;` | `ran` | **Not supported** `Parse error: sql parser error: Expected: an SQL statement, found: REINDEX at Line: 1, Column: 1` |
 | [65](../compat/cases/10-indexes.sql#L65) | `SELECT k FROM kept INDEXED BY kept_k WHERE k = 1;` | `[k] (1)` | **Not supported** `Parse error: sql parser error: Expected: end of statement, found: WHERE at Line: 1, Column: 38` |
 | [66](../compat/cases/10-indexes.sql#L66) | `SELECT k FROM kept NOT INDEXED WHERE k = 1;` | `[k] (1)` | **Not supported** `Parse error: sql parser error: Expected: end of statement, found: INDEXED at Line: 1, Column: 24` |
@@ -542,30 +525,21 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | Feature | Status | Same | Not the same |
 |---|---|---:|---:|
 | PRAGMA foreign_keys | Same | 2 | 0 |
-| PRAGMA table_info and index_list | Not supported | 0 | 3 |
-| PRAGMA user_version | Not supported | 0 | 2 |
-| Other PRAGMAs | Not supported | 0 | 3 |
-| sqlite_schema | Stricter | 0 | 2 |
+| PRAGMA table_info and index_list | Different | 1 | 2 |
+| PRAGMA user_version | Same | 2 | 0 |
+| Other PRAGMAs | Same | 3 | 0 |
+| sqlite_schema | Same | 2 | 0 |
 | EXPLAIN | Different | 0 | 1 |
-| ANALYZE and VACUUM | Partial | 1 | 1 |
+| ANALYZE and VACUUM | Same | 2 | 0 |
 | ATTACH | Not supported | 0 | 3 |
 | Schema-qualified names | Not supported | 3 | 2 |
 | Comments | Other names | 1 | 1 |
 
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
-| [14](../compat/cases/15-schema.sql#L14) | `PRAGMA table_info(t);` | `[cid, name, type, notnull, dflt_value, pk] (0, 'id', 'INTEGER', 0, NULL, 1), (1, 'name', 'TEXT', 1, '''x''', 0…` | **Not supported** `Parse error: PRAGMA table_info is not supported` |
+| [14](../compat/cases/15-schema.sql#L14) | `PRAGMA table_info(t);` | `[cid, name, type, notnull, dflt_value, pk] (0, 'id', 'INTEGER', 0, NULL, 1), (1, 'name', 'TEXT', 1, '''x''', 0…` | **Different** `[cid, name, type, notnull, dflt_value, pk] (0, 'id', 'INTEGER', 1, NULL, 1), (1, 'name', 'TEXT', 1, '''x''', 0…` |
 | [15](../compat/cases/15-schema.sql#L15) | `SELECT name, type FROM pragma_table_info('t');` | `[name, type] ('id', 'INTEGER'), ('name', 'TEXT')` | **Not supported** `Parse error: SELECT does not support a function in FROM` |
-| [16](../compat/cases/15-schema.sql#L16) | `PRAGMA index_list(t);` | `[seq, name, unique, origin, partial] (0, 't_name', 0, 'c', 0)` | **Not supported** `Parse error: PRAGMA index_list is not supported` |
-| [20](../compat/cases/15-schema.sql#L20) | `PRAGMA user_version;` | `[user_version] (0)` | **Not supported** `Parse error: PRAGMA user_version is not supported` |
-| [21](../compat/cases/15-schema.sql#L21) | `PRAGMA user_version = 3;` | `ran` | **Not supported** `Parse error: PRAGMA user_version is not supported` |
-| [25](../compat/cases/15-schema.sql#L25) | `PRAGMA journal_mode;` | `[journal_mode] ('memory')` | **Not supported** `Parse error: PRAGMA journal_mode is not supported` |
-| [26](../compat/cases/15-schema.sql#L26) | `PRAGMA integrity_check;` | `[integrity_check] ('ok')` | **Not supported**, after one above `Parse error: PRAGMA integrity_check is not supported` |
-| [27](../compat/cases/15-schema.sql#L27) | `PRAGMA foreign_key_check;` | `[table, rowid, parent, fkid] no rows` | **Not supported**, after one above `Parse error: PRAGMA foreign_key_check is not supported` |
-| [31](../compat/cases/15-schema.sql#L31) | `SELECT type, name FROM sqlite_schema;` | `[type, name] ('index', 't_name'), ('table', 't')` | **Stricter** `Table 'sqlite_schema' not found` |
-| [32](../compat/cases/15-schema.sql#L32) | `SELECT name FROM sqlite_master WHERE type = 'table';` | `[name] ('t')` | **Stricter** `Table 'sqlite_master' not found` |
 | [36](../compat/cases/15-schema.sql#L36) | `EXPLAIN QUERY PLAN SELECT * FROM t WHERE name = 'a';` | `[id, parent, notused, detail] (2, 0, 56, 'SEARCH t USING COVERING INDEX t_name (na…')` | **Different** `[id, parent, detail] (1, 0, 'SEARCH t USING INDEX t_name (name = ?)')` |
-| [41](../compat/cases/15-schema.sql#L41) | `VACUUM;` | `ran` | **Not supported** `Parse error: sql parser error: Expected: an SQL statement, found: VACUUM at Line: 1, Column: 1` |
 | [45](../compat/cases/15-schema.sql#L45) | `ATTACH DATABASE ':memory:' AS other;` | `ran` | **Not supported** `Parse error: Unsupported SQL command: ATTACH DATABASE` |
 | [46](../compat/cases/15-schema.sql#L46) | `CREATE TABLE other.x (a INTEGER);` | `ran` | **Not supported**, after one above `Parse error: A schema before the name of a table, as in other.x, is not supported` |
 | [47](../compat/cases/15-schema.sql#L47) | `DETACH other;` | `ran` | **Not supported**, after one above `Parse error: Unsupported SQL command: DETACH other` |

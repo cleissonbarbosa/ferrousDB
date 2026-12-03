@@ -7,6 +7,11 @@
 //! pool with genuine `Waker` notification so async tasks never stall the
 //! caller's executor thread.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::{
+    collections::VecDeque,
+    sync::{Condvar, OnceLock},
+};
 use std::{
     future::Future,
     io,
@@ -42,7 +47,83 @@ pub trait AsyncVfsFile: Send + Sync + 'static {
     fn len_async(&self) -> BoxFuture<'_, io::Result<u64>>;
 }
 
-/// Future backed by a one-shot completion slot woken by a background I/O thread.
+// ===========================================================================
+// Bounded I/O Worker Pool (replaces unbounded thread-per-call spawning)
+// ===========================================================================
+
+#[cfg(not(target_arch = "wasm32"))]
+type IoJob = Box<dyn FnOnce() + Send + 'static>;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct IoWorkerPool {
+    queue: Arc<(Mutex<VecDeque<IoJob>>, Condvar)>,
+    worker_count: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl IoWorkerPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<IoWorkerPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8);
+            let queue: Arc<(Mutex<VecDeque<IoJob>>, Condvar)> =
+                Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+            for idx in 0..workers {
+                let q = Arc::clone(&queue);
+                let _ = std::thread::Builder::new()
+                    .name(format!("ferrous-io-{idx}"))
+                    .spawn(move || {
+                        let (lock, cv) = &*q;
+                        loop {
+                            let job = {
+                                let mut guard = lock.lock().unwrap();
+                                while guard.is_empty() {
+                                    guard = cv.wait(guard).unwrap();
+                                }
+                                guard.pop_front()
+                            };
+                            if let Some(work) = job {
+                                let _ =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                            }
+                        }
+                    });
+            }
+            Self {
+                queue,
+                worker_count: workers,
+            }
+        })
+    }
+
+    fn submit(&self, job: IoJob) {
+        let (lock, cv) = &*self.queue;
+        let mut guard = lock.lock().unwrap();
+        guard.push_back(job);
+        cv.notify_one();
+    }
+
+    fn worker_count(&self) -> usize {
+        self.worker_count
+    }
+}
+
+/// Returns the number of background worker threads in the bounded I/O pool.
+pub fn io_worker_count() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        IoWorkerPool::global().worker_count()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+}
+
+/// Future backed by a one-shot completion slot woken by the bounded I/O worker pool.
 pub struct OffloadFuture<T: Send + 'static> {
     state: Arc<Mutex<OffloadState<T>>>,
 }
@@ -52,8 +133,8 @@ struct OffloadState<T> {
     waker: Option<Waker>,
 }
 
-/// Runs `work` on a background OS thread and resolves an [`OffloadFuture`] via
-/// its registered [`Waker`] when complete.
+/// Runs `work` on the bounded background I/O worker pool and resolves an
+/// [`OffloadFuture`] via its registered [`Waker`] when complete.
 pub fn spawn_blocking_future<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> OffloadFuture<T> {
@@ -73,14 +154,14 @@ pub fn spawn_blocking_future<T: Send + 'static>(
             waker: None,
         }));
         let worker_state = Arc::clone(&state);
-        std::thread::spawn(move || {
+        IoWorkerPool::global().submit(Box::new(move || {
             let output = work();
             let mut guard = worker_state.lock().unwrap();
             guard.result = Some(output);
             if let Some(waker) = guard.waker.take() {
                 waker.wake();
             }
-        });
+        }));
         OffloadFuture { state }
     }
 }
@@ -244,5 +325,15 @@ mod tests {
             let read = file.read_at_async(0, 64).await.unwrap();
             assert_eq!(read, b"hello async vfs");
         });
+    }
+
+    #[test]
+    fn bounded_io_worker_pool_executes_many_tasks_without_unbounded_threads() {
+        assert!((2..=8).contains(&io_worker_count()));
+        let futs: Vec<_> = (0..128usize)
+            .map(|i| spawn_blocking_future(move || i * 2 + 1))
+            .collect();
+        let sum: usize = futs.into_iter().map(block_on).sum();
+        assert_eq!(sum, 128 * 128);
     }
 }

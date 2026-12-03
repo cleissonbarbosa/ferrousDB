@@ -411,16 +411,21 @@ impl TableBTree {
             free_overflow_chain(tx, old_overflow)?;
         }
 
-        let remaining = {
+        let (remaining, total_free) = {
             let buf = tx.page_mut(cur)?;
             let mut sp = SlottedPageMut::from_existing(buf)?;
             sp.delete_cell(idx)?;
-            sp.cell_count()
+            (sp.cell_count(), sp.as_ref().total_free())
         };
 
-        // Reclaim empty non-root leaves to prevent unbounded dead pages.
-        if remaining == 0 && !path.is_empty() {
-            reclaim_empty_child(tx, root, path, cur, PageKind::TableInterior)?;
+        // Reclaim empty non-root leaves or coalesce underfull leaves with their
+        // right sibling to prevent long-term page fragmentation on sparse deletes.
+        if !path.is_empty() {
+            if remaining == 0 {
+                reclaim_empty_child(tx, root, path, cur, PageKind::TableInterior)?;
+            } else if total_free > (tx.page_size() * 3) / 4 {
+                try_coalesce_table_leaf(tx, root, path, cur)?;
+            }
         }
 
         Ok(true)
@@ -900,6 +905,147 @@ fn split_table_interior<V: Vfs>(
 }
 
 // ===========================================================================
+// Underflow Leaf Coalescing (merge into right sibling under same parent)
+// ===========================================================================
+
+/// Attempts to merge an underfull `TableLeaf` (`cur`) into its right sibling
+/// under the same parent. Because `cur`'s keys are strictly `<= separator(slot)`
+/// and `right_sib`'s keys are strictly `> separator(slot)`, prepending `cur`'s
+/// cells into `right_sib` and deleting separator `slot` preserves every B+Tree
+/// invariant without rewriting parent separator keys.
+fn try_coalesce_table_leaf<V: Vfs>(
+    tx: &mut WriteTx<V>,
+    root: &mut PageId,
+    path: Vec<(PageId, usize)>,
+    cur: PageId,
+) -> Result<()> {
+    let &(parent_id, slot) = path.last().unwrap();
+    let (right_sib, left_sib) = {
+        let pbytes = tx.read_page(parent_id)?;
+        let psp = SlottedPageRef::new(&pbytes)?;
+        if slot >= psp.cell_count() {
+            return Ok(());
+        }
+        let right = table_interior_child(&psp, slot + 1)?;
+        let left = if slot > 0 {
+            Some(table_interior_child(&psp, slot - 1)?)
+        } else {
+            None
+        };
+        (right, left)
+    };
+
+    let (merged_cells, right_next, fits) = {
+        let cur_bytes = tx.read_page(cur)?;
+        let cur_sp = SlottedPageRef::new(&cur_bytes)?;
+        let sib_bytes = tx.read_page(right_sib)?;
+        let sib_sp = SlottedPageRef::new(&sib_bytes)?;
+        if sib_sp.kind()? != PageKind::TableLeaf {
+            return Ok(());
+        }
+        let mut cells: Vec<Vec<u8>> = Vec::with_capacity(cur_sp.cell_count() + sib_sp.cell_count());
+        let mut needed = 16usize; // PAGE_HEADER_SIZE
+        for i in 0..cur_sp.cell_count() {
+            let c = cur_sp.cell(i)?;
+            needed += c.len() + 4; // 2-byte slot + 2-byte len + payload
+            cells.push(c.to_vec());
+        }
+        for i in 0..sib_sp.cell_count() {
+            let c = sib_sp.cell(i)?;
+            needed += c.len() + 4;
+            cells.push(c.to_vec());
+        }
+        (cells, sib_sp.right_or_next(), needed <= tx.page_size())
+    };
+    if !fits {
+        return Ok(());
+    }
+
+    {
+        let buf = tx.page_mut(right_sib)?;
+        let mut sp = SlottedPageMut::init(buf, PageKind::TableLeaf);
+        sp.set_right_or_next(right_next);
+        for (i, c) in merged_cells.iter().enumerate() {
+            sp.insert_cell(i, c)?;
+        }
+    }
+    if let Some(left_pid) = left_sib {
+        let buf = tx.page_mut(left_pid)?;
+        if let Ok(mut sp) = SlottedPageMut::from_existing(buf) {
+            sp.set_right_or_next(right_sib);
+        }
+    }
+    reclaim_empty_child(tx, root, path, cur, PageKind::TableInterior)
+}
+
+/// Attempts to merge an underfull `IndexLeaf` (`cur`) into its right sibling
+/// under the same parent.
+fn try_coalesce_index_leaf<V: Vfs>(
+    tx: &mut WriteTx<V>,
+    root: &mut PageId,
+    path: Vec<(PageId, usize)>,
+    cur: PageId,
+) -> Result<()> {
+    let &(parent_id, slot) = path.last().unwrap();
+    let (right_sib, left_sib) = {
+        let pbytes = tx.read_page(parent_id)?;
+        let psp = SlottedPageRef::new(&pbytes)?;
+        if slot >= psp.cell_count() {
+            return Ok(());
+        }
+        let right = index_interior_child(&psp, slot + 1)?;
+        let left = if slot > 0 {
+            Some(index_interior_child(&psp, slot - 1)?)
+        } else {
+            None
+        };
+        (right, left)
+    };
+
+    let (merged_cells, right_next, fits) = {
+        let cur_bytes = tx.read_page(cur)?;
+        let cur_sp = SlottedPageRef::new(&cur_bytes)?;
+        let sib_bytes = tx.read_page(right_sib)?;
+        let sib_sp = SlottedPageRef::new(&sib_bytes)?;
+        if sib_sp.kind()? != PageKind::IndexLeaf {
+            return Ok(());
+        }
+        let mut cells: Vec<Vec<u8>> = Vec::with_capacity(cur_sp.cell_count() + sib_sp.cell_count());
+        let mut needed = 16usize;
+        for i in 0..cur_sp.cell_count() {
+            let c = cur_sp.cell(i)?;
+            needed += c.len() + 4;
+            cells.push(c.to_vec());
+        }
+        for i in 0..sib_sp.cell_count() {
+            let c = sib_sp.cell(i)?;
+            needed += c.len() + 4;
+            cells.push(c.to_vec());
+        }
+        (cells, sib_sp.right_or_next(), needed <= tx.page_size())
+    };
+    if !fits {
+        return Ok(());
+    }
+
+    {
+        let buf = tx.page_mut(right_sib)?;
+        let mut sp = SlottedPageMut::init(buf, PageKind::IndexLeaf);
+        sp.set_right_or_next(right_next);
+        for (i, c) in merged_cells.iter().enumerate() {
+            sp.insert_cell(i, c)?;
+        }
+    }
+    if let Some(left_pid) = left_sib {
+        let buf = tx.page_mut(left_pid)?;
+        if let Ok(mut sp) = SlottedPageMut::from_existing(buf) {
+            sp.set_right_or_next(right_sib);
+        }
+    }
+    reclaim_empty_index_child(tx, root, path, cur)
+}
+
+// ===========================================================================
 // Shared empty-child reclamation (for both TableBTree and IndexBTree)
 // ===========================================================================
 
@@ -1299,16 +1445,20 @@ impl IndexBTree {
             free_overflow_chain(tx, overflow)?;
         }
 
-        let remaining = {
+        let (remaining, total_free) = {
             let buf = tx.page_mut(cur)?;
             let mut sp = SlottedPageMut::from_existing(buf)?;
             sp.delete_cell(idx)?;
-            sp.cell_count()
+            (sp.cell_count(), sp.as_ref().total_free())
         };
 
-        if remaining == 0 && !path.is_empty() {
-            // Note: if an interior separator had overflow pages, free them before deleting the cell.
-            reclaim_empty_index_child(tx, root, path, cur)?;
+        if !path.is_empty() {
+            if remaining == 0 {
+                // Note: if an interior separator had overflow pages, free them before deleting the cell.
+                reclaim_empty_index_child(tx, root, path, cur)?;
+            } else if total_free > (tx.page_size() * 3) / 4 {
+                try_coalesce_index_leaf(tx, root, path, cur)?;
+            }
         }
 
         Ok(true)
@@ -2136,5 +2286,61 @@ mod tests {
             let mut visited = HashSet::new();
             assert_eq!(IndexBTree::verify(&view, root, &mut visited).unwrap(), 400);
         }
+    }
+
+    #[test]
+    fn table_btree_coalesces_underfull_leaves_on_sparse_deletes() {
+        let vfs = Arc::new(MemoryVfs::new());
+        let pager = Pager::open(vfs, "coalesce.ferrous", OpenOptions::default()).unwrap();
+        let mut root = {
+            let mut tx = pager.begin_write().unwrap();
+            let r = TableBTree::create(&mut tx).unwrap();
+            tx.commit().unwrap();
+            r
+        };
+
+        // Insert 600 rows with 120-byte payloads -> spans many leaf pages.
+        {
+            let mut tx = pager.begin_write().unwrap();
+            let payload = vec![b'X'; 120];
+            for id in 1..=600i64 {
+                TableBTree::put(&mut tx, &mut root, id, &payload).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let pages_before = {
+            let view = pager.begin_read().unwrap();
+            let mut visited = HashSet::new();
+            assert_eq!(TableBTree::verify(&view, root, &mut visited).unwrap(), 600);
+            visited.len()
+        };
+
+        // Sparsely delete 4 out of every 5 rows so every leaf drops below 25% occupancy
+        // WITHOUT becoming completely empty (tests leaf coalescing, not empty reclamation!).
+        {
+            let mut tx = pager.begin_write().unwrap();
+            for id in 1..=600i64 {
+                if id % 5 != 0 {
+                    assert!(TableBTree::delete(&mut tx, &mut root, id).unwrap());
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        let pages_after = {
+            let view = pager.begin_read().unwrap();
+            let mut visited = HashSet::new();
+            assert_eq!(TableBTree::verify(&view, root, &mut visited).unwrap(), 120);
+            for id in 1..=600i64 {
+                let got = TableBTree::get(&view, root, id).unwrap();
+                assert_eq!(got.is_some(), id % 5 == 0);
+            }
+            visited.len()
+        };
+
+        assert!(
+            pages_after < pages_before,
+            "expected leaf coalescing to shrink tree pages ({pages_after} vs {pages_before})"
+        );
     }
 }

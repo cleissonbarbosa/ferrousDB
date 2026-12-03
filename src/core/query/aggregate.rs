@@ -348,6 +348,68 @@ impl<'a> Total<'a> {
         Ok(())
     }
 
+    /// Streaming variant of [`Total::add`] that borrows `row` temporarily and
+    /// clones only values retained across rows (for `MIN`/`MAX`/`DISTINCT`).
+    pub(crate) fn add_owned(&mut self, row: &crate::core::row::Row) -> Result<(), FerrousDBError> {
+        let Some(on) = &self.aggregate.on else {
+            if let TotalValue::Count(count) = &mut self.value {
+                *count += 1;
+            }
+            return Ok(());
+        };
+        let value = match on.simple(row) {
+            Some(value) => value,
+            None => on.eval(row)?,
+        };
+        let Some(value) = value else {
+            return Ok(());
+        };
+        if self.aggregate.distinct && !self.seen.insert(Cow::Owned(value.clone().into_owned())) {
+            return Ok(());
+        }
+        match (&mut self.value, &*value) {
+            (TotalValue::Count(count), _) => *count += 1,
+            (TotalValue::Sum(sum), DataType::Integer(number)) => sum.add_whole(*number),
+            (TotalValue::Sum(sum), DataType::Real(number)) => sum.add_real(number.get()),
+            (TotalValue::Sum(_), _) => {
+                return Err(match &**on {
+                    Scalar::Column(column) => FerrousDBError::TypeMismatch(column.name.clone()),
+                    _ => FerrousDBError::Evaluation(format!(
+                        "{} was given a value of the wrong type",
+                        self.aggregate.plain()
+                    )),
+                })
+            }
+            (TotalValue::Joined(joined), DataType::Text(text)) => match joined {
+                None => *joined = Some(text.clone()),
+                Some(joined) => {
+                    let separator = self.aggregate.separator.as_deref().unwrap_or(",");
+                    let length = joined.len() + separator.len() + text.len();
+                    scalar::check_length(self.aggregate.function.name(), length)?;
+                    joined.push_str(separator);
+                    joined.push_str(text);
+                }
+            },
+            (TotalValue::Joined(_), _) => {
+                return Err(FerrousDBError::Evaluation(format!(
+                    "{} was given a value of the wrong type",
+                    self.aggregate.plain()
+                )))
+            }
+            (TotalValue::Extreme(extreme), _) => {
+                let better = match self.aggregate.function {
+                    AggregateFunction::Min => Ordering::Less,
+                    _ => Ordering::Greater,
+                };
+                let is_better = |extreme: &Cow<DataType>| value.cmp(extreme) == better;
+                if extreme.as_ref().is_none_or(is_better) {
+                    *extreme = Some(Cow::Owned(value.into_owned()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish(self) -> Result<Option<Cow<'a, DataType>>, FerrousDBError> {
         let aggregate = self.aggregate;
         Ok(match self.value {

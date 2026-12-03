@@ -24,6 +24,7 @@ pub enum CatalogKind {
     Stats = 5,
     FullTextIndex = 6,
     VectorIndex = 7,
+    Metadata = 8,
 }
 
 impl CatalogKind {
@@ -36,6 +37,7 @@ impl CatalogKind {
             5 => Ok(Self::Stats),
             6 => Ok(Self::FullTextIndex),
             7 => Ok(Self::VectorIndex),
+            8 => Ok(Self::Metadata),
             other => Err(StorageError::Corrupt(format!(
                 "unknown catalog kind {other}"
             ))),
@@ -208,7 +210,10 @@ pub fn verify_physical_integrity<R: PageReader>(reader: &R) -> Result<PhysicalIn
                     let _ = TableBTree::verify(reader, entry.root_page, &mut visited)?;
                 }
             }
-            CatalogKind::View | CatalogKind::Trigger | CatalogKind::Stats => {}
+            CatalogKind::View
+            | CatalogKind::Trigger
+            | CatalogKind::Stats
+            | CatalogKind::Metadata => {}
         }
     }
     let live_pages = visited.len();

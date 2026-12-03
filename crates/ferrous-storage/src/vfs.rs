@@ -65,6 +65,86 @@ pub trait VfsFile: Send + Sync + 'static {
     fn unlock(&self) -> io::Result<()>;
 }
 
+/// Object-safe wrapper around a boxed [`VfsFile`] for custom plugin VFS backends
+/// (e.g. WASM OPFS `FileSystemSyncAccessHandle`, cloud storage, custom IO).
+pub struct DynVfsFile(pub Box<dyn VfsFile>);
+
+impl VfsFile for DynVfsFile {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.read_exact_at(offset, buf)
+    }
+
+    fn write_all_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        self.0.write_all_at(offset, buf)
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+
+    fn file_size(&self) -> io::Result<u64> {
+        self.0.file_size()
+    }
+
+    fn set_len(&self, size: u64) -> io::Result<()> {
+        self.0.set_len(size)
+    }
+
+    fn lock_shared(&self) -> io::Result<()> {
+        self.0.lock_shared()
+    }
+
+    fn lock_exclusive(&self) -> io::Result<()> {
+        self.0.lock_exclusive()
+    }
+
+    fn try_lock_exclusive(&self) -> io::Result<bool> {
+        self.0.try_lock_exclusive()
+    }
+
+    fn unlock(&self) -> io::Result<()> {
+        self.0.unlock()
+    }
+}
+
+/// Object-safe [`Vfs`] backend trait for dynamic plugin filesystems.
+pub trait DynVfsBackend: Send + Sync + 'static {
+    fn open(&self, path: &Path, flags: OpenFlags) -> io::Result<Box<dyn VfsFile>>;
+    fn delete(&self, path: &Path) -> io::Result<()>;
+    fn exists(&self, path: &Path) -> bool;
+    fn sync_dir(&self, path: &Path) -> io::Result<()>;
+}
+
+/// Concrete [`Vfs`] adapter wrapping any [`DynVfsBackend`].
+#[derive(Clone)]
+pub struct DynVfs(Arc<dyn DynVfsBackend>);
+
+impl DynVfs {
+    pub fn new(backend: Arc<dyn DynVfsBackend>) -> Self {
+        Self(backend)
+    }
+}
+
+impl Vfs for DynVfs {
+    type File = DynVfsFile;
+
+    fn open(&self, path: &Path, flags: OpenFlags) -> io::Result<Self::File> {
+        self.0.open(path, flags).map(DynVfsFile)
+    }
+
+    fn delete(&self, path: &Path) -> io::Result<()> {
+        self.0.delete(path)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.0.exists(path)
+    }
+
+    fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        self.0.sync_dir(path)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // OsVfs
 // ---------------------------------------------------------------------------

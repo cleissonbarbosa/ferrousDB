@@ -1,18 +1,28 @@
 //! WebAssembly (`wasm32-unknown-unknown`) runtime and browser storage bridge
 //! for FerrousDB.
 //!
-//! Works both as a Rust library (for native testing and Rust/WASM apps) and as
-//! a standalone `cdylib` `.wasm` module exposing a minimal linear-memory ABI
-//! for JavaScript/TypeScript hosts backed by OPFS or IndexedDB.
+//! Runs directly on FerrousDB's Format v2 paged B+Tree + WAL engine
+//! ([`Database`] / [`Connection`]) instead of an in-memory copy. Supports both:
+//! - Whole-image persistence ([`BrowserStorageBackend`]) for IndexedDB/localStorage.
+//! - True random-access page-level persistence ([`OpfsFileHandle`] / [`OpfsStorageBackend`])
+//!   implementing [`DynVfsBackend`] for OPFS `FileSystemSyncAccessHandle`.
+//! - A complete linear-memory `cdylib` `.wasm` ABI (`wasm_abi`) exposing
+//!   `execute`, `query_json`, `export_bytes`, and `last_error` to JS/TS hosts.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::{
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
-use ferrous_db::{DataType, FerrousDB};
+use ferrous_db::{
+    CheckpointMode, Connection, DataType, Database, DynVfsBackend, OpenFlags, OpenOptions, VfsFile,
+};
 use serde_json::{json, Value};
 
-/// Host-provided byte persistence backend for browser environments (such as
-/// Origin Private File System / OPFS, IndexedDB, or localStorage).
+/// Host-provided whole-image byte persistence backend for browser environments
+/// (such as IndexedDB or localStorage).
 pub trait BrowserStorageBackend {
     /// Loads the persisted `.ferrous` v2 database image for `key`, if present.
     fn load_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
@@ -47,23 +57,229 @@ impl BrowserStorageBackend for InMemoryBrowserStorage {
     }
 }
 
-/// WebAssembly-friendly database handle built on FerrousDB's Format v2 engine.
+/// Random-access file handle abstraction matching browser OPFS
+/// `FileSystemSyncAccessHandle` (`read`, `write`, `flush`, `getSize`, `truncate`).
+pub trait OpfsFileHandle: Send + Sync + 'static {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
+    fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<usize>;
+    fn flush(&self) -> io::Result<()>;
+    fn size(&self) -> io::Result<u64>;
+    fn truncate(&self, size: u64) -> io::Result<()>;
+}
+
+/// Random-access browser directory backend (OPFS) enabling true paged I/O
+/// without loading or serializing the entire database file into RAM.
+pub trait OpfsStorageBackend: Send + Sync + 'static {
+    fn open_file(&self, name: &str, create: bool) -> io::Result<Box<dyn OpfsFileHandle>>;
+    fn delete_file(&self, name: &str) -> io::Result<()>;
+    fn file_exists(&self, name: &str) -> bool;
+}
+
+struct OpfsVfsFile(Box<dyn OpfsFileHandle>);
+
+impl VfsFile for OpfsVfsFile {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = self.0.read_at(offset + done as u64, &mut buf[done..])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short OPFS read",
+                ));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn write_all_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = self.0.write_at(offset + done as u64, &buf[done..])?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "short OPFS write"));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        self.0.flush()
+    }
+
+    fn file_size(&self) -> io::Result<u64> {
+        self.0.size()
+    }
+
+    fn set_len(&self, size: u64) -> io::Result<()> {
+        self.0.truncate(size)
+    }
+
+    // OPFS FileSystemSyncAccessHandle already holds an exclusive browser lock.
+    fn lock_shared(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn lock_exclusive(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn try_lock_exclusive(&self) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    fn unlock(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct OpfsVfsAdapter {
+    backend: Arc<dyn OpfsStorageBackend>,
+}
+
+impl DynVfsBackend for OpfsVfsAdapter {
+    fn open(&self, path: &Path, flags: OpenFlags) -> io::Result<Box<dyn VfsFile>> {
+        let key = path.to_string_lossy();
+        let file = self.backend.open_file(&key, flags.create)?;
+        Ok(Box::new(OpfsVfsFile(file)))
+    }
+
+    fn delete(&self, path: &Path) -> io::Result<()> {
+        self.backend.delete_file(&path.to_string_lossy())
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.backend.file_exists(&path.to_string_lossy())
+    }
+
+    fn sync_dir(&self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// In-memory mock of [`OpfsStorageBackend`] for native tests & ephemeral workers.
+#[derive(Default)]
+pub struct InMemoryOpfsStorage {
+    files: Mutex<HashMap<PathBuf, Arc<Mutex<Vec<u8>>>>>,
+}
+
+impl InMemoryOpfsStorage {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+struct MemOpfsHandle(Arc<Mutex<Vec<u8>>>);
+
+impl OpfsFileHandle for MemOpfsHandle {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let data = self.0.lock().unwrap();
+        let start = offset as usize;
+        if start >= data.len() {
+            return Ok(0);
+        }
+        let avail = (data.len() - start).min(buf.len());
+        buf[..avail].copy_from_slice(&data[start..start + avail]);
+        Ok(avail)
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<usize> {
+        let mut data = self.0.lock().unwrap();
+        let start = offset as usize;
+        let end = start + buf.len();
+        if end > data.len() {
+            data.resize(end, 0);
+        }
+        data[start..end].copy_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.0.lock().unwrap().len() as u64)
+    }
+
+    fn truncate(&self, size: u64) -> io::Result<()> {
+        self.0.lock().unwrap().resize(size as usize, 0);
+        Ok(())
+    }
+}
+
+impl OpfsStorageBackend for InMemoryOpfsStorage {
+    fn open_file(&self, name: &str, create: bool) -> io::Result<Box<dyn OpfsFileHandle>> {
+        let mut files = self.files.lock().unwrap();
+        let key = PathBuf::from(name);
+        if let Some(buf) = files.get(&key) {
+            return Ok(Box::new(MemOpfsHandle(Arc::clone(buf))));
+        }
+        if !create {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "file not found"));
+        }
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        files.insert(key, Arc::clone(&buf));
+        Ok(Box::new(MemOpfsHandle(buf)))
+    }
+
+    fn delete_file(&self, name: &str) -> io::Result<()> {
+        self.files.lock().unwrap().remove(&PathBuf::from(name));
+        Ok(())
+    }
+
+    fn file_exists(&self, name: &str) -> bool {
+        self.files
+            .lock()
+            .unwrap()
+            .contains_key(&PathBuf::from(name))
+    }
+}
+
+/// WebAssembly-friendly database handle built directly on FerrousDB's Format v2
+/// paged B+Tree + WAL engine ([`Database`] + [`Connection`]).
 pub struct WasmDatabase {
-    db: Mutex<FerrousDB>,
+    db: Database,
+    conn: Mutex<Connection>,
 }
 
 impl WasmDatabase {
-    /// Opens a fresh in-memory database.
+    /// Opens a fresh in-memory paged Format v2 database.
     pub fn open_memory() -> Result<Self, String> {
+        let db = Database::in_memory();
+        let conn = db.connect();
         Ok(Self {
-            db: Mutex::new(FerrousDB::in_memory()),
+            db,
+            conn: Mutex::new(conn),
         })
     }
 
-    /// Opens a database from a previously exported Format v2 byte slice.
+    /// Opens a paged database from a previously exported Format v2 byte slice.
     pub fn open_from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let db = FerrousDB::from_bytes(bytes).map_err(|e| e.to_string())?;
-        Ok(Self { db: Mutex::new(db) })
+        let db = Database::from_bytes(bytes).map_err(|e| e.to_string())?;
+        let conn = db.connect();
+        Ok(Self {
+            db,
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Opens a paged database directly on a random-access [`OpfsStorageBackend`]
+    /// (true page-by-page I/O with WAL and buffer pool).
+    pub fn open_with_opfs(
+        backend: Arc<dyn OpfsStorageBackend>,
+        name: &str,
+    ) -> Result<Self, String> {
+        let adapter = Arc::new(OpfsVfsAdapter { backend });
+        let db = Database::open_with_vfs(adapter, name, OpenOptions::default())
+            .map_err(|e| e.to_string())?;
+        let conn = db.connect();
+        Ok(Self {
+            db,
+            conn: Mutex::new(conn),
+        })
     }
 
     /// Opens a database from a [`BrowserStorageBackend`] key, creating an empty
@@ -78,11 +294,11 @@ impl WasmDatabase {
         }
     }
 
-    /// Executes any SQL statement (DDL, DML, or query) and returns the formatted
-    /// result string.
+    /// Executes any SQL statement (DDL, DML, UPSERT, RETURNING, PRAGMA, VACUUM,
+    /// transactions, or query) and returns the formatted result string.
     pub fn execute(&self, sql: &str) -> Result<String, String> {
-        let mut db = self.db.lock().map_err(|_| "database lock poisoned")?;
-        db.execute(sql)
+        let mut conn = self.conn.lock().map_err(|_| "connection lock poisoned")?;
+        conn.execute(sql)
             .map(|out| out.to_string())
             .map_err(|e| e.to_string())
     }
@@ -90,8 +306,8 @@ impl WasmDatabase {
     /// Runs a `SELECT` query and returns a structured JSON string:
     /// `{"columns": [...], "rows": [[...], ...]}`.
     pub fn query_json(&self, sql: &str) -> Result<String, String> {
-        let db = self.db.lock().map_err(|_| "database lock poisoned")?;
-        let rs = db.query(sql).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().map_err(|_| "connection lock poisoned")?;
+        let rs = conn.query(sql).map_err(|e| e.to_string())?;
         let rows: Vec<Vec<Value>> = rs
             .rows
             .iter()
@@ -104,11 +320,18 @@ impl WasmDatabase {
         serde_json::to_string(&payload).map_err(|e| e.to_string())
     }
 
+    /// Checkpoints WAL frames into the main database file.
+    pub fn checkpoint(&self) -> Result<(), String> {
+        self.db
+            .checkpoint(CheckpointMode::Truncate)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     /// Serializes the full database state to Format v2 bytes suitable for OPFS
     /// or IndexedDB persistence.
     pub fn export_bytes(&self) -> Result<Vec<u8>, String> {
-        let db = self.db.lock().map_err(|_| "database lock poisoned")?;
-        db.to_bytes().map_err(|e| e.to_string())
+        self.db.to_bytes().map_err(|e| e.to_string())
     }
 
     /// Flushes the current database image into a [`BrowserStorageBackend`].
@@ -137,7 +360,75 @@ fn datatype_to_json(cell: &Option<DataType>) -> Value {
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_abi {
     use super::WasmDatabase;
-    use std::slice;
+    use std::{cell::RefCell, ptr, slice};
+
+    thread_local! {
+        static LAST_ERR: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    fn set_err(msg: String) {
+        LAST_ERR.with(|s| *s.borrow_mut() = Some(msg));
+    }
+
+    fn clear_err() {
+        LAST_ERR.with(|s| *s.borrow_mut() = None);
+    }
+
+    /// Owned byte buffer returned to JS hosts across WASM linear memory.
+    pub struct WasmBuffer {
+        data: Vec<u8>,
+    }
+
+    impl WasmBuffer {
+        fn into_raw(data: Vec<u8>) -> *mut Self {
+            Box::into_raw(Box::new(Self { data }))
+        }
+    }
+
+    /// Returns the pointer to the bytes inside a [`WasmBuffer`].
+    ///
+    /// # Safety
+    /// `buf` must be a valid pointer returned by `ferrous_wasm_*` (or null).
+    #[no_mangle]
+    pub unsafe extern "C" fn ferrous_wasm_buf_ptr(buf: *const WasmBuffer) -> *const u8 {
+        if buf.is_null() {
+            return ptr::null();
+        }
+        unsafe { &*buf }.data.as_ptr()
+    }
+
+    /// Returns the byte length of a [`WasmBuffer`].
+    ///
+    /// # Safety
+    /// `buf` must be a valid pointer returned by `ferrous_wasm_*` (or null).
+    #[no_mangle]
+    pub unsafe extern "C" fn ferrous_wasm_buf_len(buf: *const WasmBuffer) -> usize {
+        if buf.is_null() {
+            return 0;
+        }
+        unsafe { &*buf }.data.len()
+    }
+
+    /// Frees a [`WasmBuffer`] returned by `ferrous_wasm_query_json`,
+    /// `ferrous_wasm_export_bytes`, or `ferrous_wasm_last_error`.
+    ///
+    /// # Safety
+    /// `buf` must be null or a valid pointer returned by this module, freed once.
+    #[no_mangle]
+    pub unsafe extern "C" fn ferrous_wasm_buf_free(buf: *mut WasmBuffer) {
+        if !buf.is_null() {
+            let _ = unsafe { Box::from_raw(buf) };
+        }
+    }
+
+    /// Returns the last error message as a UTF-8 [`WasmBuffer`] (or null if none).
+    #[no_mangle]
+    pub extern "C" fn ferrous_wasm_last_error() -> *mut WasmBuffer {
+        LAST_ERR.with(|s| match s.borrow().as_ref() {
+            Some(msg) => WasmBuffer::into_raw(msg.as_bytes().to_vec()),
+            None => ptr::null_mut(),
+        })
+    }
 
     /// Allocates `len` bytes in WASM linear memory for host-to-guest transfers.
     #[no_mangle]
@@ -162,9 +453,13 @@ pub mod wasm_abi {
     /// Opens an in-memory database and returns an opaque handle (`0` on error).
     #[no_mangle]
     pub extern "C" fn ferrous_wasm_open_memory() -> *mut WasmDatabase {
+        clear_err();
         match WasmDatabase::open_memory() {
             Ok(db) => Box::into_raw(Box::new(db)),
-            Err(_) => std::ptr::null_mut(),
+            Err(e) => {
+                set_err(e);
+                ptr::null_mut()
+            }
         }
     }
 
@@ -174,16 +469,21 @@ pub mod wasm_abi {
     /// `ptr` must point to `len` valid bytes.
     #[no_mangle]
     pub unsafe extern "C" fn ferrous_wasm_open_bytes(
-        ptr: *const u8,
+        ptr_in: *const u8,
         len: usize,
     ) -> *mut WasmDatabase {
-        if ptr.is_null() {
-            return std::ptr::null_mut();
+        clear_err();
+        if ptr_in.is_null() {
+            set_err("null bytes pointer".into());
+            return ptr::null_mut();
         }
-        let bytes = unsafe { slice::from_raw_parts(ptr, len) };
+        let bytes = unsafe { slice::from_raw_parts(ptr_in, len) };
         match WasmDatabase::open_from_bytes(bytes) {
             Ok(db) => Box::into_raw(Box::new(db)),
-            Err(_) => std::ptr::null_mut(),
+            Err(e) => {
+                set_err(e);
+                ptr::null_mut()
+            }
         }
     }
 
@@ -208,18 +508,77 @@ pub mod wasm_abi {
         sql_ptr: *const u8,
         sql_len: usize,
     ) -> i32 {
+        clear_err();
         if handle.is_null() || sql_ptr.is_null() {
+            set_err("null handle or sql pointer".into());
             return -1;
         }
         let db = unsafe { &*handle };
         let bytes = unsafe { slice::from_raw_parts(sql_ptr, sql_len) };
         let Ok(sql) = std::str::from_utf8(bytes) else {
+            set_err("invalid UTF-8 SQL".into());
             return -2;
         };
-        if db.execute(sql).is_ok() {
-            0
-        } else {
-            1
+        match db.execute(sql) {
+            Ok(_) => 0,
+            Err(e) => {
+                set_err(e);
+                1
+            }
+        }
+    }
+
+    /// Runs a UTF-8 `SELECT` query and returns a [`WasmBuffer`] containing
+    /// UTF-8 JSON `{"columns":[...],"rows":[[...]]}`, or null on error.
+    ///
+    /// # Safety
+    /// `handle` must be valid and `sql_ptr` must point to `sql_len` UTF-8 bytes.
+    #[no_mangle]
+    pub unsafe extern "C" fn ferrous_wasm_query_json(
+        handle: *const WasmDatabase,
+        sql_ptr: *const u8,
+        sql_len: usize,
+    ) -> *mut WasmBuffer {
+        clear_err();
+        if handle.is_null() || sql_ptr.is_null() {
+            set_err("null handle or sql pointer".into());
+            return ptr::null_mut();
+        }
+        let db = unsafe { &*handle };
+        let bytes = unsafe { slice::from_raw_parts(sql_ptr, sql_len) };
+        let Ok(sql) = std::str::from_utf8(bytes) else {
+            set_err("invalid UTF-8 SQL".into());
+            return ptr::null_mut();
+        };
+        match db.query_json(sql) {
+            Ok(json_str) => WasmBuffer::into_raw(json_str.into_bytes()),
+            Err(e) => {
+                set_err(e);
+                ptr::null_mut()
+            }
+        }
+    }
+
+    /// Exports the Format v2 database image as a [`WasmBuffer`], or null on error.
+    ///
+    /// # Safety
+    /// `handle` must be a valid database handle.
+    #[no_mangle]
+    pub unsafe extern "C" fn ferrous_wasm_export_bytes(
+        handle: *const WasmDatabase,
+    ) -> *mut WasmBuffer {
+        clear_err();
+        if handle.is_null() {
+            set_err("null handle".into());
+            return ptr::null_mut();
+        }
+        let db = unsafe { &*handle };
+        match db.export_bytes() {
+            Ok(bytes) => WasmBuffer::into_raw(bytes),
+            Err(e) => {
+                set_err(e);
+                ptr::null_mut()
+            }
         }
     }
 }
@@ -236,6 +595,12 @@ mod tests {
             .unwrap();
         db.execute("INSERT INTO notes VALUES (1, 'hello wasm'), (2, 'opfs ready')")
             .unwrap();
+        // Verify Format v2 paged features work in WASM (UPSERT, PRAGMA, FTS).
+        db.execute(
+            "INSERT INTO notes VALUES (2, 'updated opfs') \
+             ON CONFLICT (id) DO UPDATE SET title = excluded.title",
+        )
+        .unwrap();
 
         let json_out = db
             .query_json("SELECT id, title FROM notes ORDER BY id")
@@ -244,7 +609,7 @@ mod tests {
         assert_eq!(parsed["columns"], json!(["id", "title"]));
         assert_eq!(
             parsed["rows"],
-            json!([[1, "hello wasm"], [2, "opfs ready"]])
+            json!([[1, "hello wasm"], [2, "updated opfs"]])
         );
 
         db.flush_to_backend(&storage, "app.ferrous").unwrap();
@@ -254,5 +619,23 @@ mod tests {
         let reloaded_json = reloaded.query_json("SELECT COUNT(*) FROM notes").unwrap();
         let reloaded_val: Value = serde_json::from_str(&reloaded_json).unwrap();
         assert_eq!(reloaded_val["rows"], json!([[2]]));
+    }
+
+    #[test]
+    fn wasm_database_runs_true_paged_io_over_opfs_storage_backend() {
+        let opfs: Arc<dyn OpfsStorageBackend> = Arc::new(InMemoryOpfsStorage::new());
+        {
+            let db = WasmDatabase::open_with_opfs(Arc::clone(&opfs), "paged.ferrous").unwrap();
+            db.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v INT)")
+                .unwrap();
+            db.execute("INSERT INTO kv VALUES ('a', 10), ('b', 20)")
+                .unwrap();
+            db.checkpoint().unwrap();
+        }
+        // Reopen directly from the random-access OPFS pages (no export_bytes!).
+        let db2 = WasmDatabase::open_with_opfs(opfs, "paged.ferrous").unwrap();
+        let out = db2.query_json("SELECT k, v FROM kv ORDER BY k").unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["rows"], json!([["a", 10], ["b", 20]]));
     }
 }

@@ -306,7 +306,6 @@ fn clauses_that_cannot_be_honoured_are_refused() {
         &mut db,
         &[
             ("DELETE FROM t USING u WHERE a = 1", "USING"),
-            ("DELETE FROM t WHERE a = 1 RETURNING a", "RETURNING"),
             // The parser takes the word for an alias.
             ("DELETE FROM t RETURNING a", "found: a"),
             ("DELETE FROM t RETURNING", "alias"),
@@ -318,24 +317,12 @@ fn clauses_that_cannot_be_honoured_are_refused() {
             ("DELETE FROM t AS x", "alias"),
             ("DELETE FROM t END WHERE a = 1", "END"),
             ("UPDATE t SET b = 1 FROM u WHERE a = 1", "FROM"),
-            ("UPDATE t SET b = 1 RETURNING a", "RETURNING"),
             ("UPDATE t JOIN u ON true SET b = 1", "JOIN"),
             ("UPDATE t SET b = 1 LIMIT 1", "LIMIT"),
             ("UPDATE t SET b = 1 END WHERE a = 1", "END"),
             ("INSERT INTO t VALUES (3, 3), (4, 4) LIMIT 1", "LIMIT"),
-            (
-                "INSERT INTO t VALUES (3, 3) ON CONFLICT DO NOTHING",
-                "ON CONFLICT",
-            ),
-            (
-                "INSERT INTO t VALUES (1, 3) ON CONFLICT (a) DO UPDATE SET b = 3",
-                "ON CONFLICT",
-            ),
-            ("INSERT INTO t VALUES (3, 3) RETURNING a", "RETURNING"),
             ("INSERT OVERWRITE t VALUES (3, 3)", "OVERWRITE"),
             ("INSERT OVERWRITE TABLE t VALUES (3, 3)", "OVERWRITE"),
-            ("REPLACE INTO t VALUES (1, 3)", "REPLACE"),
-            ("INSERT OR REPLACE INTO t VALUES (1, 3)", "REPLACE"),
             ("INSERT INTO LOCAL t VALUES (3, 3)", "LOCAL"),
             ("INSERT LOCAL t VALUES (3, 3)", "LOCAL"),
             ("INSERT INTO t SELECT a, a FROM u FOR UPDATE", "FOR UPDATE"),
@@ -641,7 +628,6 @@ fn indexes_are_created_and_dropped_by_name_and_never_replaced() {
             ),
             ("CREATE INDEX x ON t (c)", "'c'"),
             ("CREATE INDEX x ON missing (a)", "'missing'"),
-            ("CREATE UNIQUE INDEX x ON t (a)", "UNIQUE"),
         ],
     );
     let before = db.clone();

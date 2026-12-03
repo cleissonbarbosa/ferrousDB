@@ -28,8 +28,8 @@ license = "MIT"
 repository = "https://github.com/cleissonbarbosa/FerrousDB"
 
 [workspace.dependencies]
-ferrous_storage = { path = "crates/ferrous-storage", version = "0.1.0-rc.1" }
-ferrous_db = { path = ".", version = "0.1.0-rc.1" }
+ferrous_storage = { path = "crates/ferrous-storage", version = "0.1.0-rc.2" }
+ferrous_db = { path = ".", version = "0.1.0-rc.2" }
 serde = { version = "1.0.204", features = ["derive"] }
 sqlparser = "0.51.0"
 thiserror = "1.0"

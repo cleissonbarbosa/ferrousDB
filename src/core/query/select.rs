@@ -979,6 +979,50 @@ impl Prepared {
         Ok(ResultSet { columns, rows })
     }
 
+    /// Executes this prepared `SELECT` directly over a pull-based Volcano stream
+    /// of owned [`Row`]s (single-table or pre-joined), streaming `WHERE`,
+    /// `GROUP BY` / `HAVING`, `DISTINCT`, `OFFSET`, and `LIMIT` without
+    /// buffering full tables in memory.
+    pub(crate) fn run_streaming_rows(
+        self,
+        mut next_row: impl FnMut() -> Result<Option<Row>, FerrousDBError>,
+    ) -> Result<ResultSet, FerrousDBError> {
+        let Prepared {
+            filter,
+            query,
+            wanted,
+            ..
+        } = self;
+        let columns = query
+            .outputs
+            .iter()
+            .map(|output| output.name.clone())
+            .collect();
+        let wanted = wanted.into_iter().map(|one| one.condition);
+        let filter = Condition::all(filter.into_iter().chain(wanted));
+
+        let mut next_matching = || -> Result<Option<Row>, FerrousDBError> {
+            while let Some(row) = next_row()? {
+                if let Some(cond) = &filter {
+                    if !cond.matches(&row)? {
+                        continue;
+                    }
+                }
+                return Ok(Some(row));
+            }
+            Ok(None)
+        };
+
+        let rows = match &query.grouping {
+            Some(grouping) => {
+                let groups = grouping.groups_streaming(&mut next_matching)?;
+                query.plan.rows(groups.iter().map(Vec::as_slice))?
+            }
+            None => query.plan.rows_streaming(&mut next_matching)?,
+        };
+        Ok(ResultSet { columns, rows })
+    }
+
     /// The steps that running it on `sources` takes, as `EXPLAIN QUERY PLAN`
     /// tells them. `views` has the steps of the sources that are views, by
     /// their places, which are part of the steps that read them.
@@ -1758,6 +1802,51 @@ impl Plan {
         self.slice(sorted.into_iter().map(|index| records[index]))
     }
 
+    fn rows_streaming(
+        &self,
+        mut next_row: impl FnMut() -> Result<Option<Row>, FerrousDBError>,
+    ) -> Result<Vec<Vec<Option<DataType>>>, FerrousDBError> {
+        if self.order.is_empty() {
+            let limit = self.limit.unwrap_or(usize::MAX);
+            let mut left_out = self.offset;
+            let mut seen: HashSet<Vec<Option<DataType>>> = HashSet::new();
+            let mut rows = Vec::new();
+            while rows.len() < limit {
+                let Some(record) = next_row()? else {
+                    break;
+                };
+                if !self.distinct && left_out > 0 {
+                    left_out -= 1;
+                    continue;
+                }
+                let mut values = Vec::with_capacity(self.outputs.len());
+                for output in &self.outputs {
+                    values.push(output.eval(&record)?.map(Cow::into_owned));
+                }
+                if !self.distinct {
+                    rows.push(values);
+                    continue;
+                }
+                if !seen.insert(values.clone()) {
+                    continue;
+                }
+                if left_out > 0 {
+                    left_out -= 1;
+                } else {
+                    rows.push(values);
+                }
+            }
+            return Ok(rows);
+        }
+
+        // ORDER BY requires collecting the matching rows (post-WHERE).
+        let mut records = Vec::new();
+        while let Some(row) = next_row()? {
+            records.push(row);
+        }
+        self.rows(records.iter())
+    }
+
     /// The rows with the values that are at `places` of those that satisfy
     /// `filter`, which are not copied. Reads no more than it takes to fill the
     /// limit.
@@ -1940,6 +2029,60 @@ impl Grouping {
         let mut groups: Vec<Group<'a>> = totals.iter().map(|_| Group::new()).collect();
         for (values, position) in positions {
             groups[position].extend(values);
+        }
+        for (group, totals) in groups.iter_mut().zip(totals) {
+            for total in totals {
+                group.push(total.finish()?);
+            }
+        }
+        let Some(filter) = &self.filter else {
+            return Ok(groups);
+        };
+        let mut kept = Vec::with_capacity(groups.len());
+        for group in groups {
+            if filter.matches(group.as_slice())? {
+                kept.push(group);
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Streaming variant of [`Grouping::groups`] that pulls owned [`Row`]s
+    /// one at a time, using $O(\text{groups})$ memory rather than buffering
+    /// all input rows.
+    fn groups_streaming(
+        &self,
+        mut next_row: impl FnMut() -> Result<Option<Row>, FerrousDBError>,
+    ) -> Result<Vec<Group<'_>>, FerrousDBError> {
+        let mut positions: HashMap<Vec<Option<DataType>>, usize> = HashMap::new();
+        let mut totals: Vec<Vec<Total<'_>>> = Vec::new();
+        let new_totals = || self.aggregates.iter().map(Total::new).collect();
+        if self.keys.is_empty() {
+            positions.insert(Vec::new(), 0);
+            totals.push(new_totals());
+        }
+
+        while let Some(row) = next_row()? {
+            let mut values = Vec::with_capacity(self.keys.len());
+            for key in &self.keys {
+                let v = match key.simple(&row) {
+                    Some(value) => value,
+                    None => key.eval(&row)?,
+                };
+                values.push(v.map(Cow::into_owned));
+            }
+            let position = *positions.entry(values).or_insert_with(|| {
+                totals.push(new_totals());
+                totals.len() - 1
+            });
+            for total in &mut totals[position] {
+                total.add_owned(&row)?;
+            }
+        }
+
+        let mut groups: Vec<Group<'_>> = totals.iter().map(|_| Group::new()).collect();
+        for (values, position) in positions {
+            groups[position].extend(values.into_iter().map(|v| v.map(Cow::Owned)));
         }
         for (group, totals) in groups.iter_mut().zip(totals) {
             for total in totals {

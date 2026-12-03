@@ -134,10 +134,33 @@ commit `d1c4d81`.
     verified under Deterministic Simulation Testing (power loss + torn writes).
   - Runtime-agnostic `AsyncVfs`, `ThreadedAsyncVfs`, `AsyncDatabase`, and `block_on`.
 - **Full-Text Search (BM25) & Vector Search (HNSW):**
-  - `CREATE FULLTEXT INDEX` persisted inverted `IndexBTree`, `Connection::fts_search` (Okapi BM25),
-    and SQL `FTS_MATCH` / `FTS_SCORE` functions.
+  - `CREATE FULLTEXT INDEX` persisted inverted `IndexBTree` storing doc lengths and per-term
+    frequencies (zero-table-fetch Okapi BM25 ranking), prefix (`term*`) & exclusion (`-term`)
+    queries, `Connection::fts_search`, SQL `FTS_MATCH` / `FTS_SCORE`, and `CostBasedPlanner`
+    `FullTextIndexScan` routing.
   - `VECTOR` column type, `VEC`, `VEC_DIMS`, `VEC_NORM`, `VEC_COSINE_DISTANCE`, `VEC_L2_DISTANCE`,
-    `VEC_DOT` SQL functions, persisted HNSW graph index (`CREATE VECTOR INDEX ... [USING cosine|l2]`),
+    `VEC_DOT` SQL functions, binary per-node incremental persisted HNSW graph index
+    (`CREATE VECTOR INDEX ... [USING cosine|l2]`, $O(M \log N)$ paged insert/delete and lazy
+    paged search), `Connection::vector_search`, and `CostBasedPlanner` `VectorKnnScan` routing.
+- **Production SQL Parity & Query Engine Hardening:**
+  - `INSERT OR IGNORE`, `INSERT OR REPLACE` / `REPLACE INTO`, `INSERT ... ON CONFLICT (...) DO NOTHING | DO UPDATE SET ...`
+    (with `excluded.<col>`), and `RETURNING` on `INSERT`, `UPDATE`, and `DELETE`.
+  - `CREATE UNIQUE INDEX`, `VACUUM` (compacting freelist/fragmented pages atomically), virtual
+    `sqlite_schema` / `sqlite_master` introspection, and `PRAGMA table_info`, `index_list`,
+    `user_version`, `journal_mode`, `integrity_check`, `foreign_key_check`.
+  - Correlated subqueries (`EXISTS`, `NOT EXISTS`, `IN (SELECT ...)`, scalar `(SELECT ...)`).
+  - Paged streaming query execution: `StreamingTableScan` (streaming `GROUP BY`/`HAVING`),
+    `PagedHashJoin`, and `PagedIndexNestedLoopJoin` directly over `PageReader`; zero-reparse
+    prepared point lookup fast path (`SELECT ... WHERE indexed_col = ?`).
+  - True paged optimistic MVCC (`BEGIN CONCURRENT`) operating directly on `Pager`/`WriteTx`
+    without full-database staging clones; bounded `CdcHub` channels (`subscribe_cdc_bounded`,
+    `dropped_count`) preventing OOM on slow consumers.
+  - Storage hardening: bounded global async I/O worker pool (`io_worker_count`), B+Tree leaf
+    coalescing on sparse deletes, cross-process external WAL commit refresh, and pluggable
+    object-safe VFS (`DynVfsBackend` / `Database::open_with_vfs`).
+  - Expanded C-ABI (`crates/ferrous-ffi`) with prepared statements, typed error codes, BLOB
+    reading, transactions/MVCC, and checkpointing; true paged Format v2 WASM runtime
+    (`crates/ferrous-wasm`) with random-access OPFS `OpfsStorageBackend` and complete JS linear-memory ABI.
     and `Connection::vector_search`, automatically maintained on `INSERT`/`UPDATE`/`DELETE`.
 - **Ecosystem Crates, CLI & CI:**
   - `crates/ferrous-ffi` (`cdylib`/`staticlib` + `include/ferrousdb.h`) and `crates/ferrous-wasm`

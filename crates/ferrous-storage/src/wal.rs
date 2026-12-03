@@ -329,12 +329,27 @@ impl<V: Vfs> Wal<V> {
         &self.wal_path
     }
 
-    /// Fast refresh before a write transaction: checks whether another process
-    /// modified `<db>.wal` (by comparing file size and the 32-byte header) and
-    /// only re-scans frames when an external change is detected.
-    pub fn refresh_if_changed(&self) -> Result<()> {
+    /// Safe read-path WAL refresh: only re-scans `<db>.wal` for external-process
+    /// commits when no in-process readers currently hold snapshots, preventing
+    /// any mutation of `WalIndex` underneath active snapshots.
+    pub fn refresh_if_changed_idle(&self) -> Result<bool> {
+        {
+            let idx = self.index.read().unwrap();
+            if !idx.active_readers.is_empty() {
+                return Ok(false);
+            }
+        }
+        self.refresh_if_changed()
+    }
+
+    /// Fast refresh before a read or write transaction: checks whether another
+    /// process modified `<db>.wal` (by comparing file size and the 32-byte
+    /// header) and only re-scans frames when an external change is detected.
+    ///
+    /// Returns `Ok(true)` if the WAL index was reloaded due to an external change.
+    pub fn refresh_if_changed(&self) -> Result<bool> {
         let Some(file) = self.file.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
         let len = match file.file_size() {
             Ok(len) => len,
@@ -342,7 +357,8 @@ impl<V: Vfs> Wal<V> {
                 if err.kind() == std::io::ErrorKind::InvalidData
                     || err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                return self.recover();
+                self.recover()?;
+                return Ok(true);
             }
             Err(err) => return Err(err.into()),
         };
@@ -357,16 +373,25 @@ impl<V: Vfs> Wal<V> {
             (expected, idx.header)
         };
         if len == 0 && expected_len == 0 {
-            return Ok(());
+            return Ok(false);
+        }
+        if len == WAL_HEADER_SIZE as u64 && expected_len == 0 {
+            let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
+            if file.read_exact_at(0, &mut hdr_buf).is_ok()
+                && WalHeader::decode(&hdr_buf) == Some(expected_header)
+            {
+                return Ok(false);
+            }
         }
         if len == expected_len && len >= WAL_HEADER_SIZE as u64 {
             let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
             file.read_exact_at(0, &mut hdr_buf)?;
             if WalHeader::decode(&hdr_buf) == Some(expected_header) {
-                return Ok(());
+                return Ok(false);
             }
         }
-        self.recover()
+        self.recover()?;
+        Ok(true)
     }
 
     /// Scans the WAL file from the beginning and rebuilds `WalIndex` up to the
@@ -744,6 +769,41 @@ impl<V: Vfs> Wal<V> {
             checkpointed_frames: safe_frame,
             truncated,
         })
+    }
+
+    /// Resets and truncates the WAL to an empty header (used after `VACUUM`
+    /// replaces the main database file). Fails with [`StorageError::Busy`] if
+    /// any read snapshots are currently active.
+    pub fn reset_empty(&self) -> Result<()> {
+        if self.read_only {
+            return Err(StorageError::ReadOnly);
+        }
+        let mut idx = self.index.write().unwrap();
+        if !idx.active_readers.is_empty() {
+            return Err(StorageError::Busy);
+        }
+        let (s1, s2) = random_salt();
+        let next_header = WalHeader {
+            page_size: self.page_size as u32,
+            checkpoint_seq: idx.header.checkpoint_seq.wrapping_add(1).max(1),
+            salt1: s1,
+            salt2: s2,
+        };
+        let hdr_bytes = next_header.encode();
+        let file = self.file.as_ref().ok_or(StorageError::ReadOnly)?;
+        file.write_all_at(0, &hdr_bytes)?;
+        file.set_len(WAL_HEADER_SIZE as u64)?;
+        if self.sync_mode != SyncMode::Off {
+            file.sync_all()?;
+        }
+        idx.header = next_header;
+        idx.generation = idx.generation.wrapping_add(1).max(1);
+        idx.committed_frame = 0;
+        idx.committed_crc = next_header.initial_chain_crc();
+        idx.committed_db_pages = 0;
+        idx.checkpointed_frame = 0;
+        idx.page_frames.clear();
+        Ok(())
     }
 
     /// Deletes the WAL file if empty (used on clean shutdown after full truncate).

@@ -1124,10 +1124,6 @@ mod tests {
             ("EXPLAIN SELECT * FROM t", "aceita EXPLAIN QUERY PLAN"),
             ("SELECT *", "Falta o FROM"),
             ("COMMIT", "Não há transação aberta para o COMMIT"),
-            (
-                "CREATE UNIQUE INDEX i ON t (a)",
-                "O motor não aceita UNIQUE",
-            ),
             ("SELECT a FROM t LIMIT -1", "O LIMIT precisa de um número"),
             ("/* x */", "um comando por vez"),
             ("/* x", "Falta fechar o comentário"),

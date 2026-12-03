@@ -6,12 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use ferrous_storage::{btree::IndexBTree, pager::PageReader, PageId, RowId};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    core::{
-        error_handling::FerrousDBError,
-        paged::{table_get_row, PagedWriteTx, TableMeta},
-    },
-    DataType,
+use crate::core::{
+    error_handling::FerrousDBError,
+    paged::{PagedWriteTx, TableMeta},
 };
 
 /// Okapi BM25 tuning constants (Lucene / Tantivy standard defaults).
@@ -96,25 +93,62 @@ pub(crate) fn term_frequencies(text: &str) -> (BTreeMap<String, u32>, usize) {
     (freq, len)
 }
 
-/// Returns `true` if `text` contains every distinct token of `query`.
+/// Parses a search query into `(required_terms, required_prefixes, excluded_terms)`.
+/// Supports `prefix*` wildcard matching and `-excluded` negation.
+pub(crate) fn parse_fts_query(query: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut required = BTreeSet::new();
+    let mut prefixes = BTreeSet::new();
+    let mut excluded = BTreeSet::new();
+    for raw in query.split_whitespace() {
+        if let Some(rest) = raw.strip_prefix('-') {
+            for tok in tokenize(rest) {
+                excluded.insert(tok);
+            }
+        } else if let Some(rest) = raw.strip_suffix('*') {
+            for tok in tokenize(rest) {
+                prefixes.insert(tok);
+            }
+        } else {
+            for tok in tokenize(raw) {
+                required.insert(tok);
+            }
+        }
+    }
+    (
+        required.into_iter().collect(),
+        prefixes.into_iter().collect(),
+        excluded.into_iter().collect(),
+    )
+}
+
+/// Returns `true` if `text` matches `query` (supports plain terms, `prefix*`,
+/// and `-excluded` negation).
 pub fn fts_matches(text: &str, query: &str) -> bool {
-    let q_tokens = tokenize(query);
-    if q_tokens.is_empty() {
+    let (required, prefixes, excluded) = parse_fts_query(query);
+    if required.is_empty() && prefixes.is_empty() {
         return false;
     }
     let doc_terms: BTreeSet<String> = tokenize(text).into_iter().collect();
-    q_tokens.iter().all(|t| doc_terms.contains(t))
+    if excluded.iter().any(|t| doc_terms.contains(t)) {
+        return false;
+    }
+    let req_ok = required.iter().all(|t| doc_terms.contains(t));
+    let pref_ok = prefixes
+        .iter()
+        .all(|p| doc_terms.iter().any(|dt| dt.starts_with(p)));
+    req_ok && pref_ok
 }
 
 /// Computes a standalone BM25-inspired relevance score for a single document
 /// text against `query` (used by SQL `FTS_SCORE(text, query)`).
 pub fn fts_relevance_score(text: &str, query: &str) -> f64 {
-    let q_terms: BTreeSet<String> = tokenize(query).into_iter().collect();
+    let (required, prefixes, excluded) = parse_fts_query(query);
+    let q_terms: BTreeSet<String> = required.into_iter().chain(prefixes).collect();
     if q_terms.is_empty() {
         return 0.0;
     }
     let (tf_map, doc_len) = term_frequencies(text);
-    if doc_len == 0 {
+    if doc_len == 0 || excluded.iter().any(|t| tf_map.contains_key(t)) {
         return 0.0;
     }
     let avg_dl = 32.0;
@@ -166,133 +200,306 @@ pub(crate) fn bm25_score_doc(
     total
 }
 
-/// Prefix-free posting key `[term_utf8..., 0x00, row_id_sortable_be_8bytes]`.
-fn posting_key(term: &str, row_id: RowId) -> Vec<u8> {
-    let mut key = Vec::with_capacity(term.len() + 9);
+/// Document-length index entry: `[0x00, row_id_sortable_be_8B, doc_len_be_4B]`.
+fn doc_len_key(row_id: RowId, doc_len: u32) -> Vec<u8> {
+    let mut key = Vec::with_capacity(13);
+    key.push(0x00);
+    let sortable = (row_id as u64) ^ (1u64 << 63);
+    key.extend_from_slice(&sortable.to_be_bytes());
+    key.extend_from_slice(&doc_len.to_be_bytes());
+    key
+}
+
+fn doc_len_prefix(row_id: RowId) -> [u8; 9] {
+    let mut key = [0u8; 9];
+    key[0] = 0x00;
+    let sortable = (row_id as u64) ^ (1u64 << 63);
+    key[1..9].copy_from_slice(&sortable.to_be_bytes());
+    key
+}
+
+/// Prefix-free posting key with inline term frequency:
+/// `[0x01, term_utf8..., 0x00, row_id_sortable_be_8B, tf_be_4B]`.
+fn posting_key(term: &str, row_id: RowId, tf: u32) -> Vec<u8> {
+    let mut key = Vec::with_capacity(term.len() + 14);
+    key.push(0x01);
     key.extend_from_slice(term.as_bytes());
     key.push(0x00);
     let sortable = (row_id as u64) ^ (1u64 << 63);
     key.extend_from_slice(&sortable.to_be_bytes());
+    key.extend_from_slice(&tf.to_be_bytes());
     key
 }
 
-fn posting_prefix(term: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(term.len() + 1);
+fn posting_exact_prefix(term: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(term.len() + 2);
+    key.push(0x01);
     key.extend_from_slice(term.as_bytes());
     key.push(0x00);
     key
 }
 
-fn decode_posting_row_id(key: &[u8], prefix_len: usize) -> Option<RowId> {
-    if key.len() != prefix_len + 8 {
-        return None;
-    }
-    let sortable = u64::from_be_bytes(key[prefix_len..prefix_len + 8].try_into().ok()?);
-    Some((sortable ^ (1u64 << 63)) as RowId)
+fn posting_wildcard_prefix(prefix: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(prefix.len() + 1);
+    key.push(0x01);
+    key.extend_from_slice(prefix.as_bytes());
+    key
 }
 
-/// Inserts all unique tokens of `text` for `row_id` into a persisted FTS `IndexBTree`.
+fn decode_posting_tail(key: &[u8]) -> Option<(RowId, u32)> {
+    // Expect `[0x01, term..., 0x00, row_id(8), tf(4)]`
+    if key.len() < 14 || key[0] != 0x01 {
+        return None;
+    }
+    let tail = key.len() - 12;
+    if key[tail - 1] != 0x00 {
+        return None;
+    }
+    let sortable = u64::from_be_bytes(key[tail..tail + 8].try_into().ok()?);
+    let tf = u32::from_be_bytes(key[tail + 8..tail + 12].try_into().ok()?);
+    Some(((sortable ^ (1u64 << 63)) as RowId, tf))
+}
+
+fn lookup_doc_len<R: PageReader>(
+    reader: &R,
+    fts_root: PageId,
+    row_id: RowId,
+) -> Result<Option<usize>, FerrousDBError> {
+    let pref = doc_len_prefix(row_id);
+    let cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &pref)?;
+    if let Some(key) = cursor.current(reader)? {
+        if key.len() == 13 && key.starts_with(&pref) {
+            let dl = u32::from_be_bytes(key[9..13].try_into().unwrap()) as usize;
+            return Ok(Some(dl));
+        }
+    }
+    Ok(None)
+}
+
+/// Inserts all `(term, tf)` postings and document length for `row_id` into a
+/// persisted FTS `IndexBTree`.
 pub(crate) fn index_document(
     tx: &mut PagedWriteTx,
     root: &mut PageId,
     row_id: RowId,
     text: &str,
 ) -> Result<(), FerrousDBError> {
-    let unique_terms: BTreeSet<String> = tokenize(text).into_iter().collect();
-    for term in unique_terms {
-        let key = posting_key(&term, row_id);
+    let (tf_map, doc_len) = term_frequencies(text);
+    let dl_key = doc_len_key(row_id, doc_len.min(u32::MAX as usize) as u32);
+    let _ = tx.index_insert(root, &dl_key)?;
+    for (term, tf) in tf_map {
+        let key = posting_key(&term, row_id, tf);
         let _ = tx.index_insert(root, &key)?;
     }
     Ok(())
 }
 
-/// Removes all unique tokens of `text` for `row_id` from a persisted FTS `IndexBTree`.
+/// Removes all `(term, tf)` postings and document length for `row_id` from a
+/// persisted FTS `IndexBTree`.
 pub(crate) fn remove_document(
     tx: &mut PagedWriteTx,
     root: &mut PageId,
     row_id: RowId,
     text: &str,
 ) -> Result<(), FerrousDBError> {
-    let unique_terms: BTreeSet<String> = tokenize(text).into_iter().collect();
-    for term in unique_terms {
-        let key = posting_key(&term, row_id);
+    let (tf_map, doc_len) = term_frequencies(text);
+    let dl_key = doc_len_key(row_id, doc_len.min(u32::MAX as usize) as u32);
+    let _ = tx.index_delete(root, &dl_key)?;
+    for (term, tf) in tf_map {
+        let key = posting_key(&term, row_id, tf);
         let _ = tx.index_delete(root, &key)?;
     }
     Ok(())
 }
 
+/// Probes the persisted FTS inverted `IndexBTree` and returns all matching
+/// `RowId`s that satisfy every required term/prefix and contain no excluded
+/// term (used by `CostBasedPlanner` for `WHERE FTS_MATCH(col, '...')`).
+pub(crate) fn match_fts_index_row_ids<R: PageReader>(
+    reader: &R,
+    fts_root: PageId,
+    query: &str,
+) -> Result<Vec<RowId>, FerrousDBError> {
+    let (required, prefixes, excluded) = parse_fts_query(query);
+    if required.is_empty() && prefixes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut matched: Option<BTreeSet<RowId>> = None;
+    for term in &required {
+        let pref = posting_exact_prefix(term);
+        let mut cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &pref)?;
+        let mut set = BTreeSet::new();
+        while let Some(key) = cursor.current(reader)? {
+            if !key.starts_with(&pref) {
+                break;
+            }
+            if let Some((rid, _)) = decode_posting_tail(&key) {
+                set.insert(rid);
+            }
+            if !cursor.next(reader)? {
+                break;
+            }
+        }
+        matched = Some(match matched {
+            None => set,
+            Some(prev) => prev.intersection(&set).copied().collect(),
+        });
+    }
+
+    for p in &prefixes {
+        let pref = posting_wildcard_prefix(p);
+        let mut cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &pref)?;
+        let mut set = BTreeSet::new();
+        while let Some(key) = cursor.current(reader)? {
+            if !key.starts_with(&pref) {
+                break;
+            }
+            if let Some((rid, _)) = decode_posting_tail(&key) {
+                set.insert(rid);
+            }
+            if !cursor.next(reader)? {
+                break;
+            }
+        }
+        matched = Some(match matched {
+            None => set,
+            Some(prev) => prev.intersection(&set).copied().collect(),
+        });
+    }
+
+    let mut result = matched.unwrap_or_default();
+    if !result.is_empty() && !excluded.is_empty() {
+        for term in &excluded {
+            let pref = posting_exact_prefix(term);
+            let mut cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &pref)?;
+            while let Some(key) = cursor.current(reader)? {
+                if !key.starts_with(&pref) {
+                    break;
+                }
+                if let Some((rid, _)) = decode_posting_tail(&key) {
+                    result.remove(&rid);
+                }
+                if !cursor.next(reader)? {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(result.into_iter().collect())
+}
+
 /// Queries a persisted FTS inverted `IndexBTree` and ranks matching rows by
-/// Okapi BM25 descending.
+/// Okapi BM25 descending — **scoring 100% from index postings (`df`, `tf`,
+/// `doc_len`) without fetching or re-tokenizing table rows!**
 pub(crate) fn search_fts_index<R: PageReader>(
     reader: &R,
     fts_root: PageId,
     table: &TableMeta,
-    col_idx: usize,
+    _col_idx: usize,
     query: &str,
     limit: usize,
 ) -> Result<Vec<(RowId, f64)>, FerrousDBError> {
-    let unique_query: Vec<String> = {
-        let set: BTreeSet<String> = tokenize(query).into_iter().collect();
-        set.into_iter().collect()
-    };
-    if unique_query.is_empty() || limit == 0 {
+    let (required, prefixes, excluded) = parse_fts_query(query);
+    if (required.is_empty() && prefixes.is_empty()) || limit == 0 {
         return Ok(Vec::new());
     }
 
-    // 1. Probe the persisted inverted B+Tree for each query term to collect
-    //    posting lists and exact document frequencies (DF).
+    // 1. Probe persisted inverted B+Tree for each term/prefix to collect exact
+    //    `(row_id -> term -> tf)` and `df` directly from index keys!
     let mut df_map: BTreeMap<String, usize> = BTreeMap::new();
-    let mut candidate_rows: BTreeSet<RowId> = BTreeSet::new();
-    for term in &unique_query {
-        let prefix = posting_prefix(term);
-        let mut cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &prefix)?;
+    let mut per_doc_tf: BTreeMap<RowId, BTreeMap<String, u32>> = BTreeMap::new();
+    let mut query_keys: Vec<String> = Vec::new();
+
+    for term in &required {
+        let pref = posting_exact_prefix(term);
+        let mut cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &pref)?;
         let mut df = 0usize;
         while let Some(key) = cursor.current(reader)? {
-            if !key.starts_with(&prefix) {
+            if !key.starts_with(&pref) {
                 break;
             }
-            if let Some(row_id) = decode_posting_row_id(&key, prefix.len()) {
+            if let Some((row_id, tf)) = decode_posting_tail(&key) {
                 df += 1;
-                candidate_rows.insert(row_id);
+                *per_doc_tf
+                    .entry(row_id)
+                    .or_default()
+                    .entry(term.clone())
+                    .or_insert(0) += tf;
             }
             if !cursor.next(reader)? {
                 break;
             }
         }
         df_map.insert(term.clone(), df);
+        query_keys.push(term.clone());
     }
 
-    if candidate_rows.is_empty() {
-        return Ok(Vec::new());
+    for p in &prefixes {
+        let pref = posting_wildcard_prefix(p);
+        let mut cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &pref)?;
+        let mut seen_docs = BTreeSet::new();
+        while let Some(key) = cursor.current(reader)? {
+            if !key.starts_with(&pref) {
+                break;
+            }
+            if let Some((row_id, tf)) = decode_posting_tail(&key) {
+                seen_docs.insert(row_id);
+                *per_doc_tf
+                    .entry(row_id)
+                    .or_default()
+                    .entry(p.clone())
+                    .or_insert(0) += tf;
+            }
+            if !cursor.next(reader)? {
+                break;
+            }
+        }
+        df_map.insert(p.clone(), seen_docs.len());
+        query_keys.push(p.clone());
     }
 
-    let total_docs = (table.row_count as usize).max(candidate_rows.len());
-
-    // 2. Fetch candidate rows directly by row_id from the table B+Tree.
-    let mut docs: Vec<(RowId, BTreeMap<String, u32>, usize)> =
-        Vec::with_capacity(candidate_rows.len());
-    let mut total_len = 0usize;
-    for row_id in candidate_rows {
-        let Some(row) = table_get_row(reader, table, row_id)? else {
-            continue;
-        };
-        if let Some(Some(DataType::Text(text))) = row.values.get(col_idx) {
-            let (tf, len) = term_frequencies(text);
-            total_len += len;
-            docs.push((row_id, tf, len));
+    // Remove excluded documents directly via inverted index probe.
+    for ex in &excluded {
+        let pref = posting_exact_prefix(ex);
+        let mut cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &pref)?;
+        while let Some(key) = cursor.current(reader)? {
+            if !key.starts_with(&pref) {
+                break;
+            }
+            if let Some((row_id, _)) = decode_posting_tail(&key) {
+                per_doc_tf.remove(&row_id);
+            }
+            if !cursor.next(reader)? {
+                break;
+            }
         }
     }
 
-    if docs.is_empty() {
+    if per_doc_tf.is_empty() {
         return Ok(Vec::new());
     }
-    let avg_dl = (total_len as f64) / (docs.len() as f64);
+
+    let total_docs = (table.row_count as usize).max(per_doc_tf.len());
+
+    // 2. Read persisted per-document token lengths from `[0x00, row_id, len]`
+    //    entries in the FTS B+Tree (zero TableBTree reads or re-tokenization!).
+    let mut doc_lens: Vec<(RowId, BTreeMap<String, u32>, usize)> =
+        Vec::with_capacity(per_doc_tf.len());
+    let mut total_len = 0usize;
+    for (row_id, tf_map) in per_doc_tf {
+        let dl = lookup_doc_len(reader, fts_root, row_id)?.unwrap_or(1);
+        total_len += dl;
+        doc_lens.push((row_id, tf_map, dl));
+    }
+
+    let avg_dl = (total_len as f64) / (doc_lens.len().max(1) as f64);
 
     // 3. Score each candidate with Okapi BM25 and return top-limit.
-    let mut scored: Vec<(RowId, f64)> = docs
+    let mut scored: Vec<(RowId, f64)> = doc_lens
         .into_iter()
         .map(|(row_id, tf, len)| {
-            let score = bm25_score_doc(&unique_query, &tf, len, avg_dl, total_docs, &df_map);
+            let score = bm25_score_doc(&query_keys, &tf, len, avg_dl, total_docs, &df_map);
             (row_id, score)
         })
         .filter(|(_, s)| *s > 0.0)

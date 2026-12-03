@@ -123,16 +123,15 @@ The rule: a statement that fails changes nothing, in memory or in the file.
 - On success outside a transaction, `save()` writes the **whole file** again: a temporary file, fsync, a rename over the database, fsync of the directory (`replace_file`). In a transaction (`transaction.rs`) nothing is written until `COMMIT`; `BEGIN` keeps a copy of the contents for `ROLLBACK`.
 - Other ways in, with the same guarantee: `alter.rs` (`ALTER TABLE`, through a `Plan`), `edits.rs` (`edit_rows`: many rows by id, all or nothing, which the GUI saves with), `definitions.rs` (indexes, `DROP TABLE`) and `view.rs`.
 
-### Storage
+### Storage (`crates/ferrous-storage/`)
 
-- `file.rs` is the file format, version 1: a header and one section per table, index, view, trigger and set of table constraints, each with a CRC-32. What is new gets a new kind of section or constraint, so that files without it stay the same byte by byte. The module documentation is the specification, so change them together. Equal databases give equal bytes. Files from before format 1 are refused; there is no migration.
-- `lock.rs`: the lock is the operating system's, on `<database>.lock`, which is never removed. One session per file.
-- `write_ahead_log.rs` is, despite its name, an append-only log of statements as JSON lines, moved aside at 4 MiB by `log_rotation.rs`. Nothing reads it back; durability comes from the rewrite of the file.
-- Indexes (`index.rs`, `bptree.rs`) are kept up to date by every change and rebuilt when a database is opened. An `index::Reader` tells where a row goes in one. They are read, only those on one column and of all the rows, in three places: `JOIN` looks up the rows that go with one (`HowFound` and `Finder` in `join.rs`), a `WHERE` that says what a column is equal to or between which values it is reads only those rows (`filter::found`, in `SELECT`, `UPDATE` and `DELETE`), and an `ORDER BY` with a `LIMIT` reads one in its order (`Query::ordered` in `query.rs`). `EXPLAIN QUERY PLAN` (`explain.rs`) says what those decide, by calling them. Any other `WHERE` reads every row. An index is found by its table and what it is on, not by its name (`definitions.rs`).
-- Each `PRIMARY KEY` and `UNIQUE` has an index in `Table::keys` (`keys.rs`), which is not in the file: `Table::rebuild_keys` makes it when a table is created, read from a file or altered. Every change of rows keeps it up to date as it does the other indexes (`changes.rs`, `undo.rs`, `Table::add_row`). The checks of `constraints.rs` read it, and `FerrousDB::indexes_on` gives it with those of the database. Tables compare equal whatever their keys, which are made from the rows.
-- A `Row` is an `id` and `values` in the order of the schema. An id never changes and is not used again.
+- **Format v2 (`page.rs`, `btree.rs`, `catalog.rs`, `record.rs`):** 4 KiB slotted pages, overflow chains, freelist trunks, page-ID-bound CRC-32C checksums, Page 1 `SystemCatalog` (`Table`, `Index`, `View`, `Trigger`, `Stats`, `FullTextIndex`, `VectorIndex`, `Metadata`). Legacy Format v1 files are refused cleanly.
+- **WAL & Buffer Pool (`wal.rs`, `pager.rs`):** Clock-Sweep page cache, binary `<db>.wal` with chained 64-bit CRC-32C, multi-reader Snapshot Isolation with cross-process WAL refresh, optimistic paged MVCC (`BEGIN CONCURRENT`), `VACUUM` compaction (`replace_from_bytes`), `CheckpointMode::Passive`/`Truncate`, and physical frame export/apply.
+- **VFS, Encryption & Async (`vfs.rs`, `crypto.rs`, `async_io.rs`):** `OsVfs`, `MemoryVfs`, `FaultInjectVfs`, object-safe `DynVfsBackend` (`Database::open_with_vfs`), transparent XChaCha20-Poly1305 `EncryptedVfs`, and bounded-pool `AsyncVfs` / `ThreadedAsyncVfs` / `block_on`.
+- **B+Trees (`btree.rs`):** `TableBTree` and `IndexBTree` with bidirectional cursors and automatic underflow leaf coalescing on sparse deletes.
+- `write_ahead_log.rs` (in `src/core/runtime/`) is only the legacy JSON statement audit log for the `FerrousDB` compatibility wrapper; primary durability comes from `ferrous_storage`'s binary WAL.
 
-## Shell (`src/bin/repl/`)
+## Shell (`crates/ferrous-cli/`)
 
 `statement.rs` finds where statements end in text that arrives line by line, `shell.rs` runs them and the dot commands of `commands.rs`. With `-c` the shell is strict: it stops at the first error and exits with status 1.
 

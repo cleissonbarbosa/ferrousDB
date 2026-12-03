@@ -17,9 +17,9 @@ use ferrous_storage::{
     encode_index_prefix_low, encode_record,
     record::{get_uvarint, put_uvarint, zigzag_decode, zigzag_encode},
     verify_physical_integrity, CatalogEntry, CatalogKind, CheckpointMode, CheckpointStats,
-    DbHeader, EncryptedVfs, FaultInjectVfs, IndexBTree, MemoryVfs, OpenOptions, OsVfs, PageId,
-    PageReader, Pager, PhysicalIntegrityReport, ReadView, RowId, StorageError, StorageValue,
-    SystemCatalog, TableBTree, WriteTx, NO_PAGE,
+    DbHeader, DynVfs, DynVfsBackend, EncryptedVfs, FaultInjectVfs, IndexBTree, MemoryVfs,
+    OpenOptions, OsVfs, PageId, PageReader, Pager, PhysicalIntegrityReport, ReadView, RowId,
+    StorageError, StorageValue, SystemCatalog, TableBTree, WriteTx, NO_PAGE,
 };
 
 use crate::core::{
@@ -57,6 +57,7 @@ pub(crate) enum PagedBackend {
         vfs: Arc<FaultInjectVfs>,
         pager: Arc<Pager<EncryptedVfs<FaultInjectVfs>>>,
     },
+    Custom(Arc<Pager<DynVfs>>),
 }
 
 impl PagedBackend {
@@ -106,12 +107,24 @@ impl PagedBackend {
         Ok(Self::Fault { vfs, pager })
     }
 
+    pub(crate) fn open_custom(
+        backend: Arc<dyn DynVfsBackend>,
+        path: &Path,
+        options: OpenOptions,
+    ) -> Result<Self, FerrousDBError> {
+        let vfs = Arc::new(DynVfs::new(backend));
+        let pager = Pager::open(vfs, path, options)
+            .map_err(|e| FerrousDBError::from_storage(e, path.display()))?;
+        Ok(Self::Custom(pager))
+    }
+
     pub(crate) fn path(&self) -> Option<&Path> {
         match self {
             Self::Os(p) => Some(p.db_path()),
             Self::OsEncrypted(p) => Some(p.db_path()),
             Self::Fault { pager, .. } => Some(pager.db_path()),
             Self::FaultEncrypted { pager, .. } => Some(pager.db_path()),
+            Self::Custom(p) => Some(p.db_path()),
             Self::Memory { .. } => None,
         }
     }
@@ -122,6 +135,7 @@ impl PagedBackend {
             Self::OsEncrypted(p) => p.db_path().to_path_buf(),
             Self::Fault { pager, .. } => pager.db_path().to_path_buf(),
             Self::FaultEncrypted { pager, .. } => pager.db_path().to_path_buf(),
+            Self::Custom(p) => p.db_path().to_path_buf(),
             Self::Memory { .. } => PathBuf::from(":memory:"),
         }
     }
@@ -149,6 +163,10 @@ impl PagedBackend {
                 .begin_read()
                 .map(PagedReadView::FaultEncrypted)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Custom(p) => p
+                .begin_read()
+                .map(PagedReadView::Custom)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
         }
     }
 
@@ -175,6 +193,64 @@ impl PagedBackend {
                 .begin_write()
                 .map(PagedWriteTx::FaultEncrypted)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Custom(p) => p
+                .begin_write()
+                .map(PagedWriteTx::Custom)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+        }
+    }
+
+    pub(crate) fn begin_concurrent_write(&self) -> Result<PagedWriteTx, FerrousDBError> {
+        let name = self.display_name();
+        match self {
+            Self::Os(p) => p
+                .begin_concurrent_write()
+                .map(PagedWriteTx::Os)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::OsEncrypted(p) => p
+                .begin_concurrent_write()
+                .map(PagedWriteTx::OsEncrypted)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Memory { pager, .. } => pager
+                .begin_concurrent_write()
+                .map(PagedWriteTx::Memory)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Fault { pager, .. } => pager
+                .begin_concurrent_write()
+                .map(PagedWriteTx::Fault)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::FaultEncrypted { pager, .. } => pager
+                .begin_concurrent_write()
+                .map(PagedWriteTx::FaultEncrypted)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Custom(p) => p
+                .begin_concurrent_write()
+                .map(PagedWriteTx::Custom)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+        }
+    }
+
+    pub(crate) fn replace_from_bytes(&self, compacted: &[u8]) -> Result<(), FerrousDBError> {
+        let name = self.display_name();
+        match self {
+            Self::Os(p) => p
+                .replace_from_bytes(compacted)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::OsEncrypted(p) => p
+                .replace_from_bytes(compacted)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Memory { pager, .. } => pager
+                .replace_from_bytes(compacted)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Fault { pager, .. } => pager
+                .replace_from_bytes(compacted)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::FaultEncrypted { pager, .. } => pager
+                .replace_from_bytes(compacted)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Custom(p) => p
+                .replace_from_bytes(compacted)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
         }
     }
 
@@ -199,6 +275,9 @@ impl PagedBackend {
             Self::FaultEncrypted { pager, .. } => pager
                 .checkpoint(mode)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Custom(p) => p
+                .checkpoint(mode)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
         }
     }
 
@@ -213,6 +292,14 @@ impl PagedBackend {
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
             Self::Memory { pager, .. } => {
                 let view = pager
+                    .begin_read()
+                    .map_err(|e| FerrousDBError::from_storage(e, name.display()))?;
+                let bytes = dump_view_bytes(&view)?;
+                std::fs::write(dest, &bytes)?;
+                Ok(())
+            }
+            Self::Custom(p) => {
+                let view = p
                     .begin_read()
                     .map_err(|e| FerrousDBError::from_storage(e, name.display()))?;
                 let bytes = dump_view_bytes(&view)?;
@@ -240,6 +327,7 @@ impl PagedBackend {
             Self::Memory { pager, .. } => pager.cached_pages(),
             Self::Fault { pager, .. } => pager.cached_pages(),
             Self::FaultEncrypted { pager, .. } => pager.cached_pages(),
+            Self::Custom(p) => p.cached_pages(),
         }
     }
 
@@ -264,6 +352,9 @@ impl PagedBackend {
             Self::FaultEncrypted { pager, .. } => pager
                 .export_wal_frames_since(after_frame)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Custom(p) => p
+                .export_wal_frames_since(after_frame)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
         }
     }
 
@@ -286,6 +377,9 @@ impl PagedBackend {
                 .apply_wal_frames(frames)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
             Self::FaultEncrypted { pager, .. } => pager
+                .apply_wal_frames(frames)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Custom(p) => p
                 .apply_wal_frames(frames)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
         }
@@ -325,6 +419,7 @@ pub(crate) enum PagedReadView {
     Memory(ReadView<MemoryVfs>),
     Fault(ReadView<FaultInjectVfs>),
     FaultEncrypted(ReadView<EncryptedVfs<FaultInjectVfs>>),
+    Custom(ReadView<DynVfs>),
 }
 
 impl PageReader for PagedReadView {
@@ -335,6 +430,7 @@ impl PageReader for PagedReadView {
             Self::Memory(v) => v.page_size(),
             Self::Fault(v) => v.page_size(),
             Self::FaultEncrypted(v) => v.page_size(),
+            Self::Custom(v) => v.page_size(),
         }
     }
 
@@ -345,6 +441,7 @@ impl PageReader for PagedReadView {
             Self::Memory(v) => v.header(),
             Self::Fault(v) => v.header(),
             Self::FaultEncrypted(v) => v.header(),
+            Self::Custom(v) => v.header(),
         }
     }
 
@@ -355,6 +452,7 @@ impl PageReader for PagedReadView {
             Self::Memory(v) => v.read_page(page_id),
             Self::Fault(v) => v.read_page(page_id),
             Self::FaultEncrypted(v) => v.read_page(page_id),
+            Self::Custom(v) => v.read_page(page_id),
         }
     }
 }
@@ -365,6 +463,7 @@ pub(crate) enum PagedWriteTx {
     Memory(WriteTx<MemoryVfs>),
     Fault(WriteTx<FaultInjectVfs>),
     FaultEncrypted(WriteTx<EncryptedVfs<FaultInjectVfs>>),
+    Custom(WriteTx<DynVfs>),
 }
 
 impl PageReader for PagedWriteTx {
@@ -375,6 +474,7 @@ impl PageReader for PagedWriteTx {
             Self::Memory(tx) => tx.page_size(),
             Self::Fault(tx) => tx.page_size(),
             Self::FaultEncrypted(tx) => tx.page_size(),
+            Self::Custom(tx) => tx.page_size(),
         }
     }
 
@@ -385,6 +485,7 @@ impl PageReader for PagedWriteTx {
             Self::Memory(tx) => tx.header(),
             Self::Fault(tx) => tx.header(),
             Self::FaultEncrypted(tx) => tx.header(),
+            Self::Custom(tx) => tx.header(),
         }
     }
 
@@ -395,6 +496,7 @@ impl PageReader for PagedWriteTx {
             Self::Memory(tx) => tx.read_page(page_id),
             Self::Fault(tx) => tx.read_page(page_id),
             Self::FaultEncrypted(tx) => tx.read_page(page_id),
+            Self::Custom(tx) => tx.read_page(page_id),
         }
     }
 }
@@ -407,6 +509,7 @@ macro_rules! dispatch_tx {
             PagedWriteTx::Memory($var) => $body,
             PagedWriteTx::Fault($var) => $body,
             PagedWriteTx::FaultEncrypted($var) => $body,
+            PagedWriteTx::Custom($var) => $body,
         }
     };
 }
@@ -423,6 +526,15 @@ impl PagedWriteTx {
 
     pub(crate) fn release(&mut self, name: &str) -> Result<(), FerrousDBError> {
         dispatch_tx!(self, tx => tx.release(name)).map_err(Into::into)
+    }
+
+    pub(crate) fn has_changes(&self) -> bool {
+        dispatch_tx!(self, tx => tx.has_changes())
+    }
+
+    pub(crate) fn prepare_concurrent_commit(&mut self) -> Result<(), FerrousDBError> {
+        dispatch_tx!(self, tx => tx.prepare_concurrent_commit())
+            .map_err(|e| FerrousDBError::from_storage(e, "<db>"))
     }
 
     pub(crate) fn commit(self) -> Result<(), FerrousDBError> {
@@ -656,6 +768,7 @@ pub(crate) struct IndexMeta {
     pub(crate) condition: Option<String>,
     pub(crate) index_type: IndexType,
     pub(crate) is_internal_key: bool,
+    pub(crate) unique: bool,
     pub(crate) key_columns: Vec<usize>,
     pub(crate) entry_count: u64,
     pub(crate) dirty: bool,
@@ -744,6 +857,10 @@ pub(crate) struct CatalogState {
     pub(crate) fts_indexes: HashMap<String, crate::core::fts::FullTextIndexMeta>,
     /// Persisted HNSW vector indexes (`CREATE VECTOR INDEX`).
     pub(crate) vector_indexes: HashMap<String, crate::core::vector::VectorIndexMeta>,
+    /// Persisted `PRAGMA user_version` integer (defaults to 0).
+    pub(crate) user_version: i64,
+    pub(crate) user_version_oid: Option<u64>,
+    pub(crate) user_version_dirty: bool,
     /// Object IDs deleted in the current transaction (to be removed from Page 1 on flush).
     pub(crate) deleted_objects: HashSet<u64>,
 }
@@ -785,6 +902,13 @@ impl CatalogState {
                 CatalogKind::VectorIndex => {
                     let meta = crate::core::vector::VectorIndexMeta::decode_catalog_entry(entry)?;
                     state.vector_indexes.insert(meta.name.clone(), meta);
+                }
+                CatalogKind::Metadata => {
+                    if entry.name == "user_version" && entry.meta_blob.len() == 8 {
+                        state.user_version =
+                            i64::from_le_bytes(entry.meta_blob.try_into().unwrap());
+                        state.user_version_oid = Some(entry.object_id);
+                    }
                 }
             }
         }
@@ -857,6 +981,18 @@ impl CatalogState {
                 });
                 vec_idx.dirty = false;
             }
+        }
+        if self.user_version_dirty {
+            let oid = self.user_version_oid.unwrap_or_else(|| tx.next_object_id());
+            self.user_version_oid = Some(oid);
+            entries.push(CatalogEntry {
+                object_id: oid,
+                kind: CatalogKind::Metadata,
+                name: "user_version".to_string(),
+                root_page: NO_PAGE,
+                meta_blob: self.user_version.to_le_bytes().to_vec(),
+            });
+            self.user_version_dirty = false;
         }
         entries.sort_unstable_by_key(|e| e.object_id);
         for entry in &entries {
@@ -1346,6 +1482,16 @@ pub(crate) fn index_scan_raw_range<R: PageReader>(
     Ok(out)
 }
 
+pub(crate) fn place_has_no_nulls(place: &Place) -> bool {
+    match place {
+        Place::One(_) => true,
+        Place::Several(fields) => fields.iter().all(|f| match f {
+            Field::Ascending(v) => v.is_some(),
+            Field::Descending(r) => r.0.is_some(),
+        }),
+    }
+}
+
 /// Rebuilds an `IndexBTree` from scratch by streaming all rows of `table`.
 pub(crate) fn populate_named_index(
     tx: &mut PagedWriteTx,
@@ -1357,8 +1503,18 @@ pub(crate) fn populate_named_index(
     let reader = IndexReader::of(&empty_index, &empty_table)?;
     let rows = table_scan_all(tx, table)?;
     let mut count = 0u64;
+    let mut seen_unique: HashSet<Vec<u8>> = HashSet::new();
     for row in &rows {
         if let Some(place) = reader.place(row)? {
+            if index.unique && place_has_no_nulls(&place) {
+                let (lo, _) = encode_place_bounds(&place);
+                if !seen_unique.insert(lo) {
+                    return Err(FerrousDBError::ConstraintViolation(format!(
+                        "UNIQUE constraint failed: {}",
+                        index.name
+                    )));
+                }
+            }
             let k = encode_place_key(&place, row.id);
             if tx.index_insert(&mut index.root_page, &k)? {
                 count += 1;
@@ -1445,6 +1601,7 @@ pub(crate) fn create_key_indexes_for_table(
             condition: None,
             index_type: IndexType::BTree,
             is_internal_key: true,
+            unique: true,
             key_columns: cols,
             entry_count: 0,
             dirty: true,
@@ -1708,7 +1865,8 @@ fn encode_index_meta(meta: &IndexMeta) -> CatalogEntry {
         IndexType::BTree => 1,
         IndexType::Hash => 2,
     });
-    out.push(u8::from(meta.is_internal_key));
+    let flags = u8::from(meta.is_internal_key) | (u8::from(meta.unique) << 1);
+    out.push(flags);
     put_uvarint(&mut out, meta.entry_count);
     put_uvarint(&mut out, meta.key_columns.len() as u64);
     for &c in &meta.key_columns {
@@ -1744,7 +1902,9 @@ fn decode_index_meta(entry: CatalogEntry) -> Result<IndexMeta, FerrousDBError> {
             return Err(StorageError::Corrupt(format!("unknown index type {other}")).into());
         }
     };
-    let is_internal_key = get_byte(b, &mut cur)? != 0;
+    let flags = get_byte(b, &mut cur)?;
+    let is_internal_key = (flags & 1) != 0;
+    let unique = (flags & 2) != 0 || is_internal_key;
     let entry_count = get_uvarint(b, &mut cur)?;
     let kc_len = get_uvarint(b, &mut cur)? as usize;
     let mut key_columns = Vec::with_capacity(kc_len);
@@ -1777,6 +1937,7 @@ fn decode_index_meta(entry: CatalogEntry) -> Result<IndexMeta, FerrousDBError> {
         condition,
         index_type,
         is_internal_key,
+        unique,
         key_columns,
         entry_count,
         dirty: false,
@@ -1997,6 +2158,7 @@ pub(crate) fn encode_ferrous_db_v2(db: &FerrousDB) -> Result<Vec<u8>, FerrousDBE
             keys: idx.keys().to_vec(),
             condition: idx.condition().map(ToString::to_string),
             is_internal_key: false,
+            unique: false,
             key_columns: Vec::new(),
             entry_count,
             dirty: true,

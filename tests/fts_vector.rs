@@ -1,7 +1,7 @@
 mod common;
 
 use common::TempDir;
-use ferrous_db::{DataType, Database};
+use ferrous_db::{DataType, Database, PhysicalPlan};
 
 #[test]
 fn fulltext_index_bm25_and_sql_functions_persist_and_track_dml() {
@@ -145,4 +145,101 @@ fn vector_sql_functions_and_persisted_hnsw_index_recall_and_dml() {
     conn.execute("DROP TABLE items").unwrap();
     let report2 = conn.check_physical_integrity().unwrap();
     assert!(report2.total_pages >= 2);
+}
+
+#[test]
+fn planner_routes_sql_fts_match_and_vector_knn_and_supports_prefix_negation() {
+    let dir = TempDir::new();
+    let path = dir.db_file();
+    let db = Database::open(&path).unwrap();
+    let mut conn = db.connect();
+
+    // 1. FTS prefix (`rust*`) & exclusion (`-java`) routed through FullTextIndexScan.
+    conn.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+        .unwrap();
+    conn.execute("CREATE FULLTEXT INDEX idx_docs_fts ON docs (body)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO docs VALUES \
+         (1, 'Rustacean storage engine with BTree'), \
+         (2, 'Rusty Java bridge for legacy apps'), \
+         (3, 'Rust database with WAL and MVCC'), \
+         (4, 'Python scripting guide')",
+    )
+    .unwrap();
+
+    let fts_sql = "SELECT id FROM docs WHERE FTS_MATCH(body, 'rust* -java') ORDER BY id";
+    let plan = conn.plan_select(fts_sql).unwrap();
+    assert!(
+        matches!(plan, PhysicalPlan::FullTextIndexScan { .. }),
+        "expected FullTextIndexScan, got: {}",
+        plan.describe()
+    );
+    let rs = conn.query(fts_sql).unwrap();
+    assert_eq!(
+        rs.rows,
+        vec![
+            vec![Some(DataType::Integer(1))],
+            vec![Some(DataType::Integer(3))],
+        ]
+    );
+
+    // BM25 index search also supports prefix and negation with zero table row fetches.
+    let bm25_hits = conn.fts_search("idx_docs_fts", "rust* -java", 10).unwrap();
+    let hit_ids: Vec<i64> = bm25_hits.iter().map(|(id, _)| *id).collect();
+    assert_eq!(hit_ids.len(), 2);
+    assert!(hit_ids.contains(&1) && hit_ids.contains(&3));
+
+    // 2. Vector HNSW incremental build on empty table + SQL VectorKnnScan routing.
+    conn.execute(
+        "CREATE TABLE emb_items (id INTEGER PRIMARY KEY, label TEXT, emb VECTOR NOT NULL)",
+    )
+    .unwrap();
+    conn.execute("CREATE VECTOR INDEX idx_emb ON emb_items (emb) USING cosine")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO emb_items VALUES \
+         (1, 'x_axis', VEC('[1.0, 0.0, 0.0]')), \
+         (2, 'y_axis', VEC('[0.0, 1.0, 0.0]')), \
+         (3, 'z_axis', VEC('[0.0, 0.0, 1.0]')), \
+         (4, 'near_x', VEC('[0.98, 0.02, 0.0]'))",
+    )
+    .unwrap();
+
+    let knn_sql = "SELECT label FROM emb_items \
+                   ORDER BY VEC_COSINE_DISTANCE(emb, VEC('[0.98, 0.02, 0.0]')) ASC LIMIT 2";
+    let knn_plan = conn.plan_select(knn_sql).unwrap();
+    assert!(
+        matches!(knn_plan, PhysicalPlan::VectorKnnScan { .. }),
+        "expected VectorKnnScan, got: {}",
+        knn_plan.describe()
+    );
+    let knn_rs = conn.query(knn_sql).unwrap();
+    assert_eq!(
+        knn_rs.rows,
+        vec![
+            vec![Some(DataType::Text("near_x".into()))],
+            vec![Some(DataType::Text("x_axis".into()))],
+        ]
+    );
+
+    // Aliased distance expression in ORDER BY also routes to HNSW VectorKnnScan.
+    let alias_sql = "SELECT label, VEC_COSINE_DISTANCE(emb, VEC('[0.0, 0.99, 0.01]')) AS dist \
+                     FROM emb_items ORDER BY dist ASC LIMIT 1";
+    let alias_plan = conn.plan_select(alias_sql).unwrap();
+    assert!(
+        matches!(alias_plan, PhysicalPlan::VectorKnnScan { .. }),
+        "expected VectorKnnScan for aliased ORDER BY, got: {}",
+        alias_plan.describe()
+    );
+    let alias_rs = conn.query(alias_sql).unwrap();
+    assert_eq!(alias_rs.rows[0][0], Some(DataType::Text("y_axis".into())));
+
+    // Incremental UPDATE & DELETE on binary paged HNSW remain accurate.
+    conn.execute("UPDATE emb_items SET emb = VEC('[0.0, 0.0, 1.0]') WHERE id = 4")
+        .unwrap();
+    conn.execute("DELETE FROM emb_items WHERE id = 1").unwrap();
+    let after_rs = conn.query(knn_sql).unwrap();
+    assert_eq!(after_rs.rows.len(), 2);
+    assert_ne!(after_rs.rows[0][0], Some(DataType::Text("x_axis".into())));
 }

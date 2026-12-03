@@ -235,3 +235,24 @@ fn physical_wal_frame_replication_primary_to_replica() {
     );
     rconn.check_physical_integrity().unwrap();
 }
+
+#[test]
+fn cdc_bounded_channel_applies_backpressure_and_counts_dropped_events() {
+    let db = Database::in_memory();
+    let sub = db.subscribe_cdc_bounded(4);
+    assert_eq!(sub.capacity(), 4);
+    assert_eq!(sub.dropped_count(), 0);
+
+    let mut conn = db.connect();
+    conn.execute("CREATE TABLE log (id INT PRIMARY KEY)")
+        .unwrap();
+    for i in 1..=20i64 {
+        conn.execute(&format!("INSERT INTO log VALUES ({i})"))
+            .unwrap();
+    }
+
+    // Writers never stalled, queue stayed bounded at capacity=4, and excess events were counted.
+    assert!(sub.dropped_count() > 0);
+    let drained = sub.drain();
+    assert_eq!(drained.len(), 4);
+}

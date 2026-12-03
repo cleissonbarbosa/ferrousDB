@@ -16,7 +16,11 @@
 
 use std::{fmt, sync::Arc};
 
-use sqlparser::{dialect::GenericDialect, tokenizer::Tokenizer};
+use sqlparser::{
+    ast::{self, BinaryOperator, Expr},
+    parser::Parser,
+    tokenizer::Tokenizer,
+};
 
 use crate::core::{
     database::Connection,
@@ -24,13 +28,30 @@ use crate::core::{
     error_handling::FerrousDBError,
     params::{self, Marks, Param, Running, Shape},
     parser::{
-        command::{Assignment, Inserted, SQLCommand},
+        command::{Assignment, ConflictAction, Inserted, SQLCommand},
+        dialect::FerrousDialect,
         limits::parser_error,
         sql_parser::{check_written, parse_marked, parse_sql_with},
     },
     query::{Key, Output, ResultSet, Select, SelectItem, Term},
     row::DataType,
 };
+
+/// Pre-analyzed projection item for zero-parse prepared point lookups.
+#[derive(Debug, Clone)]
+pub(crate) enum FastProjItem {
+    All,
+    Column { name: String, alias: Option<String> },
+}
+
+/// Pre-analyzed single-table point lookup (`SELECT <cols|*> FROM t WHERE col = ?`).
+#[derive(Debug, Clone)]
+pub(crate) struct FastPointSpec {
+    pub(crate) table: String,
+    pub(crate) filter_col: String,
+    pub(crate) param_idx: usize,
+    pub(crate) projections: Vec<FastProjItem>,
+}
 
 /// A statement that was read once, to be run many times with values for its
 /// parameters: see [`FerrousDB::prepare`].
@@ -42,10 +63,13 @@ pub struct Statement {
     sql: String,
     shape: Shape,
     /// What it says, with marks for its parameters, unless it is read again
-    /// each time.
-    command: Option<SQLCommand>,
+    /// each time. Wrapped in `Arc` so cloning `Statement` or executing queries
+    /// avoids deep-cloning the AST.
+    command: Option<Arc<SQLCommand>>,
     /// The texts of `command` that have marks.
     texts: Arc<[String]>,
+    /// Pre-analyzed point lookup fast path for `SELECT <cols|*> FROM t WHERE col = ?`.
+    fast_point: Option<FastPointSpec>,
 }
 
 /// What it was read from, and not the marks of its parameters, which stand
@@ -103,6 +127,7 @@ impl Statement {
             }
         };
         let mut texts = Vec::new();
+        let mut fast_point = None;
         if let Some(command) = &command {
             let mut copy = command.clone();
             each_text(&mut copy, &mut |text| {
@@ -110,12 +135,16 @@ impl Statement {
                     texts.push(text.clone());
                 }
             });
+            if let SQLCommand::SelectFrom(select) = command {
+                fast_point = detect_fast_point(select);
+            }
         }
         Ok(Statement {
             sql: sql.to_string(),
             shape,
-            command,
+            command: command.map(Arc::new),
             texts: texts.into(),
+            fast_point,
         })
     }
 
@@ -140,7 +169,12 @@ impl Statement {
             return conn.run_command(parse_sql_with(&self.sql, &values)?);
         };
         self.shape.check(values.len())?;
-        let mut command = command.clone();
+        if let (Some(spec), SQLCommand::SelectFrom(_)) = (&self.fast_point, command.as_ref()) {
+            if let Some(rs) = conn.try_fast_point_select(spec, &values)? {
+                return Ok(Output::Rows(rs));
+            }
+        }
+        let mut command = (**command).clone();
         fill_values(&mut command, &values);
         let _running = Running::with(Arc::clone(&self.texts), values);
         conn.run_command(command)
@@ -158,8 +192,13 @@ impl Statement {
             return conn.query_with(&self.sql, values);
         };
         self.shape.check(values.len())?;
+        if let Some(spec) = &self.fast_point {
+            if let Some(rs) = conn.try_fast_point_select(spec, &values)? {
+                return Ok(rs);
+            }
+        }
         let _running = Running::with(Arc::clone(&self.texts), values);
-        conn.run_query_command(command.clone())
+        conn.run_query_command_ref(command)
     }
 
     /// Runs it on `db` with these values for its parameters, as
@@ -174,7 +213,7 @@ impl Statement {
             return db.run(parse_sql_with(&self.sql, &values)?);
         };
         self.shape.check(values.len())?;
-        let mut command = command.clone();
+        let mut command = (**command).clone();
         fill_values(&mut command, &values);
         // The log has the statement with its values, as it has the others.
         let logged = db
@@ -198,7 +237,7 @@ impl Statement {
         };
         self.shape.check(values.len())?;
         let _running = Running::with(Arc::clone(&self.texts), values);
-        match command {
+        match command.as_ref() {
             SQLCommand::SelectFrom(select) => db.select(select),
             SQLCommand::ExplainQueryPlan(select) => db.explain(select),
             _ => Err(FerrousDBError::ParseError(
@@ -210,8 +249,104 @@ impl Statement {
 
 /// The parameters in `sql`.
 fn shape_of(sql: &str) -> Result<Shape, FerrousDBError> {
-    let tokens = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location();
+    let tokens = Tokenizer::new(&FerrousDialect {}, sql).tokenize_with_location();
     Shape::of(&tokens.map_err(|err| parser_error(err.into()))?)
+}
+
+/// Detects whether `select` is a simple single-table point lookup
+/// `SELECT <cols|*> FROM t WHERE col = ?` suitable for direct BTree execution
+/// without re-parsing `WHERE` on every call.
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn detect_fast_point(select: &Select) -> Option<FastPointSpec> {
+    let rel = select.from.as_ref()?;
+    if !select.joins.is_empty()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || !select.order_by.is_empty()
+        || select.distinct
+        || select.limit.is_some()
+        || select.offset != 0
+    {
+        return None;
+    }
+    let cond_sql = select.condition.as_deref()?;
+    let mut projections = Vec::with_capacity(select.items.len());
+    for item in &select.items {
+        match item {
+            SelectItem::Wildcard => projections.push(FastProjItem::All),
+            SelectItem::Term {
+                term: Term::Column(name),
+                alias,
+            } => projections.push(FastProjItem::Column {
+                name: name.clone(),
+                alias: alias.clone(),
+            }),
+            _ => return None,
+        }
+    }
+
+    let mut parser = Parser::new(&FerrousDialect {})
+        .try_with_sql(cond_sql)
+        .ok()?;
+    let expr = parser.parse_expr().ok()?;
+    // Must consume the entire WHERE expression.
+    if parser.peek_token().token != sqlparser::tokenizer::Token::EOF {
+        return None;
+    }
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Eq,
+        right,
+    } = expr
+    else {
+        return None;
+    };
+
+    let qualifier = rel.qualifier();
+    let extract_col = |e: &Expr| -> Option<String> {
+        match e {
+            Expr::Identifier(id) => Some(id.value.clone()),
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                if parts[0].value == qualifier {
+                    Some(parts[1].value.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    let extract_mark = |e: &Expr| -> Option<usize> {
+        let Expr::Value(ast::Value::HexStringLiteral(hex_str)) = e else {
+            return None;
+        };
+        if hex_str.len() & 1 != 0 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(hex_str.len() / 2);
+        for chunk in hex_str.as_bytes().chunks_exact(2) {
+            let hi = (chunk[0] as char).to_digit(16)?;
+            let lo = (chunk[1] as char).to_digit(16)?;
+            bytes.push(((hi << 4) | lo) as u8);
+        }
+        Marks::number(&bytes)?.checked_sub(1)
+    };
+
+    let (filter_col, param_idx) =
+        if let (Some(c), Some(p)) = (extract_col(&left), extract_mark(&right)) {
+            (c, p)
+        } else if let (Some(p), Some(c)) = (extract_mark(&left), extract_col(&right)) {
+            (c, p)
+        } else {
+            return None;
+        };
+
+    Some(FastPointSpec {
+        table: rel.table.clone(),
+        filter_col,
+        param_idx,
+        projections,
+    })
 }
 
 /// Puts `values` in the place of the marks that the command keeps as values.
@@ -233,7 +368,22 @@ fn fill_values(command: &mut SQLCommand, values: &[Option<DataType>]) {
                 }
             }
         }
-        SQLCommand::Update { assignments, .. } => {
+        SQLCommand::InsertUpsert { rows, conflict, .. } => {
+            for value in rows.iter_mut().flatten() {
+                if let Inserted::Value(value) = value {
+                    fill(value);
+                }
+            }
+            if let Some(ConflictAction::DoUpdate { assignments, .. }) = conflict {
+                for assignment in assignments.values_mut() {
+                    if let Assignment::Value(value) = assignment {
+                        fill(value);
+                    }
+                }
+            }
+        }
+        SQLCommand::Update { assignments, .. }
+        | SQLCommand::UpdateReturning { assignments, .. } => {
             for assignment in assignments.values_mut() {
                 if let Assignment::Value(value) = assignment {
                     fill(value);
@@ -277,9 +427,38 @@ fn each_text(command: &mut SQLCommand, visit: &mut dyn FnMut(&mut String)) {
         SQLCommand::SelectFrom(select)
         | SQLCommand::ExplainQueryPlan(select)
         | SQLCommand::InsertSelect { query: select, .. } => texts_of_select(select, visit),
+        SQLCommand::ExtendedQuery(sql) => visit(sql),
         SQLCommand::InsertInto { rows, .. } => {
             for value in rows.iter_mut().flatten() {
                 if let Inserted::Expr(text) = value {
+                    visit(text);
+                }
+            }
+        }
+        SQLCommand::InsertUpsert {
+            rows,
+            conflict,
+            returning,
+            ..
+        } => {
+            for value in rows.iter_mut().flatten() {
+                if let Inserted::Expr(text) = value {
+                    visit(text);
+                }
+            }
+            if let Some(ConflictAction::DoUpdate { assignments, .. }) = conflict {
+                for assignment in assignments.values_mut() {
+                    if let Assignment::Expr(text) = assignment {
+                        visit(text);
+                    }
+                }
+            }
+            for item in returning.iter_mut().flatten() {
+                if let SelectItem::Term {
+                    term: Term::Expr(text),
+                    ..
+                } = item
+                {
                     visit(text);
                 }
             }
@@ -296,7 +475,45 @@ fn each_text(command: &mut SQLCommand, visit: &mut dyn FnMut(&mut String)) {
             }
             condition.iter_mut().for_each(visit);
         }
+        SQLCommand::UpdateReturning {
+            assignments,
+            condition,
+            returning,
+            ..
+        } => {
+            for assignment in assignments.values_mut() {
+                if let Assignment::Expr(text) = assignment {
+                    visit(text);
+                }
+            }
+            condition.iter_mut().for_each(&mut *visit);
+            for item in returning {
+                if let SelectItem::Term {
+                    term: Term::Expr(text),
+                    ..
+                } = item
+                {
+                    visit(text);
+                }
+            }
+        }
         SQLCommand::DeleteFrom { condition, .. } => condition.iter_mut().for_each(visit),
+        SQLCommand::DeleteReturning {
+            condition,
+            returning,
+            ..
+        } => {
+            condition.iter_mut().for_each(&mut *visit);
+            for item in returning {
+                if let SelectItem::Term {
+                    term: Term::Expr(text),
+                    ..
+                } = item
+                {
+                    visit(text);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -366,5 +583,69 @@ mod tests {
             .unwrap();
         let found = found.query(&db, params![42, mark]).unwrap().rows;
         assert_eq!(found, [[Some(DataType::Integer(42))]]);
+    }
+
+    #[test]
+    fn prepared_fast_point_select_and_upsert_returning_on_connection() {
+        let db = crate::Database::in_memory();
+        let mut conn = db.connect();
+        conn.execute("CREATE TABLE kv (id INT PRIMARY KEY, val TEXT NOT NULL)")
+            .unwrap();
+
+        let upsert = conn
+            .prepare(
+                "INSERT INTO kv (id, val) VALUES (?, ?) \
+                 ON CONFLICT (id) DO UPDATE SET val = ? \
+                 RETURNING id, val",
+            )
+            .unwrap();
+        let out1 = upsert
+            .execute_on(&mut conn, params![1, "first", "updated"])
+            .unwrap();
+        assert_eq!(
+            out1,
+            Output::Rows(ResultSet {
+                columns: vec!["id".into(), "val".into()],
+                rows: vec![vec![
+                    Some(DataType::Integer(1)),
+                    Some(DataType::Text("first".into())),
+                ]],
+            })
+        );
+        let out2 = upsert
+            .execute_on(&mut conn, params![1, "ignored", "second"])
+            .unwrap();
+        assert_eq!(
+            out2,
+            Output::Rows(ResultSet {
+                columns: vec!["id".into(), "val".into()],
+                rows: vec![vec![
+                    Some(DataType::Integer(1)),
+                    Some(DataType::Text("second".into())),
+                ]],
+            })
+        );
+
+        let point = conn
+            .prepare("SELECT val AS v FROM kv WHERE id = ?")
+            .unwrap();
+        assert!(point.fast_point.is_some());
+        let rs = point.query_on(&conn, params![1]).unwrap();
+        assert_eq!(rs.columns, vec!["v"]);
+        assert_eq!(rs.rows, vec![vec![Some(DataType::Text("second".into()))]]);
+        let empty = point.query_on(&conn, params![Option::<i64>::None]).unwrap();
+        assert!(empty.rows.is_empty());
+
+        let del = conn
+            .prepare("DELETE FROM kv WHERE id = ? RETURNING val")
+            .unwrap();
+        let dout = del.execute_on(&mut conn, params![1]).unwrap();
+        assert_eq!(
+            dout,
+            Output::Rows(ResultSet {
+                columns: vec!["val".into()],
+                rows: vec![vec![Some(DataType::Text("second".into()))]],
+            })
+        );
     }
 }

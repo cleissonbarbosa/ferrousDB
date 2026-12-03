@@ -873,6 +873,32 @@ impl FerrousDB {
                     "Vector index '{name}' created on '{table}({column})'"
                 )))
             }
+            SQLCommand::Vacuum => Ok(Output::Done("Database vacuumed".to_string())),
+            SQLCommand::Pragma { name, .. } => Err(FerrousDBError::ParseError(format!(
+                "PRAGMA {name} is supported only via Database/Connection"
+            ))),
+            SQLCommand::CreateUniqueIndex {
+                name,
+                table,
+                keys,
+                condition,
+                index_type,
+                if_not_exists,
+            } => {
+                if let Some(name) = &name {
+                    if if_not_exists && self.indexes.contains_key(name) {
+                        return Ok(Output::Done(format!("Index '{name}' already exists")));
+                    }
+                }
+                let index = Index::on(table, keys, condition, index_type);
+                let name = self.create_index_on(name, index)?;
+                Ok(Output::Done(format!("Unique index '{name}' created")))
+            }
+            SQLCommand::InsertUpsert { .. }
+            | SQLCommand::UpdateReturning { .. }
+            | SQLCommand::DeleteReturning { .. } => Err(FerrousDBError::ParseError(
+                "UPSERT and RETURNING require Database/Connection".to_string(),
+            )),
         }
     }
 
