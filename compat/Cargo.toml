@@ -1,0 +1,22 @@
+[package]
+name = "ferrous_compat"
+# Never published, so it has no version of its own to keep with the engine's.
+edition = "2021"
+# What rusqlite needs, and the same as the engine.
+rust-version = "1.89"
+publish = false
+description = "Compares FerrousDB with SQLite: the table of differences, an importer of SQLite files and a benchmark"
+license = "MIT"
+
+# Its own workspace, so SQLite, which is C, never enters the engine's lock file.
+[workspace]
+
+[[bin]]
+name = "ferrous-compat"
+path = "src/main.rs"
+
+[dependencies]
+ferrous_db = { path = ".." }
+# `bundled` builds SQLite from its source, so every machine compares with the
+# same version, whatever the system has.
+rusqlite = { version = "0.43", features = ["bundled"] }

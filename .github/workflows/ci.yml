@@ -110,6 +110,36 @@ jobs:
       # The other tests compare images, which depend on the graphics driver.
       - run: cargo test --locked --lib
 
+  # FerrousDB next to SQLite, in compat/, a workspace of its own. Its test fails
+  # when docs/compat.md is not what the engine gives now.
+  compat:
+    name: Comparison with SQLite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: compat
+    steps:
+      - uses: actions/checkout@v6.0.0
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v5.0.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            compat/target
+          key: compat-${{ steps.rust.outputs.version }}-${{ hashFiles('compat/Cargo.lock') }}
+          restore-keys: compat-${{ steps.rust.outputs.version }}-
+      - run: cargo test --locked
+
   # Fails on a known vulnerability; crates that are only unmaintained are listed as warnings.
   audit:
     name: Security audit
@@ -135,6 +165,7 @@ jobs:
       - run: cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
       - run: cargo audit
       - run: cargo audit --file gui/Cargo.lock
+      - run: cargo audit --file compat/Cargo.lock
 
   fmt:
     name: Formatting (informational)

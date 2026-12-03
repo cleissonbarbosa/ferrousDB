@@ -4,12 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 FerrousDB is an educational SQL database inspired by SQLite: the whole database lives in memory and is saved to one file.
 
-## Two Cargo workspaces
+## Three Cargo workspaces
 
 - **Root** — crate `ferrous_db`: the library (`src/lib.rs`, `src/core/`) and the shell binary `ferrousdb` (`src/bin/repl/`).
 - **`gui/`** — crate `ferrous_gui`, binary `ferrousdb-gui` (egui/eframe). It declares its own `[workspace]`, with its own `Cargo.lock` and `target/`, and depends on the engine by path.
+- **`compat/`** — crate `ferrous_compat`, binary `ferrous-compat`: the same SQL run in SQLite (`rusqlite`, which builds SQLite from its source) and in FerrousDB. Also its own `[workspace]`, so SQLite never enters the engine's lock file. Not published, so it has no version.
 
-Cargo commands run at the root never build or test the GUI. The GUI uses the library's public API (the re-exports in `src/lib.rs`), so after changing a public signature, also build `gui/`.
+Cargo commands run at the root never build or test `gui/` or `compat/`. Both use the library's public API (the re-exports in `src/lib.rs`), so after changing a public signature, also build them.
 
 The `version` in `Cargo.toml` and `gui/Cargo.toml` must be the same.
 
@@ -40,8 +41,18 @@ cargo test --release --test speed -- --nocapture           # frame time, only ch
 cargo run -- some.ferrous
 ```
 
+FerrousDB next to SQLite, from `compat/`:
+
+```sh
+cargo test --locked                                        # what CI runs: the cases, the importer
+UPDATE_SNAPSHOTS=1 cargo test --locked --test cases        # write docs/compat.md again
+cargo run -- run script.sql                                # a SQLite script in both: what is not the same
+cargo run -- import some.sqlite new.ferrous                # copy a SQLite file: what FerrousDB refused
+cargo run --release -- bench [--full] [DIRECTORY]          # the same work timed in both, on files
+```
+
 - The engine and the shell must build with Rust 1.89 (`rust-version` in `Cargo.toml`; the CI job `msrv` tests it). Do not use newer std APIs there. The GUI needs 1.95.
-- CI (`.github/workflows/ci.yml`) builds and tests both crates on Linux, macOS and Windows and runs `cargo audit` on both lock files. Its `fmt` and `clippy` jobs are `continue-on-error`, but the root crate passes both today: keep it that way.
+- CI (`.github/workflows/ci.yml`) builds and tests the engine and the GUI on Linux, macOS and Windows, tests `compat/` on Linux, and runs `cargo audit` on the three lock files. Its `fmt` and `clippy` jobs are `continue-on-error`, but the root crate passes both today: keep it that way.
 - Running the shell or `FerrousDB::new()` without a path uses `data.ferrous` in the current directory and leaves `data.ferrous.lock` and `ferrousdb.log` beside it. All three are ignored by git. Tests use `FerrousDB::in_memory()` or a `TempDir` from `tests/common`.
 
 ## Tests
@@ -115,6 +126,7 @@ The rule: a statement that fails changes nothing, in memory or in the file.
 ## Documents that follow the code
 
 - `docs/sql.md` is the SQL reference. It lists exactly what is accepted and refused, and its output blocks are copied from runs of `ferrousdb`. Update it with any change to SQL behavior.
+- `docs/compat.md` is written by `compat/tests/cases.rs` from the statements of `compat/cases/`, each run in SQLite and in FerrousDB, and that test fails, in CI too, when the page is not what the engine gives. After a change to SQL behavior, write it again with `UPDATE_SNAPSHOTS=1 cargo test --locked --test cases` in `compat/`, and read its diff: it is the change as a SQLite user sees it. Something newly supported gets a section in a case file; `compat/src/cases.rs` says how they are written. Each section starts from the file's setup alone, so keep the tables a section only reads in the setup, and test one thing per statement: one refused part fails the whole statement.
 - `CHANGELOG.md`: add to `Unreleased`, under `Breaking changes`, `Added` or `Fixed`.
 - `README.md` has the list of what is not supported.
 

@@ -31,7 +31,8 @@ in memory and saved to one file. It is three things:
 
 Not supported: `RIGHT`, `FULL` and `NATURAL JOIN`, subqueries, `UNION`, `WITH`, savepoints,
 `BEFORE` and `INSTEAD OF` triggers, keys of several columns, and exact decimal types. Each is
-refused with an error.
+refused with an error. [docs/compat.md](docs/compat.md) has every difference from SQLite,
+statement by statement.
 
 ## Install
 
@@ -125,6 +126,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Coming from SQLite
+
+`ferrous-compat`, in [compat/](compat), runs the same SQL in SQLite and in FerrousDB:
+
+```sh
+cd compat
+cargo run --release -- import shop.sqlite shop.ferrous   # copies a database, and lists what was refused
+cargo run --release -- run script.sql                    # lists the statements that are not the same
+cargo run --release -- bench                             # times the same work in both
+```
+
 ## Good to know
 
 - One session at a time can have a database open. The lock is an empty `<name>.lock`
@@ -144,6 +156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Documentation
 
 - [SQL reference](docs/sql.md)
+- [FerrousDB and SQLite](docs/compat.md), statement by statement
 - [Changelog](CHANGELOG.md)
 - [Making a release](packaging/README.md)
 

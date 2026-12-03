@@ -75,6 +75,12 @@ commit `d1c4d81`.
 
 ### Added
 
+- `compat/`, the tool `ferrous-compat`, which runs the same SQL in SQLite and in FerrousDB.
+  `docs/compat.md` is written from its runs of the 599 statements of `compat/cases/`, and
+  says for each feature what is the same and what each engine gives where it is not; a test,
+  run by CI, fails when the page is not what the engine gives. `ferrous-compat import` copies
+  a SQLite database into a new FerrousDB file and lists what was refused, `run` compares a
+  SQLite script, and `bench` times the same work in both.
 - Indexes: ordered indexes, of kind `BTREE` (default) or `HASH`, kept up
   to date by every change; the index code supports range scans and ordered
   iteration. `CREATE INDEX [IF NOT EXISTS]
