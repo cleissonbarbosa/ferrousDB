@@ -2,6 +2,8 @@
 
 use std::{ffi::OsString, path::PathBuf};
 
+use ferrous_db::ExecutionLimits;
+
 /// File the REPL keeps its database in when none is named, relative to the
 /// current directory.
 pub const DEFAULT_DATABASE: &str = "data.ferrous";
@@ -19,18 +21,43 @@ Arguments:
 Options:
   -c, --command <SQL>  Run SQL (or a command such as .tables) and exit. The
                        exit status is 1 if a statement fails. May be repeated
+      --json           Emit one JSON object per statement or command on stdout
+      --read-only      Open the database read-only (mutations fail with ReadOnly)
+      --mcp            Run an MCP (Model Context Protocol) server over stdio
+      --mcp-config <CLIENT>
+                       Print MCP setup snippet for claude, codex, cursor, gemini,
+                       or all (never edits external files) and exit
+      --no-write       Refuse INSERT, UPDATE, and DELETE statements
+      --no-schema      Refuse CREATE, ALTER, and DROP statements
+      --require-where  Refuse UPDATE and DELETE without a WHERE clause
+      --no-drop        Refuse DROP TABLE, DROP INDEX, DROP VIEW, DROP TRIGGER
+      --max-rows <N>   Cap total rows changed by one statement (rolls back if exceeded)
   -h, --help           Print this help
   -V, --version        Print the version
+
+Exit statuses:
+  0  Success
+  1  Statement, command, database, or I/O error
+  2  Invalid command-line arguments
 ";
 
 #[derive(Debug)]
 pub enum Invocation {
     Help,
     Version,
+    McpConfig {
+        client: String,
+        database: PathBuf,
+        read_only: bool,
+    },
     Run {
         database: PathBuf,
         /// Texts given to `--command`. Empty means reading the standard input.
         commands: Vec<String>,
+        json: bool,
+        read_only: bool,
+        mcp: bool,
+        limits: ExecutionLimits,
     },
 }
 
@@ -40,6 +67,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Str
     let mut args = args.into_iter();
     let mut database: Option<PathBuf> = None;
     let mut commands = Vec::new();
+    let mut json = false;
+    let mut read_only = false;
+    let mut mcp = false;
+    let mut mcp_config: Option<String> = None;
+    let mut limits = ExecutionLimits::default();
     let mut options_ended = false;
 
     while let Some(arg) = args.next() {
@@ -64,27 +96,119 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Str
             "--" => options_ended = true,
             "-h" | "--help" => return Ok(Invocation::Help),
             "-V" | "--version" => return Ok(Invocation::Version),
+            "--json" => json = true,
+            "--read-only" => read_only = true,
+            "--mcp" => mcp = true,
+            "--mcp-config" => {
+                let raw = args.next().ok_or_else(|| {
+                    "'--mcp-config' needs a client name: claude, codex, cursor, gemini, or all"
+                        .to_string()
+                })?;
+                let client = raw
+                    .into_string()
+                    .map_err(|_| "'--mcp-config' must be valid UTF-8".to_string())?
+                    .to_ascii_lowercase();
+                validate_mcp_client(&client)?;
+                mcp_config = Some(client);
+            }
+            "--no-write" => limits.allow_write = false,
+            "--no-schema" => limits.allow_schema = false,
+            "--require-where" => limits.allow_unfiltered_write = false,
+            "--no-drop" => limits.allow_drop = false,
+            "--max-rows" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "'--max-rows' needs a non-negative integer".to_string())?;
+                let val = raw
+                    .into_string()
+                    .map_err(|_| "'--max-rows' must be valid UTF-8".to_string())?
+                    .parse::<usize>()
+                    .map_err(|_| "'--max-rows' needs a non-negative integer".to_string())?;
+                limits.max_rows_affected = Some(val);
+            }
             "-c" | "--command" => {
                 let sql = args
                     .next()
                     .ok_or_else(|| format!("'{}' needs the SQL to run", text))?;
                 commands.push(command_text(sql)?);
             }
-            _ => match text.strip_prefix("--command=") {
-                // Not `text`, where bytes that are not UTF-8 were replaced.
-                Some(_) => {
+            _ => {
+                if let Some(rest) = text.strip_prefix("--mcp-config=") {
+                    let client = rest.to_ascii_lowercase();
+                    validate_mcp_client(&client)?;
+                    mcp_config = Some(client);
+                } else if let Some(rest) = text.strip_prefix("--max-rows=") {
+                    let val = rest
+                        .parse::<usize>()
+                        .map_err(|_| "'--max-rows' needs a non-negative integer".to_string())?;
+                    limits.max_rows_affected = Some(val);
+                } else if text.starts_with("--command=") {
+                    // Not `text`, where bytes that are not UTF-8 were replaced.
                     let sql = command_text(arg)?;
                     commands.push(sql["--command=".len()..].to_string());
+                } else {
+                    return Err(format!("unknown argument '{}'", text));
                 }
-                None => return Err(format!("unknown argument '{}'", text)),
-            },
+            }
         }
+    }
+
+    if let Some(client) = mcp_config {
+        return Ok(Invocation::McpConfig {
+            client,
+            database: database.unwrap_or_else(|| PathBuf::from(DEFAULT_DATABASE)),
+            read_only,
+        });
+    }
+
+    if mcp && !commands.is_empty() {
+        return Err("--mcp cannot be combined with --command".to_string());
     }
 
     Ok(Invocation::Run {
         database: database.unwrap_or_else(|| PathBuf::from(DEFAULT_DATABASE)),
         commands,
+        json,
+        read_only,
+        mcp,
+        limits,
     })
+}
+
+fn validate_mcp_client(client: &str) -> Result<(), String> {
+    match client {
+        "claude" | "codex" | "cursor" | "gemini" | "all" => Ok(()),
+        other => Err(format!(
+            "unknown --mcp-config client '{}': use claude, codex, cursor, gemini, or all",
+            other
+        )),
+    }
+}
+
+/// Renders copy-pasteable MCP registration snippets for AI coding clients
+/// without modifying any external configuration files.
+pub fn mcp_config_snippet(client: &str, database: &std::path::Path, read_only: bool) -> String {
+    let db = database.display();
+    let ro_arg = if read_only { " --read-only" } else { "" };
+    let ro_json = if read_only { r#", "--read-only""# } else { "" };
+    let claude =
+        format!("# Claude Code\nclaude mcp add ferrousdb -- ferrousdb --mcp{ro_arg} {db}\n");
+    let codex = format!(
+        "# Codex (~/.codex/config.toml)\n[mcp_servers.ferrousdb]\ncommand = \"ferrousdb\"\nargs = [\"--mcp\"{ro_json}, \"{db}\"]\n"
+    );
+    let cursor = format!(
+        "# Cursor (.cursor/mcp.json)\n{{\n  \"mcpServers\": {{\n    \"ferrousdb\": {{\n      \"command\": \"ferrousdb\",\n      \"args\": [\"--mcp\"{ro_json}, \"{db}\"]\n    }}\n  }}\n}}\n"
+    );
+    let gemini = format!(
+        "# Gemini CLI (~/.gemini/settings.json)\n{{\n  \"mcpServers\": {{\n    \"ferrousdb\": {{\n      \"command\": \"ferrousdb\",\n      \"args\": [\"--mcp\"{ro_json}, \"{db}\"]\n    }}\n  }}\n}}\n"
+    );
+    match client {
+        "claude" => claude,
+        "codex" => codex,
+        "cursor" => cursor,
+        "gemini" => gemini,
+        _ => format!("{claude}\n{codex}\n{cursor}\n{gemini}"),
+    }
 }
 
 fn command_text(sql: OsString) -> Result<String, String> {

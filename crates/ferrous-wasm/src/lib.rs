@@ -17,7 +17,8 @@ use std::{
 };
 
 use ferrous_db::{
-    CheckpointMode, Connection, DataType, Database, DynVfsBackend, OpenFlags, OpenOptions, VfsFile,
+    CheckpointMode, Connection, DataType, Database, Diagnostic, DynVfsBackend, ExecutionLimits,
+    OpenFlags, OpenOptions, VfsFile,
 };
 use serde_json::{json, Value};
 
@@ -243,27 +244,111 @@ impl OpfsStorageBackend for InMemoryOpfsStorage {
 pub struct WasmDatabase {
     db: Database,
     conn: Mutex<Connection>,
+    last_diagnostic: Mutex<Option<Diagnostic>>,
 }
 
 impl WasmDatabase {
-    /// Opens a fresh in-memory paged Format v2 database.
-    pub fn open_memory() -> Result<Self, String> {
-        let db = Database::in_memory();
+    fn from_db(db: Database) -> Self {
         let conn = db.connect();
-        Ok(Self {
+        Self {
             db,
             conn: Mutex::new(conn),
-        })
+            last_diagnostic: Mutex::new(None),
+        }
+    }
+
+    fn record_diagnostic(&self, diag: Option<Diagnostic>) {
+        if let Ok(mut slot) = self.last_diagnostic.lock() {
+            *slot = diag;
+        }
+    }
+
+    /// Returns the structured [`Diagnostic`] from the last failed operation as JSON, if any.
+    pub fn last_diagnostic_json(&self) -> Option<String> {
+        self.last_diagnostic
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(Diagnostic::to_json))
+    }
+
+    /// Configures engine-enforced [`ExecutionLimits`] on this database connection.
+    pub fn set_limits(&self, limits: ExecutionLimits) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|_| "connection lock poisoned")?;
+        conn.set_limits(limits);
+        Ok(())
+    }
+
+    /// Previews a SQL statement inside a savepoint and returns JSON without persisting.
+    pub fn preview_json(&self, sql: &str) -> Result<String, String> {
+        self.record_diagnostic(None);
+        let mut conn = self.conn.lock().map_err(|_| "connection lock poisoned")?;
+        match conn.preview(sql) {
+            Ok(preview) => Ok(preview.to_json()),
+            Err(err) => {
+                let diag = conn.diagnose(&err, Some(sql));
+                let msg = diag.message.clone();
+                self.record_diagnostic(Some(diag));
+                Err(msg)
+            }
+        }
+    }
+
+    /// Creates a named in-memory restore point snapshot.
+    pub fn create_restore_point(&self, name: &str) -> Result<(), String> {
+        self.record_diagnostic(None);
+        let conn = self.conn.lock().map_err(|_| "connection lock poisoned")?;
+        match conn.create_restore_point(name) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let diag = conn.diagnose(&err, None);
+                let msg = diag.message.clone();
+                self.record_diagnostic(Some(diag));
+                Err(msg)
+            }
+        }
+    }
+
+    /// Restores the database to a named restore point.
+    pub fn restore_to(&self, name: &str) -> Result<(), String> {
+        self.record_diagnostic(None);
+        let mut conn = self.conn.lock().map_err(|_| "connection lock poisoned")?;
+        match conn.restore_to(name) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let diag = conn.diagnose(&err, None);
+                let msg = diag.message.clone();
+                self.record_diagnostic(Some(diag));
+                Err(msg)
+            }
+        }
+    }
+
+    /// Opens a fresh in-memory paged Format v2 database.
+    pub fn open_memory() -> Result<Self, String> {
+        Ok(Self::from_db(Database::in_memory()))
     }
 
     /// Opens a paged database from a previously exported Format v2 byte slice.
     pub fn open_from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let db = Database::from_bytes(bytes).map_err(|e| e.to_string())?;
-        let conn = db.connect();
-        Ok(Self {
-            db,
-            conn: Mutex::new(conn),
-        })
+        Ok(Self::from_db(db))
+    }
+
+    /// Opens a paged database from a Format v2 byte slice in read-only mode.
+    pub fn open_from_bytes_read_only(bytes: &[u8]) -> Result<Self, String> {
+        let storage = Arc::new(InMemoryOpfsStorage::new());
+        let handle = storage
+            .open_file("readonly.ferrous", true)
+            .map_err(|e| e.to_string())?;
+        handle.write_at(0, bytes).map_err(|e| e.to_string())?;
+        Self::open_with_opfs_options(
+            storage,
+            "readonly.ferrous",
+            OpenOptions {
+                read_only: true,
+                ..OpenOptions::default()
+            },
+        )
     }
 
     /// Opens a paged database directly on a random-access [`OpfsStorageBackend`]
@@ -272,14 +357,32 @@ impl WasmDatabase {
         backend: Arc<dyn OpfsStorageBackend>,
         name: &str,
     ) -> Result<Self, String> {
+        Self::open_with_opfs_options(backend, name, OpenOptions::default())
+    }
+
+    /// Opens a paged database on [`OpfsStorageBackend`] in strict read-only mode.
+    pub fn open_with_opfs_read_only(
+        backend: Arc<dyn OpfsStorageBackend>,
+        name: &str,
+    ) -> Result<Self, String> {
+        Self::open_with_opfs_options(
+            backend,
+            name,
+            OpenOptions {
+                read_only: true,
+                ..OpenOptions::default()
+            },
+        )
+    }
+
+    fn open_with_opfs_options(
+        backend: Arc<dyn OpfsStorageBackend>,
+        name: &str,
+        options: OpenOptions,
+    ) -> Result<Self, String> {
         let adapter = Arc::new(OpfsVfsAdapter { backend });
-        let db = Database::open_with_vfs(adapter, name, OpenOptions::default())
-            .map_err(|e| e.to_string())?;
-        let conn = db.connect();
-        Ok(Self {
-            db,
-            conn: Mutex::new(conn),
-        })
+        let db = Database::open_with_vfs(adapter, name, options).map_err(|e| e.to_string())?;
+        Ok(Self::from_db(db))
     }
 
     /// Opens a database from a [`BrowserStorageBackend`] key, creating an empty
@@ -297,17 +400,33 @@ impl WasmDatabase {
     /// Executes any SQL statement (DDL, DML, UPSERT, RETURNING, PRAGMA, VACUUM,
     /// transactions, or query) and returns the formatted result string.
     pub fn execute(&self, sql: &str) -> Result<String, String> {
+        self.record_diagnostic(None);
         let mut conn = self.conn.lock().map_err(|_| "connection lock poisoned")?;
-        conn.execute(sql)
-            .map(|out| out.to_string())
-            .map_err(|e| e.to_string())
+        match conn.execute(sql) {
+            Ok(out) => Ok(out.to_string()),
+            Err(err) => {
+                let diag = conn.diagnose(&err, Some(sql));
+                let msg = diag.message.clone();
+                self.record_diagnostic(Some(diag));
+                Err(msg)
+            }
+        }
     }
 
     /// Runs a `SELECT` query and returns a structured JSON string:
     /// `{"columns": [...], "rows": [[...], ...]}`.
     pub fn query_json(&self, sql: &str) -> Result<String, String> {
+        self.record_diagnostic(None);
         let conn = self.conn.lock().map_err(|_| "connection lock poisoned")?;
-        let rs = conn.query(sql).map_err(|e| e.to_string())?;
+        let rs = match conn.query(sql) {
+            Ok(rs) => rs,
+            Err(err) => {
+                let diag = conn.diagnose(&err, Some(sql));
+                let msg = diag.message.clone();
+                self.record_diagnostic(Some(diag));
+                return Err(msg);
+            }
+        };
         let rows: Vec<Vec<Value>> = rs
             .rows
             .iter()
@@ -359,19 +478,32 @@ fn datatype_to_json(cell: &Option<DataType>) -> Value {
 /// Raw linear-memory WebAssembly ABI exports for JS/TS hosts on `wasm32`.
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_abi {
-    use super::WasmDatabase;
+    use super::{Diagnostic, ExecutionLimits, WasmDatabase};
+    use ferrous_db::ErrorCode;
     use std::{cell::RefCell, ptr, slice};
 
     thread_local! {
         static LAST_ERR: RefCell<Option<String>> = const { RefCell::new(None) };
+        static LAST_DIAG: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
     fn set_err(msg: String) {
+        let diag = Diagnostic::plain(ErrorCode::Internal, "WasmError", &msg, None).to_json();
         LAST_ERR.with(|s| *s.borrow_mut() = Some(msg));
+        LAST_DIAG.with(|s| *s.borrow_mut() = Some(diag));
+    }
+
+    fn set_db_err(db: &WasmDatabase, msg: String) {
+        let diag = db.last_diagnostic_json().unwrap_or_else(|| {
+            Diagnostic::plain(ErrorCode::Internal, "WasmError", &msg, None).to_json()
+        });
+        LAST_ERR.with(|s| *s.borrow_mut() = Some(msg));
+        LAST_DIAG.with(|s| *s.borrow_mut() = Some(diag));
     }
 
     fn clear_err() {
         LAST_ERR.with(|s| *s.borrow_mut() = None);
+        LAST_DIAG.with(|s| *s.borrow_mut() = None);
     }
 
     /// Owned byte buffer returned to JS hosts across WASM linear memory.
@@ -426,6 +558,15 @@ pub mod wasm_abi {
     pub extern "C" fn ferrous_wasm_last_error() -> *mut WasmBuffer {
         LAST_ERR.with(|s| match s.borrow().as_ref() {
             Some(msg) => WasmBuffer::into_raw(msg.as_bytes().to_vec()),
+            None => ptr::null_mut(),
+        })
+    }
+
+    /// Returns the last structured [`Diagnostic`] as UTF-8 JSON (or null if none).
+    #[no_mangle]
+    pub extern "C" fn ferrous_wasm_last_diagnostic_json() -> *mut WasmBuffer {
+        LAST_DIAG.with(|s| match s.borrow().as_ref() {
+            Some(json) => WasmBuffer::into_raw(json.as_bytes().to_vec()),
             None => ptr::null_mut(),
         })
     }
@@ -487,6 +628,30 @@ pub mod wasm_abi {
         }
     }
 
+    /// Opens a database from a Format v2 image slice in strict read-only mode.
+    ///
+    /// # Safety
+    /// `ptr_in` must point to `len` valid bytes.
+    #[no_mangle]
+    pub unsafe extern "C" fn ferrous_wasm_open_bytes_read_only(
+        ptr_in: *const u8,
+        len: usize,
+    ) -> *mut WasmDatabase {
+        clear_err();
+        if ptr_in.is_null() {
+            set_err("null bytes pointer".into());
+            return ptr::null_mut();
+        }
+        let bytes = unsafe { slice::from_raw_parts(ptr_in, len) };
+        match WasmDatabase::open_from_bytes_read_only(bytes) {
+            Ok(db) => Box::into_raw(Box::new(db)),
+            Err(e) => {
+                set_err(e);
+                ptr::null_mut()
+            }
+        }
+    }
+
     /// Closes a database handle opened via `ferrous_wasm_open_*`.
     ///
     /// # Safety
@@ -522,7 +687,7 @@ pub mod wasm_abi {
         match db.execute(sql) {
             Ok(_) => 0,
             Err(e) => {
-                set_err(e);
+                set_db_err(db, e);
                 1
             }
         }
@@ -553,7 +718,79 @@ pub mod wasm_abi {
         match db.query_json(sql) {
             Ok(json_str) => WasmBuffer::into_raw(json_str.into_bytes()),
             Err(e) => {
+                set_db_err(db, e);
+                ptr::null_mut()
+            }
+        }
+    }
+
+    /// Sets engine-enforced execution limits on `handle`.
+    /// `max_rows_affected < 0` disables the per-statement row cap.
+    ///
+    /// # Safety
+    /// `handle` must be a valid database handle.
+    #[no_mangle]
+    pub unsafe extern "C" fn ferrous_wasm_set_limits(
+        handle: *mut WasmDatabase,
+        allow_read: i32,
+        allow_write: i32,
+        allow_schema: i32,
+        allow_unfiltered_write: i32,
+        allow_drop: i32,
+        max_rows_affected: i64,
+    ) -> i32 {
+        clear_err();
+        if handle.is_null() {
+            set_err("null handle".into());
+            return -1;
+        }
+        let db = unsafe { &*handle };
+        let limits = ExecutionLimits {
+            allow_read: allow_read != 0,
+            allow_write: allow_write != 0,
+            allow_schema: allow_schema != 0,
+            allow_unfiltered_write: allow_unfiltered_write != 0,
+            allow_drop: allow_drop != 0,
+            max_rows_affected: if max_rows_affected < 0 {
+                None
+            } else {
+                Some(max_rows_affected as usize)
+            },
+        };
+        match db.set_limits(limits) {
+            Ok(()) => 0,
+            Err(e) => {
                 set_err(e);
+                1
+            }
+        }
+    }
+
+    /// Previews a SQL statement inside a savepoint and returns UTF-8 JSON, or null on error.
+    ///
+    /// # Safety
+    /// `handle` must be valid and `sql_ptr` must point to `sql_len` UTF-8 bytes.
+    #[no_mangle]
+    pub unsafe extern "C" fn ferrous_wasm_preview_json(
+        handle: *mut WasmDatabase,
+        sql_ptr: *const u8,
+        sql_len: usize,
+    ) -> *mut WasmBuffer {
+        clear_err();
+        if handle.is_null() || sql_ptr.is_null() {
+            set_err("null handle or sql pointer".into());
+            return ptr::null_mut();
+        }
+        let db = unsafe { &*handle };
+        let bytes = unsafe { slice::from_raw_parts(sql_ptr, sql_len) };
+        let Ok(sql) = std::str::from_utf8(bytes) else {
+            set_err("invalid UTF-8 SQL".into());
+            return ptr::null_mut();
+        };
+        match db.preview_json(sql) {
+            Ok(json_str) => WasmBuffer::into_raw(json_str.into_bytes()),
+            Err(e) => {
+                set_db_err(db, e);
                 ptr::null_mut()
             }
         }
@@ -637,5 +874,32 @@ mod tests {
         let out = db2.query_json("SELECT k, v FROM kv ORDER BY k").unwrap();
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["rows"], json!([["a", 10], ["b", 20]]));
+    }
+
+    #[test]
+    fn wasm_database_read_only_and_diagnostic_json() {
+        let rw = WasmDatabase::open_memory().unwrap();
+        rw.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+            .unwrap();
+        rw.execute("INSERT INTO users VALUES (1, 'Ada')").unwrap();
+        let bytes = rw.export_bytes().unwrap();
+
+        let ro = WasmDatabase::open_from_bytes_read_only(&bytes).unwrap();
+        let rows = ro.query_json("SELECT id, name FROM users").unwrap();
+        assert!(rows.contains("Ada"));
+
+        // Mutation fails with ReadOnly diagnostic JSON
+        assert!(ro.execute("INSERT INTO users VALUES (2, 'Bob')").is_err());
+        let diag_str = ro.last_diagnostic_json().unwrap();
+        let diag: Value = serde_json::from_str(&diag_str).unwrap();
+        assert_eq!(diag["code"], "FERROUS_ERR_READONLY");
+        assert!(diag["hint"].as_str().unwrap().contains("--read-only"));
+
+        // Typo query reports closest table name
+        assert!(ro.query_json("SELECT * FROM usrs").is_err());
+        let diag_str = ro.last_diagnostic_json().unwrap();
+        let diag: Value = serde_json::from_str(&diag_str).unwrap();
+        assert_eq!(diag["code"], "FERROUS_ERR_NOT_FOUND");
+        assert_eq!(diag["suggestions"], json!(["users"]));
     }
 }

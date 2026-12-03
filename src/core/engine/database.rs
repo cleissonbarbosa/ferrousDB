@@ -62,7 +62,14 @@ use crate::core::{
 
 const DEFAULT_PATH: &str = "data.ferrous";
 const STMT_SAVEPOINT: &str = "__ferrous_stmt";
+const PREVIEW_SAVEPOINT: &str = "__ferrous_preview";
 const MAX_TRIGGER_DEPTH: usize = 16;
+
+fn restore_dir_for(db_path: &Path) -> std::path::PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(".restore");
+    std::path::PathBuf::from(os)
+}
 
 // ===========================================================================
 // Database (Arc-shared handle)
@@ -78,6 +85,8 @@ struct DatabaseInner {
     schema_version: AtomicU64,
     /// Multi-subscriber CDC event hub (zero overhead when no subscribers exist).
     cdc: CdcHub,
+    /// In-memory restore points (used when the database has no OS file path).
+    memory_restore_points: RwLock<HashMap<String, (u64, Vec<u8>)>>,
 }
 
 impl Drop for DatabaseInner {
@@ -225,6 +234,7 @@ impl Database {
             table_versions: RwLock::new(HashMap::new()),
             schema_version: AtomicU64::new(0),
             cdc: CdcHub::default(),
+            memory_restore_points: RwLock::new(HashMap::new()),
         });
         // Eagerly read Page 0 + Page 1 catalog to validate the database on open (O(schema), 0 rows).
         let view = inner.backend.begin_read()?;
@@ -238,6 +248,19 @@ impl Database {
             db: Arc::clone(&self.inner),
             active_tx: None,
             firing_triggers: Vec::new(),
+            limits: crate::ExecutionLimits::default(),
+            capture_events: false,
+        }
+    }
+
+    /// Creates a [`Connection`] configured with engine-enforced [`ExecutionLimits`].
+    pub fn connect_with_limits(&self, limits: crate::ExecutionLimits) -> Connection {
+        Connection {
+            db: Arc::clone(&self.inner),
+            active_tx: None,
+            firing_triggers: Vec::new(),
+            limits,
+            capture_events: false,
         }
     }
 
@@ -396,6 +419,7 @@ struct ActiveTx {
     savepoints: Vec<(String, CatalogState, usize)>,
     pending_cdc: Vec<CdcEvent>,
     schema_changed: bool,
+    stmt_rows_changed: usize,
     /// Present for `BEGIN CONCURRENT` optimistic MVCC transactions: captures
     /// `(base_table_versions, base_schema_version)` at snapshot start so commit
     /// validates First-Committer-Wins directly over paged `WriteTx::dirty`.
@@ -413,6 +437,8 @@ pub struct Connection {
     db: Arc<DatabaseInner>,
     active_tx: Option<ActiveTx>,
     firing_triggers: Vec<String>,
+    limits: crate::ExecutionLimits,
+    capture_events: bool,
 }
 
 impl Connection {
@@ -421,6 +447,28 @@ impl Connection {
         Database {
             inner: Arc::clone(&self.db),
         }
+    }
+
+    /// Returns the active [`ExecutionLimits`] on this connection.
+    pub fn limits(&self) -> &crate::ExecutionLimits {
+        &self.limits
+    }
+
+    /// Updates the engine-enforced [`ExecutionLimits`] for subsequent statements.
+    pub fn set_limits(&mut self, limits: crate::ExecutionLimits) {
+        self.limits = limits;
+    }
+
+    /// Builder-style helper to set [`ExecutionLimits`] on this connection.
+    pub fn with_limits(mut self, limits: crate::ExecutionLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    fn should_record_events(&self) -> bool {
+        self.db.cdc.has_subscribers()
+            || self.capture_events
+            || self.limits.max_rows_affected.is_some()
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -518,6 +566,7 @@ impl Connection {
             savepoints: Vec::new(),
             pending_cdc: Vec::new(),
             schema_changed: false,
+            stmt_rows_changed: 0,
             concurrent_base: Some((base_table_versions, base_schema_version)),
         });
         Ok(())
@@ -622,6 +671,7 @@ impl Connection {
             savepoints: Vec::new(),
             pending_cdc: Vec::new(),
             schema_changed: false,
+            stmt_rows_changed: 0,
             concurrent_base: None,
         });
         Ok(())
@@ -785,6 +835,7 @@ impl Connection {
                 savepoints: Vec::new(),
                 pending_cdc: Vec::new(),
                 schema_changed: false,
+                stmt_rows_changed: 0,
                 concurrent_base: None,
             });
             let res = op(self);
@@ -812,6 +863,307 @@ impl Connection {
         let view = self.db.backend.begin_read()?;
         let cat = self.db.load_catalog(&view)?;
         Ok(cat.snapshot())
+    }
+
+    /// Builds a structured [`Diagnostic`] for `err`, enriched with source
+    /// location, actionable hint, and closest schema names.
+    pub fn diagnose(&self, err: &FerrousDBError, sql: Option<&str>) -> crate::Diagnostic {
+        let snap = self.schema_snapshot().ok();
+        crate::Diagnostic::from_error(err, sql, snap.as_ref())
+    }
+
+    // -----------------------------------------------------------------------
+    // Preview (dry-run via savepoint + pre-commit events) & Restore Points
+    // -----------------------------------------------------------------------
+
+    /// Executes `sql` inside a savepoint (or ephemeral write transaction),
+    /// captures every row-level change (including FK cascades and triggers) and
+    /// schema change as SQL, then rolls back without persisting anything.
+    pub fn preview(&mut self, sql: &str) -> Result<crate::PreviewResult, FerrousDBError> {
+        let command = parse_sql(sql)?;
+        self.limits.check_command(&command)?;
+        match &command {
+            SQLCommand::Begin
+            | SQLCommand::BeginConcurrent
+            | SQLCommand::Commit
+            | SQLCommand::Rollback
+            | SQLCommand::Savepoint { .. }
+            | SQLCommand::RollbackTo { .. }
+            | SQLCommand::Release { .. }
+            | SQLCommand::Vacuum => {
+                return Err(FerrousDBError::ParseError(
+                    "Transaction control and VACUUM statements cannot be previewed".to_string(),
+                ));
+            }
+            _ => {}
+        }
+
+        let before_schema = self.schema_snapshot()?;
+        let volatile_functions =
+            crate::core::engine::safety::detect_volatile_functions(sql, &command, &before_schema);
+
+        let had_tx = self.active_tx.is_some();
+        let prev_capture = self.capture_events;
+        self.capture_events = true;
+
+        let exec_res: Result<(Vec<CdcEvent>, SchemaSnapshot), FerrousDBError> = if had_tx {
+            let (saved_cat, saved_cdc_len, saved_rows) = {
+                let active = self.active_tx.as_mut().unwrap();
+                active.tx.savepoint(PREVIEW_SAVEPOINT);
+                (
+                    active.catalog.clone(),
+                    active.pending_cdc.len(),
+                    active.stmt_rows_changed,
+                )
+            };
+            let outcome = self.run_command(command);
+            let result = match outcome {
+                Ok(_) => {
+                    let active = self.active_tx.as_ref().unwrap();
+                    let events = active.pending_cdc[saved_cdc_len..].to_vec();
+                    let after_schema = active.catalog.snapshot();
+                    Ok((events, after_schema))
+                }
+                Err(err) => Err(err),
+            };
+            if let Some(active) = self.active_tx.as_mut() {
+                let _ = active.tx.rollback_to(PREVIEW_SAVEPOINT);
+                let _ = active.tx.release(PREVIEW_SAVEPOINT);
+                active.catalog = saved_cat;
+                active.pending_cdc.truncate(saved_cdc_len);
+                active.stmt_rows_changed = saved_rows;
+            }
+            result
+        } else {
+            let tx = self.db.backend.begin_write()?;
+            let catalog = self.db.load_catalog(&tx)?;
+            self.active_tx = Some(ActiveTx {
+                tx,
+                catalog,
+                origin: TxOrigin::Scoped,
+                savepoints: Vec::new(),
+                pending_cdc: Vec::new(),
+                schema_changed: false,
+                stmt_rows_changed: 0,
+                concurrent_base: None,
+            });
+            let outcome = self.run_command(command);
+            let result = match outcome {
+                Ok(_) => {
+                    let active = self.active_tx.as_ref().unwrap();
+                    let events = active.pending_cdc.clone();
+                    let after_schema = active.catalog.snapshot();
+                    Ok((events, after_schema))
+                }
+                Err(err) => Err(err),
+            };
+            self.rollback_active_tx();
+            result
+        };
+
+        self.capture_events = prev_capture;
+        let (events, after_schema) = exec_res?;
+        let changes: Vec<crate::RowChange> = events
+            .iter()
+            .filter_map(crate::RowChange::from_cdc_event)
+            .collect();
+        let rows_affected = changes.len();
+        let schema_changes = crate::schema_diff_sql(&before_schema, &after_schema);
+        let may_differ = !volatile_functions.is_empty();
+        let note = if may_differ {
+            Some(format!(
+                "Statement uses volatile function(s) ({}); executing it for real may produce different values.",
+                volatile_functions.join(", ")
+            ))
+        } else {
+            None
+        };
+
+        Ok(crate::PreviewResult {
+            changes,
+            schema_changes,
+            rows_affected,
+            volatile_functions,
+            may_differ,
+            note,
+        })
+    }
+
+    /// Creates or overwrites a named restore point snapshot for this database.
+    pub fn create_restore_point(
+        &self,
+        name: &str,
+    ) -> Result<crate::RestorePointInfo, FerrousDBError> {
+        if self.active_tx.is_some() {
+            return Err(FerrousDBError::ParseError(
+                "Cannot create a restore point while a transaction is open".to_string(),
+            ));
+        }
+        crate::core::engine::safety::validate_safe_name("restore point", name)?;
+        let created_at_ms = crate::core::engine::safety::now_epoch_ms();
+
+        if let Some(db_path) = self.path() {
+            let dir = restore_dir_for(db_path);
+            std::fs::create_dir_all(&dir)?;
+            let snap_path = dir.join(format!("{name}.ferrous"));
+            self.db.backend.copy_to(&snap_path)?;
+            let bytes = std::fs::metadata(&snap_path)?.len();
+            Ok(crate::RestorePointInfo {
+                name: name.to_string(),
+                created_at_ms,
+                bytes,
+            })
+        } else {
+            let bytes = self.database().to_bytes()?;
+            let len = bytes.len() as u64;
+            self.db
+                .memory_restore_points
+                .write()
+                .unwrap()
+                .insert(name.to_string(), (created_at_ms, bytes));
+            Ok(crate::RestorePointInfo {
+                name: name.to_string(),
+                created_at_ms,
+                bytes: len,
+            })
+        }
+    }
+
+    /// Restores the database state atomically to a previously created restore point.
+    pub fn restore_to(&mut self, name: &str) -> Result<(), FerrousDBError> {
+        if self.active_tx.is_some() {
+            return Err(FerrousDBError::ParseError(
+                "Cannot restore while a transaction is open; COMMIT or ROLLBACK first".to_string(),
+            ));
+        }
+        crate::core::engine::safety::validate_safe_name("restore point", name)?;
+        let bytes = if let Some(db_path) = self.path() {
+            let snap_path = restore_dir_for(db_path).join(format!("{name}.ferrous"));
+            if !snap_path.exists() {
+                return Err(FerrousDBError::ParseError(format!(
+                    "Restore point '{name}' not found"
+                )));
+            }
+            std::fs::read(&snap_path)?
+        } else {
+            self.db
+                .memory_restore_points
+                .read()
+                .unwrap()
+                .get(name)
+                .map(|(_, b)| b.clone())
+                .ok_or_else(|| {
+                    FerrousDBError::ParseError(format!("Restore point '{name}' not found"))
+                })?
+        };
+        self.db.backend.replace_from_bytes(&bytes)?;
+        self.db.invalidate_catalog_cache();
+        Ok(())
+    }
+
+    /// Lists all available restore points for this database, sorted by name.
+    pub fn list_restore_points(&self) -> Result<Vec<crate::RestorePointInfo>, FerrousDBError> {
+        let mut out = Vec::new();
+        if let Some(db_path) = self.path() {
+            let dir = restore_dir_for(db_path);
+            if dir.is_dir() {
+                for entry in std::fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("ferrous") {
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            let meta = entry.metadata()?;
+                            let created_at_ms = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            out.push(crate::RestorePointInfo {
+                                name: stem.to_string(),
+                                created_at_ms,
+                                bytes: meta.len(),
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            let guard = self.db.memory_restore_points.read().unwrap();
+            for (name, (ts, data)) in guard.iter() {
+                out.push(crate::RestorePointInfo {
+                    name: name.clone(),
+                    created_at_ms: *ts,
+                    bytes: data.len() as u64,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Deletes a named restore point.
+    pub fn drop_restore_point(&self, name: &str) -> Result<(), FerrousDBError> {
+        crate::core::engine::safety::validate_safe_name("restore point", name)?;
+        if let Some(db_path) = self.path() {
+            let snap_path = restore_dir_for(db_path).join(format!("{name}.ferrous"));
+            if !snap_path.exists() {
+                return Err(FerrousDBError::ParseError(format!(
+                    "Restore point '{name}' not found"
+                )));
+            }
+            std::fs::remove_file(&snap_path)?;
+        } else {
+            let removed = self
+                .db
+                .memory_restore_points
+                .write()
+                .unwrap()
+                .remove(name)
+                .is_some();
+            if !removed {
+                return Err(FerrousDBError::ParseError(format!(
+                    "Restore point '{name}' not found"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replace_database_bytes(&mut self, bytes: &[u8]) -> Result<(), FerrousDBError> {
+        self.db.backend.replace_from_bytes(bytes)?;
+        self.db.invalidate_catalog_cache();
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Branches & Diff (Phase 4)
+    // -----------------------------------------------------------------------
+
+    /// Creates a new database branch from the current live state.
+    pub fn branch_create(&self, name: &str) -> Result<crate::BranchInfo, FerrousDBError> {
+        crate::core::engine::branch::create_branch(self, name)
+    }
+
+    /// Lists all branches for this database, marking the active branch.
+    pub fn branch_list(&self) -> Result<Vec<crate::BranchInfo>, FerrousDBError> {
+        crate::core::engine::branch::list_branches(self)
+    }
+
+    /// Switches the live database file to `name`, saving outgoing changes to the
+    /// previously active branch first.
+    pub fn branch_switch(&mut self, name: &str) -> Result<crate::BranchInfo, FerrousDBError> {
+        crate::core::engine::branch::switch_branch(self, name)
+    }
+
+    /// Deletes a non-active branch.
+    pub fn branch_delete(&self, name: &str) -> Result<(), FerrousDBError> {
+        crate::core::engine::branch::delete_branch(self, name)
+    }
+
+    /// Compares two branches (`from` -> `to`), returning schema SQL and row-level changes.
+    pub fn branch_diff(&self, from: &str, to: &str) -> Result<crate::BranchDiff, FerrousDBError> {
+        crate::core::engine::branch::diff_branches(self, from, to)
     }
 
     pub fn table_schema(&self, name: &str) -> Result<Option<TableSchema>, FerrousDBError> {
@@ -920,7 +1272,7 @@ impl Connection {
         // Run inside atomic write; capture EditError cleanly.
         let mut captured: Option<EditError> = None;
         let res = self.with_atomic_write(|conn| {
-            let mut done = PagedDone::with_cdc(conn.db.cdc.has_subscribers());
+            let mut done = PagedDone::with_cdc(conn.should_record_events());
             let edit_res = {
                 let active = conn.active_tx.as_mut().unwrap();
                 paged_edit_rows(&mut active.tx, &mut active.catalog, edits, &mut done)
@@ -1107,6 +1459,48 @@ impl Connection {
         crate::core::vector::hnsw_search_paged(&view, vidx.root_page, query, k, ef)
     }
 
+    /// Hybrid full-text (BM25) + vector (HNSW) search combined with Reciprocal
+    /// Rank Fusion (RRF): `score = sum(1.0 / (rrf_k + rank))` (default `rrf_k = 60.0`).
+    ///
+    /// Queries both persisted indexes directly and returns the top-`limit`
+    /// `(row_id, rrf_score)` pairs sorted by descending RRF score.
+    pub fn hybrid_search(
+        &self,
+        fts_index: &str,
+        vector_index: &str,
+        text_query: &str,
+        vector_query: &[f32],
+        limit: usize,
+        rrf_k: f64,
+    ) -> Result<Vec<(RowId, f64)>, FerrousDBError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let k_const = if rrf_k > 0.0 && rrf_k.is_finite() {
+            rrf_k
+        } else {
+            60.0
+        };
+        let candidate_k = (limit.saturating_mul(4)).max(20);
+        let fts_hits = self.fts_search(fts_index, text_query, candidate_k)?;
+        let vec_hits = self.vector_search(vector_index, vector_query, candidate_k)?;
+
+        let mut scores: HashMap<RowId, f64> = HashMap::new();
+        for (idx, (row_id, _)) in fts_hits.iter().enumerate() {
+            let rank = (idx + 1) as f64;
+            *scores.entry(*row_id).or_insert(0.0) += 1.0 / (k_const + rank);
+        }
+        for (idx, (row_id, _)) in vec_hits.iter().enumerate() {
+            let rank = (idx + 1) as f64;
+            *scores.entry(*row_id).or_insert(0.0) += 1.0 / (k_const + rank);
+        }
+
+        let mut ranked: Vec<(RowId, f64)> = scores.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(limit);
+        Ok(ranked)
+    }
+
     /// Full physical + logical integrity check across the database.
     pub fn check_integrity(&self) -> Result<Integrity, FerrousDBError> {
         let _ = self.check_physical_integrity()?;
@@ -1126,6 +1520,12 @@ impl Connection {
 
     pub(crate) fn run_command(&mut self, command: SQLCommand) -> Result<Output, FerrousDBError> {
         let _running = clock::start();
+        if self.firing_triggers.is_empty() {
+            self.limits.check_command(&command)?;
+            if let Some(active) = self.active_tx.as_mut() {
+                active.stmt_rows_changed = 0;
+            }
+        }
         match command {
             SQLCommand::SelectFrom(select) => self.run_select(&select).map(Output::Rows),
             SQLCommand::ExtendedQuery(sql) => self.run_extended_query(&sql).map(Output::Rows),
@@ -1287,6 +1687,7 @@ impl Connection {
         command: &SQLCommand,
     ) -> Result<ResultSet, FerrousDBError> {
         let _running = clock::start();
+        self.limits.check_command(command)?;
         match command {
             SQLCommand::SelectFrom(select) => self.run_select(select),
             SQLCommand::ExtendedQuery(sql) => self.run_extended_query(sql),
@@ -1305,6 +1706,11 @@ impl Connection {
         spec: &crate::core::prepared::FastPointSpec,
         values: &[Option<DataType>],
     ) -> Result<Option<ResultSet>, FerrousDBError> {
+        if !self.limits.allow_read {
+            return Err(FerrousDBError::LimitExceeded(
+                "read queries are disallowed by connection limits".to_string(),
+            ));
+        }
         if let Some(active) = &self.active_tx {
             return exec_fast_point_select(&active.tx, &active.catalog, spec, values);
         }
@@ -1371,7 +1777,7 @@ impl Connection {
         rows: Vec<Vec<Inserted>>,
     ) -> Result<Output, FerrousDBError> {
         let count = self.with_atomic_write(|conn| {
-            let mut done = PagedDone::with_cdc(conn.db.cdc.has_subscribers());
+            let mut done = PagedDone::with_cdc(conn.should_record_events());
             let inserted = {
                 let active = conn.active_tx.as_mut().unwrap();
                 let tmeta = active
@@ -1420,7 +1826,7 @@ impl Connection {
                 let active = conn.active_tx.as_ref().unwrap();
                 execute_select_paged(&active.tx, &active.catalog, query)?
             };
-            let mut done = PagedDone::with_cdc(conn.db.cdc.has_subscribers());
+            let mut done = PagedDone::with_cdc(conn.should_record_events());
             let inserted = {
                 let active = conn.active_tx.as_mut().unwrap();
                 let tmeta = active
@@ -1467,7 +1873,7 @@ impl Connection {
         condition: Option<String>,
     ) -> Result<Output, FerrousDBError> {
         let count = self.with_atomic_write(|conn| {
-            let mut done = PagedDone::with_cdc(conn.db.cdc.has_subscribers());
+            let mut done = PagedDone::with_cdc(conn.should_record_events());
             let updated = {
                 let active = conn.active_tx.as_mut().unwrap();
                 let tmeta = active
@@ -1610,7 +2016,7 @@ impl Connection {
         condition: Option<String>,
     ) -> Result<Output, FerrousDBError> {
         let count = self.with_atomic_write(|conn| {
-            let mut done = PagedDone::with_cdc(conn.db.cdc.has_subscribers());
+            let mut done = PagedDone::with_cdc(conn.should_record_events());
             let deleted = {
                 let active = conn.active_tx.as_mut().unwrap();
                 if !active.catalog.tables.contains_key(table_name) {
@@ -1648,8 +2054,17 @@ impl Connection {
     // -----------------------------------------------------------------------
 
     fn fire_triggers(&mut self, events: Vec<Event>) -> Result<(), FerrousDBError> {
-        if self.db.cdc.has_subscribers() {
-            if let Some(active) = self.active_tx.as_mut() {
+        if let Some(active) = self.active_tx.as_mut() {
+            active.stmt_rows_changed = active.stmt_rows_changed.saturating_add(events.len());
+            if let Some(cap) = self.limits.max_rows_affected {
+                if active.stmt_rows_changed > cap {
+                    return Err(FerrousDBError::LimitExceeded(format!(
+                        "statement would modify {} row(s), exceeding max_rows_affected limit of {cap}",
+                        active.stmt_rows_changed
+                    )));
+                }
+            }
+            if self.db.cdc.has_subscribers() || self.capture_events {
                 for ev in &events {
                     let lsn = self.db.cdc.next_lsn();
                     if let Some(cdc_ev) = ev.to_cdc_event(lsn) {
@@ -2750,7 +3165,7 @@ impl Connection {
         returning: Option<Vec<SelectItem>>,
     ) -> Result<Output, FerrousDBError> {
         let (affected, returned_rows, schema_cols) = self.with_atomic_write(|conn| {
-            let mut done = PagedDone::with_cdc(conn.db.cdc.has_subscribers());
+            let mut done = PagedDone::with_cdc(conn.should_record_events());
             let mut affected_rows: Vec<Row> = Vec::new();
             let mut affected_count = 0usize;
             let schema_cols = {
@@ -2980,7 +3395,7 @@ impl Connection {
         returning: Vec<SelectItem>,
     ) -> Result<Output, FerrousDBError> {
         let (returned_rows, schema_cols) = self.with_atomic_write(|conn| {
-            let mut done = PagedDone::with_cdc(conn.db.cdc.has_subscribers());
+            let mut done = PagedDone::with_cdc(conn.should_record_events());
             let (updated_rows, schema_cols) = {
                 let active = conn.active_tx.as_mut().unwrap();
                 let tmeta = active
@@ -3103,7 +3518,7 @@ impl Connection {
         returning: Vec<SelectItem>,
     ) -> Result<Output, FerrousDBError> {
         let (deleted_rows, schema_cols) = self.with_atomic_write(|conn| {
-            let mut done = PagedDone::with_cdc(conn.db.cdc.has_subscribers());
+            let mut done = PagedDone::with_cdc(conn.should_record_events());
             let (matched, schema_cols) = {
                 let active = conn.active_tx.as_mut().unwrap();
                 let tmeta = active

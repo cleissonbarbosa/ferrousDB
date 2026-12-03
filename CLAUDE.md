@@ -4,6 +4,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 FerrousDB is an embedded SQL database inspired by SQLite, built on a Format v2 paged B+Tree + Write-Ahead Log (WAL) storage engine.
 
+## Direction: a database for AI agents
+
+The aim, set on 2026-12-03, is that FerrousDB be the embedded database that AI agents which write software (Claude Code, Codex, Cursor, Gemini CLI and the like) use most easily and with the least harm. Features alone do not set it apart: Turso has MVCC, vector and full-text search, CDC, encryption and an MCP server too. What should is how it treats an agent: an error tells it what to write instead, what it runs can be seen before it changes anything and undone after, and it can try a change on a branch and throw the branch away.
+
+When a change touches one of these, it goes this way:
+
+- An error is read by a model that will try again. It says what was refused, where in the statement, and what is accepted instead, and an unknown table or column comes with the closest names. A hint is kept apart from the message: `compat/src/random/refusal.rs` tells deliberate refusals by their message, and `docs/sql.md` copies messages from runs.
+- What the shell prints for a person also has a form for programs (`--json`). That form changes only with a line under `Breaking changes`.
+- A limit on what a statement may do (read only, no `UPDATE` or `DELETE` without `WHERE`, a cap on the rows changed) is enforced by the engine, for every way in, never only by a prompt or by one client.
+- The MCP server, the skill and `llms.txt` sit on the shell and the library. They never run statements another way.
+- A new mode of the shell is an option (`--json`, `--read-only`, `--mcp`) or a dot command, not a subcommand: the first argument that is not an option is the database (`args.rs`).
+
 ## Workspaces
 
 - **Root (`Cargo.toml`)** — 5 crates: `ferrous_storage` (`crates/ferrous-storage/`), `ferrous_db` (`src/`, organized into 7 domain modules under `src/core/`: `parser/`, `expr/`, `schema/`, `query/`, `engine/`, `search/`, `runtime/`), `ferrous_cli` (`crates/ferrous-cli/`, binary `ferrousdb`), `ferrous_ffi` (`crates/ferrous-ffi/`, C-ABI), and `ferrous_wasm` (`crates/ferrous-wasm/`, `wasm32-unknown-unknown`).
@@ -151,6 +163,7 @@ The rule: a statement that fails changes nothing, in memory or in the file.
 - `docs/compat.md` is written by `compat/tests/cases.rs` from the statements of `compat/cases/`, each run in SQLite and in FerrousDB, and that test fails, in CI too, when the page is not what the engine gives. After a change to SQL behavior, write it again with `UPDATE_SNAPSHOTS=1 cargo test --locked --test cases` in `compat/`, and read its diff: it is the change as a SQLite user sees it. Something newly supported gets a section in a case file; `compat/src/cases.rs` says how they are written. Each section starts from the file's setup alone, so keep the tables a section only reads in the setup, and test one thing per statement: one refused part fails the whole statement.
 - `CHANGELOG.md`: add to `Unreleased`, under `Breaking changes`, `Added` or `Fixed`.
 - `README.md` has the list of what is not supported.
+- `llms.txt` is checked against `docs/sql.md` and `docs/compat.md` by `tests/llms_txt.rs` (`UPDATE_SNAPSHOTS=1 cargo test --locked --test llms_txt`).
 
 ## Releases
 

@@ -7,7 +7,8 @@ use std::{
     ops::RangeInclusive,
 };
 
-use ferrous_db::Connection;
+use ferrous_db::{Connection, DataType, Diagnostic, ErrorCode, Output as QueryOutput, ResultSet};
+use serde_json::{json, Value};
 
 use crate::{
     commands::{self, Command},
@@ -141,6 +142,8 @@ pub struct Shell {
     /// Whether the first error ends the session and errors go to the standard
     /// error.
     strict: bool,
+    /// Emit one compact JSON line per statement, command, or error on stdout.
+    json: bool,
     failed: bool,
     read_depth: usize,
 }
@@ -152,6 +155,7 @@ impl Shell {
             db,
             out: Output::default(),
             strict: false,
+            json: false,
             failed: false,
             read_depth: 0,
         }
@@ -163,6 +167,12 @@ impl Shell {
             strict: true,
             ..Shell::new(db)
         }
+    }
+
+    /// Enables or disables `--json` NDJSON output mode.
+    pub fn with_json(mut self, json: bool) -> Self {
+        self.json = json;
+        self
     }
 
     /// Whether any statement or command failed.
@@ -177,6 +187,19 @@ impl Shell {
             return Ok(());
         }
         let message = "the transaction was not committed, so it was rolled back";
+        if self.json {
+            if self.strict {
+                self.failed = true;
+                let diag =
+                    Diagnostic::plain(ErrorCode::Internal, "UncommittedTransaction", message, None);
+                return self
+                    .out
+                    .line(&json!({ "ok": false, "kind": "error", "error": diag }).to_string());
+            }
+            return self
+                .out
+                .line(&json!({ "ok": true, "kind": "warning", "message": message }).to_string());
+        }
         if self.strict {
             self.failed = true;
             error_line(&format!("Error: {}", message));
@@ -188,7 +211,7 @@ impl Shell {
     /// Runs the standard input until `exit` or its end.
     pub fn run_stdin(&mut self, greeting: &str) -> io::Result<()> {
         let stdin = io::stdin();
-        let interactive = stdin.is_terminal();
+        let interactive = !self.json && stdin.is_terminal();
         if interactive {
             self.out.print(greeting)?;
         }
@@ -391,30 +414,55 @@ impl Shell {
         if commands::is_quit_word(statement) {
             return Ok(Flow::Quit);
         }
-        let result = if source.lossy && statement.contains(char::REPLACEMENT_CHARACTER) {
-            Err("Parse error: the statement is not valid UTF-8".to_string())
-        } else if span.is_too_long() {
-            Err(format!(
-                "Parse error: the statement has more than {} operators and keywords",
-                MAX_OPERATORS
-            ))
-        } else {
-            self.db
-                .execute_sql(statement)
-                .map_err(|err| err.to_string())
-        };
-        match result {
-            Ok(message) => {
-                self.out.line(&message)?;
+        if source.lossy && statement.contains(char::REPLACEMENT_CHARACTER) {
+            let diag = Diagnostic::plain(
+                ErrorCode::Syntax,
+                "ParseError",
+                "Parse error: the statement is not valid UTF-8",
+                None,
+            );
+            return self.report_span(source, text, span, diag);
+        }
+        if span.is_too_long() {
+            let diag = Diagnostic::plain(
+                ErrorCode::Syntax,
+                "ParseError",
+                format!(
+                    "Parse error: the statement has more than {} operators and keywords",
+                    MAX_OPERATORS
+                ),
+                None,
+            );
+            return self.report_span(source, text, span, diag);
+        }
+        match self.db.execute(statement) {
+            Ok(output) => {
+                if self.json {
+                    let line = json_for_output(&output).to_string();
+                    self.out.line(&line)?;
+                } else {
+                    self.out.line(&output.to_string())?;
+                }
                 Ok(Flow::Continue)
             }
-            Err(message) => {
-                let first = source.text_line + span.lines_before;
-                let read = text[..span.range.end].trim_end();
-                let last = source.text_line + read.matches('\n').count();
-                self.report(source, first..=last, &message)
+            Err(err) => {
+                let diag = self.db.diagnose(&err, Some(statement));
+                self.report_span(source, text, span, diag)
             }
         }
+    }
+
+    fn report_span(
+        &mut self,
+        source: &Source,
+        text: &str,
+        span: &Span,
+        diag: Diagnostic,
+    ) -> io::Result<Flow> {
+        let first = source.text_line + span.lines_before;
+        let read = text[..span.range.end].trim_end();
+        let last = source.text_line + read.matches('\n').count();
+        self.report_diag(source, first..=last, diag)
     }
 
     /// Reports an error of the statement or command in `lines` of `source`.
@@ -424,8 +472,36 @@ impl Shell {
         lines: RangeInclusive<usize>,
         message: &str,
     ) -> io::Result<Flow> {
+        let diag = Diagnostic::plain(ErrorCode::Syntax, "CommandError", message, None);
+        self.report_diag(source, lines, diag)
+    }
+
+    fn report_diag(
+        &mut self,
+        source: &Source,
+        lines: RangeInclusive<usize>,
+        diag: Diagnostic,
+    ) -> io::Result<Flow> {
         self.failed = true;
-        let mut text = format!("Error: {}", shorten(message));
+        if self.json {
+            let mut payload = json!({
+                "ok": false,
+                "kind": "error",
+                "error": diag,
+            });
+            if let Some(file) = &source.file {
+                let (first, last) = lines.into_inner();
+                payload["file"] = json!(file);
+                payload["lines"] = json!([first, last]);
+            }
+            self.out.line(&payload.to_string())?;
+            return Ok(if self.strict {
+                Flow::Quit
+            } else {
+                Flow::Continue
+            });
+        }
+        let mut text = format!("Error: {}", shorten(&diag.message));
         if let Some(file) = &source.file {
             // All the lines, so that one swallowed by the statement before it
             // does not go unnoticed.
@@ -437,9 +513,15 @@ impl Shell {
         }
         if self.strict {
             error_line(&text);
+            if let Some(hint) = &diag.hint {
+                error_line(&format!("Hint: {}", shorten(hint)));
+            }
             return Ok(Flow::Quit);
         }
         self.out.line(&text)?;
+        if let Some(hint) = &diag.hint {
+            self.out.line(&format!("Hint: {}", shorten(hint)))?;
+        }
         Ok(Flow::Continue)
     }
 
@@ -449,43 +531,418 @@ impl Shell {
     }
 
     fn run_command(&mut self, source: &Source, line: &str) -> io::Result<Flow> {
-        let output = match commands::parse(line) {
-            Ok(Command::Quit) => return Ok(Flow::Quit),
-            Ok(Command::Read(path)) => return self.read_file(source, path),
+        match commands::parse(line) {
+            Ok(Command::Quit) => Ok(Flow::Quit),
+            Ok(Command::Read(path)) => self.read_file(source, path),
             Ok(Command::Analyze(table)) => {
                 let sql = match table {
                     Some(name) => format!("ANALYZE {}", ferrous_db::sql_name(name)),
                     None => "ANALYZE".to_string(),
                 };
-                self.db
-                    .execute_sql(&sql)
-                    .map(|msg| msg + "\n")
-                    .map_err(|err| err.to_string())
+                match self.db.execute(&sql) {
+                    Ok(out) => {
+                        if self.json {
+                            let line = json!({
+                                "ok": true,
+                                "kind": "command",
+                                "command": ".analyze",
+                                "message": out.to_string(),
+                            })
+                            .to_string();
+                            self.out.line(&line)?;
+                        } else {
+                            self.out.line(&out.to_string())?;
+                        }
+                        Ok(Flow::Continue)
+                    }
+                    Err(err) => {
+                        let diag = self.db.diagnose(&err, Some(&sql));
+                        self.report_diag(source, source.line..=source.line, diag)
+                    }
+                }
             }
-            Ok(Command::Checkpoint) => self
-                .db
-                .checkpoint(ferrous_db::CheckpointMode::Truncate)
-                .map(|stats| {
-                    format!(
-                        "Checkpoint complete: {} frame(s) written, truncated={}\n",
-                        stats.checkpointed_frames, stats.truncated
-                    )
-                })
-                .map_err(|err| err.to_string()),
-            Ok(Command::Help) => Ok(commands::HELP.to_string()),
-            Ok(Command::Tables) => Ok(commands::tables(&self.db)),
-            Ok(Command::Schema(table)) => {
-                commands::schema(&self.db, table).map_err(|err| err.to_string())
+            Ok(Command::Branch(action)) => {
+                use commands::BranchAction;
+                match action {
+                    BranchAction::Create(name) => match self.db.branch_create(name) {
+                        Ok(info) => {
+                            if self.json {
+                                let line = json!({
+                                    "ok": true,
+                                    "kind": "command",
+                                    "command": ".branch",
+                                    "action": "create",
+                                    "branch": info,
+                                })
+                                .to_string();
+                                self.out.line(&line)?;
+                            } else {
+                                self.out.line(&format!(
+                                    "Branch '{}' created ({} bytes)",
+                                    info.name, info.bytes
+                                ))?;
+                            }
+                            Ok(Flow::Continue)
+                        }
+                        Err(err) => {
+                            let diag = self.db.diagnose(&err, None);
+                            self.report_diag(source, source.line..=source.line, diag)
+                        }
+                    },
+                    BranchAction::List => match self.db.branch_list() {
+                        Ok(list) => {
+                            if self.json {
+                                let line = json!({
+                                    "ok": true,
+                                    "kind": "command",
+                                    "command": ".branch",
+                                    "action": "list",
+                                    "branches": list,
+                                })
+                                .to_string();
+                                self.out.line(&line)?;
+                            } else {
+                                for info in list {
+                                    let mark = if info.current { "* " } else { "  " };
+                                    let commit = info
+                                        .git_commit
+                                        .as_deref()
+                                        .map(|c| format!(" ({})", &c[..c.len().min(7)]))
+                                        .unwrap_or_default();
+                                    self.out.line(&format!("{mark}{}{commit}", info.name))?;
+                                }
+                            }
+                            Ok(Flow::Continue)
+                        }
+                        Err(err) => {
+                            let diag = self.db.diagnose(&err, None);
+                            self.report_diag(source, source.line..=source.line, diag)
+                        }
+                    },
+                    BranchAction::Switch(name) => match self.db.branch_switch(name) {
+                        Ok(info) => {
+                            if self.json {
+                                let line = json!({
+                                    "ok": true,
+                                    "kind": "command",
+                                    "command": ".branch",
+                                    "action": "switch",
+                                    "branch": info,
+                                })
+                                .to_string();
+                                self.out.line(&line)?;
+                            } else {
+                                self.out
+                                    .line(&format!("Switched to branch '{}'", info.name))?;
+                            }
+                            Ok(Flow::Continue)
+                        }
+                        Err(err) => {
+                            let diag = self.db.diagnose(&err, None);
+                            self.report_diag(source, source.line..=source.line, diag)
+                        }
+                    },
+                    BranchAction::Delete(name) => match self.db.branch_delete(name) {
+                        Ok(()) => {
+                            if self.json {
+                                let line = json!({
+                                    "ok": true,
+                                    "kind": "command",
+                                    "command": ".branch",
+                                    "action": "delete",
+                                    "name": name,
+                                })
+                                .to_string();
+                                self.out.line(&line)?;
+                            } else {
+                                self.out.line(&format!("Branch '{}' deleted", name))?;
+                            }
+                            Ok(Flow::Continue)
+                        }
+                        Err(err) => {
+                            let diag = self.db.diagnose(&err, None);
+                            self.report_diag(source, source.line..=source.line, diag)
+                        }
+                    },
+                }
             }
-            Ok(Command::Indexes(table)) => {
-                commands::indexes(&self.db, table).map_err(|err| err.to_string())
+            Ok(Command::Diff(from, to)) => match self.db.branch_diff(from, to) {
+                Ok(diff) => {
+                    if self.json {
+                        let line = json!({
+                            "ok": true,
+                            "kind": "command",
+                            "command": ".diff",
+                            "diff": diff,
+                        })
+                        .to_string();
+                        self.out.line(&line)?;
+                    } else {
+                        self.out.line(&format!(
+                            "Diff {} -> {}: {} schema change(s), {} row change(s)",
+                            diff.from,
+                            diff.to,
+                            diff.schema_changes.len(),
+                            diff.row_changes.len()
+                        ))?;
+                        for ddl in &diff.schema_changes {
+                            self.out.line(&format!("  DDL: {ddl}"))?;
+                        }
+                        for ch in &diff.row_changes {
+                            self.out.line(&format!(
+                                "  ROW: {}",
+                                serde_json::to_string(ch).unwrap_or_default()
+                            ))?;
+                        }
+                    }
+                    Ok(Flow::Continue)
+                }
+                Err(err) => {
+                    let diag = self.db.diagnose(&err, None);
+                    self.report_diag(source, source.line..=source.line, diag)
+                }
+            },
+            Ok(Command::Checkpoint) => {
+                match self.db.checkpoint(ferrous_db::CheckpointMode::Truncate) {
+                    Ok(stats) => {
+                        if self.json {
+                            let line = json!({
+                                "ok": true,
+                                "kind": "command",
+                                "command": ".checkpoint",
+                                "wal_frames": stats.wal_frames,
+                                "checkpointed_frames": stats.checkpointed_frames,
+                                "truncated": stats.truncated,
+                            })
+                            .to_string();
+                            self.out.line(&line)?;
+                        } else {
+                            self.out.line(&format!(
+                                "Checkpoint complete: {} frame(s) written, truncated={}",
+                                stats.checkpointed_frames, stats.truncated
+                            ))?;
+                        }
+                        Ok(Flow::Continue)
+                    }
+                    Err(err) => {
+                        let diag = self.db.diagnose(&err, None);
+                        self.report_diag(source, source.line..=source.line, diag)
+                    }
+                }
             }
-            Err(message) => Err(message),
-        };
-        match output {
-            Ok(text) => {
-                self.out.print(&text)?;
+            Ok(Command::Help) => {
+                if self.json {
+                    let line = json!({
+                        "ok": true,
+                        "kind": "command",
+                        "command": ".help",
+                        "text": commands::HELP,
+                    })
+                    .to_string();
+                    self.out.line(&line)?;
+                } else {
+                    self.out.print(commands::HELP)?;
+                }
                 Ok(Flow::Continue)
+            }
+            Ok(Command::Tables) => {
+                let text = commands::tables(&self.db);
+                if self.json {
+                    let items: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+                    let line = json!({
+                        "ok": true,
+                        "kind": "command",
+                        "command": ".tables",
+                        "tables": items,
+                    })
+                    .to_string();
+                    self.out.line(&line)?;
+                } else {
+                    self.out.print(&text)?;
+                }
+                Ok(Flow::Continue)
+            }
+            Ok(Command::Schema(table)) => match commands::schema(&self.db, table) {
+                Ok(text) => {
+                    if self.json {
+                        let line = json!({
+                            "ok": true,
+                            "kind": "command",
+                            "command": ".schema",
+                            "sql": text,
+                        })
+                        .to_string();
+                        self.out.line(&line)?;
+                    } else {
+                        self.out.print(&text)?;
+                    }
+                    Ok(Flow::Continue)
+                }
+                Err(err) => {
+                    let diag = self.db.diagnose(&err, None);
+                    self.report_diag(source, source.line..=source.line, diag)
+                }
+            },
+            Ok(Command::Indexes(table)) => match commands::indexes(&self.db, table) {
+                Ok(text) => {
+                    if self.json {
+                        let items: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+                        let line = json!({
+                            "ok": true,
+                            "kind": "command",
+                            "command": ".indexes",
+                            "indexes": items,
+                        })
+                        .to_string();
+                        self.out.line(&line)?;
+                    } else {
+                        self.out.print(&text)?;
+                    }
+                    Ok(Flow::Continue)
+                }
+                Err(err) => {
+                    let diag = self.db.diagnose(&err, None);
+                    self.report_diag(source, source.line..=source.line, diag)
+                }
+            },
+            Ok(Command::Preview(sql)) => match self.db.preview(sql) {
+                Ok(preview) => {
+                    if self.json {
+                        let line = json!({
+                            "ok": true,
+                            "kind": "command",
+                            "command": ".preview",
+                            "preview": preview,
+                        })
+                        .to_string();
+                        self.out.line(&line)?;
+                    } else {
+                        self.out.line(&format!(
+                            "Preview: {} row change(s), {} schema change(s){}",
+                            preview.rows_affected,
+                            preview.schema_changes.len(),
+                            if preview.may_differ {
+                                format!(" [volatile: {}]", preview.volatile_functions.join(", "))
+                            } else {
+                                String::new()
+                            }
+                        ))?;
+                        for ddl in &preview.schema_changes {
+                            self.out.line(&format!("  DDL: {ddl}"))?;
+                        }
+                        for ch in &preview.changes {
+                            self.out.line(&format!(
+                                "  ROW: {}",
+                                serde_json::to_string(ch).unwrap_or_default()
+                            ))?;
+                        }
+                    }
+                    Ok(Flow::Continue)
+                }
+                Err(err) => {
+                    let diag = self.db.diagnose(&err, Some(sql));
+                    self.report_diag(source, source.line..=source.line, diag)
+                }
+            },
+            Ok(Command::Restore(action)) => {
+                use commands::RestoreAction;
+                match action {
+                    RestoreAction::Save(name) => match self.db.create_restore_point(name) {
+                        Ok(info) => {
+                            if self.json {
+                                let line = json!({
+                                    "ok": true,
+                                    "kind": "command",
+                                    "command": ".restore",
+                                    "action": "save",
+                                    "restore_point": info,
+                                })
+                                .to_string();
+                                self.out.line(&line)?;
+                            } else {
+                                self.out.line(&format!(
+                                    "Restore point '{}' saved ({} bytes)",
+                                    info.name, info.bytes
+                                ))?;
+                            }
+                            Ok(Flow::Continue)
+                        }
+                        Err(err) => {
+                            let diag = self.db.diagnose(&err, None);
+                            self.report_diag(source, source.line..=source.line, diag)
+                        }
+                    },
+                    RestoreAction::List => match self.db.list_restore_points() {
+                        Ok(list) => {
+                            if self.json {
+                                let line = json!({
+                                    "ok": true,
+                                    "kind": "command",
+                                    "command": ".restore",
+                                    "action": "list",
+                                    "restore_points": list,
+                                })
+                                .to_string();
+                                self.out.line(&line)?;
+                            } else {
+                                for info in list {
+                                    self.out
+                                        .line(&format!("{} ({} bytes)", info.name, info.bytes))?;
+                                }
+                            }
+                            Ok(Flow::Continue)
+                        }
+                        Err(err) => {
+                            let diag = self.db.diagnose(&err, None);
+                            self.report_diag(source, source.line..=source.line, diag)
+                        }
+                    },
+                    RestoreAction::Undo(name) => match self.db.restore_to(name) {
+                        Ok(()) => {
+                            if self.json {
+                                let line = json!({
+                                    "ok": true,
+                                    "kind": "command",
+                                    "command": ".restore",
+                                    "action": "undo",
+                                    "name": name,
+                                })
+                                .to_string();
+                                self.out.line(&line)?;
+                            } else {
+                                self.out.line(&format!("Restored database to '{}'", name))?;
+                            }
+                            Ok(Flow::Continue)
+                        }
+                        Err(err) => {
+                            let diag = self.db.diagnose(&err, None);
+                            self.report_diag(source, source.line..=source.line, diag)
+                        }
+                    },
+                    RestoreAction::Delete(name) => match self.db.drop_restore_point(name) {
+                        Ok(()) => {
+                            if self.json {
+                                let line = json!({
+                                    "ok": true,
+                                    "kind": "command",
+                                    "command": ".restore",
+                                    "action": "delete",
+                                    "name": name,
+                                })
+                                .to_string();
+                                self.out.line(&line)?;
+                            } else {
+                                self.out
+                                    .line(&format!("Restore point '{}' deleted", name))?;
+                            }
+                            Ok(Flow::Continue)
+                        }
+                        Err(err) => {
+                            let diag = self.db.diagnose(&err, None);
+                            self.report_diag(source, source.line..=source.line, diag)
+                        }
+                    },
+                }
             }
             Err(message) => self.report_line(source, &message),
         }
@@ -511,5 +968,72 @@ impl Shell {
                 self.report_line(source, &message)
             }
         }
+    }
+}
+
+fn json_for_output(output: &QueryOutput) -> Value {
+    match output {
+        QueryOutput::Rows(rs) => {
+            let columns: Vec<Value> = rs
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(idx, name)| {
+                    json!({
+                        "name": name,
+                        "type": infer_column_type(rs, idx),
+                    })
+                })
+                .collect();
+            let rows: Vec<Vec<Value>> = rs
+                .rows
+                .iter()
+                .map(|row| row.iter().map(datatype_to_json).collect())
+                .collect();
+            json!({
+                "ok": true,
+                "kind": "query",
+                "columns": columns,
+                "rows": rows,
+                "row_count": rs.rows.len(),
+            })
+        }
+        QueryOutput::Affected { rows, message } => json!({
+            "ok": true,
+            "kind": "affected",
+            "rows_affected": rows,
+            "message": message,
+        }),
+        QueryOutput::Done(message) => json!({
+            "ok": true,
+            "kind": "done",
+            "message": message,
+        }),
+    }
+}
+
+fn infer_column_type(rs: &ResultSet, col_idx: usize) -> &'static str {
+    for row in &rs.rows {
+        if let Some(Some(val)) = row.get(col_idx) {
+            return match val {
+                DataType::Integer(_) => "INTEGER",
+                DataType::Real(_) => "REAL",
+                DataType::Text(_) => "TEXT",
+                DataType::Boolean(_) => "BOOLEAN",
+                DataType::Blob(_) => "BLOB",
+            };
+        }
+    }
+    "NULL"
+}
+
+fn datatype_to_json(cell: &Option<DataType>) -> Value {
+    match cell {
+        None => Value::Null,
+        Some(DataType::Integer(v)) => json!(v),
+        Some(DataType::Real(v)) => json!(v.get()),
+        Some(DataType::Text(s)) => json!(s),
+        Some(DataType::Boolean(b)) => json!(b),
+        Some(DataType::Blob(bytes)) => json!(bytes.as_ref()),
     }
 }

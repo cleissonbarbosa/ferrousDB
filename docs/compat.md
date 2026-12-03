@@ -17,6 +17,12 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | Crashed | 0 | FerrousDB panicked. |
 | **All** | **724** | |
 
+| Refusals (SQLite ran) | Total | With hint | Coverage |
+|---|---:|---:|---:|
+| Not supported | 52 | 52 | 100% |
+| Stricter | 64 | 61 | 95% |
+| **All refusals** | **116** | **113** | **97%** |
+
 | Case | Statements | Same | Not the same |
 |---|---:|---:|---:|
 | [Tables and columns](#tables-and-columns) | 69 | 34 | 35 |

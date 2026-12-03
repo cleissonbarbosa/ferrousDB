@@ -339,7 +339,9 @@ fn read_command(
         Statement::Query(query) => {
             if crate::core::advanced_sql::is_advanced_query(query) {
                 crate::core::advanced_sql::validate_query(query)?;
-                Ok(SQLCommand::ExtendedQuery(query.to_string()))
+                let mut normalized = (**query).clone();
+                crate::core::advanced_sql::normalize_bound_values_in_query(&mut normalized);
+                Ok(SQLCommand::ExtendedQuery(normalized.to_string()))
             } else {
                 Select::from_ast(query).map(SQLCommand::SelectFrom)
             }

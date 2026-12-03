@@ -13,19 +13,17 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
-use sqlparser::{
-    ast::{
-        self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, JoinConstraint, JoinOperator,
-        ObjectName, Query, SelectItem as AstSelectItem, SetExpr, SetOperator, SetQuantifier,
-        Statement, TableAlias, TableFactor, Value, WindowType,
-    },
-    parser::Parser,
+use sqlparser::ast::{
+    self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, JoinConstraint, JoinOperator,
+    ObjectName, Query, SelectItem as AstSelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
+    TableAlias, TableFactor, Value, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec,
+    WindowType,
 };
 
 use crate::core::{
     db::FerrousDB,
     error_handling::FerrousDBError,
-    parser::dialect::FerrousDialect,
+    parser::limits,
     query::{ResultSet, Select},
     row::{DataType, Real},
     table::{ColumnSchema, Table},
@@ -205,6 +203,15 @@ fn validate_set_expr(body: &SetExpr, depth: usize) -> Result<(), FerrousDBError>
                         ));
                     }
                 }
+                for item in &sel.projection {
+                    match item {
+                        AstSelectItem::UnnamedExpr(e)
+                        | AstSelectItem::ExprWithAlias { expr: e, .. } => {
+                            validate_expr_windows(e)?;
+                        }
+                        _ => {}
+                    }
+                }
                 for twj in &sel.from {
                     validate_table_factor(&twj.relation, depth)?;
                     for j in &twj.joins {
@@ -236,6 +243,81 @@ fn validate_set_expr(body: &SetExpr, depth: usize) -> Result<(), FerrousDBError>
         }
     }
     Ok(())
+}
+
+fn validate_expr_windows(expr: &Expr) -> Result<(), FerrousDBError> {
+    match expr {
+        Expr::Function(f) => {
+            if let Some(over) = &f.over {
+                match over {
+                    WindowType::WindowSpec(WindowSpec {
+                        window_name,
+                        window_frame,
+                        ..
+                    }) => {
+                        if window_name.is_some() {
+                            return Err(FerrousDBError::ParseError(
+                                "Named WINDOW references are not supported".to_string(),
+                            ));
+                        }
+                        if let Some(frame) = window_frame {
+                            let _ = parse_window_frame(frame)?;
+                        }
+                    }
+                    WindowType::NamedWindow(_) => {
+                        return Err(FerrousDBError::ParseError(
+                            "Named WINDOW references are not supported".to_string(),
+                        ));
+                    }
+                }
+            }
+            if let FunctionArguments::List(list) = &f.args {
+                for arg in &list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(e),
+                        ..
+                    } = arg
+                    {
+                        validate_expr_windows(e)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            validate_expr_windows(left)?;
+            validate_expr_windows(right)
+        }
+        Expr::UnaryOp { expr: e, .. }
+        | Expr::Nested(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull(e)
+        | Expr::IsNotNull(e) => validate_expr_windows(e),
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            if let Some(op) = operand {
+                validate_expr_windows(op)?;
+            }
+            for c in conditions {
+                validate_expr_windows(c)?;
+            }
+            for r in results {
+                validate_expr_windows(r)?;
+            }
+            if let Some(er) = else_result {
+                validate_expr_windows(er)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_table_factor(tf: &TableFactor, depth: usize) -> Result<(), FerrousDBError> {
@@ -293,18 +375,291 @@ pub(crate) fn execute_advanced_sql(db: &FerrousDB, sql: &str) -> Result<ResultSe
     execute_advanced_sql_inner(db, sql)
 }
 
+/// Rewrites bound parameter tokens (`TripleSingleQuotedString` and synthetic
+/// `Placeholder` values for `NULL`/`TRUE`/`FALSE`) into standard SQL AST values
+/// so stringifying an advanced query never emits unescaped triple quotes or
+/// breaks out of string literals.
+pub(crate) fn normalize_bound_values_in_query(query: &mut Query) {
+    if let Some(with) = &mut query.with {
+        for cte in &mut with.cte_tables {
+            normalize_bound_values_in_query(&mut cte.query);
+        }
+    }
+    normalize_bound_values_in_set_expr(&mut query.body);
+    if let Some(order_by) = &mut query.order_by {
+        for ob in &mut order_by.exprs {
+            normalize_bound_values_in_expr(&mut ob.expr);
+        }
+    }
+    if let Some(limit) = &mut query.limit {
+        normalize_bound_values_in_expr(limit);
+    }
+    if let Some(offset) = &mut query.offset {
+        normalize_bound_values_in_expr(&mut offset.value);
+    }
+}
+
+fn normalize_bound_values_in_set_expr(body: &mut SetExpr) {
+    match body {
+        SetExpr::Select(sel) => {
+            for item in &mut sel.projection {
+                match item {
+                    AstSelectItem::UnnamedExpr(e)
+                    | AstSelectItem::ExprWithAlias { expr: e, .. } => {
+                        normalize_bound_values_in_expr(e);
+                    }
+                    _ => {}
+                }
+            }
+            for twj in &mut sel.from {
+                normalize_bound_values_in_table_factor(&mut twj.relation);
+                for j in &mut twj.joins {
+                    normalize_bound_values_in_table_factor(&mut j.relation);
+                    match &mut j.join_operator {
+                        JoinOperator::Inner(JoinConstraint::On(e))
+                        | JoinOperator::LeftOuter(JoinConstraint::On(e))
+                        | JoinOperator::RightOuter(JoinConstraint::On(e))
+                        | JoinOperator::FullOuter(JoinConstraint::On(e)) => {
+                            normalize_bound_values_in_expr(e);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(w) = &mut sel.selection {
+                normalize_bound_values_in_expr(w);
+            }
+            if let ast::GroupByExpr::Expressions(exprs, _) = &mut sel.group_by {
+                for e in exprs {
+                    normalize_bound_values_in_expr(e);
+                }
+            }
+            if let Some(h) = &mut sel.having {
+                normalize_bound_values_in_expr(h);
+            }
+            if let Some(q) = &mut sel.qualify {
+                normalize_bound_values_in_expr(q);
+            }
+        }
+        SetExpr::Query(q) => normalize_bound_values_in_query(q),
+        SetExpr::SetOperation { left, right, .. } => {
+            normalize_bound_values_in_set_expr(left);
+            normalize_bound_values_in_set_expr(right);
+        }
+        SetExpr::Values(vals) => {
+            for row in &mut vals.rows {
+                for e in row {
+                    normalize_bound_values_in_expr(e);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_bound_values_in_table_factor(tf: &mut TableFactor) {
+    match tf {
+        TableFactor::Derived { subquery, .. } => normalize_bound_values_in_query(subquery),
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            normalize_bound_values_in_table_factor(&mut table_with_joins.relation);
+            for j in &mut table_with_joins.joins {
+                normalize_bound_values_in_table_factor(&mut j.relation);
+                match &mut j.join_operator {
+                    JoinOperator::Inner(JoinConstraint::On(e))
+                    | JoinOperator::LeftOuter(JoinConstraint::On(e))
+                    | JoinOperator::RightOuter(JoinConstraint::On(e))
+                    | JoinOperator::FullOuter(JoinConstraint::On(e)) => {
+                        normalize_bound_values_in_expr(e);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_bound_values_in_expr(expr: &mut Expr) {
+    match expr {
+        Expr::Value(val) => match val {
+            Value::TripleSingleQuotedString(s) => {
+                let text = std::mem::take(s);
+                *val = Value::SingleQuotedString(text);
+            }
+            Value::Placeholder(name) => match name.as_str() {
+                "NULL" => *val = Value::Null,
+                "TRUE" => *val = Value::Boolean(true),
+                "FALSE" => *val = Value::Boolean(false),
+                _ => {}
+            },
+            _ => {}
+        },
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => {
+            normalize_bound_values_in_expr(left);
+            normalize_bound_values_in_expr(right);
+        }
+        Expr::UnaryOp { expr: e, .. }
+        | Expr::Nested(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsNotTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsNotFalse(e)
+        | Expr::Collate { expr: e, .. }
+        | Expr::Extract { expr: e, .. }
+        | Expr::JsonAccess { value: e, .. } => normalize_bound_values_in_expr(e),
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            normalize_bound_values_in_expr(e);
+            normalize_bound_values_in_expr(low);
+            normalize_bound_values_in_expr(high);
+        }
+        Expr::InList { expr: e, list, .. } => {
+            normalize_bound_values_in_expr(e);
+            for item in list {
+                normalize_bound_values_in_expr(item);
+            }
+        }
+        Expr::InSubquery {
+            expr: e, subquery, ..
+        } => {
+            normalize_bound_values_in_expr(e);
+            normalize_bound_values_in_query(subquery);
+        }
+        Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {
+            normalize_bound_values_in_query(q);
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            if let Some(op) = operand {
+                normalize_bound_values_in_expr(op);
+            }
+            for c in conditions {
+                normalize_bound_values_in_expr(c);
+            }
+            for r in results {
+                normalize_bound_values_in_expr(r);
+            }
+            if let Some(er) = else_result {
+                normalize_bound_values_in_expr(er);
+            }
+        }
+        Expr::Like {
+            expr: e, pattern, ..
+        }
+        | Expr::ILike {
+            expr: e, pattern, ..
+        }
+        | Expr::SimilarTo {
+            expr: e, pattern, ..
+        } => {
+            normalize_bound_values_in_expr(e);
+            normalize_bound_values_in_expr(pattern);
+        }
+        Expr::Function(f) => {
+            if let FunctionArguments::List(list) = &mut f.args {
+                for arg in &mut list.args {
+                    match arg {
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                        | FunctionArg::Named {
+                            arg: FunctionArgExpr::Expr(e),
+                            ..
+                        } => normalize_bound_values_in_expr(e),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(filter) = &mut f.filter {
+                normalize_bound_values_in_expr(filter);
+            }
+            if let Some(WindowType::WindowSpec(spec)) = &mut f.over {
+                for p in &mut spec.partition_by {
+                    normalize_bound_values_in_expr(p);
+                }
+                for ob in &mut spec.order_by {
+                    normalize_bound_values_in_expr(&mut ob.expr);
+                }
+                if let Some(frame) = &mut spec.window_frame {
+                    if let WindowFrameBound::Preceding(Some(e))
+                    | WindowFrameBound::Following(Some(e)) = &mut frame.start_bound
+                    {
+                        normalize_bound_values_in_expr(e);
+                    }
+                    if let Some(
+                        WindowFrameBound::Preceding(Some(e)) | WindowFrameBound::Following(Some(e)),
+                    ) = &mut frame.end_bound
+                    {
+                        normalize_bound_values_in_expr(e);
+                    }
+                }
+            }
+        }
+        Expr::Trim {
+            expr: e,
+            trim_what,
+            trim_characters,
+            ..
+        } => {
+            normalize_bound_values_in_expr(e);
+            if let Some(w) = trim_what {
+                normalize_bound_values_in_expr(w);
+            }
+            if let Some(chars) = trim_characters {
+                for c in chars {
+                    normalize_bound_values_in_expr(c);
+                }
+            }
+        }
+        Expr::Substring {
+            expr: e,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            normalize_bound_values_in_expr(e);
+            if let Some(from) = substring_from {
+                normalize_bound_values_in_expr(from);
+            }
+            if let Some(for_) = substring_for {
+                normalize_bound_values_in_expr(for_);
+            }
+        }
+        Expr::Position { expr: e, r#in } => {
+            normalize_bound_values_in_expr(e);
+            normalize_bound_values_in_expr(r#in);
+        }
+        Expr::Tuple(items) => {
+            for item in items {
+                normalize_bound_values_in_expr(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn execute_advanced_sql_inner(db: &FerrousDB, sql: &str) -> Result<ResultSet, FerrousDBError> {
-    let dialect = FerrousDialect;
-    let stmts = Parser::new(&dialect)
-        .with_recursion_limit(64)
-        .try_with_sql(sql)
-        .and_then(|mut p| p.parse_statements())
-        .map_err(|e| FerrousDBError::ParseError(e.to_string()))?;
-    let [Statement::Query(query)] = stmts.as_slice() else {
+    let mut stmts = limits::parse_within_limits(sql, |parser| {
+        parser
+            .parse_statements()
+            .map_err(|e| FerrousDBError::ParseError(e.to_string()))
+    })?;
+    let [Statement::Query(query)] = stmts.as_mut_slice() else {
         return Err(FerrousDBError::ParseError(
             "Expected a single SELECT query".to_string(),
         ));
     };
+    normalize_bound_values_in_query(query);
     validate_query(query)?;
     let mut ctx = EvalCtx {
         db: db.clone(),
@@ -1547,12 +1902,113 @@ enum WindowKind {
     Max,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameUnit {
+    Rows,
+    Range,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameBound {
+    UnboundedPreceding,
+    Preceding(usize),
+    CurrentRow,
+    Following(usize),
+    UnboundedFollowing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParsedWindowFrame {
+    units: FrameUnit,
+    start: FrameBound,
+    end: FrameBound,
+}
+
+fn parse_window_frame(frame: &WindowFrame) -> Result<ParsedWindowFrame, FerrousDBError> {
+    let WindowFrame {
+        units,
+        start_bound,
+        end_bound,
+    } = frame;
+    let unit = match units {
+        WindowFrameUnits::Rows => FrameUnit::Rows,
+        WindowFrameUnits::Range => FrameUnit::Range,
+        WindowFrameUnits::Groups => {
+            return Err(FerrousDBError::ParseError(
+                "GROUPS window frames are not supported".to_string(),
+            ));
+        }
+    };
+    let parse_bound = |b: &WindowFrameBound| -> Result<FrameBound, FerrousDBError> {
+        match b {
+            WindowFrameBound::CurrentRow => Ok(FrameBound::CurrentRow),
+            WindowFrameBound::Preceding(None) => Ok(FrameBound::UnboundedPreceding),
+            WindowFrameBound::Preceding(Some(expr)) => {
+                if unit == FrameUnit::Range {
+                    return Err(FerrousDBError::ParseError(
+                        "Numeric offsets in RANGE window frames are not supported".to_string(),
+                    ));
+                }
+                Ok(FrameBound::Preceding(parse_usize_expr(
+                    "window frame",
+                    expr,
+                )?))
+            }
+            WindowFrameBound::Following(None) => Ok(FrameBound::UnboundedFollowing),
+            WindowFrameBound::Following(Some(expr)) => {
+                if unit == FrameUnit::Range {
+                    return Err(FerrousDBError::ParseError(
+                        "Numeric offsets in RANGE window frames are not supported".to_string(),
+                    ));
+                }
+                Ok(FrameBound::Following(parse_usize_expr(
+                    "window frame",
+                    expr,
+                )?))
+            }
+        }
+    };
+    let start = parse_bound(start_bound)?;
+    let end = match end_bound {
+        Some(b) => parse_bound(b)?,
+        None => FrameBound::CurrentRow,
+    };
+    if matches!(start, FrameBound::UnboundedFollowing) {
+        return Err(FerrousDBError::ParseError(
+            "Window frame start cannot be UNBOUNDED FOLLOWING".to_string(),
+        ));
+    }
+    if matches!(end, FrameBound::UnboundedPreceding) {
+        return Err(FerrousDBError::ParseError(
+            "Window frame end cannot be UNBOUNDED PRECEDING".to_string(),
+        ));
+    }
+    if matches!(
+        (start, end),
+        (FrameBound::CurrentRow, FrameBound::Preceding(_))
+            | (
+                FrameBound::Following(_),
+                FrameBound::CurrentRow | FrameBound::Preceding(_)
+            )
+    ) {
+        return Err(FerrousDBError::ParseError(
+            "Window frame end cannot precede start".to_string(),
+        ));
+    }
+    Ok(ParsedWindowFrame {
+        units: unit,
+        start,
+        end,
+    })
+}
+
 struct ParsedWindowSpec {
     kind: WindowKind,
     arg_expr: Option<Expr>,
     default_expr: Option<Expr>,
     partition_by: Vec<Expr>,
     order_by: Vec<(Expr, bool, bool)>,
+    frame: Option<ParsedWindowFrame>,
 }
 
 struct BoundWindowSpec {
@@ -1561,6 +2017,7 @@ struct BoundWindowSpec {
     default_col: Option<usize>,
     partition_cols: Vec<usize>,
     order_cols: Vec<(usize, bool, bool)>,
+    frame: Option<ParsedWindowFrame>,
 }
 
 enum WindowColPlan {
@@ -1582,11 +2039,23 @@ fn extract_window_func(expr: &Expr) -> Result<Option<ParsedWindowSpec>, FerrousD
     let Some(over) = &func.over else {
         return Ok(None);
     };
-    let WindowType::WindowSpec(spec) = over else {
+    let WindowType::WindowSpec(WindowSpec {
+        window_name,
+        partition_by,
+        order_by: raw_order_by,
+        window_frame,
+    }) = over
+    else {
         return Err(FerrousDBError::ParseError(
             "Named WINDOW references are not supported".to_string(),
         ));
     };
+    if window_name.is_some() {
+        return Err(FerrousDBError::ParseError(
+            "Named WINDOW references are not supported".to_string(),
+        ));
+    }
+    let frame = window_frame.as_ref().map(parse_window_frame).transpose()?;
 
     let name = func.name.to_string().to_uppercase();
     let args: Vec<&FunctionArg> = match &func.args {
@@ -1693,8 +2162,7 @@ fn extract_window_func(expr: &Expr) -> Result<Option<ParsedWindowSpec>, FerrousD
         }
     };
 
-    let order_by = spec
-        .order_by
+    let order_by = raw_order_by
         .iter()
         .map(|ob| {
             let asc = ob.asc.unwrap_or(true);
@@ -1707,8 +2175,9 @@ fn extract_window_func(expr: &Expr) -> Result<Option<ParsedWindowSpec>, FerrousD
         kind,
         arg_expr,
         default_expr,
-        partition_by: spec.partition_by.clone(),
+        partition_by: partition_by.clone(),
         order_by,
+        frame,
     }))
 }
 
@@ -1738,6 +2207,7 @@ fn register_window_exprs(
         default_col,
         partition_cols,
         order_cols,
+        frame: spec.frame,
     }
 }
 
@@ -1841,24 +2311,24 @@ fn compute_window_column(
             }
             WindowKind::FirstValue => {
                 let ac = spec.arg_col.unwrap();
-                let first = rows[part[0]][ac].clone();
-                for &ri in &part {
-                    out[ri] = first.clone();
+                let frame = effective_window_frame(spec);
+                for (pos, &ri) in part.iter().enumerate() {
+                    out[ri] =
+                        match compute_frame_slice(frame, pos, &part, &spec.order_cols, is_peer) {
+                            Some((s, e)) if s < e => rows[part[s]][ac].clone(),
+                            _ => None,
+                        };
                 }
             }
             WindowKind::LastValue => {
                 let ac = spec.arg_col.unwrap();
+                let frame = effective_window_frame(spec);
                 for (pos, &ri) in part.iter().enumerate() {
-                    let end = if spec.order_cols.is_empty() {
-                        plen - 1
-                    } else {
-                        let mut e = pos;
-                        while e + 1 < plen && is_peer(part[pos], part[e + 1]) {
-                            e += 1;
-                        }
-                        e
-                    };
-                    out[ri] = rows[part[end]][ac].clone();
+                    out[ri] =
+                        match compute_frame_slice(frame, pos, &part, &spec.order_cols, is_peer) {
+                            Some((s, e)) if s < e => rows[part[e - 1]][ac].clone(),
+                            _ => None,
+                        };
                 }
             }
             WindowKind::CountStar
@@ -1867,30 +2337,110 @@ fn compute_window_column(
             | WindowKind::Avg
             | WindowKind::Min
             | WindowKind::Max => {
-                // Standard SQL frame: with ORDER BY -> RANGE UNBOUNDED PRECEDING TO CURRENT ROW
-                // (includes peers); without ORDER BY -> entire partition.
-                let mut pos = 0;
-                while pos < plen {
-                    let frame_end = if spec.order_cols.is_empty() {
-                        plen
-                    } else {
-                        let mut e = pos + 1;
-                        while e < plen && is_peer(part[pos], part[e]) {
-                            e += 1;
-                        }
-                        e
-                    };
-                    let val = eval_window_agg(&spec.kind, spec.arg_col, rows, &part[..frame_end])?;
-                    for &ri in &part[pos..frame_end] {
-                        out[ri] = val.clone();
-                    }
-                    pos = frame_end;
+                let frame = effective_window_frame(spec);
+                for (pos, &ri) in part.iter().enumerate() {
+                    let slice =
+                        match compute_frame_slice(frame, pos, &part, &spec.order_cols, is_peer) {
+                            Some((s, e)) => &part[s..e],
+                            None => &[],
+                        };
+                    out[ri] = eval_window_agg(&spec.kind, spec.arg_col, rows, slice)?;
                 }
             }
         }
     }
 
     Ok(out)
+}
+
+fn effective_window_frame(spec: &BoundWindowSpec) -> ParsedWindowFrame {
+    if let Some(frame) = spec.frame {
+        return frame;
+    }
+    if spec.order_cols.is_empty() {
+        ParsedWindowFrame {
+            units: FrameUnit::Range,
+            start: FrameBound::UnboundedPreceding,
+            end: FrameBound::UnboundedFollowing,
+        }
+    } else {
+        ParsedWindowFrame {
+            units: FrameUnit::Range,
+            start: FrameBound::UnboundedPreceding,
+            end: FrameBound::CurrentRow,
+        }
+    }
+}
+
+fn compute_frame_slice(
+    frame: ParsedWindowFrame,
+    pos: usize,
+    part: &[usize],
+    order_cols: &[(usize, bool, bool)],
+    is_peer: impl Fn(usize, usize) -> bool,
+) -> Option<(usize, usize)> {
+    let plen = part.len();
+    if plen == 0 {
+        return None;
+    }
+    match frame.units {
+        FrameUnit::Rows => {
+            let p = pos as isize;
+            let last = (plen - 1) as isize;
+            let start = match frame.start {
+                FrameBound::UnboundedPreceding => 0,
+                FrameBound::Preceding(n) => p.saturating_sub(n as isize),
+                FrameBound::CurrentRow => p,
+                FrameBound::Following(n) => p.saturating_add(n as isize),
+                FrameBound::UnboundedFollowing => last,
+            };
+            let end = match frame.end {
+                FrameBound::UnboundedPreceding => 0,
+                FrameBound::Preceding(n) => p.saturating_sub(n as isize),
+                FrameBound::CurrentRow => p,
+                FrameBound::Following(n) => p.saturating_add(n as isize),
+                FrameBound::UnboundedFollowing => last,
+            };
+            if end < 0 || start > last || start > end {
+                return None;
+            }
+            let s = start.max(0) as usize;
+            let e = (end.min(last) as usize) + 1;
+            Some((s, e))
+        }
+        FrameUnit::Range => {
+            let (peer_start, peer_end) = if order_cols.is_empty() {
+                (0, plen)
+            } else {
+                let mut s = pos;
+                while s > 0 && is_peer(part[pos], part[s - 1]) {
+                    s -= 1;
+                }
+                let mut e = pos + 1;
+                while e < plen && is_peer(part[pos], part[e]) {
+                    e += 1;
+                }
+                (s, e)
+            };
+            let start = match frame.start {
+                FrameBound::UnboundedPreceding => 0,
+                FrameBound::CurrentRow => peer_start,
+                FrameBound::UnboundedFollowing => plen,
+                FrameBound::Preceding(_) | FrameBound::Following(_) => unreachable!(),
+            };
+            let end = match frame.end {
+                FrameBound::UnboundedPreceding => 0,
+                FrameBound::CurrentRow => peer_end,
+                FrameBound::UnboundedFollowing => plen,
+                FrameBound::Preceding(_) | FrameBound::Following(_) => unreachable!(),
+            };
+            if start >= end {
+                None
+            } else {
+                Some((start, end))
+            }
+        }
+    }
 }
 
 fn eval_window_agg(

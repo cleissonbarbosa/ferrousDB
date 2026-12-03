@@ -6,6 +6,7 @@ members = [
     "crates/ferrous-cli",
     "crates/ferrous-ffi",
     "crates/ferrous-wasm",
+    "crates/ferrous-mcp",
 ]
 default-members = [
     ".",
@@ -13,6 +14,7 @@ default-members = [
     "crates/ferrous-cli",
     "crates/ferrous-ffi",
     "crates/ferrous-wasm",
+    "crates/ferrous-mcp",
 ]
 exclude = [
     "gui",
@@ -32,6 +34,7 @@ repository = "https://github.com/cleissonbarbosa/FerrousDB"
 [workspace.dependencies]
 ferrous_storage = { path = "crates/ferrous-storage", version = "0.1.0-rc.2" }
 ferrous_db = { path = ".", version = "0.1.0-rc.2" }
+ferrous_mcp = { path = "crates/ferrous-mcp", version = "0.1.0-rc.2" }
 serde = { version = "1.0.204", features = ["derive"] }
 sqlparser = "0.51.0"
 thiserror = "1.0"

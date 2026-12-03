@@ -13,6 +13,8 @@ name = "ferrous_cli"
 version = "0.1.0-rc.2"
 dependencies = [
  "ferrous_db",
+ "ferrous_mcp",
+ "serde_json",
  "sqlparser",
 ]
 
@@ -33,6 +35,15 @@ name = "ferrous_ffi"
 version = "0.1.0-rc.2"
 dependencies = [
  "ferrous_db",
+]
+
+[[package]]
+name = "ferrous_mcp"
+version = "0.1.0-rc.2"
+dependencies = [
+ "ferrous_db",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

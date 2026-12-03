@@ -60,6 +60,9 @@ pub enum FerrousDBError {
 
     #[error("Concurrent write conflict: {0}")]
     Conflict(String),
+
+    #[error("Execution limit exceeded: {0}")]
+    LimitExceeded(String),
 }
 
 impl FerrousDBError {

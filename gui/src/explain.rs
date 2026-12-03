@@ -26,6 +26,9 @@ pub fn message(err: &FerrousDBError) -> String {
         FerrousDBError::Conflict(detail) => {
             format!("Conflito de escrita concorrente: outra transação alterou os mesmos dados ({detail}). Tente novamente.")
         }
+        FerrousDBError::LimitExceeded(detail) => {
+            format!("O comando excedeu um limite de segurança da conexão: {detail}.")
+        }
         FerrousDBError::CorruptDatabase { reason, .. } => {
             format!("Este arquivo não é um banco do FerrousDB, ou está danificado ({reason}).")
         }

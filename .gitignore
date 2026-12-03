@@ -5,9 +5,14 @@
 target/
 *.ferrous.lock
 *.ferrous.tmp
+*.ferrous.branches/
+*.ferrous.restore/
 *.log.1
 .mypy_cache/
 .ruff_cache/
+__pycache__/
+packaging/npm/dist/
+packaging/python/dist/
 */tests/**/*.png
 gui/tests/snapshots/*.png
 /dist/

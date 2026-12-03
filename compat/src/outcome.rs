@@ -284,18 +284,30 @@ fn changes_rows(sql: &str) -> bool {
         .any(|word| first.eq_ignore_ascii_case(word))
 }
 
+/// Runs `sql`, one statement, in FerrousDB, returning both its [`Outcome`] and
+/// any actionable hint attached to an error.
+pub fn run_ferrous_with_hint(db: &mut FerrousConn, sql: &str) -> (Outcome, Option<String>) {
+    match panic::catch_unwind(AssertUnwindSafe(|| db.execute(sql))) {
+        Ok(Ok(Output::Rows(set))) => (Outcome::Rows(Rows::from_ferrous(set)), None),
+        Ok(Ok(Output::Affected { rows, .. })) => (
+            Outcome::Ran {
+                changed: Some(rows as u64),
+            },
+            None,
+        ),
+        Ok(Ok(Output::Done(_))) => (Outcome::Ran { changed: None }, None),
+        Ok(Err(err)) => {
+            let hint = db.diagnose(&err, Some(sql)).hint;
+            (Outcome::Error(err.to_string()), hint)
+        }
+        Err(panic) => (Outcome::Panic(panic_message(panic.as_ref())), None),
+    }
+}
+
 /// Runs `sql`, one statement, in FerrousDB. A panic is caught: the database
 /// undoes what the statement did, whatever stopped it.
 pub fn run_ferrous(db: &mut FerrousConn, sql: &str) -> Outcome {
-    match panic::catch_unwind(AssertUnwindSafe(|| db.execute(sql))) {
-        Ok(Ok(Output::Rows(set))) => Outcome::Rows(Rows::from_ferrous(set)),
-        Ok(Ok(Output::Affected { rows, .. })) => Outcome::Ran {
-            changed: Some(rows as u64),
-        },
-        Ok(Ok(Output::Done(_))) => Outcome::Ran { changed: None },
-        Ok(Err(err)) => Outcome::Error(err.to_string()),
-        Err(panic) => Outcome::Panic(panic_message(panic.as_ref())),
-    }
+    run_ferrous_with_hint(db, sql).0
 }
 
 /// Runs `sql`, a query that changes nothing, in FerrousDB.

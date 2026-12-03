@@ -4,11 +4,15 @@ use ferrous_db::{Connection, FerrousDBError, TableSchema, Trigger};
 
 pub const HELP: &str = "\
 .analyze [TABLE]  Collect table/column statistics for the cost-based planner
+.branch ACTION    Manage branches: create NAME | list | switch NAME | delete NAME
 .checkpoint       Flush committed WAL frames back into the main database file
+.diff A B         Show schema SQL and row-level differences from branch A to B
 .exit             Leave (also .quit, exit, quit, or the end of the input)
 .help             Show this help
 .indexes [TABLE]  List the indexes, or those of one table
+.preview SQL      Dry-run SQL in a savepoint and show changes without keeping them
 .read FILE        Run the statements in a file
+.restore ACTION   Manage restore points: save NAME | list | undo NAME | delete NAME
 .schema [TABLE]   Show how the tables, views and triggers, or one table or view,
                   were created
 .tables           List the tables and the views
@@ -21,13 +25,33 @@ inside brackets or a quoted text ends nothing, and none does in a file run by
 ";
 
 #[derive(Debug, PartialEq)]
+pub enum BranchAction<'a> {
+    Create(&'a str),
+    List,
+    Switch(&'a str),
+    Delete(&'a str),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum RestoreAction<'a> {
+    Save(&'a str),
+    List,
+    Undo(&'a str),
+    Delete(&'a str),
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Command<'a> {
     Analyze(Option<&'a str>),
+    Branch(BranchAction<'a>),
     Checkpoint,
+    Diff(&'a str, &'a str),
     Help,
     Indexes(Option<&'a str>),
+    Preview(&'a str),
     Quit,
     Read(&'a str),
+    Restore(RestoreAction<'a>),
     Schema(Option<&'a str>),
     Tables,
 }
@@ -56,12 +80,89 @@ pub fn parse(line: &str) -> Result<Command<'_>, String> {
     let lower = name.to_ascii_lowercase();
     let command = match lower.as_str() {
         ".analyze" => return Ok(Command::Analyze(argument)),
+        ".branch" => {
+            let arg = argument.ok_or_else(|| {
+                ".branch needs an action: create NAME | list | switch NAME | delete NAME"
+                    .to_string()
+            })?;
+            let mut parts = arg.split_whitespace();
+            let sub = parts.next().unwrap_or("");
+            let rest = parts.next();
+            if parts.next().is_some() {
+                return Err(format!(".branch {} takes at most one name", sub));
+            }
+            return match sub.to_ascii_lowercase().as_str() {
+                "list" if rest.is_none() => Ok(Command::Branch(BranchAction::List)),
+                "list" => Err(".branch list takes no argument".to_string()),
+                "create" => rest
+                    .map(|n| Command::Branch(BranchAction::Create(unquote(n))))
+                    .ok_or_else(|| ".branch create needs a branch name".to_string()),
+                "switch" => rest
+                    .map(|n| Command::Branch(BranchAction::Switch(unquote(n))))
+                    .ok_or_else(|| ".branch switch needs a branch name".to_string()),
+                "delete" => rest
+                    .map(|n| Command::Branch(BranchAction::Delete(unquote(n))))
+                    .ok_or_else(|| ".branch delete needs a branch name".to_string()),
+                _ => Err(
+                    ".branch action must be one of: create NAME, list, switch NAME, delete NAME"
+                        .to_string(),
+                ),
+            };
+        }
+        ".diff" => {
+            let arg =
+                argument.ok_or_else(|| ".diff needs two branch names: .diff A B".to_string())?;
+            let mut parts = arg.split_whitespace();
+            let a = parts.next();
+            let b = parts.next();
+            if parts.next().is_some() {
+                return Err(".diff takes exactly two branch names: .diff A B".to_string());
+            }
+            return match (a, b) {
+                (Some(from), Some(to)) => Ok(Command::Diff(unquote(from), unquote(to))),
+                _ => Err(".diff needs two branch names: .diff A B".to_string()),
+            };
+        }
         ".checkpoint" => Command::Checkpoint,
         ".help" => Command::Help,
         ".quit" | ".exit" => Command::Quit,
         ".tables" => Command::Tables,
         ".indexes" => return Ok(Command::Indexes(argument)),
         ".schema" => return Ok(Command::Schema(argument)),
+        ".preview" => {
+            return match argument {
+                Some(sql) if !sql.is_empty() => Ok(Command::Preview(sql)),
+                _ => Err(".preview needs a SQL statement".to_string()),
+            };
+        }
+        ".restore" => {
+            let arg = argument.ok_or_else(|| {
+                ".restore needs an action: save NAME | list | undo NAME | delete NAME".to_string()
+            })?;
+            let mut parts = arg.split_whitespace();
+            let sub = parts.next().unwrap_or("");
+            let rest = parts.next();
+            if parts.next().is_some() {
+                return Err(format!(".restore {} takes at most one name", sub));
+            }
+            return match sub.to_ascii_lowercase().as_str() {
+                "list" if rest.is_none() => Ok(Command::Restore(RestoreAction::List)),
+                "list" => Err(".restore list takes no argument".to_string()),
+                "save" => rest
+                    .map(|n| Command::Restore(RestoreAction::Save(unquote(n))))
+                    .ok_or_else(|| ".restore save needs a restore point name".to_string()),
+                "undo" => rest
+                    .map(|n| Command::Restore(RestoreAction::Undo(unquote(n))))
+                    .ok_or_else(|| ".restore undo needs a restore point name".to_string()),
+                "delete" => rest
+                    .map(|n| Command::Restore(RestoreAction::Delete(unquote(n))))
+                    .ok_or_else(|| ".restore delete needs a restore point name".to_string()),
+                _ => Err(
+                    ".restore action must be one of: save NAME, list, undo NAME, delete NAME"
+                        .to_string(),
+                ),
+            };
+        }
         ".read" => {
             return match argument {
                 Some(path) if !path.is_empty() => Ok(Command::Read(path)),

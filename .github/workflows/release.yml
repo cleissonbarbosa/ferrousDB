@@ -493,3 +493,74 @@ jobs:
       - run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  # Off until the repository variable PUBLISH_NPM is `true`.
+  publish-npm:
+    name: Publish npm package (@ferrousdb/wasm)
+    if: vars.PUBLISH_NPM == 'true' && needs.info.outputs.prerelease == 'false'
+    needs: [info, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust with wasm32 target
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown --no-self-update
+          rustup default stable
+      - run: bash packaging/npm/build.sh
+      - run: node packaging/npm/test.mjs
+      - run: npm publish --access public --provenance
+        working-directory: packaging/npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  # Off until the repository variable PUBLISH_PYPI is `true`.
+  publish-pypi:
+    name: Publish Python package (ferrousdb)
+    if: vars.PUBLISH_PYPI == 'true' && needs.info.outputs.prerelease == 'false'
+    needs: [info, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - run: cargo build --locked --release -p ferrous_ffi
+      - run: PYTHONPATH=packaging/python python3 -m unittest discover -s packaging/python/tests -v
+      - run: python3 -m pip install --upgrade build twine
+      - run: python3 -m build packaging/python
+      - run: python3 -m twine upload packaging/python/dist/*
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+
+  # Off until the repository variable PUBLISH_MCP_REGISTRY is `true`.
+  publish-mcp-registry:
+    name: Publish MCP server manifest
+    if: vars.PUBLISH_MCP_REGISTRY == 'true' && needs.info.outputs.prerelease == 'false'
+    needs: [info, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: mcp-registry
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: echo "MCP registry publishing enabled for FerrousDB ${{ needs.info.outputs.version }}"

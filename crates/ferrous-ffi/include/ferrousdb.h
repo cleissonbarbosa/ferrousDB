@@ -31,6 +31,7 @@ typedef struct FerrousStmtHandle FerrousStmtHandle;
 #define FERROUS_ERR_READONLY   7
 #define FERROUS_ERR_CONFLICT   8
 #define FERROUS_ERR_IO         9
+#define FERROUS_ERR_LIMIT      10
 
 /* Cell value types */
 #define FERROUS_TYPE_NULL    0
@@ -43,13 +44,15 @@ typedef struct FerrousStmtHandle FerrousStmtHandle;
 /* Version string (static, do not free) */
 const char *ferrous_version(void);
 
-/* Thread-local last error message & typed code */
+/* Thread-local last error message, typed code & structured Diagnostic JSON */
 char *ferrous_last_error(void);
 int32_t ferrous_last_error_code(void);
+char *ferrous_last_diagnostic_json(void);
 void ferrous_string_free(char *s);
 
 /* Database lifecycle & WAL maintenance */
 FerrousDbHandle *ferrous_open(const char *path);
+FerrousDbHandle *ferrous_open_read_only(const char *path);
 FerrousDbHandle *ferrous_open_in_memory(void);
 FerrousDbHandle *ferrous_open_encrypted(const char *path, const uint8_t key[32]);
 int32_t ferrous_checkpoint(const FerrousDbHandle *db, int32_t truncate);
@@ -57,6 +60,18 @@ void ferrous_close(FerrousDbHandle *db);
 
 /* Connections & transactions */
 FerrousConnHandle *ferrous_connect(const FerrousDbHandle *db);
+int32_t ferrous_conn_set_limits(
+    FerrousConnHandle *conn,
+    int32_t allow_read,
+    int32_t allow_write,
+    int32_t allow_schema,
+    int32_t allow_unfiltered_write,
+    int32_t allow_drop,
+    int64_t max_rows_affected
+);
+char *ferrous_preview_json(FerrousConnHandle *conn, const char *sql);
+int32_t ferrous_restore_point_create(const FerrousConnHandle *conn, const char *name);
+int32_t ferrous_restore_point_undo(FerrousConnHandle *conn, const char *name);
 int32_t ferrous_begin(FerrousConnHandle *conn);
 int32_t ferrous_begin_concurrent(FerrousConnHandle *conn);
 int32_t ferrous_commit(FerrousConnHandle *conn);

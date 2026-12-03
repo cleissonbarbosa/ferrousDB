@@ -1848,3 +1848,70 @@ A statement ends with `;`. Several statements on one line are run in order.
 - A `CREATE TRIGGER` ends after the `END;` of its body. Until then, semicolons, blank lines
   and lines that look like other statements or commands are part of it.
 - In a file given to `.read`, and in `--command`, the text is complete, so blank lines end nothing.
+
+## Program output, limits, preview, restore points and branches
+
+### CLI options and exit statuses
+
+- `--json` — emits one compact JSON object per statement, dot command, or error on `stdout` in order (`kind`: `"query"`, `"affected"`, `"done"`, `"command"`, `"error"`). Every error carries a structured `Diagnostic` (`code`, `numeric_code`, `variant`, `message`, optional `location`, `hint`, and `suggestions`).
+- `--read-only` — opens the database with `OpenOptions::read_only`; the engine itself refuses mutations with `FERROUS_ERR_READONLY` (`7`).
+- `--mcp` — starts a Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdin`/`stdout` (supporting MCP revision `2026-07-28` stateless calls and legacy `initialize` handshakes) exposing `schema`, `query`, `execute`, `explain`, `preview`, `undo`, `branch`, and `diff`.
+- `--mcp-config <claude|codex|cursor|gemini|all>` — prints client setup snippets to `stdout` without editing external files.
+- Exit statuses: `0` success, `1` SQL/database/command/I/O error, `2` invalid CLI arguments, `101` internal panic.
+
+### Engine-enforced execution limits
+
+Connection limits (`ExecutionLimits`) are enforced inside the engine across the shell, MCP server, C API (`ferrous_conn_set_limits`), and WebAssembly (`ferrous_wasm_set_limits`):
+
+- `--no-write` (`allow_write = false`): refuses `INSERT`, `UPDATE`, and `DELETE`.
+- `--no-schema` (`allow_schema = false`): refuses `CREATE`, `ALTER`, and `DROP`.
+- `--require-where` (`allow_unfiltered_write = false`): refuses `UPDATE` and `DELETE` without a `WHERE` clause.
+- `--no-drop` (`allow_drop = false`): refuses `DROP TABLE`, `DROP INDEX`, `DROP VIEW`, and `DROP TRIGGER`.
+- `--max-rows <N>` (`max_rows_affected = Some(N)`): rolls back any statement whose total row changes (including foreign-key cascades and triggers) exceed `N`.
+
+Any violation fails with `FerrousDBError::LimitExceeded` (`FERROUS_ERR_LIMIT`, code `10`).
+
+### Preview, restore points and branches
+
+- `.preview <SQL>` (or `Connection::preview` / MCP `preview`): runs the statement inside a savepoint, records all row changes (`insert`/`update`/`delete` with old/new values) and schema changes as SQL, flags volatile functions (`RANDOM`, `CURRENT_TIMESTAMP`, etc.) via `may_differ`, and rolls back without persisting.
+- `.restore save NAME | list | undo NAME | delete NAME` (or `Connection::create_restore_point` / `restore_to` / MCP `undo`): saves and atomically restores Format v2 snapshots kept in `<db>.restore/` (or in RAM for `:memory:`). Writable MCP sessions automatically save `session_start`.
+- `.branch create|list|switch|delete NAME` and `.diff A B` (or `Connection::branch_*` / MCP `branch` & `diff`): manages isolated branches in `<db>.branches/` (recording the git commit when inside a git work tree) and diffs schema SQL + row changes by `rowid`.
+
+## Hybrid full-text and vector search (Reciprocal Rank Fusion)
+
+Full-text BM25 (`FTS_MATCH` / `FTS_SCORE`) and vector similarity (`VEC_COSINE_DISTANCE` / `VEC_L2_DISTANCE`) can be fused in one SQL query using Reciprocal Rank Fusion (`1.0 / (60.0 + rank)`):
+
+```sql
+WITH
+  fts_scores AS (
+    SELECT id, FTS_SCORE(body, 'agent memory vector') AS s_fts
+    FROM memories
+    WHERE FTS_MATCH(body, 'agent memory vector')
+  ),
+  fts_ranked AS (
+    SELECT id, ROW_NUMBER() OVER (ORDER BY s_fts DESC) AS r_fts
+    FROM fts_scores
+  ),
+  vec_top AS (
+    SELECT id, VEC_COSINE_DISTANCE(embedding, VEC('[0.75, 0.65, 0.1]')) AS dist
+    FROM memories
+    ORDER BY VEC_COSINE_DISTANCE(embedding, VEC('[0.75, 0.65, 0.1]')) ASC
+    LIMIT 20
+  ),
+  vec_ranked AS (
+    SELECT id, ROW_NUMBER() OVER (ORDER BY dist ASC) AS r_vec
+    FROM vec_top
+  )
+SELECT
+  m.id,
+  m.body,
+  COALESCE(1.0 / (60.0 + f.r_fts), 0.0) + COALESCE(1.0 / (60.0 + v.r_vec), 0.0) AS rrf_score
+FROM memories AS m
+LEFT JOIN fts_ranked AS f ON f.id = m.id
+LEFT JOIN vec_ranked AS v ON v.id = m.id
+WHERE f.id IS NOT NULL OR v.id IS NOT NULL
+ORDER BY rrf_score DESC, m.id ASC
+LIMIT 10;
+```
+
+For lower latency directly over persisted `CREATE FULLTEXT INDEX` and `CREATE VECTOR INDEX` structures, use `Connection::hybrid_search(fts_index, vector_index, text_query, vector_query, limit, 60.0)` (see `examples/hybrid_search.rs` and `examples/hybrid_search.sql`).

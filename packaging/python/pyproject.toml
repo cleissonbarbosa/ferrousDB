@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ferrousdb"
+version = "0.1.0rc2"
+description = "Python bindings (ctypes) over FerrousDB's stable C-ABI (ferrous_ffi)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+keywords = ["database", "sql", "embedded", "ferrousdb", "ai-agents"]
+
+[project.urls]
+Repository = "https://github.com/cleissonbarbosa/FerrousDB"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ferrousdb*"]

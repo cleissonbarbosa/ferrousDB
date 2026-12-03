@@ -228,44 +228,72 @@ impl<V: Vfs> Pager<V> {
             OpenFlags::READ_WRITE_CREATE
         };
         let db_file = vfs.open(&db_path, flags)?;
-        let size = db_file.file_size()?;
 
-        let page_size = if size == 0 {
-            if options.read_only {
-                return Err(StorageError::NotADatabase);
+        // Serialize initial file creation/header probe across processes so two
+        // processes opening a brand-new database at the same time never race.
+        let init_locked = if !options.read_only {
+            let deadline = Deadline::after(options.busy_timeout);
+            loop {
+                match db_file.try_lock_exclusive() {
+                    Ok(true) => break true,
+                    Ok(false) => {
+                        if deadline.expired() {
+                            return Err(StorageError::Busy);
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Unsupported => break false,
+                    Err(err) => return Err(err.into()),
+                }
             }
-            // Brand-new database: initialize Page 0 (header) and Page 1 (empty catalog root).
-            let ps = options.page_size as usize;
-            let header = DbHeader::new(options.page_size);
-            let page0 = header.encode();
-            let mut page1 = vec![0u8; ps];
-            SlottedPageMut::init(&mut page1, PageKind::TableLeaf);
-            stamp_page_checksum(1, &mut page1);
-
-            db_file.write_all_at(0, &page0)?;
-            db_file.write_all_at(ps as u64, &page1)?;
-            if options.sync_mode != SyncMode::Off {
-                db_file.sync_all()?;
-                let _ = vfs.sync_dir(&db_path);
-            }
-            ps
         } else {
-            // Read and validate Page 0 header.
-            let mut probe = [0u8; 48];
-            if size < 48 {
-                return Err(StorageError::NotADatabase);
-            }
-            db_file.read_exact_at(0, &mut probe)?;
-            let header = DbHeader::decode(&probe)?;
-            let ps = header.page_size as usize;
-            if size < (ps as u64) * 2 {
-                return Err(StorageError::Corrupt(format!(
-                    "database file truncated ({size} bytes, need at least {})",
-                    ps * 2
-                )));
-            }
-            ps
+            false
         };
+
+        let init_result = (|| -> Result<usize> {
+            let size = db_file.file_size()?;
+            if size == 0 {
+                if options.read_only {
+                    return Err(StorageError::NotADatabase);
+                }
+                // Brand-new database: initialize Page 0 (header) and Page 1 (empty catalog root).
+                let ps = options.page_size as usize;
+                let header = DbHeader::new(options.page_size);
+                let page0 = header.encode();
+                let mut page1 = vec![0u8; ps];
+                SlottedPageMut::init(&mut page1, PageKind::TableLeaf);
+                stamp_page_checksum(1, &mut page1);
+
+                db_file.write_all_at(0, &page0)?;
+                db_file.write_all_at(ps as u64, &page1)?;
+                if options.sync_mode != SyncMode::Off {
+                    db_file.sync_all()?;
+                    let _ = vfs.sync_dir(&db_path);
+                }
+                Ok(ps)
+            } else {
+                // Read and validate Page 0 header.
+                let mut probe = [0u8; 48];
+                if size < 48 {
+                    return Err(StorageError::NotADatabase);
+                }
+                db_file.read_exact_at(0, &mut probe)?;
+                let header = DbHeader::decode(&probe)?;
+                let ps = header.page_size as usize;
+                if size < (ps as u64) * 2 {
+                    return Err(StorageError::Corrupt(format!(
+                        "database file truncated ({size} bytes, need at least {})",
+                        ps * 2
+                    )));
+                }
+                Ok(ps)
+            }
+        })();
+
+        if init_locked {
+            let _ = db_file.unlock();
+        }
+        let page_size = init_result?;
 
         let wal = Wal::open(
             Arc::clone(&vfs),
@@ -342,6 +370,22 @@ impl<V: Vfs> Pager<V> {
         let mut busy = self.write_busy.lock().unwrap();
         *busy = false;
         self.write_cv.notify_one();
+    }
+
+    fn lock_db_exclusive(&self, deadline: Deadline) -> Result<()> {
+        loop {
+            match self.db_file.try_lock_exclusive() {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    if deadline.expired() {
+                        return Err(StorageError::Busy);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
+                Err(err) => return Err(err.into()),
+            }
+        }
     }
 
     /// Starts an exclusive write transaction (waits up to `busy_timeout`).
@@ -480,7 +524,14 @@ impl<V: Vfs> Pager<V> {
         }
         let deadline = Deadline::after(self.options.busy_timeout);
         self.acquire_write_slot(deadline)?;
+        if let Err(err) = self.lock_db_exclusive(deadline) {
+            self.release_write_slot();
+            return Err(err);
+        }
         let result = (|| {
+            if self.wal.refresh_if_changed()? {
+                self.pool.lock().unwrap().clear();
+            }
             let mut applied_batches = 0u32;
             let mut pending: Vec<(PageId, &[u8])> = Vec::new();
             for frame in frames {
@@ -509,20 +560,33 @@ impl<V: Vfs> Pager<V> {
             }
             Ok(applied_batches)
         })();
+        let _ = self.db_file.unlock();
         self.release_write_slot();
         result
     }
 
     /// Explicitly checkpoints committed WAL frames back into the main DB file.
     pub fn checkpoint(&self, mode: CheckpointMode) -> Result<CheckpointStats> {
+        if self.options.read_only {
+            return Err(StorageError::ReadOnly);
+        }
         let deadline = Deadline::after(self.options.busy_timeout);
         self.acquire_write_slot(deadline)?;
-        let res = self.wal.checkpoint(&self.db_file, mode);
-        if let Ok(stats) = &res {
+        if let Err(err) = self.lock_db_exclusive(deadline) {
+            self.release_write_slot();
+            return Err(err);
+        }
+        let res = (|| {
+            if self.wal.refresh_if_changed()? {
+                self.pool.lock().unwrap().clear();
+            }
+            let stats = self.wal.checkpoint(&self.db_file, mode)?;
             if stats.truncated {
                 self.pool.lock().unwrap().clear();
             }
-        }
+            Ok(stats)
+        })();
+        let _ = self.db_file.unlock();
         self.release_write_slot();
         res
     }
@@ -571,12 +635,7 @@ impl<V: Vfs> Pager<V> {
         let result = (|| {
             // Ensure no active readers before overwriting the main DB file & resetting WAL.
             self.wal.reset_empty()?;
-            for pid in 0..header.total_pages {
-                let start = (pid as usize) * self.page_size;
-                let page_slice = &compacted[start..start + self.page_size];
-                self.db_file
-                    .write_all_at(u64::from(pid) * self.page_size as u64, page_slice)?;
-            }
+            self.db_file.write_all_at(0, compacted)?;
             self.db_file.set_len(compacted.len() as u64)?;
             if self.options.sync_mode != SyncMode::Off {
                 self.db_file.sync_all()?;
@@ -591,14 +650,14 @@ impl<V: Vfs> Pager<V> {
         result
     }
 
-    /// Copies a consistent database image (post-checkpoint) to `dest`.
+    /// Copies a consistent database image to `dest`.
     pub fn copy_to(&self, dest: &Path) -> Result<()> {
-        let deadline = Deadline::after(self.options.busy_timeout);
-        self.acquire_write_slot(deadline)?;
-        let result = (|| {
-            let _ = self
-                .wal
-                .checkpoint(&self.db_file, CheckpointMode::Passive)?;
+        if self.options.read_only {
+            if let Ok(busy) = self.write_busy.try_lock() {
+                if !*busy && self.wal.refresh_if_changed_idle()? {
+                    self.pool.lock().unwrap().clear();
+                }
+            }
             let snapshot = self.wal.begin_read();
             let page0 = self.read_page_under_snapshot(&snapshot, 0)?;
             let header = DbHeader::decode(&page0)?;
@@ -611,8 +670,40 @@ impl<V: Vfs> Pager<V> {
             }
             out.sync_all()?;
             let _ = self.vfs.sync_dir(dest);
+            return Ok(());
+        }
+        let deadline = Deadline::after(self.options.busy_timeout);
+        self.acquire_write_slot(deadline)?;
+        if let Err(err) = self.lock_db_exclusive(deadline) {
+            self.release_write_slot();
+            return Err(err);
+        }
+        let result = (|| {
+            if self.wal.refresh_if_changed()? {
+                self.pool.lock().unwrap().clear();
+            }
+            let _ = self
+                .wal
+                .checkpoint(&self.db_file, CheckpointMode::Passive)?;
+            let snapshot = self.wal.begin_read();
+            let page0 = self.read_page_under_snapshot(&snapshot, 0)?;
+            let header = DbHeader::decode(&page0)?;
+
+            let out = self.vfs.open(dest, OpenFlags::READ_WRITE_CREATE)?;
+            out.set_len(0)?;
+            let mut image = Vec::with_capacity((header.total_pages as usize) * self.page_size);
+            for pid in 0..header.total_pages {
+                let bytes = self.read_page_under_snapshot(&snapshot, pid)?;
+                image.extend_from_slice(&bytes);
+            }
+            out.write_all_at(0, &image)?;
+            if self.options.sync_mode != SyncMode::Off {
+                out.sync_all()?;
+                let _ = self.vfs.sync_dir(dest);
+            }
             Ok(())
         })();
+        let _ = self.db_file.unlock();
         self.release_write_slot();
         result
     }

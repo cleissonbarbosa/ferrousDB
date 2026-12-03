@@ -2,6 +2,7 @@
 //! MVCC, Change Data Capture (CDC), transactions, undo, batch edits, and
 //! integrity verification.
 
+pub(crate) mod branch;
 pub(crate) mod cdc;
 pub(crate) mod changes;
 pub(crate) mod copies;
@@ -11,5 +12,6 @@ pub(crate) mod edits;
 pub(crate) mod integrity;
 pub(crate) mod paged;
 pub(crate) mod paged_dml;
+pub(crate) mod safety;
 pub(crate) mod transaction;
 pub(crate) mod undo;

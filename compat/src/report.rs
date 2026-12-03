@@ -55,6 +55,8 @@ pub fn page(cases: &[Case], sqlite_version: &str) -> String {
     let _ = writeln!(out, "| **All** | **{}** | |", all.len());
     let _ = writeln!(out);
 
+    write_hint_coverage(out, &all);
+
     let _ = writeln!(out, "| Case | Statements | Same | Not the same |");
     let _ = writeln!(out, "|---|---:|---:|---:|");
     for case in cases {
@@ -74,6 +76,53 @@ pub fn page(cases: &[Case], sqlite_version: &str) -> String {
         write_case(out, case);
     }
     page
+}
+
+fn write_hint_coverage(out: &mut String, all: &[&Checked]) {
+    let count_kind = |kind: Kind| -> (usize, usize) {
+        let total = all.iter().filter(|c| c.verdict.kind == kind).count();
+        let with_hint = all
+            .iter()
+            .filter(|c| {
+                c.verdict.kind == kind
+                    && c.verdict
+                        .ferrous_hint
+                        .as_deref()
+                        .is_some_and(|h| !h.trim().is_empty())
+            })
+            .count();
+        (total, with_hint)
+    };
+    let pct = |with_hint: usize, total: usize| -> usize {
+        if total == 0 {
+            100
+        } else {
+            (with_hint * 100) / total
+        }
+    };
+    let (unsup_total, unsup_hint) = count_kind(Kind::Unsupported);
+    let (strict_total, strict_hint) = count_kind(Kind::Stricter);
+    let all_total = unsup_total + strict_total;
+    let all_hint = unsup_hint + strict_hint;
+
+    let _ = writeln!(out, "| Refusals (SQLite ran) | Total | With hint | Coverage |");
+    let _ = writeln!(out, "|---|---:|---:|---:|");
+    let _ = writeln!(
+        out,
+        "| Not supported | {unsup_total} | {unsup_hint} | {}% |",
+        pct(unsup_hint, unsup_total)
+    );
+    let _ = writeln!(
+        out,
+        "| Stricter | {strict_total} | {strict_hint} | {}% |",
+        pct(strict_hint, strict_total)
+    );
+    let _ = writeln!(
+        out,
+        "| **All refusals** | **{all_total}** | **{all_hint}** | **{}%** |",
+        pct(all_hint, all_total)
+    );
+    let _ = writeln!(out);
 }
 
 fn write_case(out: &mut String, case: &Case) {

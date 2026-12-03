@@ -1,0 +1,39 @@
+{
+  "name": "@ferrousdb/wasm",
+  "version": "0.1.0-rc.2",
+  "description": "FerrousDB embedded SQL database compiled to WebAssembly (Format v2 paged B+Tree + WAL engine).",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "dist/ferrous_wasm.wasm",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "bash ./build.sh",
+    "test": "node ./test.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cleissonbarbosa/FerrousDB.git",
+    "directory": "packaging/npm"
+  },
+  "keywords": [
+    "database",
+    "sql",
+    "embedded",
+    "wasm",
+    "webassembly",
+    "ferrousdb",
+    "ai-agents"
+  ]
+}

@@ -250,12 +250,81 @@ impl<V: Vfs> Drop for ReadSnapshot<V> {
 pub struct Wal<V: Vfs> {
     vfs: Arc<V>,
     wal_path: PathBuf,
-    file: Option<V::File>,
+    file: RwLock<Option<V::File>>,
     page_size: usize,
     sync_mode: SyncMode,
     read_only: bool,
     index: RwLock<WalIndex>,
     next_reader_id: AtomicU64,
+}
+
+impl<V: Vfs> Drop for Wal<V> {
+    fn drop(&mut self) {
+        if let Ok(guard) = self.file.read() {
+            if let Some(file) = guard.as_ref() {
+                let _ = file.unlock();
+            }
+        }
+    }
+}
+
+fn acquire_wal_shared<F: VfsFile>(file: &F) -> Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        match file.lock_shared() {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Err(StorageError::Busy),
+            Err(err) => Err(err.into()),
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match file.lock_shared() {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(StorageError::Busy);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+}
+
+/// Restores the WAL presence shared lock when dropped.
+struct WalExclusiveGuard<'a, F: VfsFile> {
+    file: &'a F,
+}
+
+impl<'a, F: VfsFile> WalExclusiveGuard<'a, F> {
+    fn try_acquire(file: &'a F) -> Result<Option<Self>> {
+        let _ = file.unlock();
+        match file.try_lock_exclusive() {
+            Ok(true) => Ok(Some(Self { file })),
+            Ok(false) => {
+                let _ = acquire_wal_shared(file);
+                Ok(None)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Ok(Some(Self { file })),
+            Err(err) => {
+                let _ = acquire_wal_shared(file);
+                Err(err.into())
+            }
+        }
+    }
+}
+
+impl<F: VfsFile> Drop for WalExclusiveGuard<'_, F> {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+        let _ = acquire_wal_shared(self.file);
+    }
 }
 
 impl<V: Vfs> Wal<V> {
@@ -283,7 +352,10 @@ impl<V: Vfs> Wal<V> {
         };
 
         let file = match vfs.open(&wal_path, flags) {
-            Ok(f) => Some(f),
+            Ok(f) => {
+                acquire_wal_shared(&f)?;
+                Some(f)
+            }
             Err(err) if read_only && err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => return Err(StorageError::Io(err)),
         };
@@ -300,7 +372,7 @@ impl<V: Vfs> Wal<V> {
         let wal = Arc::new(Self {
             vfs,
             wal_path,
-            file,
+            file: RwLock::new(file),
             page_size,
             sync_mode,
             read_only,
@@ -348,47 +420,61 @@ impl<V: Vfs> Wal<V> {
     ///
     /// Returns `Ok(true)` if the WAL index was reloaded due to an external change.
     pub fn refresh_if_changed(&self) -> Result<bool> {
-        let Some(file) = self.file.as_ref() else {
-            return Ok(false);
-        };
-        let len = match file.file_size() {
-            Ok(len) => len,
-            Err(err)
-                if err.kind() == std::io::ErrorKind::InvalidData
-                    || err.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                self.recover()?;
-                return Ok(true);
+        // In read-only mode, the WAL file may not have existed at open() time
+        // and could be created later by another writer process.
+        if self.file.read().unwrap().is_none() {
+            if self.read_only && self.vfs.exists(&self.wal_path) {
+                if let Ok(opened) = self.vfs.open(&self.wal_path, OpenFlags::READ_ONLY) {
+                    acquire_wal_shared(&opened)?;
+                    *self.file.write().unwrap() = Some(opened);
+                    self.recover()?;
+                    return Ok(true);
+                }
             }
-            Err(err) => return Err(err.into()),
-        };
-        let (expected_len, expected_header) = {
-            let idx = self.index.read().unwrap();
-            let stride = WAL_FRAME_HEADER_SIZE + self.page_size;
-            let expected = if idx.committed_frame == 0 {
-                0
-            } else {
-                (WAL_HEADER_SIZE + (idx.committed_frame as usize) * stride) as u64
+            return Ok(false);
+        }
+        let header_matches = {
+            let guard = self.file.read().unwrap();
+            let Some(file) = guard.as_ref() else {
+                return Ok(false);
             };
-            (expected, idx.header)
-        };
-        if len == 0 && expected_len == 0 {
-            return Ok(false);
-        }
-        if len == WAL_HEADER_SIZE as u64 && expected_len == 0 {
-            let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
-            if file.read_exact_at(0, &mut hdr_buf).is_ok()
-                && WalHeader::decode(&hdr_buf) == Some(expected_header)
+            let len = match file.file_size() {
+                Ok(len) => len,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::InvalidData
+                        || err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    drop(guard);
+                    self.recover()?;
+                    return Ok(true);
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let (expected_len, expected_header) = {
+                let idx = self.index.read().unwrap();
+                let stride = WAL_FRAME_HEADER_SIZE + self.page_size;
+                let expected = if idx.committed_frame == 0 {
+                    0
+                } else {
+                    (WAL_HEADER_SIZE + (idx.committed_frame as usize) * stride) as u64
+                };
+                (expected, idx.header)
+            };
+            if len == 0 && expected_len == 0 {
+                return Ok(false);
+            }
+            if (len == WAL_HEADER_SIZE as u64 && expected_len == 0)
+                || (len == expected_len && len >= WAL_HEADER_SIZE as u64)
             {
-                return Ok(false);
+                let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
+                file.read_exact_at(0, &mut hdr_buf).is_ok()
+                    && WalHeader::decode(&hdr_buf) == Some(expected_header)
+            } else {
+                false
             }
-        }
-        if len == expected_len && len >= WAL_HEADER_SIZE as u64 {
-            let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
-            file.read_exact_at(0, &mut hdr_buf)?;
-            if WalHeader::decode(&hdr_buf) == Some(expected_header) {
-                return Ok(false);
-            }
+        };
+        if header_matches {
+            return Ok(false);
         }
         self.recover()?;
         Ok(true)
@@ -398,8 +484,20 @@ impl<V: Vfs> Wal<V> {
     /// last valid committed transaction. Uncommitted or torn trailing frames
     /// are safely ignored.
     pub fn recover(&self) -> Result<()> {
-        let Some(file) = self.file.as_ref() else {
+        let guard = self.file.read().unwrap();
+        let Some(file) = guard.as_ref() else {
             return Ok(());
+        };
+        let reset_empty_index = || {
+            let mut idx = self.index.write().unwrap();
+            if idx.committed_frame > 0 || !idx.page_frames.is_empty() {
+                idx.generation = idx.generation.wrapping_add(1).max(1);
+                idx.committed_frame = 0;
+                idx.committed_crc = idx.header.initial_chain_crc();
+                idx.committed_db_pages = 0;
+                idx.checkpointed_frame = 0;
+                idx.page_frames.clear();
+            }
         };
         let len = match file.file_size() {
             Ok(len) => len,
@@ -408,12 +506,14 @@ impl<V: Vfs> Wal<V> {
                     || err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
                 // Torn/uninitialized encrypted WAL header from a crash before first sync.
+                reset_empty_index();
                 return Ok(());
             }
             Err(err) => return Err(err.into()),
         };
         if len < WAL_HEADER_SIZE as u64 {
             // Empty or truncated before header: fresh WAL.
+            reset_empty_index();
             return Ok(());
         }
         let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
@@ -422,12 +522,14 @@ impl<V: Vfs> Wal<V> {
                 || err.kind() == std::io::ErrorKind::UnexpectedEof
             {
                 // Torn WAL header block -> 0 committed frames.
+                reset_empty_index();
                 return Ok(());
             }
             return Err(err.into());
         }
         let Some(header) = WalHeader::decode(&hdr_buf) else {
             // Corrupt/uninitialized header -> treat WAL as having 0 valid commits.
+            reset_empty_index();
             return Ok(());
         };
         if header.page_size as usize != self.page_size {
@@ -556,7 +658,8 @@ impl<V: Vfs> Wal<V> {
             )
         };
 
-        let file = self.file.as_ref().ok_or(StorageError::ReadOnly)?;
+        let file_guard = self.file.read().unwrap();
+        let file = file_guard.as_ref().ok_or(StorageError::ReadOnly)?;
         if write_header {
             let hdr_bytes = header.encode();
             file.write_all_at(0, &hdr_bytes)?;
@@ -614,8 +717,8 @@ impl<V: Vfs> Wal<V> {
     pub fn read_frame_bytes(&self, frame_no: u32, buf: &mut [u8]) -> Result<()> {
         debug_assert!(frame_no >= 1);
         debug_assert_eq!(buf.len(), self.page_size);
-        let file = self
-            .file
+        let file_guard = self.file.read().unwrap();
+        let file = file_guard
             .as_ref()
             .ok_or_else(|| StorageError::Corrupt("missing WAL file for frame read".into()))?;
         let frame_stride = WAL_FRAME_HEADER_SIZE + self.page_size;
@@ -658,8 +761,8 @@ impl<V: Vfs> Wal<V> {
         if after_frame >= committed {
             return Ok(Vec::new());
         }
-        let file = self
-            .file
+        let file_guard = self.file.read().unwrap();
+        let file = file_guard
             .as_ref()
             .ok_or_else(|| StorageError::Corrupt("missing WAL file for export".into()))?;
         let frame_stride = WAL_FRAME_HEADER_SIZE + self.page_size;
@@ -688,6 +791,21 @@ impl<V: Vfs> Wal<V> {
         if self.read_only {
             return Err(StorageError::ReadOnly);
         }
+
+        let file_guard = self.file.read().unwrap();
+        let file = file_guard.as_ref().ok_or(StorageError::ReadOnly)?;
+
+        // Check whether another process holds this database open. If another
+        // process holds the WAL shared lock, we must not overwrite main DB
+        // pages or truncate/reset WAL frames out from under its snapshots.
+        let Some(_exclusive_guard) = WalExclusiveGuard::try_acquire(file)? else {
+            let idx = self.index.read().unwrap();
+            return Ok(CheckpointStats {
+                wal_frames: idx.committed_frame,
+                checkpointed_frames: idx.checkpointed_frame,
+                truncated: false,
+            });
+        };
 
         let (wal_frames, safe_frame, already_done, to_copy, can_reset) = {
             let idx = self.index.read().unwrap();
@@ -720,9 +838,13 @@ impl<V: Vfs> Wal<V> {
             (wal_frames, safe_frame, already_done, to_copy, can_reset)
         };
 
+        let frame_stride = WAL_FRAME_HEADER_SIZE + self.page_size;
         let mut buf = vec![0u8; self.page_size];
         for (page_id, frame_no) in &to_copy {
-            self.read_frame_bytes(*frame_no, &mut buf)?;
+            let frame_offset = (WAL_HEADER_SIZE
+                + ((*frame_no - 1) as usize) * frame_stride
+                + WAL_FRAME_HEADER_SIZE) as u64;
+            file.read_exact_at(frame_offset, &mut buf)?;
             let offset = u64::from(*page_id) * (self.page_size as u64);
             db_file.write_all_at(offset, &buf)?;
         }
@@ -746,7 +868,6 @@ impl<V: Vfs> Wal<V> {
                 salt2: s2,
             };
             let hdr_bytes = next_header.encode();
-            let file = self.file.as_ref().ok_or(StorageError::ReadOnly)?;
             file.write_all_at(0, &hdr_bytes)?;
             if mode == CheckpointMode::Truncate {
                 file.set_len(WAL_HEADER_SIZE as u64)?;
@@ -773,11 +894,16 @@ impl<V: Vfs> Wal<V> {
 
     /// Resets and truncates the WAL to an empty header (used after `VACUUM`
     /// replaces the main database file). Fails with [`StorageError::Busy`] if
-    /// any read snapshots are currently active.
+    /// any read snapshots or other processes are currently active.
     pub fn reset_empty(&self) -> Result<()> {
         if self.read_only {
             return Err(StorageError::ReadOnly);
         }
+        let file_guard = self.file.read().unwrap();
+        let file = file_guard.as_ref().ok_or(StorageError::ReadOnly)?;
+        let Some(_exclusive_guard) = WalExclusiveGuard::try_acquire(file)? else {
+            return Err(StorageError::Busy);
+        };
         let mut idx = self.index.write().unwrap();
         if !idx.active_readers.is_empty() {
             return Err(StorageError::Busy);
@@ -790,7 +916,6 @@ impl<V: Vfs> Wal<V> {
             salt2: s2,
         };
         let hdr_bytes = next_header.encode();
-        let file = self.file.as_ref().ok_or(StorageError::ReadOnly)?;
         file.write_all_at(0, &hdr_bytes)?;
         file.set_len(WAL_HEADER_SIZE as u64)?;
         if self.sync_mode != SyncMode::Off {

@@ -13,8 +13,8 @@ use std::{
 };
 
 use ferrous_db::{
-    CheckpointMode, Connection, DataType, Database, FerrousDBError, Output, Param, ResultSet,
-    Statement,
+    CheckpointMode, Connection, DataType, Database, Diagnostic, ErrorCode, ExecutionLimits,
+    FerrousDBError, OpenOptions, Output, Param, ResultSet, Statement,
 };
 
 pub const FERROUS_OK: i32 = 0;
@@ -27,6 +27,7 @@ pub const FERROUS_ERR_BUSY: i32 = 6;
 pub const FERROUS_ERR_READONLY: i32 = 7;
 pub const FERROUS_ERR_CONFLICT: i32 = 8;
 pub const FERROUS_ERR_IO: i32 = 9;
+pub const FERROUS_ERR_LIMIT: i32 = 10;
 
 pub const FERROUS_TYPE_NULL: i32 = 0;
 pub const FERROUS_TYPE_INTEGER: i32 = 1;
@@ -38,7 +39,7 @@ pub const FERROUS_TYPE_BLOB: i32 = 5;
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
 thread_local! {
-    static LAST_ERROR: RefCell<Option<(i32, String)>> = const { RefCell::new(None) };
+    static LAST_ERROR: RefCell<Option<(i32, Diagnostic)>> = const { RefCell::new(None) };
 }
 
 fn error_code(err: &FerrousDBError) -> i32 {
@@ -55,6 +56,7 @@ fn error_code(err: &FerrousDBError) -> i32 {
         FerrousDBError::Busy | FerrousDBError::DatabaseLocked { .. } => FERROUS_ERR_BUSY,
         FerrousDBError::ReadOnly => FERROUS_ERR_READONLY,
         FerrousDBError::Conflict(_) => FERROUS_ERR_CONFLICT,
+        FerrousDBError::LimitExceeded(_) => FERROUS_ERR_LIMIT,
         FerrousDBError::IoError(_)
         | FerrousDBError::CorruptDatabase { .. }
         | FerrousDBError::NewerDatabase { .. }
@@ -62,14 +64,35 @@ fn error_code(err: &FerrousDBError) -> i32 {
     }
 }
 
+fn code_to_enum(code: i32) -> ErrorCode {
+    match code {
+        FERROUS_ERR_SYNTAX => ErrorCode::Syntax,
+        FERROUS_ERR_CONSTRAINT => ErrorCode::Constraint,
+        FERROUS_ERR_TYPE => ErrorCode::Type,
+        FERROUS_ERR_NOT_FOUND => ErrorCode::NotFound,
+        FERROUS_ERR_BUSY => ErrorCode::Busy,
+        FERROUS_ERR_READONLY => ErrorCode::ReadOnly,
+        FERROUS_ERR_CONFLICT => ErrorCode::Conflict,
+        FERROUS_ERR_IO => ErrorCode::Io,
+        FERROUS_ERR_LIMIT => ErrorCode::Limit,
+        _ => ErrorCode::Internal,
+    }
+}
+
 fn set_last_error(code: i32, msg: impl Into<String>) {
-    LAST_ERROR.with(|slot| *slot.borrow_mut() = Some((code, msg.into())));
+    let diag = Diagnostic::plain(code_to_enum(code), "FfiError", msg, None);
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = Some((code, diag)));
+}
+
+fn set_last_diagnostic(diag: Diagnostic) -> i32 {
+    let code = diag.numeric_code;
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = Some((code, diag)));
+    code
 }
 
 fn set_db_error(err: &FerrousDBError) -> i32 {
-    let code = error_code(err);
-    set_last_error(code, err.to_string());
-    code
+    let diag = Diagnostic::from_error(err, None, None);
+    set_last_diagnostic(diag)
 }
 
 fn clear_last_error() {
@@ -118,7 +141,7 @@ pub extern "C" fn ferrous_version() -> *const c_char {
 #[no_mangle]
 pub extern "C" fn ferrous_last_error() -> *mut c_char {
     LAST_ERROR.with(|slot| match slot.borrow().as_ref() {
-        Some((_, msg)) => to_cstring_ptr(msg),
+        Some((_, diag)) => to_cstring_ptr(&diag.message),
         None => ptr::null_mut(),
     })
 }
@@ -128,6 +151,14 @@ pub extern "C" fn ferrous_last_error_code() -> i32 {
     LAST_ERROR.with(|slot| match slot.borrow().as_ref() {
         Some((code, _)) => *code,
         None => FERROUS_OK,
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ferrous_last_diagnostic_json() -> *mut c_char {
+    LAST_ERROR.with(|slot| match slot.borrow().as_ref() {
+        Some((_, diag)) => to_cstring_ptr(&diag.to_json()),
+        None => ptr::null_mut(),
     })
 }
 
@@ -147,17 +178,48 @@ pub unsafe extern "C" fn ferrous_string_free(s: *mut c_char) {
 pub unsafe extern "C" fn ferrous_open(path: *const c_char) -> *mut FerrousDbHandle {
     clear_last_error();
     let res = catch_unwind(|| {
-        let path_str = unsafe { read_cstr(path, "path") }?;
-        Database::open(path_str).map_err(|e| (error_code(&e), e.to_string()))
+        let path_str = unsafe { read_cstr(path, "path") }
+            .map_err(|(c, m)| Box::new(Diagnostic::plain(code_to_enum(c), "FfiError", m, None)))?;
+        Database::open(path_str).map_err(|e| Box::new(Diagnostic::from_error(&e, None, None)))
     });
     match res {
         Ok(Ok(db)) => Box::into_raw(Box::new(FerrousDbHandle { db })),
-        Ok(Err((code, msg))) => {
-            set_last_error(code, msg);
+        Ok(Err(diag)) => {
+            set_last_diagnostic(*diag);
             ptr::null_mut()
         }
         Err(_) => {
             set_last_error(FERROUS_ERR, "internal panic in ferrous_open");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Opens an existing database in strict read-only mode.
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_open_read_only(path: *const c_char) -> *mut FerrousDbHandle {
+    clear_last_error();
+    let res = catch_unwind(|| {
+        let path_str = unsafe { read_cstr(path, "path") }
+            .map_err(|(c, m)| Box::new(Diagnostic::plain(code_to_enum(c), "FfiError", m, None)))?;
+        let opts = OpenOptions {
+            read_only: true,
+            ..OpenOptions::default()
+        };
+        Database::open_with(path_str, opts)
+            .map_err(|e| Box::new(Diagnostic::from_error(&e, None, None)))
+    });
+    match res {
+        Ok(Ok(db)) => Box::into_raw(Box::new(FerrousDbHandle { db })),
+        Ok(Err(diag)) => {
+            set_last_diagnostic(*diag);
+            ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_open_read_only");
             ptr::null_mut()
         }
     }
@@ -347,6 +409,149 @@ pub unsafe extern "C" fn ferrous_conn_close(conn: *mut FerrousConnHandle) {
     }
 }
 
+/// Configures engine-enforced execution limits on `conn`.
+/// `max_rows_affected < 0` disables the per-statement row cap.
+///
+/// # Safety
+/// `conn` must be a valid connection handle.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_conn_set_limits(
+    conn: *mut FerrousConnHandle,
+    allow_read: i32,
+    allow_write: i32,
+    allow_schema: i32,
+    allow_unfiltered_write: i32,
+    allow_drop: i32,
+    max_rows_affected: i64,
+) -> i32 {
+    clear_last_error();
+    if conn.is_null() {
+        set_last_error(FERROUS_ERR, "null connection handle");
+        return FERROUS_ERR;
+    }
+    let handle = unsafe { &mut *conn };
+    handle.conn.set_limits(ExecutionLimits {
+        allow_read: allow_read != 0,
+        allow_write: allow_write != 0,
+        allow_schema: allow_schema != 0,
+        allow_unfiltered_write: allow_unfiltered_write != 0,
+        allow_drop: allow_drop != 0,
+        max_rows_affected: if max_rows_affected < 0 {
+            None
+        } else {
+            Some(max_rows_affected as usize)
+        },
+    });
+    FERROUS_OK
+}
+
+/// Previews `sql` inside a savepoint and returns the JSON [`PreviewResult`], or
+/// null on error (free with `ferrous_string_free`).
+///
+/// # Safety
+/// `conn` must be valid and `sql` a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_preview_json(
+    conn: *mut FerrousConnHandle,
+    sql: *const c_char,
+) -> *mut c_char {
+    clear_last_error();
+    if conn.is_null() {
+        set_last_error(FERROUS_ERR, "null connection handle");
+        return ptr::null_mut();
+    }
+    let handle = unsafe { &mut *conn };
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let sql_str = unsafe { read_cstr(sql, "sql") }
+            .map_err(|(c, m)| Box::new(Diagnostic::plain(code_to_enum(c), "FfiError", m, None)))?;
+        handle
+            .conn
+            .preview(sql_str)
+            .map(|p| p.to_json())
+            .map_err(|e| Box::new(handle.conn.diagnose(&e, Some(sql_str))))
+    }));
+    match res {
+        Ok(Ok(json)) => to_cstring_ptr(&json),
+        Ok(Err(diag)) => {
+            set_last_diagnostic(*diag);
+            ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_preview_json");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Saves a named restore point snapshot for `conn`'s database.
+///
+/// # Safety
+/// `conn` must be valid and `name` a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_restore_point_create(
+    conn: *const FerrousConnHandle,
+    name: *const c_char,
+) -> i32 {
+    clear_last_error();
+    if conn.is_null() {
+        set_last_error(FERROUS_ERR, "null connection handle");
+        return FERROUS_ERR;
+    }
+    let handle = unsafe { &*conn };
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let name_str = unsafe { read_cstr(name, "name") }
+            .map_err(|(c, m)| Box::new(Diagnostic::plain(code_to_enum(c), "FfiError", m, None)))?;
+        handle
+            .conn
+            .create_restore_point(name_str)
+            .map_err(|e| Box::new(handle.conn.diagnose(&e, None)))
+    }));
+    match res {
+        Ok(Ok(_)) => FERROUS_OK,
+        Ok(Err(diag)) => set_last_diagnostic(*diag),
+        Err(_) => {
+            set_last_error(
+                FERROUS_ERR,
+                "internal panic in ferrous_restore_point_create",
+            );
+            FERROUS_ERR
+        }
+    }
+}
+
+/// Restores `conn`'s database to a named restore point.
+///
+/// # Safety
+/// `conn` must be valid and `name` a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_restore_point_undo(
+    conn: *mut FerrousConnHandle,
+    name: *const c_char,
+) -> i32 {
+    clear_last_error();
+    if conn.is_null() {
+        set_last_error(FERROUS_ERR, "null connection handle");
+        return FERROUS_ERR;
+    }
+    let handle = unsafe { &mut *conn };
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let name_str = unsafe { read_cstr(name, "name") }
+            .map_err(|(c, m)| Box::new(Diagnostic::plain(code_to_enum(c), "FfiError", m, None)))?;
+        handle
+            .conn
+            .restore_to(name_str)
+            .map_err(|e| Box::new(handle.conn.diagnose(&e, None)))
+    }));
+    match res {
+        Ok(Ok(())) => FERROUS_OK,
+        Ok(Err(diag)) => set_last_diagnostic(*diag),
+        Err(_) => {
+            set_last_error(FERROUS_ERR, "internal panic in ferrous_restore_point_undo");
+            FERROUS_ERR
+        }
+    }
+}
+
 /// # Safety
 /// `conn` must be a valid connection handle and `sql` a NUL-terminated UTF-8 string.
 /// `out_affected` may be null.
@@ -363,11 +568,12 @@ pub unsafe extern "C" fn ferrous_execute(
     }
     let handle = unsafe { &mut *conn };
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let sql_str = unsafe { read_cstr(sql, "sql") }?;
+        let sql_str = unsafe { read_cstr(sql, "sql") }
+            .map_err(|(c, m)| Box::new(Diagnostic::plain(code_to_enum(c), "FfiError", m, None)))?;
         handle
             .conn
             .execute(sql_str)
-            .map_err(|e| (error_code(&e), e.to_string()))
+            .map_err(|e| Box::new(handle.conn.diagnose(&e, Some(sql_str))))
     }));
     match res {
         Ok(Ok(output)) => {
@@ -381,10 +587,7 @@ pub unsafe extern "C" fn ferrous_execute(
             }
             FERROUS_OK
         }
-        Ok(Err((code, msg))) => {
-            set_last_error(code, msg);
-            code
-        }
+        Ok(Err(diag)) => set_last_diagnostic(*diag),
         Err(_) => {
             set_last_error(FERROUS_ERR, "internal panic in ferrous_execute");
             FERROUS_ERR
@@ -406,16 +609,17 @@ pub unsafe extern "C" fn ferrous_query(
     }
     let handle = unsafe { &*conn };
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let sql_str = unsafe { read_cstr(sql, "sql") }?;
+        let sql_str = unsafe { read_cstr(sql, "sql") }
+            .map_err(|(c, m)| Box::new(Diagnostic::plain(code_to_enum(c), "FfiError", m, None)))?;
         handle
             .conn
             .query(sql_str)
-            .map_err(|e| (error_code(&e), e.to_string()))
+            .map_err(|e| Box::new(handle.conn.diagnose(&e, Some(sql_str))))
     }));
     match res {
         Ok(Ok(rs)) => Box::into_raw(Box::new(FerrousResultHandle { rs })),
-        Ok(Err((code, msg))) => {
-            set_last_error(code, msg);
+        Ok(Err(diag)) => {
+            set_last_diagnostic(*diag);
             ptr::null_mut()
         }
         Err(_) => {
@@ -997,6 +1201,136 @@ mod tests {
             ferrous_conn_close(conn2);
 
             assert_eq!(ferrous_checkpoint(db, 1), FERROUS_OK);
+
+            ferrous_conn_close(conn);
+            ferrous_close(db);
+        }
+    }
+
+    #[test]
+    fn ffi_read_only_and_diagnostic_json() {
+        unsafe {
+            let dir = std::env::temp_dir().join(format!("ferrous_ffi_ro_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("ro.ferrous");
+            let path_c = CString::new(db_path.to_str().unwrap()).unwrap();
+
+            // Seed database
+            let db = ferrous_open(path_c.as_ptr());
+            assert!(!db.is_null());
+            let conn = ferrous_connect(db);
+            let ddl = CString::new("CREATE TABLE users (id INTEGER PRIMARY KEY)").unwrap();
+            assert_eq!(
+                ferrous_execute(conn, ddl.as_ptr(), ptr::null_mut()),
+                FERROUS_OK
+            );
+            let ins = CString::new("INSERT INTO users VALUES (1)").unwrap();
+            assert_eq!(
+                ferrous_execute(conn, ins.as_ptr(), ptr::null_mut()),
+                FERROUS_OK
+            );
+            ferrous_conn_close(conn);
+            ferrous_close(db);
+
+            // Reopen read-only
+            let ro_db = ferrous_open_read_only(path_c.as_ptr());
+            assert!(!ro_db.is_null());
+            let ro_conn = ferrous_connect(ro_db);
+
+            // Write fails with FERROUS_ERR_READONLY and exposes Diagnostic JSON
+            let ins2 = CString::new("INSERT INTO users VALUES (2)").unwrap();
+            assert_eq!(
+                ferrous_execute(ro_conn, ins2.as_ptr(), ptr::null_mut()),
+                FERROUS_ERR_READONLY
+            );
+            let diag_ptr = ferrous_last_diagnostic_json();
+            assert!(!diag_ptr.is_null());
+            let diag_json = CStr::from_ptr(diag_ptr).to_str().unwrap().to_string();
+            ferrous_string_free(diag_ptr);
+            assert!(
+                diag_json.contains("\"code\":\"FERROUS_ERR_READONLY\""),
+                "{diag_json}"
+            );
+            assert!(diag_json.contains("\"hint\":"), "{diag_json}");
+
+            // Typo query includes suggestions in Diagnostic JSON
+            let typo = CString::new("SELECT * FROM usrs").unwrap();
+            assert!(ferrous_query(ro_conn, typo.as_ptr()).is_null());
+            let diag_ptr = ferrous_last_diagnostic_json();
+            assert!(!diag_ptr.is_null());
+            let diag_json = CStr::from_ptr(diag_ptr).to_str().unwrap().to_string();
+            ferrous_string_free(diag_ptr);
+            assert!(
+                diag_json.contains("\"suggestions\":[\"users\"]"),
+                "{diag_json}"
+            );
+
+            ferrous_conn_close(ro_conn);
+            ferrous_close(ro_db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn ffi_limits_preview_and_restore_points() {
+        unsafe {
+            let db = ferrous_open_in_memory();
+            let conn = ferrous_connect(db);
+            let ddl =
+                CString::new("CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER)").unwrap();
+            assert_eq!(
+                ferrous_execute(conn, ddl.as_ptr(), ptr::null_mut()),
+                FERROUS_OK
+            );
+            let ins = CString::new("INSERT INTO items VALUES (1, 10), (2, 20), (3, 30)").unwrap();
+            assert_eq!(
+                ferrous_execute(conn, ins.as_ptr(), ptr::null_mut()),
+                FERROUS_OK
+            );
+
+            // Save restore point
+            let rp = CString::new("start").unwrap();
+            assert_eq!(ferrous_restore_point_create(conn, rp.as_ptr()), FERROUS_OK);
+
+            // Apply limits: require WHERE, disallow DROP, max 2 rows
+            assert_eq!(ferrous_conn_set_limits(conn, 1, 1, 1, 0, 0, 2), FERROUS_OK);
+
+            let del_all = CString::new("DELETE FROM items").unwrap();
+            assert_eq!(
+                ferrous_execute(conn, del_all.as_ptr(), ptr::null_mut()),
+                FERROUS_ERR_LIMIT
+            );
+            let drop_tbl = CString::new("DROP TABLE items").unwrap();
+            assert_eq!(
+                ferrous_execute(conn, drop_tbl.as_ptr(), ptr::null_mut()),
+                FERROUS_ERR_LIMIT
+            );
+            let upd3 = CString::new("UPDATE items SET n = 99 WHERE id >= 1").unwrap();
+            assert_eq!(
+                ferrous_execute(conn, upd3.as_ptr(), ptr::null_mut()),
+                FERROUS_ERR_LIMIT
+            );
+
+            // Preview 1-row update succeeds and returns JSON without mutating
+            let upd1 = CString::new("UPDATE items SET n = 55 WHERE id = 1").unwrap();
+            let prev = ferrous_preview_json(conn, upd1.as_ptr());
+            assert!(!prev.is_null());
+            let prev_str = CStr::from_ptr(prev).to_str().unwrap().to_string();
+            ferrous_string_free(prev);
+            assert!(prev_str.contains("\"rows_affected\":1"), "{prev_str}");
+
+            // Execute 1-row update then undo back to restore point
+            assert_eq!(
+                ferrous_execute(conn, upd1.as_ptr(), ptr::null_mut()),
+                FERROUS_OK
+            );
+            assert_eq!(ferrous_restore_point_undo(conn, rp.as_ptr()), FERROUS_OK);
+
+            let q = CString::new("SELECT n FROM items WHERE id = 1").unwrap();
+            let res = ferrous_query(conn, q.as_ptr());
+            assert_eq!(ferrous_result_cell_int(res, 0, 0), 10);
+            ferrous_result_free(res);
 
             ferrous_conn_close(conn);
             ferrous_close(db);

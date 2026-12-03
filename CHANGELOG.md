@@ -15,8 +15,9 @@ commit `d1c4d81`.
   `crates/ferrous-cli` (`ferrousdb` binary), `crates/ferrous-ffi` (stable C-ABI), and
   `crates/ferrous-wasm` (`wasm32-unknown-unknown` runtime). Legacy `src/core/file.rs` and
   `src/core/bptree.rs` were removed.
-- `FerrousDBError` has three new variants: `Busy` (write lock timeout), `ReadOnly`
-  (mutation attempted on a read-only database), and `Conflict` (optimistic MVCC write conflict).
+- `FerrousDBError` has four new variants: `Busy` (write lock timeout), `ReadOnly`
+  (mutation attempted on a read-only database), `Conflict` (optimistic MVCC write conflict),
+  and `LimitExceeded` (connection `ExecutionLimits` exceeded; C-ABI code `FERROUS_ERR_LIMIT = 10`).
 - Rust 1.89 or newer is required (`rust-version` in `Cargo.toml`). The lock on
   the database file uses `File::try_lock`, which needs it.
 - A database file can be open in one session at a time. A second
@@ -96,6 +97,13 @@ commit `d1c4d81`.
 
 ### Added
 
+- **AI-agent diagnostics, program output, MCP, safety limits, branching & hybrid search:**
+  - `Diagnostic`, `ErrorCode`, and `ErrorLocation` alongside `FerrousDBError` (`Connection::diagnose`), with stable `FERROUS_ERR_*` codes, source line/column, Levenshtein closest-name suggestions, and 100% hint coverage for *Not supported* refusals tracked in `docs/compat.md`.
+  - CLI `--json` (NDJSON per statement/command/error), `--read-only`, `--mcp` (`crates/ferrous-mcp`, dual MCP `2026-07-28` stateless + legacy handshake), `--mcp-config <claude|codex|cursor|gemini|all>`, and documented exit statuses (`0`, `1`, `2`).
+  - Engine-enforced `ExecutionLimits` (`--no-write`, `--no-schema`, `--require-where`, `--no-drop`, `--max-rows`), savepoint `Connection::preview` (with volatile-function detection and pre-commit row/schema diff), and Format v2 restore points (`Connection::create_restore_point` / `restore_to`, automatic `session_start` + `undo` in MCP), exposed across CLI, MCP, C API, and WASM.
+  - Database branching and diffing (`.branch create|list|switch|delete`, `.diff A B`, `Connection::branch_*`, and MCP `branch`/`diff` tools) stored in `<db>.branches/` with git commit metadata.
+  - Discovery & ecosystem packaging: auto-checked `llms.txt`, Agent Skill (`skills/ferrousdb/SKILL.md`), npm package (`packaging/npm/`), Python `ctypes` package (`packaging/python/`), and gated publish jobs in `.github/workflows/release.yml`.
+  - Hybrid full-text (BM25) + vector (HNSW) Reciprocal Rank Fusion recipe (`docs/sql.md`, `examples/hybrid_search.rs`, `examples/hybrid_search.sql`) and `Connection::hybrid_search`.
 - **Paged B+Tree + WAL storage engine (`crates/ferrous-storage`):**
   - Pluggable `Vfs` abstraction with `OsVfs`, `MemoryVfs`, and `FaultInjectVfs` (simulating
     power loss and torn sector writes for Deterministic Simulation Testing).
@@ -392,6 +400,9 @@ commit `d1c4d81`.
 
 ### Fixed
 
+- Multi-process `Database::open` safety: `Wal` now holds a shared OS lock while open and `Pager` serializes `open`, `checkpoint`, `copy_to`, and `apply_wal_frames` with `db_file` exclusive locks, preventing a closing second process from truncating WAL frames under an active reader or wiping concurrent commits, and allowing read-only processes to pick up WAL files created after open.
+- Bound text parameters in advanced SQL queries (`WITH`, `UNION`, subqueries, window functions, and prepared `Statement`s) are normalized to standard single-quoted SQL literals instead of unescaped triple quotes, preventing parameter values from being misread or parsed as SQL.
+- Window frames (`ROWS BETWEEN ...` and `RANGE BETWEEN ...`) in `advanced_sql.rs` are now evaluated for `SUM`, `COUNT`, `AVG`, `MIN`, `MAX`, `FIRST_VALUE`, and `LAST_VALUE`, and unsupported frame clauses (`GROUPS`, numeric `RANGE` offsets, named windows) are explicitly refused.
 - Schema-qualified names such as `other.x` and `main.t` were taken as single names. FerrousDB
   now refuses them with an error such as
   `A schema before the name of a table, as in other.x, is not supported`. It also refuses a

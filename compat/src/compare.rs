@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 use ferrous_db::{Connection as FerrousConn, Database};
 use rusqlite::Connection;
 
-use crate::outcome::{query_ferrous, run_ferrous, run_sqlite, run_sqlite_and_tell, Outcome};
+use crate::outcome::{
+    query_ferrous, run_ferrous_with_hint, run_sqlite, run_sqlite_and_tell, Outcome,
+};
 
 /// How FerrousDB's answer to a statement compares with SQLite's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -81,6 +83,8 @@ pub struct Verdict {
     pub kind: Kind,
     pub sqlite: Outcome,
     pub ferrous: Outcome,
+    /// Actionable hint produced alongside a FerrousDB refusal, if any.
+    pub ferrous_hint: Option<String>,
     /// The tables that differ since this statement, when they are what makes
     /// it [`Kind::Different`].
     pub tables: Vec<TableDifference>,
@@ -166,7 +170,7 @@ impl Pair {
     /// the tables they leave.
     pub fn run(&mut self, sql: &str) -> Verdict {
         let (mut sqlite, sqlite_only_reads) = run_sqlite_and_tell(&self.sqlite, sql);
-        let mut ferrous = run_ferrous(&mut self.ferrous, sql);
+        let (mut ferrous, ferrous_hint) = run_ferrous_with_hint(&mut self.ferrous, sql);
         if !is_ordered(sql) {
             for outcome in [&mut sqlite, &mut ferrous] {
                 if let Outcome::Rows(rows) = outcome {
@@ -200,6 +204,7 @@ impl Pair {
             kind,
             sqlite,
             ferrous,
+            ferrous_hint,
             tables,
             follows,
         }

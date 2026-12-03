@@ -5,9 +5,10 @@ paged B+Tree + Write-Ahead Log (WAL) storage engine. Organized as a Cargo worksp
 
 - `ferrous_storage` ([crates/ferrous-storage/](crates/ferrous-storage)) — Format v2 paged storage engine (VFS, 4 KiB slotted pages with CRC-32C, Clock-Sweep buffer pool, binary WAL with multi-reader Snapshot Isolation & WAL-frame replication, XChaCha20-Poly1305 encryption at rest, async I/O, on-disk `TableBTree` & `IndexBTree`, persistent `SystemCatalog`)
 - `ferrous_db` (root crate) — SQL parser, cost-based planner (`ANALYZE`), Volcano streaming executor, advanced relational engine (CTEs, set ops, subqueries, window functions), optimistic MVCC (`BEGIN CONCURRENT`), CDC, Full-Text Search (BM25), Vector Search (HNSW), and public `Database` / `Connection` / `AsyncDatabase` APIs
-- `ferrousdb` ([crates/ferrous-cli/](crates/ferrous-cli)) — interactive command-line shell
-- `ferrous_ffi` ([crates/ferrous-ffi/](crates/ferrous-ffi)) — stable C-ABI (`cdylib`/`staticlib`) with `include/ferrousdb.h`
-- `ferrous_wasm` ([crates/ferrous-wasm/](crates/ferrous-wasm)) — `wasm32-unknown-unknown` runtime and browser OPFS/IndexedDB storage bridge
+- `ferrousdb` ([crates/ferrous-cli/](crates/ferrous-cli)) — interactive command-line shell (`--json`, `--read-only`, `--mcp`, `--mcp-config`, safety limits, `.preview`, `.restore`, `.branch`, `.diff`)
+- `ferrous_mcp` ([crates/ferrous-mcp/](crates/ferrous-mcp)) — Model Context Protocol (MCP `2026-07-28` stateless & legacy) stdio server
+- `ferrous_ffi` ([crates/ferrous-ffi/](crates/ferrous-ffi)) — stable C-ABI (`cdylib`/`staticlib`) with `include/ferrousdb.h` and Python bindings ([packaging/python/](packaging/python))
+- `ferrous_wasm` ([crates/ferrous-wasm/](crates/ferrous-wasm)) — `wasm32-unknown-unknown` runtime, browser OPFS/IndexedDB bridge, and npm package ([packaging/npm/](packaging/npm))
 - `ferrousdb-gui` ([gui/](gui)) — desktop client with its interface in Portuguese
 
 > [!CAUTION]
@@ -50,9 +51,8 @@ paged B+Tree + Write-Ahead Log (WAL) storage engine. Organized as a Cargo worksp
   `subscribe_cdc_bounded`), physical WAL frame replication (`export_wal_frames_since` /
   `apply_wal_frames`), pluggable `DynVfsBackend` (`Database::open_with_vfs`), and runtime-agnostic
   `AsyncDatabase` + `AsyncVfs`.
-- **Ecosystem & Library:** C-ABI (`crates/ferrous-ffi`, with prepared statements, BLOBs & typed error
-  codes), paged WebAssembly runtime (`crates/ferrous-wasm`, with OPFS random-access backend),
-  statement parameters, fast-path prepared statements, batch row edits, integrity check and database copy.
+- **AI-Agent Safety & Tooling:** structured `Diagnostic` (`code`, `location`, actionable `hint`, Levenshtein `suggestions`, 100% hint coverage on *Not supported* SQLite refusals), NDJSON `--json` & `--read-only` CLI modes, MCP stdio server (`ferrousdb --mcp`), engine-enforced `ExecutionLimits` (`--require-where`, `--no-drop`, `--no-write`, `--no-schema`, `--max-rows`), savepoint `preview` with volatile-function detection, Format v2 restore points (`undo`), `.branch` / `.diff`, hybrid FTS + Vector RRF search (`Connection::hybrid_search`), [llms.txt](llms.txt), and Agent Skill ([skills/ferrousdb/SKILL.md](skills/ferrousdb/SKILL.md)).
+- **Ecosystem & Library:** C-ABI (`crates/ferrous-ffi`, with prepared statements, BLOBs, limits, preview, restore points & JSON diagnostics), Python package (`packaging/python`), paged WebAssembly runtime (`crates/ferrous-wasm`) & npm package (`packaging/npm`), statement parameters, fast-path prepared statements, batch row edits, integrity check and database copy.
 - **GUI:** grid to sort, filter and edit rows, with changes reviewed as SQL before they
   are written; SQL editor; schema editor and diagram; views; import and export of CSV,
   JSON and SQL.
