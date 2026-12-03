@@ -11,5 +11,5 @@ name = "ferrous_wasm"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-ferrous_db = { path = "../.." }
+ferrous_db.workspace = true
 serde_json.workspace = true

@@ -23,6 +23,8 @@ exclude = [
 [workspace.package]
 version = "0.1.0-rc.2"
 edition = "2021"
+# The only line of this file that starts with `rust-version = "`: the CI job
+# `msrv` reads the version from it, and a second one gives it two.
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/cleissonbarbosa/FerrousDB"
@@ -40,8 +42,7 @@ getrandom = "0.4"
 name = "ferrous_db"
 version.workspace = true
 edition.workspace = true
-# Kept literal here because CI reads `^rust-version = "..."` from root Cargo.toml.
-rust-version = "1.89"
+rust-version.workspace = true
 description = "An embedded SQL database written in Rust with a paged WAL/B+Tree storage engine."
 license.workspace = true
 repository.workspace = true

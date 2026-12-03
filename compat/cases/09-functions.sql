@@ -154,8 +154,8 @@ SELECT date(date('0000-01-01', '-1 day'));
 SELECT date('-4713-11-24', '-1 day');
 -- SQLite takes it for the first of March.
 SELECT date('2024-02-30');
--- FerrousDB has no time zone but UTC.
-SELECT date('2024-03-15', 'localtime');
+-- FerrousDB has no time zone but UTC. SQLite's date is the machine's local one, so only its type is read.
+SELECT typeof(date('2024-03-15', 'localtime'));
 
 -- # strftime, julianday and unixepoch
 

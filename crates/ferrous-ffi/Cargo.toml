@@ -11,4 +11,4 @@ name = "ferrous_ffi"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
-ferrous_db = { path = "../.." }
+ferrous_db.workspace = true
