@@ -42,4 +42,4 @@ SELECT date('-4713-11-24', '-1 day')
 ;
 SELECT date('2024-02-30')
 ;
-SELECT date('2024-03-15', 'localtime')
+SELECT typeof(date('2024-03-15', 'localtime'))
