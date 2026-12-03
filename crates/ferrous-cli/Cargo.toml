@@ -1,0 +1,17 @@
+[package]
+name = "ferrous_cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Command-line shell (REPL) for FerrousDB."
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ferrousdb"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+ferrous_db.workspace = true
+sqlparser.workspace = true

@@ -30,6 +30,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "ferrous_db"
 version = "0.1.0-rc.1"
 dependencies = [
+ "ferrous_storage",
  "getrandom",
  "serde",
  "serde_json",
@@ -43,6 +44,14 @@ version = "0.0.0"
 dependencies = [
  "ferrous_db",
  "libfuzzer-sys",
+]
+
+[[package]]
+name = "ferrous_storage"
+version = "0.1.0-rc.1"
+dependencies = [
+ "getrandom",
+ "thiserror",
 ]
 
 [[package]]

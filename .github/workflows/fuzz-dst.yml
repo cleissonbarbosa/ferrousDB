@@ -1,0 +1,60 @@
+name: Fuzzing & Deterministic Simulation Testing
+
+on:
+  schedule:
+    # Weekly Sunday 03:00 UTC
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      dst_rounds:
+        description: 'Multiplier for FERROUS_TEST_ROUNDS'
+        required: false
+        default: '5'
+      fuzz_seconds:
+        description: 'Seconds per libFuzzer target'
+        required: false
+        default: '30'
+
+jobs:
+  dst:
+    name: Extended Deterministic Simulation Testing (DST)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run extended DST crash, encryption & concurrency suites
+        env:
+          FERROUS_TEST_ROUNDS: ${{ inputs.dst_rounds || '5' }}
+        run: |
+          cargo test --locked --test storage_crash
+          cargo test --locked --test concurrency
+          cargo test --locked --test mvcc_cdc
+          cargo test --locked --test model
+
+  wasm-build:
+    name: WebAssembly (wasm32-unknown-unknown) build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build ferrous_wasm for wasm32-unknown-unknown
+        run: cargo build --locked --target wasm32-unknown-unknown -p ferrous_wasm
+
+  fuzz-smoke:
+    name: Continuous Fuzzing (cargo-fuzz smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz SQL parser, statements, and Format v2 decoder
+        env:
+          FUZZ_SECS: ${{ inputs.fuzz_seconds || '30' }}
+        run: |
+          cd fuzz
+          for target in parse statements from_bytes sealed_file; do
+            cargo +nightly fuzz run "$target" -- -max_total_time="$FUZZ_SECS"
+          done

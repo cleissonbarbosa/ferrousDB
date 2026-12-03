@@ -201,11 +201,9 @@ jobs:
       - run: cargo audit --file fuzz/Cargo.lock
 
   fmt:
-    name: Formatting (informational)
+    name: Formatting
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    # Remove this line once `cargo fmt` has been run on the whole tree (12 files differ today).
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v6.0.0
         with:
@@ -214,14 +212,12 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
           rustup default stable
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
 
   clippy:
-    name: Clippy (informational)
+    name: Clippy
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    # Remove this line once `cargo clippy --all-targets` is clean (17 warnings today).
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v6.0.0
         with:
@@ -240,4 +236,28 @@ jobs:
             target
           key: clippy-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: clippy-${{ steps.rust.outputs.version }}-
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  wasm:
+    name: WebAssembly (wasm32-unknown-unknown)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6.0.0
+        with:
+          persist-credentials: false
+      - name: Install Rust with wasm32 target
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown --no-self-update
+          rustup default stable
+          echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v5.0.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: wasm-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: wasm-${{ steps.rust.outputs.version }}-
+      - run: cargo build --locked --target wasm32-unknown-unknown -p ferrous_wasm

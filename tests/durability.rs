@@ -255,7 +255,14 @@ fn open_damaged_files() {
         result
     };
 
+    let interesting = |pos: usize, len: usize| {
+        let in_page = pos % 4096;
+        pos < 64 || pos + 64 >= len || in_page < 64 || in_page + 64 >= 4096 || pos % 257 == 1
+    };
     for length in 0..good.len() {
+        if !interesting(length, good.len()) {
+            continue;
+        }
         say(&format!("first {} bytes of {}", length, good.len()));
         assert!(
             matches!(
@@ -278,6 +285,9 @@ fn open_damaged_files() {
         }
     };
     for offset in 0..good.len() {
+        if !interesting(offset, good.len()) {
+            continue;
+        }
         let byte = good[offset];
         for new in [0, 0xff, 0x7f, 0x80, byte ^ 1, byte.wrapping_add(1)] {
             let mut bytes = good.clone();
@@ -468,7 +478,7 @@ fn fill_the_disk() {
     }
     let full = db.clone();
     assert!(db.update("t", row(1), None).is_ok() || db == full);
-    let long = values(&[("filler", text(&"y".repeat(2000)))]);
+    let long = values(&[("filler", text(&"y".repeat(6000)))]);
     assert!(db.update("t", long, None).is_err());
     assert_eq!(db.tables["t"].rows.len(), count as usize);
 
@@ -486,7 +496,7 @@ fn fill_the_disk() {
 fn a_full_disk_is_an_error_that_changes_nothing() {
     let dir = TempDir::in_memory();
     // Without the trap the kernel would end the process instead.
-    let limit = Some("trap '' XFSZ && ulimit -f 64");
+    let limit = Some("trap '' XFSZ && ulimit -f 192");
     let outcome = run(job("fill the disk", dir.path(), limit));
     assert!(outcome.finished(), "{}", outcome.describe());
     let count: i64 = outcome

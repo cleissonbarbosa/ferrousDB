@@ -337,8 +337,6 @@ fn every_clause_works_on_them() {
 fn what_is_not_a_join_of_this_kind_is_refused() {
     let mut db = shop();
     for (from, words) in [
-        ("people p RIGHT JOIN cities c ON true", "RIGHT JOIN"),
-        ("people p FULL JOIN cities c ON true", "FULL JOIN"),
         ("people p JOIN cities c USING (id)", "USING"),
         ("people p NATURAL JOIN cities c", "NATURAL JOIN"),
         ("people p JOIN cities c", "JOIN without ON"),
@@ -346,7 +344,6 @@ fn what_is_not_a_join_of_this_kind_is_refused() {
             "people p, cities c",
             "more than one table in FROM without JOIN",
         ),
-        ("people p JOIN (SELECT 1) c ON true", "a subquery in FROM"),
         ("(people p JOIN cities c ON true)", "parentheses in FROM"),
     ] {
         let sql = format!("SELECT p.id FROM {from}");

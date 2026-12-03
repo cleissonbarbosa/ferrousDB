@@ -4,12 +4,9 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead, BufReader, Write},
     panic::{catch_unwind, AssertUnwindSafe},
-    path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -1574,108 +1571,6 @@ fn memory_and_disk_agree_when_the_directory_cannot_be_read() {
     let in_memory = db.tables.clone();
     drop(db);
     assert!(dir.open().tables == in_memory);
-}
-
-// ---------------------------------------------------------------------------
-// A process that dies
-// ---------------------------------------------------------------------------
-
-/// A REPL that is talked to while it runs.
-struct Repl {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-
-impl Repl {
-    fn start(dir: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
-            .current_dir(dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        Repl {
-            input: child.stdin.take().unwrap(),
-            output: BufReader::new(child.stdout.take().unwrap()),
-            child,
-        }
-    }
-
-    /// Sends a statement without waiting for it. Without the `;` an UPDATE or
-    /// DELETE would wait for more lines.
-    fn send(&mut self, statement: &str) {
-        writeln!(self.input, "{};", statement).unwrap();
-        self.input.flush().unwrap();
-    }
-
-    /// Runs a statement and returns its answer.
-    fn say(&mut self, statement: &str) -> String {
-        self.send(statement);
-        let mut answer = String::new();
-        self.output.read_line(&mut answer).unwrap();
-        answer
-    }
-
-    /// Kills the process the hard way: SIGKILL, on Unix.
-    fn kill(mut self) {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-    }
-}
-
-#[test]
-fn a_killed_process_leaves_the_file_as_it_was_before_begin() {
-    let dir = TempDir::new();
-    let mut repl = Repl::start(&dir.0);
-    for (statement, answer) in [
-        ("CREATE TABLE t (a INT)", "created"),
-        ("INSERT INTO t VALUES (1)", "inserted"),
-        ("BEGIN", "started"),
-        ("INSERT INTO t VALUES (2)", "inserted"),
-        ("COMMIT", "committed"),
-        ("BEGIN", "started"),
-        ("INSERT INTO t VALUES (3)", "inserted"),
-        ("DELETE FROM t WHERE a = 1", "1 row(s) deleted"),
-        ("CREATE TABLE u (a INT)", "created"),
-    ] {
-        let said = repl.say(statement);
-        assert!(said.contains(answer), "{}: {}", statement, said);
-    }
-    repl.kill();
-
-    // What was committed survived, and nothing else.
-    let mut db = dir.open();
-    assert_eq!(rows(&db, "t", &["a"]), ["1", "2"]);
-    assert!(!db.tables.contains_key("u"));
-    run(&mut db, &["BEGIN", "INSERT INTO t VALUES (4)", "COMMIT"]);
-}
-
-#[test]
-fn a_commit_interrupted_at_any_moment_is_whole_or_absent() {
-    const ROWS: usize = 4000;
-    let values: Vec<String> = (0..ROWS).map(|n| format!("({}, 'row {}')", n, n)).collect();
-    let insert = format!("INSERT INTO t VALUES {}", values.join(", "));
-    for moment in 0..12u64 {
-        let dir = TempDir::new();
-        let mut repl = Repl::start(&dir.0);
-        repl.say("CREATE TABLE t (a INT, b TEXT)");
-        repl.say("INSERT INTO t VALUES (-1, 'before')");
-        repl.say("BEGIN");
-        let said = repl.say(&insert);
-        assert!(said.contains("4000 row(s) inserted"), "{}", said);
-        repl.send("COMMIT");
-        thread::sleep(Duration::from_micros(moment * moment * 500));
-        repl.kill();
-
-        let mut db = dir.open();
-        let count = db.tables["t"].rows.len();
-        assert!(count == 1 || count == ROWS + 1, "{} rows", count);
-        // Whatever was left behind is not in the way.
-        run(&mut db, &["INSERT INTO t VALUES (-2, 'after')"]);
-        assert_eq!(db.tables["t"].rows.len(), count + 1);
-    }
 }
 
 // ---------------------------------------------------------------------------

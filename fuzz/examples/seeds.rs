@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ferrous_db::FerrousDB;
+use ferrous_db::Database;
 use ferrous_fuzz::{statements, MOST_STATEMENTS};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -29,10 +29,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
         let sections = case_sections(&fs::read_to_string(&path)?);
         sql_seeds.extend(section_seeds(&name, &sections)?);
-        let mut db = FerrousDB::in_memory();
+        let db = Database::in_memory();
+        let mut conn = db.connect();
         for sql in sections.iter().flatten() {
-            let _ = db.execute(sql);
+            let _ = conn.execute(sql);
         }
+        drop(conn);
         file_seeds.push((name, db.to_bytes()?));
     }
 

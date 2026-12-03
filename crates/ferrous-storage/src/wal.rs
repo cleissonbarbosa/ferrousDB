@@ -1,0 +1,889 @@
+//! Write-Ahead Log (WAL) with multi-reader Snapshot Isolation and checkpointing.
+//!
+//! File layout (`<db>.wal`):
+//! - 32-byte [`WalHeader`]: magic, version, page_size, checkpoint_seq, salt1,
+//!   salt2, CRC-32C.
+//! - Sequential frames (`1..=N`), each `24 + page_size` bytes:
+//!   - `page_id: u32`
+//!   - `db_size_after_commit: u32` (`> 0` marks the final commit frame of a tx)
+//!   - `salt1: u32`, `salt2: u32`
+//!   - `cumulative_crc: u64` (chained 64-bit CRC-32C across frames)
+//!   - `page_bytes: [u8; page_size]`
+//!
+//! Concurrency guarantees:
+//! - Any number of concurrent readers can hold [`ReadSnapshot`]s simultaneously
+//!   without blocking a writer or each other.
+//! - Checkpointing only writes back frames `<= min(active_reader_marks)` so no
+//!   active reader's snapshot is ever overwritten in the main DB file.
+//! - Resetting/truncating the WAL happens only when all committed frames are
+//!   checkpointed and no readers are active.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, RwLock,
+    },
+};
+
+use crate::{
+    checksum::{crc32c, crc32c_update},
+    error::{Result, StorageError},
+    page::{PageId, NO_PAGE},
+    vfs::{OpenFlags, Vfs, VfsFile},
+};
+
+pub const WAL_MAGIC: [u8; 8] = *b"FeWAL\0\0\0";
+pub const WAL_VERSION: u32 = 1;
+pub const WAL_HEADER_SIZE: usize = 32;
+pub const WAL_FRAME_HEADER_SIZE: usize = 24;
+
+/// Durability policy on transaction commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncMode {
+    /// Fsync WAL on every commit and main DB on every checkpoint (crash-safe).
+    #[default]
+    Full,
+    /// Fsync only on checkpoint; WAL writes rely on OS page cache.
+    Normal,
+    /// Never call fsync (for ephemeral/testing workloads).
+    Off,
+}
+
+/// Strategy used when checkpointing WAL frames back to the main DB file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointMode {
+    /// Checkpoint as many frames as possible without blocking active readers.
+    Passive,
+    /// Checkpoint and reset/truncate the WAL if no readers block it.
+    Truncate,
+}
+
+/// Summary of a checkpoint operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckpointStats {
+    /// Total committed frames in the WAL before checkpoint.
+    pub wal_frames: u32,
+    /// Frames safely written back to the main database file.
+    pub checkpointed_frames: u32,
+    /// Whether the WAL was reset/truncated after checkpointing all frames.
+    pub truncated: bool,
+}
+
+/// One committed WAL frame exported for incremental replication or CDC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalFrameRecord {
+    pub frame_no: u32,
+    pub page_id: PageId,
+    /// Non-zero on the final frame of a committed transaction.
+    pub db_size_after_commit: u32,
+    pub page_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WalHeader {
+    page_size: u32,
+    checkpoint_seq: u32,
+    salt1: u32,
+    salt2: u32,
+}
+
+impl WalHeader {
+    fn encode(&self) -> [u8; WAL_HEADER_SIZE] {
+        let mut buf = [0u8; WAL_HEADER_SIZE];
+        buf[0..8].copy_from_slice(&WAL_MAGIC);
+        buf[8..12].copy_from_slice(&WAL_VERSION.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.page_size.to_le_bytes());
+        buf[16..20].copy_from_slice(&self.checkpoint_seq.to_le_bytes());
+        buf[20..24].copy_from_slice(&self.salt1.to_le_bytes());
+        buf[24..28].copy_from_slice(&self.salt2.to_le_bytes());
+        let crc = crc32c(&buf[0..28]);
+        buf[28..32].copy_from_slice(&crc.to_le_bytes());
+        buf
+    }
+
+    fn decode(buf: &[u8; WAL_HEADER_SIZE]) -> Option<Self> {
+        if buf[0..8] != WAL_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        if version != WAL_VERSION {
+            return None;
+        }
+        let stored_crc = u32::from_le_bytes(buf[28..32].try_into().unwrap());
+        if stored_crc != crc32c(&buf[0..28]) {
+            return None;
+        }
+        Some(Self {
+            page_size: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
+            checkpoint_seq: u32::from_le_bytes(buf[16..20].try_into().unwrap()),
+            salt1: u32::from_le_bytes(buf[20..24].try_into().unwrap()),
+            salt2: u32::from_le_bytes(buf[24..28].try_into().unwrap()),
+        })
+    }
+
+    fn initial_chain_crc(&self) -> (u32, u32) {
+        let enc = self.encode();
+        let lo = crc32c(&enc);
+        let hi = crc32c_update(self.salt1 ^ self.salt2, &enc);
+        (lo, hi)
+    }
+}
+
+fn frame_chain_crc(prev: (u32, u32), header_prefix: &[u8; 16], page_bytes: &[u8]) -> (u32, u32) {
+    let lo = crc32c_update(crc32c_update(prev.0, header_prefix), page_bytes);
+    let hi = crc32c_update(crc32c_update(prev.1, page_bytes), header_prefix);
+    (lo, hi)
+}
+
+fn pack_crc(pair: (u32, u32)) -> u64 {
+    u64::from(pair.0) | (u64::from(pair.1) << 32)
+}
+
+fn unpack_crc(val: u64) -> (u32, u32) {
+    (val as u32, (val >> 32) as u32)
+}
+
+fn random_salt() -> (u32, u32) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = {
+        let mut b = [0u8; 8];
+        if getrandom::fill(&mut b).is_err() {
+            b = 0x9E37_79B9_7F4A_7C15u64.to_le_bytes();
+        }
+        b
+    };
+    #[cfg(target_arch = "wasm32")]
+    let bytes = {
+        static COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+        let v = COUNTER.fetch_add(0xBF58_476D_1CE4_E5B9, std::sync::atomic::Ordering::Relaxed);
+        v.to_le_bytes()
+    };
+    let s1 = u32::from_le_bytes(bytes[0..4].try_into().unwrap()).max(1);
+    let s2 = u32::from_le_bytes(bytes[4..8].try_into().unwrap()).max(1);
+    (s1, s2)
+}
+
+/// Derives `<db>.wal` from `<db>`.
+pub fn wal_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(".wal");
+    PathBuf::from(os)
+}
+
+/// In-memory index of all committed WAL frames and active reader marks.
+#[derive(Debug)]
+struct WalIndex {
+    header: WalHeader,
+    /// Incremented every time the WAL is reset/truncated so buffer pool cache
+    /// keys never alias frames from an earlier WAL generation.
+    generation: u64,
+    /// Last valid committed frame number (`0` = empty WAL).
+    committed_frame: u32,
+    /// Chain checksum at `committed_frame`.
+    committed_crc: (u32, u32),
+    /// Database page count as of `committed_frame` (`0` if WAL is empty).
+    committed_db_pages: u32,
+    /// Highest frame already synced into the main DB file.
+    checkpointed_frame: u32,
+    /// For each PageId, sorted list of committed frame numbers.
+    page_frames: HashMap<PageId, Vec<u32>>,
+    /// Active concurrent readers: `reader_id -> max_frame`.
+    active_readers: BTreeMap<u64, u32>,
+}
+
+/// Snapshot held by an active reader. Drops its read mark automatically.
+pub struct ReadSnapshot<V: Vfs> {
+    wal: Arc<Wal<V>>,
+    reader_id: u64,
+    max_frame: u32,
+    generation: u64,
+    db_pages: u32,
+}
+
+impl<V: Vfs> ReadSnapshot<V> {
+    pub fn max_frame(&self) -> u32 {
+        self.max_frame
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Database page count recorded by the WAL at this snapshot, or `0` if no
+    /// WAL frames are visible (caller reads `DbHeader` from main file).
+    pub fn wal_db_pages(&self) -> u32 {
+        self.db_pages
+    }
+
+    /// Looks up the latest WAL frame `<= max_frame` containing `page_id`.
+    pub fn find_frame(&self, page_id: PageId) -> Option<u32> {
+        if self.max_frame == 0 {
+            return None;
+        }
+        let idx = self.wal.index.read().unwrap();
+        let frames = idx.page_frames.get(&page_id)?;
+        let pos = frames.partition_point(|&f| f <= self.max_frame);
+        if pos == 0 {
+            None
+        } else {
+            Some(frames[pos - 1])
+        }
+    }
+
+    /// Reads the raw bytes of a WAL frame (`frame_no >= 1`) into `buf`.
+    pub fn read_frame(&self, frame_no: u32, buf: &mut [u8]) -> Result<()> {
+        self.wal.read_frame_bytes(frame_no, buf)
+    }
+}
+
+impl<V: Vfs> Drop for ReadSnapshot<V> {
+    fn drop(&mut self) {
+        let mut idx = self.wal.index.write().unwrap();
+        idx.active_readers.remove(&self.reader_id);
+    }
+}
+
+/// Write-Ahead Log manager bound to a database file.
+pub struct Wal<V: Vfs> {
+    vfs: Arc<V>,
+    wal_path: PathBuf,
+    file: Option<V::File>,
+    page_size: usize,
+    sync_mode: SyncMode,
+    read_only: bool,
+    index: RwLock<WalIndex>,
+    next_reader_id: AtomicU64,
+}
+
+impl<V: Vfs> Wal<V> {
+    /// Opens (or creates) the WAL for `db_path` and replays any committed
+    /// frames into the in-memory `WalIndex`.
+    pub fn open(
+        vfs: Arc<V>,
+        db_path: &Path,
+        page_size: usize,
+        sync_mode: SyncMode,
+        read_only: bool,
+    ) -> Result<Arc<Self>> {
+        let wal_path = wal_path_for(db_path);
+        let flags = if read_only {
+            if vfs.exists(&wal_path) {
+                OpenFlags::READ_ONLY
+            } else {
+                // Read-only with no existing WAL: create a dummy empty in-memory-like view
+                // only when file exists; otherwise open read-write-create fails on read-only FS.
+                // If no WAL exists in read-only mode, we still open if possible or error on open.
+                OpenFlags::READ_ONLY
+            }
+        } else {
+            OpenFlags::READ_WRITE_CREATE
+        };
+
+        let file = match vfs.open(&wal_path, flags) {
+            Ok(f) => Some(f),
+            Err(err) if read_only && err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(StorageError::Io(err)),
+        };
+
+        let (s1, s2) = random_salt();
+        let default_header = WalHeader {
+            page_size: page_size as u32,
+            checkpoint_seq: 1,
+            salt1: s1,
+            salt2: s2,
+        };
+        let initial_crc = default_header.initial_chain_crc();
+
+        let wal = Arc::new(Self {
+            vfs,
+            wal_path,
+            file,
+            page_size,
+            sync_mode,
+            read_only,
+            index: RwLock::new(WalIndex {
+                header: default_header,
+                generation: 1,
+                committed_frame: 0,
+                committed_crc: initial_crc,
+                committed_db_pages: 0,
+                checkpointed_frame: 0,
+                page_frames: HashMap::new(),
+                active_readers: BTreeMap::new(),
+            }),
+            next_reader_id: AtomicU64::new(1),
+        });
+
+        wal.recover()?;
+        Ok(wal)
+    }
+
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    pub fn wal_path(&self) -> &Path {
+        &self.wal_path
+    }
+
+    /// Fast refresh before a write transaction: checks whether another process
+    /// modified `<db>.wal` (by comparing file size and the 32-byte header) and
+    /// only re-scans frames when an external change is detected.
+    pub fn refresh_if_changed(&self) -> Result<()> {
+        let Some(file) = self.file.as_ref() else {
+            return Ok(());
+        };
+        let len = match file.file_size() {
+            Ok(len) => len,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::InvalidData
+                    || err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                return self.recover();
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let (expected_len, expected_header) = {
+            let idx = self.index.read().unwrap();
+            let stride = WAL_FRAME_HEADER_SIZE + self.page_size;
+            let expected = if idx.committed_frame == 0 {
+                0
+            } else {
+                (WAL_HEADER_SIZE + (idx.committed_frame as usize) * stride) as u64
+            };
+            (expected, idx.header)
+        };
+        if len == 0 && expected_len == 0 {
+            return Ok(());
+        }
+        if len == expected_len && len >= WAL_HEADER_SIZE as u64 {
+            let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
+            file.read_exact_at(0, &mut hdr_buf)?;
+            if WalHeader::decode(&hdr_buf) == Some(expected_header) {
+                return Ok(());
+            }
+        }
+        self.recover()
+    }
+
+    /// Scans the WAL file from the beginning and rebuilds `WalIndex` up to the
+    /// last valid committed transaction. Uncommitted or torn trailing frames
+    /// are safely ignored.
+    pub fn recover(&self) -> Result<()> {
+        let Some(file) = self.file.as_ref() else {
+            return Ok(());
+        };
+        let len = match file.file_size() {
+            Ok(len) => len,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::InvalidData
+                    || err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                // Torn/uninitialized encrypted WAL header from a crash before first sync.
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if len < WAL_HEADER_SIZE as u64 {
+            // Empty or truncated before header: fresh WAL.
+            return Ok(());
+        }
+        let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
+        if let Err(err) = file.read_exact_at(0, &mut hdr_buf) {
+            if err.kind() == std::io::ErrorKind::InvalidData
+                || err.kind() == std::io::ErrorKind::UnexpectedEof
+            {
+                // Torn WAL header block -> 0 committed frames.
+                return Ok(());
+            }
+            return Err(err.into());
+        }
+        let Some(header) = WalHeader::decode(&hdr_buf) else {
+            // Corrupt/uninitialized header -> treat WAL as having 0 valid commits.
+            return Ok(());
+        };
+        if header.page_size as usize != self.page_size {
+            return Err(StorageError::Corrupt(format!(
+                "WAL page size {} does not match database page size {}",
+                header.page_size, self.page_size
+            )));
+        }
+
+        let frame_stride = WAL_FRAME_HEADER_SIZE + self.page_size;
+        let max_possible = ((len as usize) - WAL_HEADER_SIZE) / frame_stride;
+
+        let mut chain_crc = header.initial_chain_crc();
+        let mut committed_frame = 0u32;
+        let mut committed_crc = chain_crc;
+        let mut committed_db_pages = 0u32;
+        let mut page_frames: HashMap<PageId, Vec<u32>> = HashMap::new();
+
+        // Pending frames of the transaction currently being scanned.
+        let mut pending: Vec<(PageId, u32)> = Vec::new();
+        let mut frame_buf = vec![0u8; frame_stride];
+
+        for i in 0..max_possible {
+            let frame_no = (i + 1) as u32;
+            let offset = (WAL_HEADER_SIZE + i * frame_stride) as u64;
+            if file.read_exact_at(offset, &mut frame_buf).is_err() {
+                break;
+            }
+            let page_id = u32::from_le_bytes(frame_buf[0..4].try_into().unwrap());
+            let db_size = u32::from_le_bytes(frame_buf[4..8].try_into().unwrap());
+            let salt1 = u32::from_le_bytes(frame_buf[8..12].try_into().unwrap());
+            let salt2 = u32::from_le_bytes(frame_buf[12..16].try_into().unwrap());
+            let stored_crc = u64::from_le_bytes(frame_buf[16..24].try_into().unwrap());
+
+            // Salt mismatch marks end of valid WAL cycle (older frames after reset).
+            if salt1 != header.salt1 || salt2 != header.salt2 {
+                break;
+            }
+            let prefix: &[u8; 16] = frame_buf[0..16].try_into().unwrap();
+            let page_bytes = &frame_buf[WAL_FRAME_HEADER_SIZE..];
+            let expected = frame_chain_crc(chain_crc, prefix, page_bytes);
+            if unpack_crc(stored_crc) != expected {
+                // Torn write or corruption: stop recovery at the previous commit.
+                break;
+            }
+            chain_crc = expected;
+            pending.push((page_id, frame_no));
+
+            if db_size > 0 {
+                // Valid commit boundary! Publish all frames of this transaction.
+                for (pid, fno) in pending.drain(..) {
+                    page_frames.entry(pid).or_default().push(fno);
+                }
+                committed_frame = frame_no;
+                committed_crc = chain_crc;
+                committed_db_pages = db_size;
+            }
+        }
+
+        let mut idx = self.index.write().unwrap();
+        let changed = idx.header != header || idx.committed_frame != committed_frame;
+        if changed {
+            idx.generation = idx.generation.wrapping_add(1).max(1);
+        }
+        idx.header = header;
+        idx.committed_frame = committed_frame;
+        idx.committed_crc = committed_crc;
+        idx.committed_db_pages = committed_db_pages;
+        idx.checkpointed_frame = 0;
+        idx.page_frames = page_frames;
+        Ok(())
+    }
+
+    /// Acquires a point-in-time read snapshot. Does not block writers or other
+    /// readers.
+    pub fn begin_read(self: &Arc<Self>) -> ReadSnapshot<V> {
+        let reader_id = self.next_reader_id.fetch_add(1, Ordering::Relaxed);
+        let mut idx = self.index.write().unwrap();
+        let max_frame = idx.committed_frame;
+        let generation = idx.generation;
+        let db_pages = idx.committed_db_pages;
+        idx.active_readers.insert(reader_id, max_frame);
+        ReadSnapshot {
+            wal: Arc::clone(self),
+            reader_id,
+            max_frame,
+            generation,
+            db_pages,
+        }
+    }
+
+    /// Returns the number of committed frames currently in the WAL.
+    pub fn committed_frames(&self) -> u32 {
+        self.index.read().unwrap().committed_frame
+    }
+
+    /// Returns the current WAL generation (monotonically incremented on reset/recovery).
+    pub fn generation(&self) -> u64 {
+        self.index.read().unwrap().generation
+    }
+
+    /// Appends a batch of modified pages as one atomic committed transaction.
+    ///
+    /// Caller MUST hold the database writer lock!
+    /// `pages` must be non-empty; the final frame is tagged with
+    /// `db_size_after_commit`.
+    pub fn append_commit(
+        &self,
+        pages: &[(PageId, &[u8])],
+        db_size_after_commit: u32,
+    ) -> Result<u32> {
+        if self.read_only {
+            return Err(StorageError::ReadOnly);
+        }
+        debug_assert!(!pages.is_empty());
+        debug_assert!(db_size_after_commit >= 2);
+
+        // Snapshot WAL header & current frame watermark (safe: writer is exclusive).
+        let (header, start_frame, mut chain_crc, write_header) = {
+            let idx = self.index.read().unwrap();
+            (
+                idx.header,
+                idx.committed_frame,
+                idx.committed_crc,
+                idx.committed_frame == 0,
+            )
+        };
+
+        let file = self.file.as_ref().ok_or(StorageError::ReadOnly)?;
+        if write_header {
+            let hdr_bytes = header.encode();
+            file.write_all_at(0, &hdr_bytes)?;
+            chain_crc = header.initial_chain_crc();
+        }
+
+        let frame_stride = WAL_FRAME_HEADER_SIZE + self.page_size;
+        let mut batch = Vec::with_capacity(pages.len() * frame_stride);
+        let mut appended: Vec<(PageId, u32)> = Vec::with_capacity(pages.len());
+
+        for (i, &(page_id, data)) in pages.iter().enumerate() {
+            debug_assert_eq!(data.len(), self.page_size);
+            let frame_no = start_frame + (i as u32) + 1;
+            let is_last = i + 1 == pages.len();
+            let commit_pages = if is_last { db_size_after_commit } else { 0 };
+
+            let mut prefix = [0u8; 16];
+            prefix[0..4].copy_from_slice(&page_id.to_le_bytes());
+            prefix[4..8].copy_from_slice(&commit_pages.to_le_bytes());
+            prefix[8..12].copy_from_slice(&header.salt1.to_le_bytes());
+            prefix[12..16].copy_from_slice(&header.salt2.to_le_bytes());
+
+            chain_crc = frame_chain_crc(chain_crc, &prefix, data);
+            batch.extend_from_slice(&prefix);
+            batch.extend_from_slice(&pack_crc(chain_crc).to_le_bytes());
+            batch.extend_from_slice(data);
+            appended.push((page_id, frame_no));
+        }
+
+        let start_offset = (WAL_HEADER_SIZE + (start_frame as usize) * frame_stride) as u64;
+        file.write_all_at(start_offset, &batch)?;
+
+        if self.sync_mode == SyncMode::Full {
+            file.sync_all()?;
+            if write_header {
+                let _ = self.vfs.sync_dir(&self.wal_path);
+            }
+        }
+
+        let final_frame = start_frame + pages.len() as u32;
+        // Publish atomically to WalIndex.
+        {
+            let mut idx = self.index.write().unwrap();
+            for (pid, fno) in appended {
+                idx.page_frames.entry(pid).or_default().push(fno);
+            }
+            idx.committed_frame = final_frame;
+            idx.committed_crc = chain_crc;
+            idx.committed_db_pages = db_size_after_commit;
+        }
+        Ok(final_frame)
+    }
+
+    /// Reads the page payload of frame `frame_no` (`>= 1`).
+    pub fn read_frame_bytes(&self, frame_no: u32, buf: &mut [u8]) -> Result<()> {
+        debug_assert!(frame_no >= 1);
+        debug_assert_eq!(buf.len(), self.page_size);
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| StorageError::Corrupt("missing WAL file for frame read".into()))?;
+        let frame_stride = WAL_FRAME_HEADER_SIZE + self.page_size;
+        let offset = (WAL_HEADER_SIZE
+            + ((frame_no - 1) as usize) * frame_stride
+            + WAL_FRAME_HEADER_SIZE) as u64;
+        file.read_exact_at(offset, buf)?;
+        Ok(())
+    }
+
+    /// Returns the set of `PageId`s modified in committed WAL frames strictly
+    /// after `after_frame` within `expected_generation`. Returns `None` if the
+    /// WAL generation changed (meaning a truncate/reset occurred since `after_frame`).
+    pub fn pages_modified_since(
+        &self,
+        expected_generation: u64,
+        after_frame: u32,
+    ) -> Option<std::collections::HashSet<PageId>> {
+        let idx = self.index.read().unwrap();
+        if idx.generation != expected_generation {
+            return None;
+        }
+        let mut modified = std::collections::HashSet::new();
+        for (&pid, frames) in &idx.page_frames {
+            if frames
+                .iter()
+                .any(|&f| f > after_frame && f <= idx.committed_frame)
+            {
+                modified.insert(pid);
+            }
+        }
+        Some(modified)
+    }
+
+    /// Exports all committed WAL frames strictly after `after_frame` in frame order,
+    /// suitable for streaming physical replication to a replica database.
+    pub fn export_frames_since(&self, after_frame: u32) -> Result<Vec<WalFrameRecord>> {
+        let idx = self.index.read().unwrap();
+        let committed = idx.committed_frame;
+        if after_frame >= committed {
+            return Ok(Vec::new());
+        }
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| StorageError::Corrupt("missing WAL file for export".into()))?;
+        let frame_stride = WAL_FRAME_HEADER_SIZE + self.page_size;
+        let mut out = Vec::with_capacity((committed - after_frame) as usize);
+        let mut raw = vec![0u8; frame_stride];
+        for fno in (after_frame + 1)..=committed {
+            let offset = (WAL_HEADER_SIZE + ((fno - 1) as usize) * frame_stride) as u64;
+            file.read_exact_at(offset, &mut raw)?;
+            let page_id = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+            let db_size_after_commit = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+            out.push(WalFrameRecord {
+                frame_no: fno,
+                page_id,
+                db_size_after_commit,
+                page_bytes: raw[WAL_FRAME_HEADER_SIZE..].to_vec(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Checkpoints committed WAL frames back into `db_file` without disturbing
+    /// any active readers.
+    ///
+    /// Caller MUST hold the database writer lock!
+    pub fn checkpoint(&self, db_file: &V::File, mode: CheckpointMode) -> Result<CheckpointStats> {
+        if self.read_only {
+            return Err(StorageError::ReadOnly);
+        }
+
+        let (wal_frames, safe_frame, already_done, to_copy, can_reset) = {
+            let idx = self.index.read().unwrap();
+            let wal_frames = idx.committed_frame;
+            if wal_frames == 0 {
+                return Ok(CheckpointStats::default());
+            }
+            // Never overwrite a page in the main DB with a version newer than
+            // the oldest active reader's snapshot.
+            let min_reader = idx.active_readers.values().copied().min();
+            let safe_frame = match min_reader {
+                Some(mark) => wal_frames.min(mark),
+                None => wal_frames,
+            };
+            let already_done = idx.checkpointed_frame;
+            let mut to_copy: Vec<(PageId, u32)> = Vec::new();
+            if safe_frame > already_done {
+                for (&page_id, frames) in &idx.page_frames {
+                    let pos = frames.partition_point(|&f| f <= safe_frame);
+                    if pos > 0 {
+                        let latest = frames[pos - 1];
+                        if latest > already_done {
+                            to_copy.push((page_id, latest));
+                        }
+                    }
+                }
+                to_copy.sort_unstable_by_key(|&(pid, _)| pid);
+            }
+            let can_reset = safe_frame == wal_frames && min_reader.is_none();
+            (wal_frames, safe_frame, already_done, to_copy, can_reset)
+        };
+
+        let mut buf = vec![0u8; self.page_size];
+        for (page_id, frame_no) in &to_copy {
+            self.read_frame_bytes(*frame_no, &mut buf)?;
+            let offset = u64::from(*page_id) * (self.page_size as u64);
+            db_file.write_all_at(offset, &buf)?;
+        }
+
+        if !to_copy.is_empty() && self.sync_mode != SyncMode::Off {
+            db_file.sync_all()?;
+        }
+
+        let mut truncated = false;
+        let mut idx = self.index.write().unwrap();
+        if safe_frame > already_done {
+            idx.checkpointed_frame = safe_frame;
+        }
+        // Re-check that no reader arrived while we copied pages before resetting WAL.
+        if can_reset && idx.active_readers.is_empty() && idx.committed_frame == wal_frames {
+            let (s1, s2) = random_salt();
+            let next_header = WalHeader {
+                page_size: self.page_size as u32,
+                checkpoint_seq: idx.header.checkpoint_seq.wrapping_add(1).max(1),
+                salt1: s1,
+                salt2: s2,
+            };
+            let hdr_bytes = next_header.encode();
+            let file = self.file.as_ref().ok_or(StorageError::ReadOnly)?;
+            file.write_all_at(0, &hdr_bytes)?;
+            if mode == CheckpointMode::Truncate {
+                file.set_len(WAL_HEADER_SIZE as u64)?;
+            }
+            if self.sync_mode != SyncMode::Off {
+                file.sync_all()?;
+            }
+            idx.header = next_header;
+            idx.generation = idx.generation.wrapping_add(1).max(1);
+            idx.committed_frame = 0;
+            idx.committed_crc = next_header.initial_chain_crc();
+            idx.committed_db_pages = 0;
+            idx.checkpointed_frame = 0;
+            idx.page_frames.clear();
+            truncated = true;
+        }
+
+        Ok(CheckpointStats {
+            wal_frames,
+            checkpointed_frames: safe_frame,
+            truncated,
+        })
+    }
+
+    /// Deletes the WAL file if empty (used on clean shutdown after full truncate).
+    pub fn remove_if_empty(&self) -> Result<()> {
+        let idx = self.index.read().unwrap();
+        if idx.committed_frame == 0 && idx.active_readers.is_empty() && !self.read_only {
+            let _ = self.vfs.delete(&self.wal_path);
+        }
+        Ok(())
+    }
+
+    /// Reads the latest committed page (ignoring readers) — used by the writer
+    /// before starting a new write transaction.
+    pub fn latest_frame(&self, page_id: PageId) -> Option<(u64, u32)> {
+        let idx = self.index.read().unwrap();
+        let fno = idx.page_frames.get(&page_id)?.last().copied()?;
+        Some((idx.generation, fno))
+    }
+
+    /// Returns committed db page count if WAL has commits, or `NO_PAGE` (0).
+    pub fn committed_db_pages(&self) -> u32 {
+        let idx = self.index.read().unwrap();
+        if idx.committed_frame > 0 {
+            idx.committed_db_pages
+        } else {
+            NO_PAGE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{page::DEFAULT_PAGE_SIZE, vfs::FaultInjectVfs};
+
+    #[test]
+    fn wal_commit_snapshot_isolation_and_checkpoint() {
+        let vfs = Arc::new(FaultInjectVfs::new());
+        let db_path = Path::new("snap.ferrous");
+        let db_file = vfs.open(db_path, OpenFlags::READ_WRITE_CREATE).unwrap();
+        // Initialize 2 pages in main file with byte pattern 0x11.
+        db_file
+            .write_all_at(0, &vec![0x11u8; DEFAULT_PAGE_SIZE * 2])
+            .unwrap();
+        db_file.sync_all().unwrap();
+
+        let wal = Wal::open(
+            Arc::clone(&vfs),
+            db_path,
+            DEFAULT_PAGE_SIZE,
+            SyncMode::Full,
+            false,
+        )
+        .unwrap();
+
+        // Tx 1 writes Page 1 = 0x22.
+        let p1_v1 = vec![0x22u8; DEFAULT_PAGE_SIZE];
+        wal.append_commit(&[(1, &p1_v1)], 2).unwrap();
+
+        // Reader A opens snapshot at Tx 1.
+        let snap_a = wal.begin_read();
+        assert_eq!(snap_a.find_frame(1), Some(1));
+
+        // Tx 2 writes Page 1 = 0x33.
+        let p1_v2 = vec![0x33u8; DEFAULT_PAGE_SIZE];
+        wal.append_commit(&[(1, &p1_v2)], 2).unwrap();
+
+        // Reader B opens snapshot at Tx 2.
+        let snap_b = wal.begin_read();
+        assert_eq!(snap_b.find_frame(1), Some(2));
+        // Reader A still sees Tx 1!
+        assert_eq!(snap_a.find_frame(1), Some(1));
+
+        // Passive checkpoint while Reader A is alive must NOT checkpoint frame 2
+        // and must NOT truncate the WAL.
+        let stats = wal.checkpoint(&db_file, CheckpointMode::Truncate).unwrap();
+        assert_eq!(stats.checkpointed_frames, 1);
+        assert!(!stats.truncated);
+
+        let mut buf = vec![0u8; DEFAULT_PAGE_SIZE];
+        snap_a
+            .read_frame(snap_a.find_frame(1).unwrap(), &mut buf)
+            .unwrap();
+        assert_eq!(buf[0], 0x22);
+        snap_b
+            .read_frame(snap_b.find_frame(1).unwrap(), &mut buf)
+            .unwrap();
+        assert_eq!(buf[0], 0x33);
+
+        // Once both readers drop, checkpoint writes frame 2 to main DB and truncates WAL.
+        drop(snap_a);
+        drop(snap_b);
+        let stats = wal.checkpoint(&db_file, CheckpointMode::Truncate).unwrap();
+        assert_eq!(stats.checkpointed_frames, 2);
+        assert!(stats.truncated);
+
+        db_file
+            .read_exact_at(DEFAULT_PAGE_SIZE as u64, &mut buf)
+            .unwrap();
+        assert_eq!(buf[0], 0x33);
+    }
+
+    #[test]
+    fn wal_recovery_ignores_torn_tail_and_preserves_last_commit() {
+        let vfs = Arc::new(FaultInjectVfs::new());
+        let db_path = Path::new("crash.ferrous");
+        let wal = Wal::open(
+            Arc::clone(&vfs),
+            db_path,
+            DEFAULT_PAGE_SIZE,
+            SyncMode::Full,
+            false,
+        )
+        .unwrap();
+
+        let p1 = vec![0xAAu8; DEFAULT_PAGE_SIZE];
+        wal.append_commit(&[(1, &p1)], 2).unwrap();
+
+        // Arm a torn write (512 bytes) on the very next write (Tx 2).
+        vfs.arm_write_failure(0, 512);
+        let p2 = vec![0xBBu8; DEFAULT_PAGE_SIZE];
+        assert!(wal.append_commit(&[(1, &p2)], 2).is_err());
+
+        // Simulate abrupt power loss and reopen WAL.
+        vfs.power_loss();
+        drop(wal);
+
+        let recovered = Wal::open(
+            Arc::clone(&vfs),
+            db_path,
+            DEFAULT_PAGE_SIZE,
+            SyncMode::Full,
+            false,
+        )
+        .unwrap();
+        assert_eq!(recovered.committed_frames(), 1);
+        let snap = recovered.begin_read();
+        let mut buf = vec![0u8; DEFAULT_PAGE_SIZE];
+        snap.read_frame(snap.find_frame(1).unwrap(), &mut buf)
+            .unwrap();
+        assert_eq!(buf[0], 0xAA);
+    }
+}

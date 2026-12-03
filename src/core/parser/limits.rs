@@ -8,6 +8,7 @@
 //! statement can have is bounded by its tokens, before there is a tree, and a
 //! statement that is not small is read on a thread whose stack fits it.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
 
 use sqlparser::{
@@ -42,15 +43,20 @@ pub(crate) const MAX_NESTING: usize = 50;
 
 /// Statements up to this size are read on the stack of the caller. Measured
 /// without optimizations, they take up to 768 KiB of it.
+#[cfg(not(target_arch = "wasm32"))]
 const SMALL_DEPTH: usize = 20;
+#[cfg(not(target_arch = "wasm32"))]
 const SMALL_NESTING: usize = 2;
 
 /// Stack for larger statements. Measured without optimizations, a level costs
 /// up to 12 KiB, a bracket 220 KiB more, and the parts of the parser that may
 /// recurse up to 50 times (see [`MAX_NESTING`]) less than 2 MiB in all. Only
 /// what is used takes up memory.
+#[cfg(not(target_arch = "wasm32"))]
 const BASE_STACK_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const LEVEL_STACK_BYTES: usize = 16 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const BRACKET_STACK_BYTES: usize = 256 * 1024;
 
 /// Reads `sql` with `read`, which is given a parser for it and may build and
@@ -95,20 +101,28 @@ pub(crate) fn parse_tokens<T: Send>(
     let size = measure(&tokens)?;
 
     let run = move || read(&mut Parser::new(&dialect).with_tokens_with_locations(tokens));
-    if size.depth <= SMALL_DEPTH && size.nesting <= SMALL_NESTING {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = size;
         return run();
     }
-    let stack_bytes =
-        BASE_STACK_BYTES + size.depth * LEVEL_STACK_BYTES + size.nesting * BRACKET_STACK_BYTES;
-    thread::scope(|scope| {
-        let reader = thread::Builder::new()
-            .name("ferrous_db-parser".to_string())
-            .stack_size(stack_bytes)
-            .spawn_scoped(scope, run)?;
-        reader
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if size.depth <= SMALL_DEPTH && size.nesting <= SMALL_NESTING {
+            return run();
+        }
+        let stack_bytes =
+            BASE_STACK_BYTES + size.depth * LEVEL_STACK_BYTES + size.nesting * BRACKET_STACK_BYTES;
+        thread::scope(|scope| {
+            let reader = thread::Builder::new()
+                .name("ferrous_db-parser".to_string())
+                .stack_size(stack_bytes)
+                .spawn_scoped(scope, run)?;
+            reader
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
 }
 
 /// Reports an error of the SQL parser.

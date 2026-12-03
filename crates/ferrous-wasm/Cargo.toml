@@ -1,0 +1,15 @@
+[package]
+name = "ferrous_wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "WebAssembly (wasm32) runtime and browser OPFS/IndexedDB storage bridge for FerrousDB"
+
+[lib]
+name = "ferrous_wasm"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+ferrous_db = { path = "../.." }
+serde_json.workspace = true

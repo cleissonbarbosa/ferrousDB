@@ -1,0 +1,2199 @@
+//! Bridge between `ferrous_db` SQL types/catalog and the `ferrous_storage`
+//! paged B+Tree + WAL engine.
+//!
+//! Every persisted table, user index, derived PK/UNIQUE key index, view, and
+//! trigger is stored in `ferrous_storage::SystemCatalog` (Page 1), and every
+//! row / index entry lives in its own on-disk `TableBTree` / `IndexBTree`.
+
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Bound,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use ferrous_storage::{
+    decode_index_entry_rowid, decode_record, encode_index_entry, encode_index_prefix_high,
+    encode_index_prefix_low, encode_record,
+    record::{get_uvarint, put_uvarint, zigzag_decode, zigzag_encode},
+    verify_physical_integrity, CatalogEntry, CatalogKind, CheckpointMode, CheckpointStats,
+    DbHeader, EncryptedVfs, FaultInjectVfs, IndexBTree, MemoryVfs, OpenOptions, OsVfs, PageId,
+    PageReader, Pager, PhysicalIntegrityReport, ReadView, RowId, StorageError, StorageValue,
+    SystemCatalog, TableBTree, WriteTx, NO_PAGE,
+};
+
+use crate::core::{
+    db::FerrousDB,
+    error_handling::FerrousDBError,
+    generated::Generated,
+    index::{Field, Index, IndexKey, IndexType, IndexedValue, Place, Reader as IndexReader},
+    row::{DataType, Real, Row},
+    stats::{decode_stats_entry, encode_stats_entry, TableStats},
+    table::{
+        canonical_type, Action, ColumnSchema, Constraint, Reference, Table, TableConstraint,
+        TableRule,
+    },
+    trigger::{Trigger, TriggerEvent},
+    view::View,
+};
+
+// ===========================================================================
+// Backend Type Erasure (OsVfs | MemoryVfs | FaultInjectVfs)
+// ===========================================================================
+
+#[derive(Clone)]
+pub(crate) enum PagedBackend {
+    Os(Arc<Pager<OsVfs>>),
+    OsEncrypted(Arc<Pager<EncryptedVfs<OsVfs>>>),
+    Memory {
+        vfs: Arc<MemoryVfs>,
+        pager: Arc<Pager<MemoryVfs>>,
+    },
+    Fault {
+        vfs: Arc<FaultInjectVfs>,
+        pager: Arc<Pager<FaultInjectVfs>>,
+    },
+    FaultEncrypted {
+        vfs: Arc<FaultInjectVfs>,
+        pager: Arc<Pager<EncryptedVfs<FaultInjectVfs>>>,
+    },
+}
+
+impl PagedBackend {
+    pub(crate) fn open_os(path: &Path, options: OpenOptions) -> Result<Self, FerrousDBError> {
+        if let Some(key) = options.encryption_key {
+            let enc = Arc::new(EncryptedVfs::new(Arc::new(OsVfs), key));
+            let pager = Pager::open(enc, path, options)
+                .map_err(|e| FerrousDBError::from_storage(e, path.display()))?;
+            return Ok(Self::OsEncrypted(pager));
+        }
+        let pager = Pager::open(Arc::new(OsVfs), path, options)
+            .map_err(|e| FerrousDBError::from_storage(e, path.display()))?;
+        Ok(Self::Os(pager))
+    }
+
+    pub(crate) fn open_memory(options: OpenOptions) -> Result<Self, FerrousDBError> {
+        let vfs = Arc::new(MemoryVfs::new());
+        let pager = Pager::open(Arc::clone(&vfs), ":memory:", options)
+            .map_err(|e| FerrousDBError::from_storage(e, ":memory:"))?;
+        Ok(Self::Memory { vfs, pager })
+    }
+
+    pub(crate) fn open_memory_bytes(
+        bytes: Vec<u8>,
+        options: OpenOptions,
+    ) -> Result<Self, FerrousDBError> {
+        let vfs = Arc::new(MemoryVfs::new());
+        vfs.seed_bytes(":memory:", bytes);
+        let pager = Pager::open(Arc::clone(&vfs), ":memory:", options)
+            .map_err(|e| FerrousDBError::from_storage(e, "<bytes>"))?;
+        Ok(Self::Memory { vfs, pager })
+    }
+
+    pub(crate) fn open_fault(
+        vfs: Arc<FaultInjectVfs>,
+        path: &Path,
+        options: OpenOptions,
+    ) -> Result<Self, FerrousDBError> {
+        if let Some(key) = options.encryption_key {
+            let enc = Arc::new(EncryptedVfs::new(Arc::clone(&vfs), key));
+            let pager = Pager::open(enc, path, options)
+                .map_err(|e| FerrousDBError::from_storage(e, path.display()))?;
+            return Ok(Self::FaultEncrypted { vfs, pager });
+        }
+        let pager = Pager::open(Arc::clone(&vfs), path, options)
+            .map_err(|e| FerrousDBError::from_storage(e, path.display()))?;
+        Ok(Self::Fault { vfs, pager })
+    }
+
+    pub(crate) fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Os(p) => Some(p.db_path()),
+            Self::OsEncrypted(p) => Some(p.db_path()),
+            Self::Fault { pager, .. } => Some(pager.db_path()),
+            Self::FaultEncrypted { pager, .. } => Some(pager.db_path()),
+            Self::Memory { .. } => None,
+        }
+    }
+
+    pub(crate) fn display_name(&self) -> PathBuf {
+        match self {
+            Self::Os(p) => p.db_path().to_path_buf(),
+            Self::OsEncrypted(p) => p.db_path().to_path_buf(),
+            Self::Fault { pager, .. } => pager.db_path().to_path_buf(),
+            Self::FaultEncrypted { pager, .. } => pager.db_path().to_path_buf(),
+            Self::Memory { .. } => PathBuf::from(":memory:"),
+        }
+    }
+
+    pub(crate) fn begin_read(&self) -> Result<PagedReadView, FerrousDBError> {
+        let name = self.display_name();
+        match self {
+            Self::Os(p) => p
+                .begin_read()
+                .map(PagedReadView::Os)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::OsEncrypted(p) => p
+                .begin_read()
+                .map(PagedReadView::OsEncrypted)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Memory { pager, .. } => pager
+                .begin_read()
+                .map(PagedReadView::Memory)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Fault { pager, .. } => pager
+                .begin_read()
+                .map(PagedReadView::Fault)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::FaultEncrypted { pager, .. } => pager
+                .begin_read()
+                .map(PagedReadView::FaultEncrypted)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+        }
+    }
+
+    pub(crate) fn begin_write(&self) -> Result<PagedWriteTx, FerrousDBError> {
+        let name = self.display_name();
+        match self {
+            Self::Os(p) => p
+                .begin_write()
+                .map(PagedWriteTx::Os)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::OsEncrypted(p) => p
+                .begin_write()
+                .map(PagedWriteTx::OsEncrypted)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Memory { pager, .. } => pager
+                .begin_write()
+                .map(PagedWriteTx::Memory)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Fault { pager, .. } => pager
+                .begin_write()
+                .map(PagedWriteTx::Fault)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::FaultEncrypted { pager, .. } => pager
+                .begin_write()
+                .map(PagedWriteTx::FaultEncrypted)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+        }
+    }
+
+    pub(crate) fn checkpoint(
+        &self,
+        mode: CheckpointMode,
+    ) -> Result<CheckpointStats, FerrousDBError> {
+        let name = self.display_name();
+        match self {
+            Self::Os(p) => p
+                .checkpoint(mode)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::OsEncrypted(p) => p
+                .checkpoint(mode)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Memory { pager, .. } => pager
+                .checkpoint(mode)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Fault { pager, .. } => pager
+                .checkpoint(mode)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::FaultEncrypted { pager, .. } => pager
+                .checkpoint(mode)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+        }
+    }
+
+    pub(crate) fn copy_to(&self, dest: &Path) -> Result<(), FerrousDBError> {
+        let name = self.display_name();
+        match self {
+            Self::Os(p) => p
+                .copy_to(dest)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::OsEncrypted(p) => p
+                .copy_to(dest)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Memory { pager, .. } => {
+                let view = pager
+                    .begin_read()
+                    .map_err(|e| FerrousDBError::from_storage(e, name.display()))?;
+                let bytes = dump_view_bytes(&view)?;
+                std::fs::write(dest, &bytes)?;
+                Ok(())
+            }
+            Self::Fault { pager, .. } => pager
+                .copy_to(dest)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::FaultEncrypted { pager, .. } => pager
+                .copy_to(dest)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+        }
+    }
+
+    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>, FerrousDBError> {
+        let view = self.begin_read()?;
+        dump_view_bytes(&view)
+    }
+
+    pub(crate) fn cached_pages(&self) -> usize {
+        match self {
+            Self::Os(p) => p.cached_pages(),
+            Self::OsEncrypted(p) => p.cached_pages(),
+            Self::Memory { pager, .. } => pager.cached_pages(),
+            Self::Fault { pager, .. } => pager.cached_pages(),
+            Self::FaultEncrypted { pager, .. } => pager.cached_pages(),
+        }
+    }
+
+    pub(crate) fn export_wal_frames_since(
+        &self,
+        after_frame: u32,
+    ) -> Result<Vec<ferrous_storage::WalFrameRecord>, FerrousDBError> {
+        let name = self.display_name();
+        match self {
+            Self::Os(p) => p
+                .export_wal_frames_since(after_frame)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::OsEncrypted(p) => p
+                .export_wal_frames_since(after_frame)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Memory { pager, .. } => pager
+                .export_wal_frames_since(after_frame)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Fault { pager, .. } => pager
+                .export_wal_frames_since(after_frame)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::FaultEncrypted { pager, .. } => pager
+                .export_wal_frames_since(after_frame)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+        }
+    }
+
+    pub(crate) fn apply_wal_frames(
+        &self,
+        frames: &[ferrous_storage::WalFrameRecord],
+    ) -> Result<u32, FerrousDBError> {
+        let name = self.display_name();
+        match self {
+            Self::Os(p) => p
+                .apply_wal_frames(frames)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::OsEncrypted(p) => p
+                .apply_wal_frames(frames)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Memory { pager, .. } => pager
+                .apply_wal_frames(frames)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::Fault { pager, .. } => pager
+                .apply_wal_frames(frames)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+            Self::FaultEncrypted { pager, .. } => pager
+                .apply_wal_frames(frames)
+                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn memory_vfs(&self) -> Option<&Arc<MemoryVfs>> {
+        match self {
+            Self::Memory { vfs, .. } => Some(vfs),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn fault_vfs(&self) -> Option<&Arc<FaultInjectVfs>> {
+        match self {
+            Self::Fault { vfs, .. } | Self::FaultEncrypted { vfs, .. } => Some(vfs),
+            _ => None,
+        }
+    }
+}
+
+fn dump_view_bytes<R: PageReader>(view: &R) -> Result<Vec<u8>, FerrousDBError> {
+    let total = view.header().total_pages as usize;
+    let ps = view.page_size();
+    let mut out = Vec::with_capacity(total * ps);
+    for pid in 0..total as u32 {
+        let page = view.read_page(pid)?;
+        out.extend_from_slice(&page);
+    }
+    Ok(out)
+}
+
+pub(crate) enum PagedReadView {
+    Os(ReadView<OsVfs>),
+    OsEncrypted(ReadView<EncryptedVfs<OsVfs>>),
+    Memory(ReadView<MemoryVfs>),
+    Fault(ReadView<FaultInjectVfs>),
+    FaultEncrypted(ReadView<EncryptedVfs<FaultInjectVfs>>),
+}
+
+impl PageReader for PagedReadView {
+    fn page_size(&self) -> usize {
+        match self {
+            Self::Os(v) => v.page_size(),
+            Self::OsEncrypted(v) => v.page_size(),
+            Self::Memory(v) => v.page_size(),
+            Self::Fault(v) => v.page_size(),
+            Self::FaultEncrypted(v) => v.page_size(),
+        }
+    }
+
+    fn header(&self) -> &DbHeader {
+        match self {
+            Self::Os(v) => v.header(),
+            Self::OsEncrypted(v) => v.header(),
+            Self::Memory(v) => v.header(),
+            Self::Fault(v) => v.header(),
+            Self::FaultEncrypted(v) => v.header(),
+        }
+    }
+
+    fn read_page(&self, page_id: PageId) -> ferrous_storage::Result<Arc<[u8]>> {
+        match self {
+            Self::Os(v) => v.read_page(page_id),
+            Self::OsEncrypted(v) => v.read_page(page_id),
+            Self::Memory(v) => v.read_page(page_id),
+            Self::Fault(v) => v.read_page(page_id),
+            Self::FaultEncrypted(v) => v.read_page(page_id),
+        }
+    }
+}
+
+pub(crate) enum PagedWriteTx {
+    Os(WriteTx<OsVfs>),
+    OsEncrypted(WriteTx<EncryptedVfs<OsVfs>>),
+    Memory(WriteTx<MemoryVfs>),
+    Fault(WriteTx<FaultInjectVfs>),
+    FaultEncrypted(WriteTx<EncryptedVfs<FaultInjectVfs>>),
+}
+
+impl PageReader for PagedWriteTx {
+    fn page_size(&self) -> usize {
+        match self {
+            Self::Os(tx) => tx.page_size(),
+            Self::OsEncrypted(tx) => tx.page_size(),
+            Self::Memory(tx) => tx.page_size(),
+            Self::Fault(tx) => tx.page_size(),
+            Self::FaultEncrypted(tx) => tx.page_size(),
+        }
+    }
+
+    fn header(&self) -> &DbHeader {
+        match self {
+            Self::Os(tx) => tx.header(),
+            Self::OsEncrypted(tx) => tx.header(),
+            Self::Memory(tx) => tx.header(),
+            Self::Fault(tx) => tx.header(),
+            Self::FaultEncrypted(tx) => tx.header(),
+        }
+    }
+
+    fn read_page(&self, page_id: PageId) -> ferrous_storage::Result<Arc<[u8]>> {
+        match self {
+            Self::Os(tx) => tx.read_page(page_id),
+            Self::OsEncrypted(tx) => tx.read_page(page_id),
+            Self::Memory(tx) => tx.read_page(page_id),
+            Self::Fault(tx) => tx.read_page(page_id),
+            Self::FaultEncrypted(tx) => tx.read_page(page_id),
+        }
+    }
+}
+
+macro_rules! dispatch_tx {
+    ($tx:expr, $var:ident => $body:expr) => {
+        match $tx {
+            PagedWriteTx::Os($var) => $body,
+            PagedWriteTx::OsEncrypted($var) => $body,
+            PagedWriteTx::Memory($var) => $body,
+            PagedWriteTx::Fault($var) => $body,
+            PagedWriteTx::FaultEncrypted($var) => $body,
+        }
+    };
+}
+
+impl PagedWriteTx {
+    pub(crate) fn savepoint(&mut self, name: impl Into<String>) {
+        let name = name.into();
+        dispatch_tx!(self, tx => tx.savepoint(name));
+    }
+
+    pub(crate) fn rollback_to(&mut self, name: &str) -> Result<(), FerrousDBError> {
+        dispatch_tx!(self, tx => tx.rollback_to(name)).map_err(Into::into)
+    }
+
+    pub(crate) fn release(&mut self, name: &str) -> Result<(), FerrousDBError> {
+        dispatch_tx!(self, tx => tx.release(name)).map_err(Into::into)
+    }
+
+    pub(crate) fn commit(self) -> Result<(), FerrousDBError> {
+        dispatch_tx!(self, tx => tx.commit()).map_err(Into::into)
+    }
+
+    pub(crate) fn rollback(self) {
+        dispatch_tx!(self, tx => tx.rollback());
+    }
+
+    pub(crate) fn next_object_id(&mut self) -> u64 {
+        dispatch_tx!(self, tx => SystemCatalog::next_object_id(tx))
+    }
+
+    pub(crate) fn catalog_put(&mut self, entry: &CatalogEntry) -> Result<(), FerrousDBError> {
+        dispatch_tx!(self, tx => SystemCatalog::put(tx, entry)).map_err(Into::into)
+    }
+
+    pub(crate) fn catalog_delete(&mut self, object_id: u64) -> Result<bool, FerrousDBError> {
+        dispatch_tx!(self, tx => SystemCatalog::delete(tx, object_id)).map_err(Into::into)
+    }
+
+    pub(crate) fn create_table_tree(&mut self) -> Result<PageId, FerrousDBError> {
+        dispatch_tx!(self, tx => TableBTree::create(tx)).map_err(Into::into)
+    }
+
+    pub(crate) fn drop_table_tree(&mut self, root: PageId) -> Result<(), FerrousDBError> {
+        dispatch_tx!(self, tx => TableBTree::drop_tree(tx, root)).map_err(Into::into)
+    }
+
+    pub(crate) fn table_put(
+        &mut self,
+        root: &mut PageId,
+        row_id: RowId,
+        payload: &[u8],
+    ) -> Result<bool, FerrousDBError> {
+        dispatch_tx!(self, tx => TableBTree::put(tx, root, row_id, payload)).map_err(Into::into)
+    }
+
+    pub(crate) fn table_delete(
+        &mut self,
+        root: &mut PageId,
+        row_id: RowId,
+    ) -> Result<bool, FerrousDBError> {
+        dispatch_tx!(self, tx => TableBTree::delete(tx, root, row_id)).map_err(Into::into)
+    }
+
+    pub(crate) fn create_index_tree(&mut self) -> Result<PageId, FerrousDBError> {
+        dispatch_tx!(self, tx => IndexBTree::create(tx)).map_err(Into::into)
+    }
+
+    pub(crate) fn drop_index_tree(&mut self, root: PageId) -> Result<(), FerrousDBError> {
+        dispatch_tx!(self, tx => IndexBTree::drop_tree(tx, root)).map_err(Into::into)
+    }
+
+    pub(crate) fn index_insert(
+        &mut self,
+        root: &mut PageId,
+        key: &[u8],
+    ) -> Result<bool, FerrousDBError> {
+        dispatch_tx!(self, tx => IndexBTree::insert(tx, root, key)).map_err(Into::into)
+    }
+
+    pub(crate) fn index_delete(
+        &mut self,
+        root: &mut PageId,
+        key: &[u8],
+    ) -> Result<bool, FerrousDBError> {
+        dispatch_tx!(self, tx => IndexBTree::delete(tx, root, key)).map_err(Into::into)
+    }
+}
+
+// ===========================================================================
+// Public Schema Snapshot Types (replacing direct access to db.tables/indexes)
+// ===========================================================================
+
+/// Immutable snapshot of a table's definition and row count (no rows loaded).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableSchema {
+    pub name: String,
+    pub columns: Vec<ColumnSchema>,
+    pub constraints: Vec<TableConstraint>,
+    pub row_count: u64,
+    pub next_id: i64,
+}
+
+impl TableSchema {
+    pub fn to_sql(&self) -> String {
+        let mut table = Table::new(self.name.clone(), self.columns.clone());
+        table.constraints.clone_from(&self.constraints);
+        table.to_sql()
+    }
+
+    pub fn foreign_keys(&self) -> Vec<(String, Reference)> {
+        let mut fks = Vec::new();
+        for col in &self.columns {
+            for c in &col.constraints {
+                if let Constraint::ForeignKey(r) = c {
+                    fks.push((col.name.clone(), r.clone()));
+                }
+            }
+        }
+        for tc in &self.constraints {
+            if let TableRule::ForeignKey(col, r) = &tc.rule {
+                fks.push((col.clone(), r.clone()));
+            }
+        }
+        fks
+    }
+
+    pub fn is_key(&self, column: &str) -> bool {
+        self.columns.iter().any(|c| {
+            c.name == column
+                && c.constraints
+                    .iter()
+                    .any(|rule| matches!(rule, Constraint::PrimaryKey | Constraint::Unique))
+        }) || self.constraints.iter().any(|tc| match &tc.rule {
+            TableRule::Unique(cols) => cols.len() == 1 && cols[0] == column,
+            _ => false,
+        })
+    }
+}
+
+/// Immutable snapshot of an index definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSchema {
+    pub name: String,
+    pub table: String,
+    pub keys: Vec<IndexKey>,
+    pub condition: Option<String>,
+    pub index_type: IndexType,
+    pub entry_count: u64,
+}
+
+impl IndexSchema {
+    pub fn column_name(&self) -> Option<&str> {
+        if self.condition.is_some() {
+            return None;
+        }
+        match self.keys.as_slice() {
+            [IndexKey {
+                on: IndexedValue::Column(name),
+                descending: false,
+            }] => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn to_sql(&self) -> String {
+        let idx = Index::on(
+            self.table.clone(),
+            self.keys.clone(),
+            self.condition.clone(),
+            self.index_type,
+        );
+        idx.to_sql(&self.name)
+    }
+
+    pub fn on_sql(&self) -> String {
+        let idx = Index::on(
+            self.table.clone(),
+            self.keys.clone(),
+            self.condition.clone(),
+            self.index_type,
+        );
+        idx.on_sql()
+    }
+}
+
+/// Immutable snapshot of all schema objects in the database.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SchemaSnapshot {
+    pub tables: HashMap<String, TableSchema>,
+    pub indexes: HashMap<String, IndexSchema>,
+    pub views: HashMap<String, View>,
+    pub triggers: HashMap<String, Trigger>,
+}
+
+// ===========================================================================
+// Internal Catalog State (persisted on Page 1 via SystemCatalog)
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TableMeta {
+    pub(crate) object_id: u64,
+    pub(crate) name: String,
+    pub(crate) root_page: PageId,
+    pub(crate) next_id: i64,
+    pub(crate) row_count: u64,
+    pub(crate) schema: Vec<ColumnSchema>,
+    pub(crate) constraints: Vec<TableConstraint>,
+    pub(crate) dirty: bool,
+}
+
+impl TableMeta {
+    pub(crate) fn to_schema(&self) -> TableSchema {
+        TableSchema {
+            name: self.name.clone(),
+            columns: self.schema.clone(),
+            constraints: self.constraints.clone(),
+            row_count: self.row_count,
+            next_id: self.next_id,
+        }
+    }
+
+    /// Creates an empty `Table` shell (schema + constraints, zero rows) for
+    /// reusing existing schema/binding/expression helpers.
+    pub(crate) fn empty_table(&self) -> Table {
+        let mut t = Table::new(self.name.clone(), self.schema.clone());
+        t.constraints.clone_from(&self.constraints);
+        t.next_id = self.next_id;
+        t
+    }
+
+    pub(crate) fn position(&self, column: &str) -> Option<usize> {
+        self.schema.iter().position(|c| c.name == column)
+    }
+
+    pub(crate) fn has_virtual(&self) -> bool {
+        self.schema.iter().any(ColumnSchema::is_virtual)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct IndexMeta {
+    pub(crate) object_id: u64,
+    pub(crate) name: String,
+    pub(crate) table_name: String,
+    pub(crate) root_page: PageId,
+    pub(crate) keys: Vec<IndexKey>,
+    pub(crate) condition: Option<String>,
+    pub(crate) index_type: IndexType,
+    pub(crate) is_internal_key: bool,
+    pub(crate) key_columns: Vec<usize>,
+    pub(crate) entry_count: u64,
+    pub(crate) dirty: bool,
+}
+
+impl IndexMeta {
+    pub(crate) fn to_schema(&self) -> IndexSchema {
+        IndexSchema {
+            name: self.name.clone(),
+            table: self.table_name.clone(),
+            keys: self.keys.clone(),
+            condition: self.condition.clone(),
+            index_type: self.index_type,
+            entry_count: self.entry_count,
+        }
+    }
+
+    /// Plain single-column ascending index covering all rows (eligible for
+    /// equality, range, and ordered scan).
+    pub(crate) fn plain_column(&self) -> Option<&str> {
+        if self.condition.is_some() {
+            return None;
+        }
+        match self.keys.as_slice() {
+            [IndexKey {
+                on: IndexedValue::Column(name),
+                descending: false,
+            }] => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Plain column names and descending flags for non-partial single-column
+    /// or composite column indexes. Returns `None` for partial or expression indexes.
+    pub(crate) fn plain_columns(&self) -> Option<Vec<(&str, bool)>> {
+        if self.condition.is_some() || self.keys.is_empty() {
+            return None;
+        }
+        let mut cols = Vec::with_capacity(self.keys.len());
+        for k in &self.keys {
+            match &k.on {
+                IndexedValue::Column(name) => cols.push((name.as_str(), k.descending)),
+                _ => return None,
+            }
+        }
+        Some(cols)
+    }
+
+    pub(crate) fn empty_index(&self) -> Index {
+        Index::on(
+            self.table_name.clone(),
+            self.keys.clone(),
+            self.condition.clone(),
+            self.index_type,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ViewMeta {
+    pub(crate) object_id: u64,
+    pub(crate) view: View,
+    pub(crate) dirty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TriggerMeta {
+    pub(crate) object_id: u64,
+    pub(crate) trigger: Trigger,
+    pub(crate) dirty: bool,
+}
+
+/// Complete lightweight in-memory schema catalog (zero table rows!).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct CatalogState {
+    pub(crate) tables: HashMap<String, TableMeta>,
+    /// User-created named indexes (`CREATE INDEX`).
+    pub(crate) indexes: HashMap<String, IndexMeta>,
+    /// Derived internal key indexes (`PRIMARY KEY` and `UNIQUE`) keyed by `object_id`.
+    pub(crate) key_indexes: HashMap<u64, IndexMeta>,
+    pub(crate) views: HashMap<String, ViewMeta>,
+    pub(crate) triggers: HashMap<String, TriggerMeta>,
+    /// Persisted column/table statistics populated by `ANALYZE`.
+    pub(crate) stats: HashMap<String, TableStats>,
+    /// Persisted full-text inverted indexes (`CREATE FULLTEXT INDEX`).
+    pub(crate) fts_indexes: HashMap<String, crate::core::fts::FullTextIndexMeta>,
+    /// Persisted HNSW vector indexes (`CREATE VECTOR INDEX`).
+    pub(crate) vector_indexes: HashMap<String, crate::core::vector::VectorIndexMeta>,
+    /// Object IDs deleted in the current transaction (to be removed from Page 1 on flush).
+    pub(crate) deleted_objects: HashSet<u64>,
+}
+
+impl CatalogState {
+    pub(crate) fn load<R: PageReader>(reader: &R) -> Result<Self, FerrousDBError> {
+        let entries = SystemCatalog::load_all(reader)?;
+        let mut state = Self::default();
+        for entry in entries {
+            match entry.kind {
+                CatalogKind::Table => {
+                    let meta = decode_table_meta(entry)?;
+                    state.tables.insert(meta.name.clone(), meta);
+                }
+                CatalogKind::Index => {
+                    let meta = decode_index_meta(entry)?;
+                    if meta.is_internal_key {
+                        state.key_indexes.insert(meta.object_id, meta);
+                    } else {
+                        state.indexes.insert(meta.name.clone(), meta);
+                    }
+                }
+                CatalogKind::View => {
+                    let meta = decode_view_meta(entry)?;
+                    state.views.insert(meta.view.name.clone(), meta);
+                }
+                CatalogKind::Trigger => {
+                    let meta = decode_trigger_meta(entry)?;
+                    state.triggers.insert(meta.trigger.name.clone(), meta);
+                }
+                CatalogKind::Stats => {
+                    let st = decode_stats_entry(entry)?;
+                    state.stats.insert(st.table_name.clone(), st);
+                }
+                CatalogKind::FullTextIndex => {
+                    let meta = crate::core::fts::FullTextIndexMeta::decode_catalog_entry(entry)?;
+                    state.fts_indexes.insert(meta.name.clone(), meta);
+                }
+                CatalogKind::VectorIndex => {
+                    let meta = crate::core::vector::VectorIndexMeta::decode_catalog_entry(entry)?;
+                    state.vector_indexes.insert(meta.name.clone(), meta);
+                }
+            }
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn flush(&mut self, tx: &mut PagedWriteTx) -> Result<(), FerrousDBError> {
+        let mut deleted: Vec<u64> = self.deleted_objects.drain().collect();
+        deleted.sort_unstable();
+        for oid in deleted {
+            tx.catalog_delete(oid)?;
+        }
+        let mut entries: Vec<CatalogEntry> = Vec::new();
+        for table in self.tables.values_mut() {
+            if table.dirty {
+                entries.push(encode_table_meta(table));
+                table.dirty = false;
+            }
+        }
+        for idx in self.indexes.values_mut() {
+            if idx.dirty {
+                entries.push(encode_index_meta(idx));
+                idx.dirty = false;
+            }
+        }
+        for kidx in self.key_indexes.values_mut() {
+            if kidx.dirty {
+                entries.push(encode_index_meta(kidx));
+                kidx.dirty = false;
+            }
+        }
+        for view in self.views.values_mut() {
+            if view.dirty {
+                entries.push(encode_view_meta(view));
+                view.dirty = false;
+            }
+        }
+        for trig in self.triggers.values_mut() {
+            if trig.dirty {
+                entries.push(encode_trigger_meta(trig));
+                trig.dirty = false;
+            }
+        }
+        for st in self.stats.values_mut() {
+            if st.dirty {
+                entries.push(encode_stats_entry(st));
+                st.dirty = false;
+            }
+        }
+        for fts in self.fts_indexes.values_mut() {
+            if fts.dirty {
+                entries.push(CatalogEntry {
+                    object_id: fts.object_id,
+                    kind: CatalogKind::FullTextIndex,
+                    name: fts.name.clone(),
+                    root_page: fts.root_page,
+                    meta_blob: fts.encode_meta_blob(),
+                });
+                fts.dirty = false;
+            }
+        }
+        for vec_idx in self.vector_indexes.values_mut() {
+            if vec_idx.dirty {
+                entries.push(CatalogEntry {
+                    object_id: vec_idx.object_id,
+                    kind: CatalogKind::VectorIndex,
+                    name: vec_idx.name.clone(),
+                    root_page: vec_idx.root_page,
+                    meta_blob: vec_idx.encode_meta_blob(),
+                });
+                vec_idx.dirty = false;
+            }
+        }
+        entries.sort_unstable_by_key(|e| e.object_id);
+        for entry in &entries {
+            tx.catalog_put(entry)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn snapshot(&self) -> SchemaSnapshot {
+        SchemaSnapshot {
+            tables: self
+                .tables
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_schema()))
+                .collect(),
+            indexes: self
+                .indexes
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_schema()))
+                .collect(),
+            views: self
+                .views
+                .iter()
+                .map(|(k, v)| (k.clone(), v.view.clone()))
+                .collect(),
+            triggers: self
+                .triggers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.trigger.clone()))
+                .collect(),
+        }
+    }
+
+    /// Returns all single-column plain indexes (derived PK/UNIQUE keys + named
+    /// indexes) belonging to `table_name`.
+    pub(crate) fn single_column_indexes_of(&self, table_name: &str) -> Vec<&IndexMeta> {
+        let mut out: Vec<&IndexMeta> = self
+            .key_indexes
+            .values()
+            .filter(|i| i.table_name == table_name && i.key_columns.len() == 1)
+            .collect();
+        out.sort_by_key(|i| i.object_id);
+        let mut named: Vec<&IndexMeta> = self
+            .indexes
+            .values()
+            .filter(|i| i.table_name == table_name && i.plain_column().is_some())
+            .collect();
+        named.sort_by(|a, b| a.name.cmp(&b.name));
+        out.extend(named);
+        out
+    }
+
+    /// Finds the internal key index on `table_name` covering exact `columns`.
+    pub(crate) fn key_index_on(&self, table_name: &str, columns: &[usize]) -> Option<&IndexMeta> {
+        self.key_indexes
+            .values()
+            .find(|i| i.table_name == table_name && i.key_columns == columns)
+    }
+
+    /// All internal key index IDs for `table_name`.
+    pub(crate) fn key_index_ids_of(&self, table_name: &str) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .key_indexes
+            .values()
+            .filter(|i| i.table_name == table_name)
+            .map(|i| i.object_id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// All named index names for `table_name`.
+    pub(crate) fn named_index_names_of(&self, table_name: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .indexes
+            .values()
+            .filter(|i| i.table_name == table_name)
+            .map(|i| i.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+// ===========================================================================
+// Row & StorageValue Conversions + Direct B+Tree Operations
+// ===========================================================================
+
+pub(crate) fn to_storage_value(value: Option<&DataType>) -> StorageValue {
+    match value {
+        None => StorageValue::Null,
+        Some(DataType::Text(s)) => StorageValue::Text(s.clone()),
+        Some(DataType::Integer(n)) => StorageValue::Integer(*n),
+        Some(DataType::Boolean(b)) => StorageValue::Boolean(*b),
+        Some(DataType::Real(r)) => StorageValue::Real(r.get()),
+        Some(DataType::Blob(b)) => StorageValue::Blob(b.clone()),
+    }
+}
+
+pub(crate) fn from_storage_value(value: StorageValue) -> Result<Option<DataType>, FerrousDBError> {
+    match value {
+        StorageValue::Null => Ok(None),
+        StorageValue::Text(s) => Ok(Some(DataType::Text(s))),
+        StorageValue::Integer(n) => Ok(Some(DataType::Integer(n))),
+        StorageValue::Boolean(b) => Ok(Some(DataType::Boolean(b))),
+        StorageValue::Real(r) => {
+            let real = Real::new(r).ok_or_else(|| FerrousDBError::CorruptDatabase {
+                path: "<database>".into(),
+                reason: "non-finite real stored in page".into(),
+            })?;
+            Ok(Some(DataType::Real(real)))
+        }
+        StorageValue::Blob(b) => Ok(Some(DataType::Blob(b))),
+    }
+}
+
+/// Encodes a row for storage in `TableBTree` (omitting `VIRTUAL` columns).
+pub(crate) fn encode_table_row(schema: &[ColumnSchema], row: &Row) -> Vec<u8> {
+    let mut vals = Vec::with_capacity(schema.len());
+    for (i, col) in schema.iter().enumerate() {
+        if col.is_virtual() {
+            continue;
+        }
+        vals.push(to_storage_value(row.get(i)));
+    }
+    encode_record(&vals)
+}
+
+/// Decodes a stored record from `TableBTree` into a full `Row`, recomputing
+/// any `VIRTUAL` generated columns.
+pub(crate) fn decode_table_row(
+    meta: &TableMeta,
+    row_id: RowId,
+    bytes: &[u8],
+) -> Result<Row, FerrousDBError> {
+    let raw = decode_record(bytes)?;
+    let mut values = Vec::with_capacity(meta.schema.len());
+    let mut raw_iter = raw.into_iter();
+    for col in &meta.schema {
+        if col.is_virtual() {
+            values.push(None);
+        } else {
+            let sv = raw_iter.next().ok_or_else(|| {
+                StorageError::Corrupt(format!(
+                    "row {row_id} in table '{}' has fewer columns than schema",
+                    meta.name
+                ))
+            })?;
+            values.push(from_storage_value(sv)?);
+        }
+    }
+    let mut row = Row { id: row_id, values };
+    if meta.has_virtual() {
+        let empty = meta.empty_table();
+        let generated = Generated::virtual_of(&empty)?;
+        generated
+            .fill(&mut row.values)
+            .map_err(|err| FerrousDBError::CorruptDatabase {
+                path: String::new(),
+                reason: format!("a row of '{}' cannot be computed: {err}", meta.name),
+            })?;
+    }
+    Ok(row)
+}
+
+/// Fetches a single row by `RowId` in $O(\log N)$ page reads.
+pub(crate) fn table_get_row<R: PageReader>(
+    reader: &R,
+    meta: &TableMeta,
+    row_id: RowId,
+) -> Result<Option<Row>, FerrousDBError> {
+    let Some(bytes) = TableBTree::get(reader, meta.root_page, row_id)? else {
+        return Ok(None);
+    };
+    decode_table_row(meta, row_id, &bytes).map(Some)
+}
+
+/// Streams a window (`offset..offset+limit`) of rows from `TableBTree`.
+pub(crate) fn table_scan_window<R: PageReader>(
+    reader: &R,
+    meta: &TableMeta,
+    offset: u64,
+    limit: usize,
+) -> Result<Vec<Row>, FerrousDBError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut cursor = TableBTree::cursor_first(reader, meta.root_page)?;
+    let mut skipped = 0u64;
+    while skipped < offset && cursor.is_valid() {
+        cursor.next(reader)?;
+        skipped += 1;
+    }
+    let mut out = Vec::with_capacity(limit.min(1024));
+    let virtual_gen = if meta.has_virtual() {
+        Some(Generated::virtual_of(&meta.empty_table())?)
+    } else {
+        None
+    };
+    while out.len() < limit {
+        let Some((row_id, bytes)) = cursor.current(reader)? else {
+            break;
+        };
+        let row = decode_table_row_with_gen(meta, row_id, &bytes, virtual_gen.as_ref())?;
+        out.push(row);
+        cursor.next(reader)?;
+    }
+    Ok(out)
+}
+
+/// Reads all rows of a table into a `Vec<Row>` (used when an unindexed full
+/// scan or multi-table join requires the table).
+pub(crate) fn table_scan_all<R: PageReader>(
+    reader: &R,
+    meta: &TableMeta,
+) -> Result<Vec<Row>, FerrousDBError> {
+    let mut cursor = TableBTree::cursor_first(reader, meta.root_page)?;
+    let mut out = Vec::with_capacity((meta.row_count as usize).min(65536));
+    let virtual_gen = if meta.has_virtual() {
+        Some(Generated::virtual_of(&meta.empty_table())?)
+    } else {
+        None
+    };
+    while let Some((row_id, bytes)) = cursor.current(reader)? {
+        out.push(decode_table_row_with_gen(
+            meta,
+            row_id,
+            &bytes,
+            virtual_gen.as_ref(),
+        )?);
+        cursor.next(reader)?;
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_table_row_with_gen(
+    meta: &TableMeta,
+    row_id: RowId,
+    bytes: &[u8],
+    virtual_gen: Option<&Generated>,
+) -> Result<Row, FerrousDBError> {
+    let raw = decode_record(bytes)?;
+    let mut values = Vec::with_capacity(meta.schema.len());
+    let mut raw_iter = raw.into_iter();
+    for col in &meta.schema {
+        if col.is_virtual() {
+            values.push(None);
+        } else {
+            let sv = raw_iter.next().ok_or_else(|| {
+                StorageError::Corrupt(format!(
+                    "row {row_id} in table '{}' has fewer columns than schema",
+                    meta.name
+                ))
+            })?;
+            values.push(from_storage_value(sv)?);
+        }
+    }
+    let mut row = Row { id: row_id, values };
+    if let Some(gen) = virtual_gen {
+        gen.fill(&mut row.values)
+            .map_err(|err| FerrousDBError::CorruptDatabase {
+                path: String::new(),
+                reason: format!("a row of '{}' cannot be computed: {err}", meta.name),
+            })?;
+    }
+    Ok(row)
+}
+
+/// Encodes a [`Place`] (produced by [`IndexReader::place`]) + `RowId` into the
+/// exact order-preserving key stored in `IndexBTree`.
+pub(crate) fn encode_place_key(place: &Place, row_id: RowId) -> Vec<u8> {
+    match place {
+        Place::One(val) => {
+            let sv = to_storage_value(Some(val));
+            encode_index_entry(&[(&sv, false)], row_id)
+        }
+        Place::Several(fields) => {
+            let parts: Vec<(StorageValue, bool)> = fields
+                .iter()
+                .map(|f| match f {
+                    Field::Ascending(opt) => (to_storage_value(opt.as_ref()), false),
+                    Field::Descending(rev) => (to_storage_value(rev.0.as_ref()), true),
+                })
+                .collect();
+            let refs: Vec<(&StorageValue, bool)> = parts.iter().map(|(v, d)| (v, *d)).collect();
+            encode_index_entry(&refs, row_id)
+        }
+    }
+}
+
+/// Encodes the prefix bounds `(low, high)` for an exact key [`Place`] match
+/// (used for `PRIMARY KEY`/`UNIQUE` duplicate checks and `WHERE col = ?`).
+pub(crate) fn encode_place_bounds(place: &Place) -> (Vec<u8>, Vec<u8>) {
+    match place {
+        Place::One(val) => {
+            let sv = to_storage_value(Some(val));
+            (
+                encode_index_prefix_low(&[(&sv, false)]),
+                encode_index_prefix_high(&[(&sv, false)]),
+            )
+        }
+        Place::Several(fields) => {
+            let parts: Vec<(StorageValue, bool)> = fields
+                .iter()
+                .map(|f| match f {
+                    Field::Ascending(opt) => (to_storage_value(opt.as_ref()), false),
+                    Field::Descending(rev) => (to_storage_value(rev.0.as_ref()), true),
+                })
+                .collect();
+            let refs: Vec<(&StorageValue, bool)> = parts.iter().map(|(v, d)| (v, *d)).collect();
+            (
+                encode_index_prefix_low(&refs),
+                encode_index_prefix_high(&refs),
+            )
+        }
+    }
+}
+
+/// Computes the internal key [`Place`] for a derived `PRIMARY KEY` / `UNIQUE`
+/// index on `columns`. Returns `None` if any key column is `NULL`.
+pub(crate) fn key_place_for_row(columns: &[usize], row: &Row) -> Option<Place> {
+    match columns {
+        [col] => row.get(*col).cloned().map(Place::One),
+        cols => {
+            let mut fields = Vec::with_capacity(cols.len());
+            for &c in cols {
+                let val = row.get(c)?;
+                fields.push(Field::Ascending(Some(val.clone())));
+            }
+            Some(Place::Several(fields))
+        }
+    }
+}
+
+/// Returns all `RowId`s matching exact value `value` in a single-column `IndexBTree`.
+pub(crate) fn index_find_eq<R: PageReader>(
+    reader: &R,
+    root: PageId,
+    value: &DataType,
+) -> Result<Vec<RowId>, FerrousDBError> {
+    let sv = to_storage_value(Some(value));
+    let low = encode_index_prefix_low(&[(&sv, false)]);
+    let high = encode_index_prefix_high(&[(&sv, false)]);
+    index_scan_raw_range(reader, root, Some(&low), Some(&high), false, usize::MAX)
+}
+
+/// Returns whether any row (optionally excluding `except_row_id`) matches `place`
+/// in the `IndexBTree` at `root`. Runs in $O(\log N)$!
+pub(crate) fn index_place_exists<R: PageReader>(
+    reader: &R,
+    root: PageId,
+    place: &Place,
+    except_row_id: Option<RowId>,
+) -> Result<bool, FerrousDBError> {
+    let (low, high) = encode_place_bounds(place);
+    let mut cur = IndexBTree::cursor_seek_ge(reader, root, &low)?;
+    while let Some(k) = cur.current(reader)? {
+        if k.as_slice() > high.as_slice() {
+            break;
+        }
+        let rid = decode_index_entry_rowid(&k)?;
+        if Some(rid) != except_row_id {
+            return Ok(true);
+        }
+        cur.next(reader)?;
+    }
+    Ok(false)
+}
+
+/// Returns `RowId`s matching `(low, high)` bounds in a single-column ascending `IndexBTree`.
+pub(crate) fn index_find_range<R: PageReader>(
+    reader: &R,
+    root: PageId,
+    bounds: &(Bound<DataType>, Bound<DataType>),
+    descending: bool,
+    limit: usize,
+) -> Result<Vec<RowId>, FerrousDBError> {
+    let low_key = match &bounds.0 {
+        Bound::Unbounded => None,
+        Bound::Included(v) => {
+            let sv = to_storage_value(Some(v));
+            Some(encode_index_prefix_low(&[(&sv, false)]))
+        }
+        Bound::Excluded(v) => {
+            let sv = to_storage_value(Some(v));
+            // Strictly greater than (v, i64::MAX): start after high and check > high.
+            let mut k = encode_index_prefix_high(&[(&sv, false)]);
+            // Append 0x00 to guarantee strict > high!
+            k.push(0x00);
+            Some(k)
+        }
+    };
+    let high_key = match &bounds.1 {
+        Bound::Unbounded => None,
+        Bound::Included(v) => {
+            let sv = to_storage_value(Some(v));
+            Some(encode_index_prefix_high(&[(&sv, false)]))
+        }
+        Bound::Excluded(v) => {
+            let sv = to_storage_value(Some(v));
+            // Strictly less than (v, i64::MIN).
+            let mut k = encode_index_prefix_low(&[(&sv, false)]);
+            // Decrement big-endian key by 1 if possible; simplest exact bound:
+            // check `< low` cleanly inside scan. Let's decrement byte-wise!
+            if decrement_bytes(&mut k) {
+                Some(k)
+            } else {
+                return Ok(Vec::new());
+            }
+        }
+    };
+
+    if let (Some(lo), Some(hi)) = (&low_key, &high_key) {
+        if lo.as_slice() > hi.as_slice() {
+            return Ok(Vec::new());
+        }
+    }
+
+    index_scan_raw_range(
+        reader,
+        root,
+        low_key.as_deref(),
+        high_key.as_deref(),
+        descending,
+        limit,
+    )
+}
+
+fn decrement_bytes(bytes: &mut [u8]) -> bool {
+    for b in bytes.iter_mut().rev() {
+        if *b > 0 {
+            *b -= 1;
+            return true;
+        }
+        *b = 0xFF;
+    }
+    false
+}
+
+pub(crate) fn index_scan_raw_range<R: PageReader>(
+    reader: &R,
+    root: PageId,
+    low: Option<&[u8]>,
+    high: Option<&[u8]>,
+    descending: bool,
+    limit: usize,
+) -> Result<Vec<RowId>, FerrousDBError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if !descending {
+        let mut cur = match low {
+            Some(lo) => IndexBTree::cursor_seek_ge(reader, root, lo)?,
+            None => IndexBTree::cursor_first(reader, root)?,
+        };
+        while out.len() < limit {
+            let Some(k) = cur.current(reader)? else {
+                break;
+            };
+            if let Some(hi) = high {
+                if k.as_slice() > hi {
+                    break;
+                }
+            }
+            out.push(decode_index_entry_rowid(&k)?);
+            cur.next(reader)?;
+        }
+    } else {
+        let mut cur = match high {
+            Some(hi) => IndexBTree::cursor_seek_le(reader, root, hi)?,
+            None => IndexBTree::cursor_last(reader, root)?,
+        };
+        while out.len() < limit {
+            let Some(k) = cur.current(reader)? else {
+                break;
+            };
+            if let Some(lo) = low {
+                if k.as_slice() < lo {
+                    break;
+                }
+            }
+            out.push(decode_index_entry_rowid(&k)?);
+            cur.prev(reader)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Rebuilds an `IndexBTree` from scratch by streaming all rows of `table`.
+pub(crate) fn populate_named_index(
+    tx: &mut PagedWriteTx,
+    table: &TableMeta,
+    index: &mut IndexMeta,
+) -> Result<(), FerrousDBError> {
+    let empty_table = table.empty_table();
+    let empty_index = index.empty_index();
+    let reader = IndexReader::of(&empty_index, &empty_table)?;
+    let rows = table_scan_all(tx, table)?;
+    let mut count = 0u64;
+    for row in &rows {
+        if let Some(place) = reader.place(row)? {
+            let k = encode_place_key(&place, row.id);
+            if tx.index_insert(&mut index.root_page, &k)? {
+                count += 1;
+            }
+        }
+    }
+    index.entry_count = count;
+    index.dirty = true;
+    Ok(())
+}
+
+/// Rebuilds a derived PK/UNIQUE `IndexBTree` from scratch by streaming `table`.
+pub(crate) fn populate_key_index(
+    tx: &mut PagedWriteTx,
+    table: &TableMeta,
+    kidx: &mut IndexMeta,
+) -> Result<(), FerrousDBError> {
+    let rows = table_scan_all(tx, table)?;
+    let mut count = 0u64;
+    for row in &rows {
+        if let Some(place) = key_place_for_row(&kidx.key_columns, row) {
+            let k = encode_place_key(&place, row.id);
+            if tx.index_insert(&mut kidx.root_page, &k)? {
+                count += 1;
+            }
+        }
+    }
+    kidx.entry_count = count;
+    kidx.dirty = true;
+    Ok(())
+}
+
+/// Creates derived `IndexMeta` entries (and empty `IndexBTree`s) for every
+/// `PRIMARY KEY` and `UNIQUE` constraint on `table`.
+pub(crate) fn create_key_indexes_for_table(
+    tx: &mut PagedWriteTx,
+    table: &TableMeta,
+) -> Result<Vec<IndexMeta>, FerrousDBError> {
+    let mut key_cols_list: Vec<Vec<usize>> = Vec::new();
+    let mut add = |cols: Vec<usize>| {
+        if !cols.is_empty() && !key_cols_list.contains(&cols) {
+            key_cols_list.push(cols);
+        }
+    };
+    for (at, col) in table.schema.iter().enumerate() {
+        if col
+            .constraints
+            .iter()
+            .any(|c| matches!(c, Constraint::PrimaryKey | Constraint::Unique))
+        {
+            add(vec![at]);
+        }
+    }
+    for tc in &table.constraints {
+        if let TableRule::Unique(names) = &tc.rule {
+            if let Some(cols) = names
+                .iter()
+                .map(|n| table.position(n))
+                .collect::<Option<Vec<usize>>>()
+            {
+                add(cols);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(key_cols_list.len());
+    for cols in key_cols_list {
+        let oid = tx.next_object_id();
+        let root_page = tx.create_index_tree()?;
+        let keys: Vec<IndexKey> = cols
+            .iter()
+            .map(|&c| IndexKey::column(&table.schema[c].name))
+            .collect();
+        let col_names: Vec<&str> = cols
+            .iter()
+            .map(|&c| table.schema[c].name.as_str())
+            .collect();
+        out.push(IndexMeta {
+            object_id: oid,
+            name: format!("__key_{}_{}", table.name, col_names.join("_")),
+            table_name: table.name.clone(),
+            root_page,
+            keys,
+            condition: None,
+            index_type: IndexType::BTree,
+            is_internal_key: true,
+            key_columns: cols,
+            entry_count: 0,
+            dirty: true,
+        });
+    }
+    Ok(out)
+}
+
+/// Runs physical verification over the entire paged database snapshot.
+pub(crate) fn check_physical<R: PageReader>(
+    reader: &R,
+) -> Result<PhysicalIntegrityReport, FerrousDBError> {
+    verify_physical_integrity(reader).map_err(Into::into)
+}
+
+// ===========================================================================
+// Binary Catalog Meta Codecs (compact, versioned, zero JSON overhead)
+// ===========================================================================
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    put_uvarint(out, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn get_str(buf: &[u8], cur: &mut usize) -> Result<String, FerrousDBError> {
+    let len = get_uvarint(buf, cur)? as usize;
+    let end = cur
+        .checked_add(len)
+        .ok_or_else(|| StorageError::Corrupt("catalog string length overflow".into()))?;
+    if end > buf.len() {
+        return Err(StorageError::Corrupt("truncated catalog string".into()).into());
+    }
+    let s = std::str::from_utf8(&buf[*cur..end])
+        .map_err(|_| StorageError::Corrupt("invalid UTF-8 in catalog string".into()))?
+        .to_string();
+    *cur = end;
+    Ok(s)
+}
+
+fn get_byte(buf: &[u8], cur: &mut usize) -> Result<u8, FerrousDBError> {
+    if *cur >= buf.len() {
+        return Err(StorageError::Corrupt("truncated catalog byte".into()).into());
+    }
+    let b = buf[*cur];
+    *cur += 1;
+    Ok(b)
+}
+
+fn put_action(out: &mut Vec<u8>, a: Action) {
+    out.push(match a {
+        Action::Refuse => 0,
+        Action::Cascade => 1,
+        Action::SetNull => 2,
+    });
+}
+
+fn get_action(buf: &[u8], cur: &mut usize) -> Result<Action, FerrousDBError> {
+    match get_byte(buf, cur)? {
+        0 => Ok(Action::Refuse),
+        1 => Ok(Action::Cascade),
+        2 => Ok(Action::SetNull),
+        other => Err(StorageError::Corrupt(format!("unknown FK action {other}")).into()),
+    }
+}
+
+fn put_reference(out: &mut Vec<u8>, r: &Reference) {
+    put_str(out, &r.table);
+    put_str(out, &r.column);
+    put_action(out, r.on_delete);
+    put_action(out, r.on_update);
+}
+
+fn get_reference(buf: &[u8], cur: &mut usize) -> Result<Reference, FerrousDBError> {
+    let table = get_str(buf, cur)?;
+    let column = get_str(buf, cur)?;
+    let on_delete = get_action(buf, cur)?;
+    let on_update = get_action(buf, cur)?;
+    Ok(Reference {
+        table,
+        column,
+        on_delete,
+        on_update,
+    })
+}
+
+fn encode_table_meta(meta: &TableMeta) -> CatalogEntry {
+    let mut out = Vec::with_capacity(128);
+    put_uvarint(&mut out, zigzag_encode(meta.next_id));
+    put_uvarint(&mut out, meta.row_count);
+    put_uvarint(&mut out, meta.schema.len() as u64);
+    for col in &meta.schema {
+        put_str(&mut out, &col.name);
+        put_str(
+            &mut out,
+            canonical_type(&col.data_type).unwrap_or(&col.data_type),
+        );
+        put_uvarint(&mut out, col.constraints.len() as u64);
+        for c in &col.constraints {
+            match c {
+                Constraint::NotNull => out.push(1),
+                Constraint::Unique => out.push(2),
+                Constraint::PrimaryKey => out.push(3),
+                Constraint::ForeignKey(r) => {
+                    out.push(4);
+                    put_reference(&mut out, r);
+                }
+                Constraint::Check(expr) => {
+                    out.push(5);
+                    put_str(&mut out, expr);
+                }
+                Constraint::Default(val) => {
+                    out.push(6);
+                    let enc = encode_record(&[to_storage_value(Some(val))]);
+                    put_uvarint(&mut out, enc.len() as u64);
+                    out.extend_from_slice(&enc);
+                }
+                Constraint::DefaultExpression(expr) => {
+                    out.push(7);
+                    put_str(&mut out, expr);
+                }
+                Constraint::Generated(expr) => {
+                    out.push(8);
+                    put_str(&mut out, expr);
+                }
+                Constraint::Virtual(expr) => {
+                    out.push(9);
+                    put_str(&mut out, expr);
+                }
+            }
+        }
+    }
+    put_uvarint(&mut out, meta.constraints.len() as u64);
+    for tc in &meta.constraints {
+        put_str(&mut out, tc.name.as_deref().unwrap_or_default());
+        match &tc.rule {
+            TableRule::Unique(cols) => {
+                out.push(1);
+                put_uvarint(&mut out, cols.len() as u64);
+                for c in cols {
+                    put_str(&mut out, c);
+                }
+            }
+            TableRule::Check(cond) => {
+                out.push(2);
+                put_str(&mut out, cond);
+            }
+            TableRule::ForeignKey(col, r) => {
+                out.push(3);
+                put_str(&mut out, col);
+                put_reference(&mut out, r);
+            }
+        }
+    }
+    CatalogEntry {
+        object_id: meta.object_id,
+        kind: CatalogKind::Table,
+        name: meta.name.clone(),
+        root_page: meta.root_page,
+        meta_blob: out,
+    }
+}
+
+fn decode_table_meta(entry: CatalogEntry) -> Result<TableMeta, FerrousDBError> {
+    let b = &entry.meta_blob;
+    let mut cur = 0usize;
+    let next_id = zigzag_decode(get_uvarint(b, &mut cur)?);
+    let row_count = get_uvarint(b, &mut cur)?;
+    let col_count = get_uvarint(b, &mut cur)? as usize;
+    let mut schema = Vec::with_capacity(col_count);
+    for _ in 0..col_count {
+        let name = get_str(b, &mut cur)?;
+        let data_type = get_str(b, &mut cur)?;
+        let c_count = get_uvarint(b, &mut cur)? as usize;
+        let mut constraints = Vec::with_capacity(c_count);
+        for _ in 0..c_count {
+            let tag = get_byte(b, &mut cur)?;
+            let c = match tag {
+                1 => Constraint::NotNull,
+                2 => Constraint::Unique,
+                3 => Constraint::PrimaryKey,
+                4 => Constraint::ForeignKey(get_reference(b, &mut cur)?),
+                5 => Constraint::Check(get_str(b, &mut cur)?),
+                6 => {
+                    let len = get_uvarint(b, &mut cur)? as usize;
+                    let end = cur + len;
+                    if end > b.len() {
+                        return Err(StorageError::Corrupt("truncated default value".into()).into());
+                    }
+                    let mut vals = decode_record(&b[cur..end])?;
+                    cur = end;
+                    let sv = vals
+                        .pop()
+                        .ok_or_else(|| StorageError::Corrupt("empty default value".into()))?;
+                    let dt = from_storage_value(sv)?
+                        .ok_or_else(|| StorageError::Corrupt("null default value".into()))?;
+                    Constraint::Default(dt)
+                }
+                7 => Constraint::DefaultExpression(get_str(b, &mut cur)?),
+                8 => Constraint::Generated(get_str(b, &mut cur)?),
+                9 => Constraint::Virtual(get_str(b, &mut cur)?),
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unknown column constraint tag {other}"
+                    ))
+                    .into());
+                }
+            };
+            constraints.push(c);
+        }
+        schema.push(ColumnSchema {
+            name,
+            data_type,
+            constraints,
+        });
+    }
+    let tc_count = get_uvarint(b, &mut cur)? as usize;
+    let mut constraints = Vec::with_capacity(tc_count);
+    for _ in 0..tc_count {
+        let name = get_str(b, &mut cur)?;
+        let name = (!name.is_empty()).then_some(name);
+        let tag = get_byte(b, &mut cur)?;
+        let rule = match tag {
+            1 => {
+                let n = get_uvarint(b, &mut cur)? as usize;
+                let mut cols = Vec::with_capacity(n);
+                for _ in 0..n {
+                    cols.push(get_str(b, &mut cur)?);
+                }
+                TableRule::Unique(cols)
+            }
+            2 => TableRule::Check(get_str(b, &mut cur)?),
+            3 => {
+                let col = get_str(b, &mut cur)?;
+                let r = get_reference(b, &mut cur)?;
+                TableRule::ForeignKey(col, r)
+            }
+            other => {
+                return Err(
+                    StorageError::Corrupt(format!("unknown table constraint tag {other}")).into(),
+                );
+            }
+        };
+        constraints.push(TableConstraint { name, rule });
+    }
+    Ok(TableMeta {
+        object_id: entry.object_id,
+        name: entry.name,
+        root_page: entry.root_page,
+        next_id,
+        row_count,
+        schema,
+        constraints,
+        dirty: false,
+    })
+}
+
+fn encode_index_meta(meta: &IndexMeta) -> CatalogEntry {
+    let mut out = Vec::with_capacity(64);
+    put_str(&mut out, &meta.table_name);
+    out.push(match meta.index_type {
+        IndexType::BTree => 1,
+        IndexType::Hash => 2,
+    });
+    out.push(u8::from(meta.is_internal_key));
+    put_uvarint(&mut out, meta.entry_count);
+    put_uvarint(&mut out, meta.key_columns.len() as u64);
+    for &c in &meta.key_columns {
+        put_uvarint(&mut out, c as u64);
+    }
+    put_uvarint(&mut out, meta.keys.len() as u64);
+    for k in &meta.keys {
+        let (tag, text) = match &k.on {
+            IndexedValue::Column(s) => (0u8, s.as_str()),
+            IndexedValue::Expression(s) => (2u8, s.as_str()),
+        };
+        out.push(tag + u8::from(k.descending));
+        put_str(&mut out, text);
+    }
+    put_str(&mut out, meta.condition.as_deref().unwrap_or_default());
+    CatalogEntry {
+        object_id: meta.object_id,
+        kind: CatalogKind::Index,
+        name: meta.name.clone(),
+        root_page: meta.root_page,
+        meta_blob: out,
+    }
+}
+
+fn decode_index_meta(entry: CatalogEntry) -> Result<IndexMeta, FerrousDBError> {
+    let b = &entry.meta_blob;
+    let mut cur = 0usize;
+    let table_name = get_str(b, &mut cur)?;
+    let index_type = match get_byte(b, &mut cur)? {
+        1 => IndexType::BTree,
+        2 => IndexType::Hash,
+        other => {
+            return Err(StorageError::Corrupt(format!("unknown index type {other}")).into());
+        }
+    };
+    let is_internal_key = get_byte(b, &mut cur)? != 0;
+    let entry_count = get_uvarint(b, &mut cur)?;
+    let kc_len = get_uvarint(b, &mut cur)? as usize;
+    let mut key_columns = Vec::with_capacity(kc_len);
+    for _ in 0..kc_len {
+        key_columns.push(get_uvarint(b, &mut cur)? as usize);
+    }
+    let k_len = get_uvarint(b, &mut cur)? as usize;
+    let mut keys = Vec::with_capacity(k_len);
+    for _ in 0..k_len {
+        let tag = get_byte(b, &mut cur)?;
+        let text = get_str(b, &mut cur)?;
+        let descending = (tag & 1) != 0;
+        let on = match tag >> 1 {
+            0 => IndexedValue::Column(text),
+            1 => IndexedValue::Expression(text),
+            _ => {
+                return Err(StorageError::Corrupt(format!("unknown index key tag {tag}")).into());
+            }
+        };
+        keys.push(IndexKey { on, descending });
+    }
+    let cond = get_str(b, &mut cur)?;
+    let condition = (!cond.is_empty()).then_some(cond);
+    Ok(IndexMeta {
+        object_id: entry.object_id,
+        name: entry.name,
+        table_name,
+        root_page: entry.root_page,
+        keys,
+        condition,
+        index_type,
+        is_internal_key,
+        key_columns,
+        entry_count,
+        dirty: false,
+    })
+}
+
+fn encode_view_meta(meta: &ViewMeta) -> CatalogEntry {
+    let mut out = Vec::with_capacity(64);
+    put_uvarint(&mut out, meta.view.columns.len() as u64);
+    for col in &meta.view.columns {
+        put_str(&mut out, col);
+    }
+    put_str(&mut out, &meta.view.query);
+    CatalogEntry {
+        object_id: meta.object_id,
+        kind: CatalogKind::View,
+        name: meta.view.name.clone(),
+        root_page: NO_PAGE,
+        meta_blob: out,
+    }
+}
+
+fn decode_view_meta(entry: CatalogEntry) -> Result<ViewMeta, FerrousDBError> {
+    let b = &entry.meta_blob;
+    let mut cur = 0usize;
+    let n = get_uvarint(b, &mut cur)? as usize;
+    let mut columns = Vec::with_capacity(n);
+    for _ in 0..n {
+        columns.push(get_str(b, &mut cur)?);
+    }
+    let query = get_str(b, &mut cur)?;
+    Ok(ViewMeta {
+        object_id: entry.object_id,
+        view: View {
+            name: entry.name,
+            columns,
+            query,
+        },
+        dirty: false,
+    })
+}
+
+fn encode_trigger_meta(meta: &TriggerMeta) -> CatalogEntry {
+    let mut out = Vec::with_capacity(64);
+    put_str(&mut out, &meta.trigger.table);
+    match &meta.trigger.event {
+        TriggerEvent::Insert => {
+            out.push(1);
+            put_uvarint(&mut out, 0);
+        }
+        TriggerEvent::Update(cols) => {
+            out.push(2);
+            put_uvarint(&mut out, cols.len() as u64);
+            for c in cols {
+                put_str(&mut out, c);
+            }
+        }
+        TriggerEvent::Delete => {
+            out.push(3);
+            put_uvarint(&mut out, 0);
+        }
+    }
+    put_uvarint(&mut out, meta.trigger.body.len() as u64);
+    for stmt in &meta.trigger.body {
+        put_str(&mut out, stmt);
+    }
+    put_str(
+        &mut out,
+        meta.trigger.condition.as_deref().unwrap_or_default(),
+    );
+    CatalogEntry {
+        object_id: meta.object_id,
+        kind: CatalogKind::Trigger,
+        name: meta.trigger.name.clone(),
+        root_page: NO_PAGE,
+        meta_blob: out,
+    }
+}
+
+fn decode_trigger_meta(entry: CatalogEntry) -> Result<TriggerMeta, FerrousDBError> {
+    let b = &entry.meta_blob;
+    let mut cur = 0usize;
+    let table = get_str(b, &mut cur)?;
+    let kind = get_byte(b, &mut cur)?;
+    let col_n = get_uvarint(b, &mut cur)? as usize;
+    let mut cols = Vec::with_capacity(col_n);
+    for _ in 0..col_n {
+        cols.push(get_str(b, &mut cur)?);
+    }
+    let event = match kind {
+        1 => TriggerEvent::Insert,
+        2 => TriggerEvent::Update(cols),
+        3 => TriggerEvent::Delete,
+        other => {
+            return Err(StorageError::Corrupt(format!("unknown trigger event {other}")).into());
+        }
+    };
+    let stmt_n = get_uvarint(b, &mut cur)? as usize;
+    let mut body = Vec::with_capacity(stmt_n);
+    for _ in 0..stmt_n {
+        body.push(get_str(b, &mut cur)?);
+    }
+    let cond = get_str(b, &mut cur)?;
+    let condition = (!cond.is_empty()).then_some(cond);
+    Ok(TriggerMeta {
+        object_id: entry.object_id,
+        trigger: Trigger {
+            name: entry.name,
+            table,
+            event,
+            condition,
+            body,
+        },
+        dirty: false,
+    })
+}
+
+// ===========================================================================
+// Deterministic FerrousDB <-> Format v2 Paged Conversion
+// ===========================================================================
+
+/// Serializes an in-memory [`FerrousDB`] deterministically into Format v2
+/// paged bytes. Equal databases always produce byte-for-byte identical output.
+pub(crate) fn encode_ferrous_db_v2(db: &FerrousDB) -> Result<Vec<u8>, FerrousDBError> {
+    let mut table_names: Vec<&str> = db.tables.keys().map(String::as_str).collect();
+    table_names.sort_unstable();
+
+    for &name in &table_names {
+        let table = &db.tables[name];
+        let mut prev_id = 0i64;
+        for row in &table.rows {
+            if row.id <= prev_id || row.id >= table.next_id {
+                return Err(FerrousDBError::CorruptDatabase {
+                    path: name.to_string(),
+                    reason: format!(
+                        "table '{name}' has out-of-order or invalid row id {}",
+                        row.id
+                    ),
+                });
+            }
+            if row.values.len() != table.schema.len() {
+                return Err(FerrousDBError::CorruptDatabase {
+                    path: name.to_string(),
+                    reason: format!(
+                        "table '{name}' row {} has {} values, expected {}",
+                        row.id,
+                        row.values.len(),
+                        table.schema.len()
+                    ),
+                });
+            }
+            prev_id = row.id;
+        }
+    }
+
+    let backend = PagedBackend::open_memory(OpenOptions::default())?;
+    let mut tx = backend.begin_write()?;
+    let mut cat = CatalogState::load(&tx)?;
+
+    for &name in &table_names {
+        let table = &db.tables[name];
+        let oid = tx.next_object_id();
+        let mut root_page = tx.create_table_tree()?;
+        for row in &table.rows {
+            let encoded = encode_table_row(&table.schema, row);
+            tx.table_put(&mut root_page, row.id, &encoded)?;
+        }
+        let meta = TableMeta {
+            object_id: oid,
+            name: name.to_string(),
+            root_page,
+            next_id: table.next_id,
+            row_count: table.rows.len() as u64,
+            schema: table.schema.clone(),
+            constraints: table.constraints.clone(),
+            dirty: true,
+        };
+        let mut kidxs = create_key_indexes_for_table(&mut tx, &meta)?;
+        for kidx in &mut kidxs {
+            for row in &table.rows {
+                if let Some(place) = key_place_for_row(&kidx.key_columns, row) {
+                    let key = encode_place_key(&place, row.id);
+                    tx.index_insert(&mut kidx.root_page, &key)?;
+                    kidx.entry_count += 1;
+                }
+            }
+        }
+        for kidx in kidxs {
+            cat.key_indexes.insert(kidx.object_id, kidx);
+        }
+        cat.tables.insert(name.to_string(), meta);
+    }
+
+    let mut index_names: Vec<&str> = db.indexes.keys().map(String::as_str).collect();
+    index_names.sort_unstable();
+    for &name in &index_names {
+        let idx = &db.indexes[name];
+        let oid = tx.next_object_id();
+        let mut root_page = tx.create_index_tree()?;
+        let mut entry_count = 0u64;
+        if let Some(table) = db.tables.get(idx.table_name()) {
+            if let Ok(reader) = IndexReader::of(idx, table) {
+                for row in &table.rows {
+                    if let Ok(Some(place)) = reader.place(row) {
+                        let key = encode_place_key(&place, row.id);
+                        tx.index_insert(&mut root_page, &key)?;
+                        entry_count += 1;
+                    }
+                }
+            }
+        }
+        let meta = IndexMeta {
+            object_id: oid,
+            name: name.to_string(),
+            table_name: idx.table_name().to_string(),
+            root_page,
+            index_type: *idx.index_type(),
+            keys: idx.keys().to_vec(),
+            condition: idx.condition().map(ToString::to_string),
+            is_internal_key: false,
+            key_columns: Vec::new(),
+            entry_count,
+            dirty: true,
+        };
+        cat.indexes.insert(name.to_string(), meta);
+    }
+
+    let mut view_names: Vec<&str> = db.views.keys().map(String::as_str).collect();
+    view_names.sort_unstable();
+    for &name in &view_names {
+        let oid = tx.next_object_id();
+        cat.views.insert(
+            name.to_string(),
+            ViewMeta {
+                object_id: oid,
+                view: db.views[name].clone(),
+                dirty: true,
+            },
+        );
+    }
+
+    let mut trigger_names: Vec<&str> = db.triggers.keys().map(String::as_str).collect();
+    trigger_names.sort_unstable();
+    for &name in &trigger_names {
+        let oid = tx.next_object_id();
+        let mut trig = db.triggers[name].clone();
+        trig.name = name.to_string();
+        cat.triggers.insert(
+            name.to_string(),
+            TriggerMeta {
+                object_id: oid,
+                trigger: trig,
+                dirty: true,
+            },
+        );
+    }
+
+    cat.flush(&mut tx)?;
+    tx.commit()?;
+    backend.to_bytes()
+}
+
+/// Materializes a complete [`FerrousDB`] snapshot from any validated
+/// [`PageReader`] (used by both [`decode_ferrous_db_v2`] and WAL replay).
+pub(crate) fn materialize_all_from_reader<R: PageReader>(
+    reader: &R,
+    path: &str,
+) -> Result<FerrousDB, FerrousDBError> {
+    let map_err = |err: FerrousDBError| match err {
+        FerrousDBError::CorruptDatabase { reason, .. } => FerrousDBError::CorruptDatabase {
+            path: path.to_string(),
+            reason,
+        },
+        other => FerrousDBError::CorruptDatabase {
+            path: path.to_string(),
+            reason: other.to_string(),
+        },
+    };
+    let cat = CatalogState::load(reader).map_err(map_err)?;
+    let mut db = FerrousDB::in_memory();
+
+    for (name, meta) in &cat.tables {
+        let mut table = meta.empty_table();
+        let rows = table_scan_all(reader, meta).map_err(map_err)?;
+        table.rows = rows;
+        table.next_id = meta.next_id;
+        table.rebuild_keys();
+        db.tables.insert(name.clone(), table);
+    }
+
+    for (name, meta) in &cat.indexes {
+        let mut idx = meta.empty_index();
+        if let Some(table) = db.tables.get(&meta.table_name) {
+            idx.rebuild(table);
+        }
+        db.indexes.insert(name.clone(), idx);
+    }
+
+    for (name, meta) in &cat.views {
+        db.views.insert(name.clone(), meta.view.clone());
+    }
+
+    for (name, meta) in &cat.triggers {
+        db.triggers.insert(name.clone(), meta.trigger.clone());
+    }
+
+    Ok(db)
+}
+
+/// Decodes Format v2 paged bytes into an in-memory [`FerrousDB`], validating
+/// header version, exact byte length, every page CRC-32C, and B+Tree structure.
+pub(crate) fn decode_ferrous_db_v2(
+    bytes: &[u8],
+    path: impl ToString,
+) -> Result<FerrousDB, FerrousDBError> {
+    let path_str = path.to_string();
+    let corrupt = |reason: String| FerrousDBError::CorruptDatabase {
+        path: path_str.clone(),
+        reason,
+    };
+
+    let header = DbHeader::decode(bytes).map_err(|err| match err {
+        StorageError::UnsupportedVersion { found, supported } if found > supported => {
+            FerrousDBError::NewerDatabase {
+                path: path_str.clone(),
+                version: found,
+            }
+        }
+        other => corrupt(other.to_string()),
+    })?;
+
+    let expected_len = (header.total_pages as usize).checked_mul(header.page_size as usize);
+    if expected_len != Some(bytes.len()) {
+        return Err(corrupt(format!(
+            "file length {} does not match header page count {} (page size {})",
+            bytes.len(),
+            header.total_pages,
+            header.page_size
+        )));
+    }
+
+    let opts = OpenOptions {
+        read_only: true,
+        ..OpenOptions::default()
+    };
+    let backend = PagedBackend::open_memory_bytes(bytes.to_vec(), opts)
+        .map_err(|e| corrupt(e.to_string()))?;
+    let view = backend.begin_read().map_err(|e| corrupt(e.to_string()))?;
+    check_physical(&view).map_err(|e| corrupt(e.to_string()))?;
+    materialize_all_from_reader(&view, &path_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paged_catalog_rows_and_indexes_roundtrip() {
+        let backend = PagedBackend::open_memory(OpenOptions::default()).unwrap();
+        let mut tx = backend.begin_write().unwrap();
+        let mut cat = CatalogState::load(&tx).unwrap();
+
+        let t_oid = tx.next_object_id();
+        let t_root = tx.create_table_tree().unwrap();
+        let mut table = TableMeta {
+            object_id: t_oid,
+            name: "items".into(),
+            root_page: t_root,
+            next_id: 1,
+            row_count: 0,
+            schema: vec![
+                ColumnSchema::with_constraints(
+                    "id".into(),
+                    "INTEGER".into(),
+                    vec![Constraint::PrimaryKey],
+                ),
+                ColumnSchema::new("name".into(), "TEXT".into()),
+            ],
+            constraints: Vec::new(),
+            dirty: true,
+        };
+        let mut kidxs = create_key_indexes_for_table(&mut tx, &table).unwrap();
+        let mut pk_idx = kidxs.pop().unwrap();
+
+        for i in 1..=50i64 {
+            let row = Row {
+                id: i,
+                values: vec![
+                    Some(DataType::Integer(i * 10)),
+                    Some(DataType::Text(format!("item-{i}"))),
+                ],
+            };
+            let bytes = encode_table_row(&table.schema, &row);
+            tx.table_put(&mut table.root_page, row.id, &bytes).unwrap();
+            let place = key_place_for_row(&pk_idx.key_columns, &row).unwrap();
+            let key = encode_place_key(&place, row.id);
+            tx.index_insert(&mut pk_idx.root_page, &key).unwrap();
+            table.next_id = i + 1;
+            table.row_count += 1;
+            pk_idx.entry_count += 1;
+        }
+        cat.tables.insert(table.name.clone(), table);
+        cat.key_indexes.insert(pk_idx.object_id, pk_idx);
+        cat.flush(&mut tx).unwrap();
+        tx.commit().unwrap();
+
+        // Read back through a fresh ReadView and verify physical integrity!
+        let view = backend.begin_read().unwrap();
+        let report = check_physical(&view).unwrap();
+        assert_eq!(report.catalog_entries, 2);
+        let loaded = CatalogState::load(&view).unwrap();
+        let t = &loaded.tables["items"];
+        assert_eq!(t.row_count, 50);
+        let pk = loaded.key_index_on("items", &[0]).unwrap();
+        let found = index_find_eq(&view, pk.root_page, &DataType::Integer(250)).unwrap();
+        assert_eq!(found, vec![25]);
+        let row = table_get_row(&view, t, 25).unwrap().unwrap();
+        assert_eq!(row.get(1), Some(&DataType::Text("item-25".into())));
+    }
+}

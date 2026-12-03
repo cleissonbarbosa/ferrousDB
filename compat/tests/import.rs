@@ -7,7 +7,7 @@ use std::{
 };
 
 use ferrous_compat::import::import;
-use ferrous_db::FerrousDB;
+use ferrous_db::Database;
 use rusqlite::Connection;
 
 /// A directory of its own, removed with what is in it when dropped.
@@ -129,7 +129,7 @@ fn a_database_ferrous_takes_whole_is_written_once_and_the_same() {
     assert!(report.is_whole(), "{report}");
     assert!(report.to_string().contains("copied into"), "{report}");
 
-    let db = FerrousDB::open(&target).unwrap();
+    let db = Database::open(&target).unwrap().connect();
     assert_eq!(db.query("SELECT * FROM a").unwrap().rows.len(), 2);
     assert_eq!(db.query("SELECT id FROM cheap").unwrap().rows.len(), 1);
     drop(db);

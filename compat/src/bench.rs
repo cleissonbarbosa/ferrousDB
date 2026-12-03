@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ferrous_db::{params, FerrousDB};
+use ferrous_db::{params, Database};
 use rusqlite::{params as sqlite_params, Connection, Params};
 
 pub struct Options {
@@ -137,7 +137,8 @@ fn time_size(
     });
 
     let sqlite = open_sqlite(&sqlite_path).map_err(|err| error(&err))?;
-    let mut ferrous = FerrousDB::open(&ferrous_path).map_err(|err| error(&err))?;
+    let ferrous_db = Database::open(&ferrous_path).map_err(|err| error(&err))?;
+    let mut ferrous = ferrous_db.connect();
     let key = |run: usize| ((run * 7_919) % size + 1) as i64;
 
     eprintln!("{} orders: queries", thousands(size));
@@ -193,7 +194,7 @@ fn time_size(
             let started = Instant::now();
             black_box(
                 prepared
-                    .query(&ferrous, values.iter().copied())
+                    .query_on(&ferrous, values.iter().copied())
                     .map_err(|err| error(&err))?,
             );
             ferrous_times.push(started.elapsed());
@@ -236,7 +237,7 @@ fn time_size(
 
             let started = Instant::now();
             prepared
-                .execute(&mut ferrous, params![id])
+                .execute_on(&mut ferrous, params![id])
                 .map_err(|err| error(&err))?;
             ferrous_times.push(started.elapsed());
         }
@@ -250,6 +251,7 @@ fn time_size(
     eprintln!("{} orders: opening", thousands(size));
     drop(sqlite);
     drop(ferrous);
+    drop(ferrous_db);
     let count = "SELECT count(*) FROM orders";
     let mut sqlite_times = Vec::new();
     let mut ferrous_times = Vec::new();
@@ -264,9 +266,11 @@ fn time_size(
         sqlite_times.push(started.elapsed());
 
         let started = Instant::now();
-        let ferrous = FerrousDB::open(&ferrous_path).map_err(|err| error(&err))?;
-        black_box(ferrous.query(count).map_err(|err| error(&err))?);
-        drop(ferrous);
+        let db = Database::open(&ferrous_path).map_err(|err| error(&err))?;
+        let conn = db.connect();
+        black_box(conn.query(count).map_err(|err| error(&err))?);
+        drop(conn);
+        drop(db);
         ferrous_times.push(started.elapsed());
     }
     lines.push(Line {
@@ -327,23 +331,24 @@ fn load_sqlite(path: &Path, size: usize) -> rusqlite::Result<()> {
 }
 
 fn load_ferrous(path: &Path, size: usize) -> Result<(), ferrous_db::FerrousDBError> {
-    let mut db = FerrousDB::open(path)?;
-    db.execute("BEGIN")?;
+    let db = Database::open(path)?;
+    let mut conn = db.connect();
+    conn.execute("BEGIN")?;
     for sql in SCHEMA {
-        db.execute(sql)?;
+        conn.execute(sql)?;
     }
     let customers = (size / 10).max(1);
-    let insert = db.prepare(CUSTOMER)?;
+    let insert = conn.prepare(CUSTOMER)?;
     for index in 1..=customers {
         let (id, name, city) = customer(index);
-        insert.execute(&mut db, params![id, name, city])?;
+        insert.execute_on(&mut conn, params![id, name, city])?;
     }
-    let insert = db.prepare(ORDER)?;
+    let insert = conn.prepare(ORDER)?;
     for index in 1..=size {
         let (id, customer, total, status) = order(index, customers);
-        insert.execute(&mut db, params![id, customer, total, status])?;
+        insert.execute_on(&mut conn, params![id, customer, total, status])?;
     }
-    db.execute("COMMIT")?;
+    conn.execute("COMMIT")?;
     Ok(())
 }
 

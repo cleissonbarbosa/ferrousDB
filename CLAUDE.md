@@ -2,14 +2,14 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-FerrousDB is an educational SQL database inspired by SQLite: the whole database lives in memory and is saved to one file.
+FerrousDB is an embedded SQL database inspired by SQLite, built on a Format v2 paged B+Tree + Write-Ahead Log (WAL) storage engine.
 
-## Four Cargo workspaces
+## Workspaces
 
-- **Root** — crate `ferrous_db`: the library (`src/lib.rs`, `src/core/`) and the shell binary `ferrousdb` (`src/bin/repl/`).
-- **`gui/`** — crate `ferrous_gui`, binary `ferrousdb-gui` (egui/eframe). It declares its own `[workspace]`, with its own `Cargo.lock` and `target/`, and depends on the engine by path.
-- **`compat/`** — crate `ferrous_compat`, binary `ferrous-compat`: the same SQL run in SQLite (`rusqlite`, which builds SQLite from its source) and in FerrousDB. Also its own `[workspace]`, so SQLite never enters the engine's lock file. Not published, so it has no version.
-- **`fuzz/`** — crate `ferrous_fuzz`: the `cargo fuzz` targets of the engine. Its own `[workspace]` too, so libFuzzer never enters the engine's lock file. It needs a nightly toolchain and `cargo install cargo-fuzz --locked`. Not published.
+- **Root (`Cargo.toml`)** — 5 crates: `ferrous_storage` (`crates/ferrous-storage/`), `ferrous_db` (`src/`, organized into 7 domain modules under `src/core/`: `parser/`, `expr/`, `schema/`, `query/`, `engine/`, `search/`, `runtime/`), `ferrous_cli` (`crates/ferrous-cli/`, binary `ferrousdb`), `ferrous_ffi` (`crates/ferrous-ffi/`, C-ABI), and `ferrous_wasm` (`crates/ferrous-wasm/`, `wasm32-unknown-unknown`).
+- **`gui/`** — crate `ferrous_gui`, binary `ferrousdb-gui` (egui/eframe). Separate `[workspace]`, with its own `Cargo.lock` and `target/`.
+- **`compat/`** — crate `ferrous_compat`, binary `ferrous-compat`: differential SQLite 3.54.1 compatibility suite, importer, benchmarks, and randomized fuzzer. Separate `[workspace]`.
+- **`fuzz/`** — crate `ferrous_fuzz`: `cargo fuzz` targets (nightly) and helpers (stable). Separate `[workspace]`.
 
 Cargo commands run at the root never build or test `gui/`, `compat/` or `fuzz/`. They use the library's public API (the re-exports in `src/lib.rs`), so after changing a public signature, also build them.
 
@@ -81,7 +81,7 @@ cargo fuzz tmin --sanitizer none statements artifacts/statements/crash-...   # t
 - `tests/*.rs` are integration tests, each with `mod common;` (`tests/common/mod.rs`: `TempDir`, a seeded `Rng`, `run_all`, child-process helpers).
 - Randomized tests have fixed seeds and print the seed on failure. `FERROUS_TEST_SEED=n` picks another sequence and `FERROUS_TEST_ROUNDS=n` multiplies their length. `tests/model.rs` checks random statements against a small model kept in plain vectors.
 - `compat/tests/random.rs` runs random statements in SQLite and in FerrousDB (`compat/src/random/`: `generate/` writes them, `twin.rs` runs them in both and undoes in SQLite what FerrousDB refused, `reduce.rs` cuts a difference down). It fails on a panic, on what FerrousDB runs and SQLite refuses, on what FerrousDB refuses and SQLite runs unless it is a `random::Refusal` (one that `docs/sql.md` makes on purpose, told by its message), and on other rows, column names, counts, tables, names of indexes, views and triggers, or transaction. It prints the seed (and `FERROUS_TEST_ROUNDS`) and the fewest statements that still differ the same way, which `ferrous-compat run --twin` runs again as the test does. The generator writes only the part of SQL both read the same way. A difference it keeps finding is a `random::Known`, with why: one that is deliberate is left out by name in `AVOIDED`, never by loosening the comparison; a bug is reported, and left out by name only until it is fixed. After a change to SQL behavior, look at whether a `Known` can go.
-- `tests/repl.rs` and `tests/repl_shell.rs` run the real binary (`CARGO_BIN_EXE_ferrousdb`).
+- `crates/ferrous-cli/tests/` (`repl.rs`, `repl_shell.rs`, `shell_integration.rs`, `cloud_resources.rs`) run the real binary (`CARGO_BIN_EXE_ferrousdb`).
 - What can only be seen from outside, such as a stack overflow, is tested by running the same test binary as a child process (`common::child`, `say`, `run`).
 - The one `#[ignore]` in `tests/durability.rs` documents a known bug: a clone of a `FerrousDB` and the original save over each other.
 - GUI: `gui/tests/*.rs` drive the whole `App` without a display through `egui_kittest` with wgpu (`gui/tests/common`: `shop_window`, `settle`), and compare the window with PNGs in `gui/tests/snapshots/`. The images depend on the graphics driver, so CI skips these tests and most snapshots are local, ignored by git.

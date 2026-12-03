@@ -101,6 +101,11 @@ pub enum SQLCommand {
         query: Select,
     },
     SelectFrom(Select),
+    /// Extended `SELECT` handled by the advanced relational engine: CTEs
+    /// (`WITH [RECURSIVE]`), set operations (`UNION`/`INTERSECT`/`EXCEPT`),
+    /// subqueries (`FROM (...)`, `IN (...)`, `EXISTS (...)`, scalar),
+    /// `RIGHT`/`FULL JOIN`, and window functions (`OVER (...)`).
+    ExtendedQuery(String),
     /// `EXPLAIN QUERY PLAN` of a `SELECT`: how it reads each table, without
     /// running it.
     ExplainQueryPlan(Select),
@@ -120,6 +125,8 @@ pub enum SQLCommand {
         set: bool,
     },
     Begin,
+    /// `BEGIN CONCURRENT`: optimistic MVCC write transaction (First-Committer-Wins).
+    BeginConcurrent,
     Commit,
     Rollback,
     Savepoint {
@@ -130,5 +137,24 @@ pub enum SQLCommand {
     },
     Release {
         name: String,
+    },
+    /// `ANALYZE [table]`: collects column/table statistics for cost-based query optimization.
+    Analyze {
+        table: Option<String>,
+    },
+    /// `CREATE FULLTEXT INDEX [IF NOT EXISTS] name ON table (column)`.
+    CreateFullTextIndex {
+        name: String,
+        table: String,
+        column: String,
+        if_not_exists: bool,
+    },
+    /// `CREATE VECTOR INDEX [IF NOT EXISTS] name ON table (column) [USING cosine|l2]`.
+    CreateVectorIndex {
+        name: String,
+        table: String,
+        column: String,
+        metric: String,
+        if_not_exists: bool,
     },
 }

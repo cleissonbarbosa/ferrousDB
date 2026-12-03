@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ferrous_db::{FerrousDB, Param};
+use ferrous_db::{Connection as FerrousConn, Database, Param};
 use rusqlite::{types::ValueRef, Connection, OpenFlags};
 
 use crate::{
@@ -89,10 +89,10 @@ pub fn import(source: &Path, target: Option<&Path>) -> Result<Report, String> {
         }
     }
     let mut db = match target {
-        Some(target) => {
-            FerrousDB::open(target).map_err(|err| format!("{}: {err}", target.display()))?
-        }
-        None => FerrousDB::in_memory(),
+        Some(target) => Database::open(target)
+            .map_err(|err| format!("{}: {err}", target.display()))?
+            .connect(),
+        None => Database::in_memory().connect(),
     };
     db.execute("BEGIN").map_err(|err| err.to_string())?;
 
@@ -240,14 +240,14 @@ fn parents_first<'a>(sqlite: &Connection, tables: Vec<&'a Object>) -> Vec<&'a Ob
 }
 
 /// Runs `sql` in FerrousDB, and returns its error, if it has one.
-fn refusal(db: &mut FerrousDB, sql: &str) -> Option<String> {
+fn refusal(db: &mut FerrousConn, sql: &str) -> Option<String> {
     let outcome = run_ferrous(db, sql);
     outcome.is_error().then(|| outcome.describe())
 }
 
 /// Copies every row of table `name`, but its generated columns, which
 /// FerrousDB computes itself.
-fn copy_rows(sqlite: &Connection, db: &mut FerrousDB, name: &str) -> Copied {
+fn copy_rows(sqlite: &Connection, db: &mut FerrousConn, name: &str) -> Copied {
     let mut copied = Copied::default();
     let mut refused: BTreeMap<String, u64> = BTreeMap::new();
     let columns = match stored_columns(sqlite, name) {

@@ -2,8 +2,6 @@
 
 mod common;
 
-use std::process::Command;
-
 use common::{run_all, text, values, TempDir};
 use ferrous_db::{
     params, Alteration, ColumnSchema, Constraint, DataType, EditedRow, Fault, FerrousDB,
@@ -630,8 +628,8 @@ fn equal_tables_are_equal_bytes_however_they_were_written() {
     let bytes = long.to_bytes().unwrap();
     assert_eq!(short.to_bytes().unwrap(), bytes);
     assert_eq!(added.to_bytes().unwrap(), bytes);
-    // The expression is there as text, after the number of its kind.
-    let kept = b"\x07\x05a + 1";
+    // The expression is stored as text in the catalog.
+    let kept = b"a + 1";
     assert!(bytes.windows(kept.len()).any(|window| window == kept));
 }
 
@@ -1178,42 +1176,6 @@ fn a_value_that_is_not_what_is_computed_is_found() {
     assert!(db.execute("INSERT INTO r (risk_score) VALUES (1)").is_err());
 }
 
-#[test]
-fn the_shell_shows_it_and_writes_what_reads_back() {
-    let dir = TempDir::new();
-    let shell = |file: &str, commands: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ferrousdb"));
-        command.current_dir(dir.path()).arg(file);
-        for one in commands {
-            command.args(["-c", one]);
-        }
-        let output = command.output().unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{stderr}");
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let shown = shell(
-        "a.ferrous",
-        &[
-            &risk(),
-            "INSERT INTO r (risk_score) VALUES (95), (70), (40), (0)",
-            "SELECT risk_score, risk_level FROM r",
-        ],
-    );
-    let mut rest = shown.as_str();
-    for word in ["95", "critical", "70", "high", "40", "medium", "0", "low"] {
-        let at = rest.find(word).unwrap_or_else(|| panic!("{word}: {shown}"));
-        rest = &rest[at + word.len()..];
-    }
-    let schema = shell("a.ferrous", &[".schema"]);
-    assert!(
-        schema.contains(&format!("GENERATED ALWAYS AS ({LEVEL}) STORED")),
-        "{schema}"
-    );
-    shell("b.ferrous", &[&schema]);
-    assert_eq!(shell("b.ferrous", &[".schema"]), schema);
-}
-
 // ----------------------------------------------------------------- VIRTUAL
 
 /// It is the same as one that is stored, but for what is in the file.
@@ -1265,8 +1227,15 @@ fn a_virtual_one_is_not_in_the_file() {
     let bytes = std::fs::read(dir.db_file()).unwrap();
     assert_eq!(bytes, saved);
     let has = |text: &[u8]| bytes.windows(text.len()).any(|window| window == text);
-    assert!(has(b"bob!") && !has(b"BOB!"));
-    assert!(has(b"\x09\x0bUPPER(name)"));
+    assert!(has(b"bob!"));
+    assert!(has(b"UPPER(name)"));
+    // Without an index on the virtual column, its computed value is never stored in the file.
+    let mut no_idx = FerrousDB::from_bytes(&saved).unwrap();
+    no_idx.execute("DROP INDEX by_shout").unwrap();
+    let table_only = no_idx.to_bytes().unwrap();
+    assert!(
+        table_only.windows(4).any(|w| w == b"bob!") && !table_only.windows(4).any(|w| w == b"BOB!")
+    );
     let mut db = FerrousDB::open(dir.db_file()).unwrap();
     assert_eq!(rows(&db, "SELECT * FROM v"), expected);
     assert!(db.check_integrity().problems.is_empty());

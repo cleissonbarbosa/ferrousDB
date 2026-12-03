@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use ferrous_db::FerrousDB;
+use ferrous_db::{Connection as FerrousConn, Database};
 use rusqlite::Connection;
 
 use crate::outcome::{query_ferrous, run_ferrous, run_sqlite, run_sqlite_and_tell, Outcome};
@@ -144,7 +144,7 @@ pub fn is_ordered(sql: &str) -> bool {
 /// A database in each engine, with the same statements run in both.
 pub struct Pair {
     pub sqlite: Connection,
-    pub ferrous: FerrousDB,
+    pub ferrous: FerrousConn,
     /// The tables that differ, as the last statement left them.
     differing: BTreeSet<String>,
     /// Whether a statement that may have changed something was not the same.
@@ -156,7 +156,7 @@ impl Pair {
     pub fn in_memory() -> Pair {
         Pair {
             sqlite: Connection::open_in_memory().expect("SQLite opens a database in memory"),
-            ferrous: FerrousDB::in_memory(),
+            ferrous: Database::in_memory().connect(),
             differing: BTreeSet::new(),
             differed: false,
         }
@@ -208,15 +208,17 @@ impl Pair {
 
 /// The tables of either that are not in the other, or not with the same
 /// columns and rows.
-pub fn differing_tables(sqlite: &Connection, ferrous: &FerrousDB) -> BTreeSet<String> {
+pub fn differing_tables(sqlite: &Connection, ferrous: &FerrousConn) -> BTreeSet<String> {
     let mut names: BTreeSet<String> = sqlite_tables(sqlite).into_iter().collect();
-    names.extend(ferrous.tables.keys().cloned());
+    if let Ok(snap) = ferrous.schema_snapshot() {
+        names.extend(snap.tables.into_keys());
+    }
     let differ = |name: &String| !contents(sqlite, ferrous, name).is_same();
     names.into_iter().filter(differ).collect()
 }
 
 /// All the rows of table or view `name` in each, sorted.
-pub fn contents(sqlite: &Connection, ferrous: &FerrousDB, name: &str) -> TableDifference {
+pub fn contents(sqlite: &Connection, ferrous: &FerrousConn, name: &str) -> TableDifference {
     let sql = format!("SELECT * FROM {}", quote(name));
     let mut in_sqlite = run_sqlite(sqlite, &sql);
     let mut in_ferrous = query_ferrous(ferrous, &sql);
@@ -289,7 +291,7 @@ mod tests {
             "SELECT b, a FROM t",
             "SELECT 10/4, 10/4.0",
             "SELECT nope FROM t",
-            "SELECT a FROM t UNION SELECT 3",
+            "CREATE TEMP TABLE tmp (x INT)",
             // An INTEGER PRIMARY KEY takes only integers in SQLite too.
             "INSERT INTO t VALUES ('abc', 'z')",
             // NULL in SQLite.

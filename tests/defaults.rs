@@ -661,7 +661,7 @@ fn one_that_is_computed_is_kept_in_the_file() {
     drop(db);
     let mut db = FerrousDB::open(dir.db_file()).unwrap();
     assert_eq!(db.to_bytes().unwrap(), saved);
-    let kept = b"\x08\x11CURRENT_TIMESTAMP";
+    let kept = b"CURRENT_TIMESTAMP";
     assert!(saved.windows(kept.len()).any(|window| window == kept));
     run_all(&mut db, &["INSERT INTO ids (n) VALUES (2)"]);
     assert_eq!(only(&db, "SELECT COUNT(DISTINCT id) FROM ids"), ["2"]);

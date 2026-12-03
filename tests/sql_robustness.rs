@@ -658,7 +658,10 @@ fn check(db: &mut FerrousDB, sql: &str, context: &str) -> Result<String, Ferrous
         )
     }))
     .unwrap_or_else(|_| panic!("{}: panic on {:?}", context, sql));
-    let reads_only = matches!(parse_sql(sql), Ok(SQLCommand::SelectFrom { .. }));
+    let reads_only = matches!(
+        parse_sql(sql),
+        Ok(SQLCommand::SelectFrom { .. } | SQLCommand::ExtendedQuery(_))
+    );
     if reads_only {
         assert_eq!(
             queried.as_ref(),
@@ -1426,7 +1429,6 @@ fn unsupported_conditions_are_errors_in_every_statement() {
         "n LIKE 'x%' ESCAPE 'ab'",
         "a IN (1, 'x')",
         "a IN ()",
-        "a IN (SELECT a FROM u)",
         "a BETWEEN 1 AND 'x'",
         "a + n = 2",
         "a = 1 + 'x'",
@@ -1447,8 +1449,6 @@ fn unsupported_conditions_are_errors_in_every_statement() {
         "CASE WHEN a THEN true END",
         "CASE n WHEN 1 THEN true WHEN b THEN false END",
         "CASE n WHEN a THEN true END",
-        "EXISTS (SELECT * FROM u)",
-        "a = (SELECT 1)",
         "a = ANY (SELECT 1)",
         "a = 1e999",
         "a = 1 = 1",
@@ -1644,7 +1644,6 @@ fn a_select_with_an_unknown_clause_is_refused() {
         "SELECT a + missing FROM t",
         "SELECT lower(a) FROM t",
         "SELECT soundex(a) FROM t",
-        "SELECT (SELECT 1) FROM t",
         "SELECT a, a + COUNT(*) FROM t",
         "SELECT SUM(COUNT(*)) FROM t",
         "SELECT a + 1 FROM t GROUP BY a * 2",
@@ -1652,7 +1651,6 @@ fn a_select_with_an_unknown_clause_is_refused() {
         "SELECT *",
         "SELECT COUNT(a)",
         "SELECT MEDIAN(a) FROM t",
-        "SELECT COUNT(*) OVER () FROM t",
         "SELECT COUNT(*) FILTER (WHERE a = 1) FROM t",
         "SELECT a, COUNT(*) FROM t",
         "SELECT a FROM t GROUP BY b",
@@ -1661,7 +1659,6 @@ fn a_select_with_an_unknown_clause_is_refused() {
         "SELECT TOP 1 * FROM t",
         "SELECT * INTO v FROM t",
         "SELECT * FROM t, u",
-        "SELECT * FROM t RIGHT JOIN u ON t.a = u.a",
         "SELECT * FROM t(1)",
         "SELECT * FROM t PREWHERE a = 2",
         "SELECT * FROM t GROUP BY a + 1",
@@ -1677,8 +1674,6 @@ fn a_select_with_an_unknown_clause_is_refused() {
         "SELECT * FROM t CLUSTER BY a",
         "SELECT * FROM t FETCH FIRST 1 ROWS ONLY",
         "SELECT * FROM t FOR UPDATE",
-        "WITH x AS (SELECT 1) SELECT * FROM t",
-        "SELECT * FROM t UNION SELECT * FROM t",
     ]);
 }
 

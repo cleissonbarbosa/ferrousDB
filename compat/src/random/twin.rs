@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use ferrous_db::{FerrousDB, IndexedValue};
+use ferrous_db::{Connection as FerrousConn, Database, IndexedValue};
 use rusqlite::Connection;
 
 use super::Refusal;
@@ -49,7 +49,7 @@ fn is_finding(kind: Kind, refusal: Option<Refusal>) -> bool {
 /// A database in each engine, in memory, with foreign keys on in both.
 pub struct Twin {
     pub sqlite: Connection,
-    pub ferrous: FerrousDB,
+    pub ferrous: FerrousConn,
 }
 
 impl Default for Twin {
@@ -68,7 +68,7 @@ impl Twin {
         sqlite
             .execute_batch(SETUP)
             .expect("SQLite takes PRAGMA foreign_keys");
-        let mut ferrous = FerrousDB::in_memory();
+        let mut ferrous = Database::in_memory().connect();
         ferrous
             .execute(SETUP)
             .expect("FerrousDB takes PRAGMA foreign_keys = ON");
@@ -183,11 +183,12 @@ impl Twin {
 
 /// Checks the table and ordered key columns of each common named index.
 /// SQLite's metadata gives the direction but no text for expression keys.
-fn index_binding_difference(sqlite: &Connection, ferrous: &FerrousDB) -> Option<String> {
-    if ferrous.indexes.is_empty() {
+fn index_binding_difference(sqlite: &Connection, ferrous: &FerrousConn) -> Option<String> {
+    let snap = ferrous.schema_snapshot().ok()?;
+    if snap.indexes.is_empty() {
         return None;
     }
-    let mut indexes: Vec<_> = ferrous.indexes.iter().collect();
+    let mut indexes: Vec<_> = snap.indexes.iter().collect();
     indexes.sort_unstable_by_key(|(name, _)| *name);
     let mut table = sqlite
         .prepare_cached("SELECT tbl_name FROM sqlite_schema WHERE type = 'index' AND name = ?1")
@@ -206,9 +207,9 @@ fn index_binding_difference(sqlite: &Connection, ferrous: &FerrousDB) -> Option<
             .expect("SQLite can read the index keys")
             .collect::<Result<_, _>>()
             .expect("the keys have names or NULL and a direction");
-        let has_same_keys = index.keys().len() == other_keys.len()
+        let has_same_keys = index.keys.len() == other_keys.len()
             && index
-                .keys()
+                .keys
                 .iter()
                 .zip(&other_keys)
                 .all(|(key, (column, desc))| {
@@ -218,11 +219,11 @@ fn index_binding_difference(sqlite: &Connection, ferrous: &FerrousDB) -> Option<
                     };
                     same_column && key.descending == *desc
                 });
-        if index.table_name() != other_table || !has_same_keys {
+        if index.table != other_table || !has_same_keys {
             return Some(format!(
                 "index {name} is on {other_table} {other_keys:?} in SQLite and on {} {:?} in FerrousDB",
-                index.table_name(),
-                index.keys()
+                index.table,
+                index.keys
             ));
         }
     }
@@ -256,10 +257,16 @@ pub fn sqlite_schema(connection: &Connection) -> BTreeSet<String> {
 /// The indexes, views and triggers of FerrousDB, named as
 /// [`sqlite_schema`] names them. FerrousDB keeps only the indexes that
 /// CREATE INDEX made.
-pub fn ferrous_schema(db: &FerrousDB) -> BTreeSet<String> {
-    let indexes = db.indexes.keys().map(|name| format!("index {name}"));
-    let views = db.views.keys().map(|name| format!("view {name}"));
-    let triggers = db.triggers.keys().map(|name| format!("trigger {name}"));
+pub fn ferrous_schema(db: &FerrousConn) -> BTreeSet<String> {
+    let Ok(snap) = db.schema_snapshot() else {
+        return BTreeSet::new();
+    };
+    let indexes = snap.indexes.into_keys().map(|name| format!("index {name}"));
+    let views = snap.views.into_keys().map(|name| format!("view {name}"));
+    let triggers = snap
+        .triggers
+        .into_keys()
+        .map(|name| format!("trigger {name}"));
     indexes.chain(views).chain(triggers).collect()
 }
 

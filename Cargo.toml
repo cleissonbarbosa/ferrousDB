@@ -1,29 +1,62 @@
-[package]
-name = "ferrous_db"
-version = "0.1.0-rc.1"
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/ferrous-storage",
+    "crates/ferrous-cli",
+    "crates/ferrous-ffi",
+    "crates/ferrous-wasm",
+]
+default-members = [
+    ".",
+    "crates/ferrous-storage",
+    "crates/ferrous-cli",
+    "crates/ferrous-ffi",
+    "crates/ferrous-wasm",
+]
+exclude = [
+    "gui",
+    "compat",
+    "fuzz",
+]
+
+[workspace.package]
+version = "0.1.0-rc.2"
 edition = "2021"
-# `File::try_lock`, which keeps two sessions off one database, needs 1.89. CI
-# tests the library and the REPL with it.
 rust-version = "1.89"
-description = "An embedded SQL database written in Rust, inspired by SQLite, for educational purposes."
 license = "MIT"
 repository = "https://github.com/cleissonbarbosa/FerrousDB"
-readme = "README.md"
-keywords = ["database", "sql", "embedded", "repl"]
-categories = ["database-implementations"]
-# Only the files a user of the library needs.
-exclude = ["/.github", "/packaging"]
 
-[dependencies]
+[workspace.dependencies]
+ferrous_storage = { path = "crates/ferrous-storage", version = "0.1.0-rc.1" }
+ferrous_db = { path = ".", version = "0.1.0-rc.1" }
 serde = { version = "1.0.204", features = ["derive"] }
 sqlparser = "0.51.0"
 thiserror = "1.0"
 serde_json = "1.0"
-# The bytes of RANDOMBLOB, which the standard library has nothing for.
 getrandom = "0.4"
 
-# The shell. Its name is the one people install, so it is not just `repl`.
-[[bin]]
-name = "ferrousdb"
-path = "src/bin/repl/main.rs"
-test = false
+[package]
+name = "ferrous_db"
+version.workspace = true
+edition.workspace = true
+# Kept literal here because CI reads `^rust-version = "..."` from root Cargo.toml.
+rust-version = "1.89"
+description = "An embedded SQL database written in Rust with a paged WAL/B+Tree storage engine."
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["database", "sql", "embedded", "repl"]
+categories = ["database-implementations"]
+# Only the files a user of the library needs.
+exclude = ["/.github", "/packaging", "/crates", "/gui", "/compat", "/fuzz"]
+
+[dependencies]
+ferrous_storage.workspace = true
+serde.workspace = true
+sqlparser.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true
+# The bytes of RANDOMBLOB, which the standard library has nothing for.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom.workspace = true

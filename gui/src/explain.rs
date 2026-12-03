@@ -16,6 +16,16 @@ pub fn message(err: &FerrousDBError) -> String {
         FerrousDBError::DatabaseLocked { .. } => {
             "Este banco já está aberto em outro programa. Feche-o lá e tente de novo.".to_string()
         }
+        FerrousDBError::Busy => {
+            "O banco está ocupado gravando em outra conexão. Tente novamente em instantes."
+                .to_string()
+        }
+        FerrousDBError::ReadOnly => {
+            "Este banco foi aberto somente para leitura e não aceita alterações.".to_string()
+        }
+        FerrousDBError::Conflict(detail) => {
+            format!("Conflito de escrita concorrente: outra transação alterou os mesmos dados ({detail}). Tente novamente.")
+        }
         FerrousDBError::CorruptDatabase { reason, .. } => {
             format!("Este arquivo não é um banco do FerrousDB, ou está danificado ({reason}).")
         }
@@ -998,11 +1008,6 @@ mod tests {
                 "MEDIAN",
             ),
             (
-                "SELECT * FROM t RIGHT JOIN u ON true",
-                "não aceita RIGHT JOIN. Use LEFT JOIN",
-                "RIGHT",
-            ),
-            (
                 "SELECT * FROM t JOIN vista",
                 "não aceita JOIN sem ON. Use CROSS JOIN",
                 "JOIN",
@@ -1016,11 +1021,6 @@ mod tests {
                 "SELECT t.b FROM t JOIN t ON true",
                 "Há duas tabelas chamadas t",
                 "t",
-            ),
-            (
-                "SELECT b FROM t UNION SELECT b FROM t",
-                "não aceita UNION",
-                "UNION",
             ),
             (
                 "SELECT a FROM t WHERE b RLIKE 'x'",

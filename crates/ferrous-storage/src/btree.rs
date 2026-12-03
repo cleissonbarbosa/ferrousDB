@@ -1,0 +1,2140 @@
+//! Iterative on-disk B+Trees (`TableBTree` and `IndexBTree`).
+//!
+//! Both trees run over [`PageReader`] (for concurrent reads) and [`WriteTx`]
+//! (for mutations) with zero recursion per tree level:
+//!
+//! - [`TableBTree`]: maps `RowId (i64) -> Vec<u8>`. Payloads larger than the
+//!   inline threshold (~`page_size / 4`) automatically spill into linked
+//!   [`OverflowPage`] chains.
+//! - [`IndexBTree`]: stores unique byte-encoded keys (`EncodedKey`) ordered by
+//!   `[u8]::cmp`. Keys larger than the inline threshold also spill to overflow
+//!   pages seamlessly, so arbitrarily long indexed `TEXT`/`BLOB` values work.
+//!
+//! Both trees expose bidirectional stack-based cursors (`next` / `prev`) and
+//! full physical integrity verification.
+
+use std::collections::HashSet;
+
+use crate::{
+    error::{Result, StorageError},
+    page::{OverflowPage, PageId, PageKind, SlottedPageMut, SlottedPageRef, NO_PAGE},
+    pager::{PageReader, WriteTx},
+    record::RowId,
+    vfs::Vfs,
+};
+
+/// Maximum inline payload bytes inside a leaf cell (guarantees >= 3 cells fit
+/// per 4 KiB page so splits always make progress).
+#[inline]
+fn max_inline_payload(page_size: usize) -> usize {
+    (page_size / 4).saturating_sub(32).max(64)
+}
+
+// ===========================================================================
+// Overflow helpers
+// ===========================================================================
+
+fn write_overflow_chain<V: Vfs>(tx: &mut WriteTx<V>, mut rest: &[u8]) -> Result<PageId> {
+    let chunk_max = OverflowPage::max_payload(tx.page_size());
+    let mut chunks: Vec<&[u8]> = Vec::new();
+    while !rest.is_empty() {
+        let take = rest.len().min(chunk_max);
+        chunks.push(&rest[..take]);
+        rest = &rest[take..];
+    }
+    let mut next_id = NO_PAGE;
+    for chunk in chunks.into_iter().rev() {
+        let pid = tx.allocate_page()?;
+        let buf = tx.page_mut(pid)?;
+        OverflowPage::write(buf, next_id, chunk);
+        next_id = pid;
+    }
+    Ok(next_id)
+}
+
+fn read_overflow_chain<R: PageReader>(
+    reader: &R,
+    mut head: PageId,
+    expected_bytes: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let mut visited = 0usize;
+    let max_hops = reader.header().total_pages as usize;
+    while head != NO_PAGE {
+        visited += 1;
+        if visited > max_hops {
+            return Err(StorageError::Corrupt(
+                "cycle detected in overflow chain".into(),
+            ));
+        }
+        let page = reader.read_page(head)?;
+        let (next, chunk) = OverflowPage::read(&page)?;
+        out.extend_from_slice(chunk);
+        head = next;
+    }
+    if out.len() != expected_bytes {
+        return Err(StorageError::Corrupt(format!(
+            "overflow payload length mismatch (expected {expected_bytes}, got {})",
+            out.len()
+        )));
+    }
+    Ok(())
+}
+
+fn free_overflow_chain<V: Vfs>(tx: &mut WriteTx<V>, mut head: PageId) -> Result<()> {
+    let max_hops = tx.header().total_pages as usize;
+    let mut visited = 0usize;
+    while head != NO_PAGE {
+        visited += 1;
+        if visited > max_hops {
+            return Err(StorageError::Corrupt(
+                "cycle detected freeing overflow chain".into(),
+            ));
+        }
+        let next = {
+            let page = tx.read_page(head)?;
+            let (next, _) = OverflowPage::read(&page)?;
+            next
+        };
+        tx.free_page(head)?;
+        head = next;
+    }
+    Ok(())
+}
+
+// ===========================================================================
+// TableBTree (`RowId -> Vec<u8>`)
+// ===========================================================================
+//
+// TableLeaf cell layout:
+//   [0..8]   row_id: i64 (LE)
+//   [8..12]  total_len: u32 (LE)
+//   [12..16] overflow_head: PageId (LE, 0 = none)
+//   [16..]   inline payload bytes
+//
+// TableInterior cell layout (12 bytes):
+//   [0..4]   left_child: PageId (LE)
+//   [4..12]  separator_row_id: i64 (LE)  (left_child contains keys <= separator)
+
+const TABLE_LEAF_HDR: usize = 16;
+const TABLE_INTERIOR_CELL: usize = 12;
+
+#[inline]
+fn table_leaf_key(cell: &[u8]) -> Result<RowId> {
+    if cell.len() < TABLE_LEAF_HDR {
+        return Err(StorageError::Corrupt("truncated table leaf cell".into()));
+    }
+    Ok(i64::from_le_bytes(cell[0..8].try_into().unwrap()))
+}
+
+#[inline]
+fn table_leaf_meta(cell: &[u8]) -> Result<(RowId, usize, PageId, &[u8])> {
+    if cell.len() < TABLE_LEAF_HDR {
+        return Err(StorageError::Corrupt("truncated table leaf cell".into()));
+    }
+    let key = i64::from_le_bytes(cell[0..8].try_into().unwrap());
+    let total_len = u32::from_le_bytes(cell[8..12].try_into().unwrap()) as usize;
+    let overflow = u32::from_le_bytes(cell[12..16].try_into().unwrap());
+    Ok((key, total_len, overflow, &cell[TABLE_LEAF_HDR..]))
+}
+
+fn encode_table_leaf_cell<V: Vfs>(
+    tx: &mut WriteTx<V>,
+    row_id: RowId,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    let max_inline = max_inline_payload(tx.page_size());
+    let (inline, overflow) = if payload.len() <= max_inline {
+        (payload, NO_PAGE)
+    } else {
+        let head = write_overflow_chain(tx, &payload[max_inline..])?;
+        (&payload[..max_inline], head)
+    };
+    let mut cell = Vec::with_capacity(TABLE_LEAF_HDR + inline.len());
+    cell.extend_from_slice(&row_id.to_le_bytes());
+    cell.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    cell.extend_from_slice(&overflow.to_le_bytes());
+    cell.extend_from_slice(inline);
+    Ok(cell)
+}
+
+fn read_table_leaf_payload<R: PageReader>(reader: &R, cell: &[u8]) -> Result<Vec<u8>> {
+    let (_, total_len, overflow, inline) = table_leaf_meta(cell)?;
+    if overflow == NO_PAGE {
+        if inline.len() != total_len {
+            return Err(StorageError::Corrupt(
+                "inline table cell length mismatch".into(),
+            ));
+        }
+        return Ok(inline.to_vec());
+    }
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(inline);
+    read_overflow_chain(reader, overflow, total_len, &mut out)?;
+    Ok(out)
+}
+
+#[inline]
+fn table_interior_cell(cell: &[u8]) -> Result<(PageId, RowId)> {
+    if cell.len() != TABLE_INTERIOR_CELL {
+        return Err(StorageError::Corrupt(
+            "invalid table interior cell size".into(),
+        ));
+    }
+    let left = u32::from_le_bytes(cell[0..4].try_into().unwrap());
+    let sep = i64::from_le_bytes(cell[4..12].try_into().unwrap());
+    Ok((left, sep))
+}
+
+#[inline]
+fn encode_table_interior_cell(left_child: PageId, separator: RowId) -> [u8; TABLE_INTERIOR_CELL] {
+    let mut out = [0u8; TABLE_INTERIOR_CELL];
+    out[0..4].copy_from_slice(&left_child.to_le_bytes());
+    out[4..12].copy_from_slice(&separator.to_le_bytes());
+    out
+}
+
+/// Binary search inside a `TableLeaf` page. Returns `Ok(idx)` if exact match,
+/// `Err(insert_idx)` otherwise.
+fn search_table_leaf(
+    page: &SlottedPageRef<'_>,
+    key: RowId,
+) -> Result<std::result::Result<usize, usize>> {
+    let mut lo = 0usize;
+    let mut hi = page.cell_count();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let k = table_leaf_key(page.cell(mid)?)?;
+        match k.cmp(&key) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => return Ok(Ok(mid)),
+        }
+    }
+    Ok(Err(lo))
+}
+
+/// Binary search inside a `TableInterior` page to find which child slot (`0..=cell_count`)
+/// contains `key`. Slot `cell_count` means `right_or_next`.
+fn search_table_interior(page: &SlottedPageRef<'_>, key: RowId) -> Result<usize> {
+    let mut lo = 0usize;
+    let mut hi = page.cell_count();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (_, sep) = table_interior_cell(page.cell(mid)?)?;
+        if key <= sep {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Ok(lo)
+}
+
+fn table_interior_child(page: &SlottedPageRef<'_>, slot: usize) -> Result<PageId> {
+    if slot < page.cell_count() {
+        Ok(table_interior_cell(page.cell(slot)?)?.0)
+    } else {
+        Ok(page.right_or_next())
+    }
+}
+
+/// Operations on a `TableBTree` (`RowId -> RecordBytes`).
+pub struct TableBTree;
+
+impl TableBTree {
+    /// Allocates and initializes a new empty `TableBTree` root page.
+    pub fn create<V: Vfs>(tx: &mut WriteTx<V>) -> Result<PageId> {
+        let root = tx.allocate_page()?;
+        let buf = tx.page_mut(root)?;
+        SlottedPageMut::init(buf, PageKind::TableLeaf);
+        Ok(root)
+    }
+
+    /// Looks up `row_id` in the tree rooted at `root`.
+    pub fn get<R: PageReader>(reader: &R, root: PageId, row_id: RowId) -> Result<Option<Vec<u8>>> {
+        let mut cur = root;
+        loop {
+            let bytes = reader.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match sp.kind()? {
+                PageKind::TableLeaf => {
+                    return match search_table_leaf(&sp, row_id)? {
+                        Ok(idx) => Ok(Some(read_table_leaf_payload(reader, sp.cell(idx)?)?)),
+                        Err(_) => Ok(None),
+                    };
+                }
+                PageKind::TableInterior => {
+                    let slot = search_table_interior(&sp, row_id)?;
+                    cur = table_interior_child(&sp, slot)?;
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unexpected page kind {other:?} in TableBTree"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Inserts or replaces `(row_id, payload)`. Returns `true` if a new row was
+    /// inserted, `false` if an existing row was overwritten. May update `*root`.
+    pub fn put<V: Vfs>(
+        tx: &mut WriteTx<V>,
+        root: &mut PageId,
+        row_id: RowId,
+        payload: &[u8],
+    ) -> Result<bool> {
+        // Descend to leaf, recording ancestor `(page_id, child_slot)` path.
+        let mut path: Vec<(PageId, usize)> = Vec::new();
+        let mut cur = *root;
+        loop {
+            let bytes = tx.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match sp.kind()? {
+                PageKind::TableLeaf => break,
+                PageKind::TableInterior => {
+                    let slot = search_table_interior(&sp, row_id)?;
+                    let next = table_interior_child(&sp, slot)?;
+                    path.push((cur, slot));
+                    cur = next;
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unexpected page kind {other:?} in TableBTree"
+                    )));
+                }
+            }
+        }
+
+        // Check if key already exists (free old overflow if replacing).
+        let existing = {
+            let bytes = tx.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match search_table_leaf(&sp, row_id)? {
+                Ok(idx) => {
+                    let (_, _, old_overflow, _) = table_leaf_meta(sp.cell(idx)?)?;
+                    Some((idx, old_overflow))
+                }
+                Err(idx) => {
+                    let _ = idx;
+                    None
+                }
+            }
+        };
+
+        let new_cell = encode_table_leaf_cell(tx, row_id, payload)?;
+
+        if let Some((idx, old_overflow)) = existing {
+            if old_overflow != NO_PAGE {
+                free_overflow_chain(tx, old_overflow)?;
+            }
+            let replaced = {
+                let buf = tx.page_mut(cur)?;
+                let mut sp = SlottedPageMut::from_existing(buf)?;
+                sp.replace_cell(idx, &new_cell)
+            };
+            match replaced {
+                Ok(()) => return Ok(false),
+                Err(StorageError::PageFull) => {
+                    // Delete old cell and split leaf with new_cell inserted at idx.
+                    let (sep, right_page) = split_table_leaf(tx, cur, Some(idx), idx, new_cell)?;
+                    propagate_table_split(tx, root, path, cur, sep, right_page)?;
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        // New key insertion.
+        let insert_idx = {
+            let bytes = tx.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match search_table_leaf(&sp, row_id)? {
+                Err(idx) => idx,
+                Ok(_) => unreachable!(),
+            }
+        };
+        let inserted = {
+            let buf = tx.page_mut(cur)?;
+            let mut sp = SlottedPageMut::from_existing(buf)?;
+            sp.insert_cell(insert_idx, &new_cell)
+        };
+        match inserted {
+            Ok(()) => Ok(true),
+            Err(StorageError::PageFull) => {
+                let (sep, right_page) = split_table_leaf(tx, cur, None, insert_idx, new_cell)?;
+                propagate_table_split(tx, root, path, cur, sep, right_page)?;
+                Ok(true)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Deletes `row_id`. Returns `true` if found and deleted.
+    /// Frees overflow pages and reclaims empty leaves/roots to the freelist.
+    pub fn delete<V: Vfs>(tx: &mut WriteTx<V>, root: &mut PageId, row_id: RowId) -> Result<bool> {
+        let mut path: Vec<(PageId, usize)> = Vec::new();
+        let mut cur = *root;
+        loop {
+            let bytes = tx.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match sp.kind()? {
+                PageKind::TableLeaf => break,
+                PageKind::TableInterior => {
+                    let slot = search_table_interior(&sp, row_id)?;
+                    let next = table_interior_child(&sp, slot)?;
+                    path.push((cur, slot));
+                    cur = next;
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unexpected page kind {other:?} in TableBTree"
+                    )));
+                }
+            }
+        }
+
+        let (idx, old_overflow) = {
+            let bytes = tx.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match search_table_leaf(&sp, row_id)? {
+                Ok(idx) => {
+                    let (_, _, ov, _) = table_leaf_meta(sp.cell(idx)?)?;
+                    (idx, ov)
+                }
+                Err(_) => return Ok(false),
+            }
+        };
+
+        if old_overflow != NO_PAGE {
+            free_overflow_chain(tx, old_overflow)?;
+        }
+
+        let remaining = {
+            let buf = tx.page_mut(cur)?;
+            let mut sp = SlottedPageMut::from_existing(buf)?;
+            sp.delete_cell(idx)?;
+            sp.cell_count()
+        };
+
+        // Reclaim empty non-root leaves to prevent unbounded dead pages.
+        if remaining == 0 && !path.is_empty() {
+            reclaim_empty_child(tx, root, path, cur, PageKind::TableInterior)?;
+        }
+
+        Ok(true)
+    }
+
+    /// Frees every page belonging to the `TableBTree` (interior, leaves, overflows).
+    pub fn drop_tree<V: Vfs>(tx: &mut WriteTx<V>, root: PageId) -> Result<()> {
+        let mut stack = vec![root];
+        while let Some(pid) = stack.pop() {
+            let (kind, children, overflows) = {
+                let bytes = tx.read_page(pid)?;
+                let sp = SlottedPageRef::new(&bytes)?;
+                let kind = sp.kind()?;
+                let mut children = Vec::new();
+                let mut overflows = Vec::new();
+                match kind {
+                    PageKind::TableInterior => {
+                        for i in 0..sp.cell_count() {
+                            children.push(table_interior_cell(sp.cell(i)?)?.0);
+                        }
+                        if sp.right_or_next() != NO_PAGE {
+                            children.push(sp.right_or_next());
+                        }
+                    }
+                    PageKind::TableLeaf => {
+                        for i in 0..sp.cell_count() {
+                            let (_, _, ov, _) = table_leaf_meta(sp.cell(i)?)?;
+                            if ov != NO_PAGE {
+                                overflows.push(ov);
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(StorageError::Corrupt(format!(
+                            "unexpected page kind {other:?} dropping TableBTree"
+                        )));
+                    }
+                }
+                (kind, children, overflows)
+            };
+            let _ = kind;
+            for ov in overflows {
+                free_overflow_chain(tx, ov)?;
+            }
+            stack.extend(children);
+            tx.free_page(pid)?;
+        }
+        Ok(())
+    }
+
+    /// Opens a bidirectional cursor positioned at the first (lowest `RowId`) entry.
+    pub fn cursor_first<R: PageReader>(reader: &R, root: PageId) -> Result<TableCursor> {
+        let mut stack = Vec::new();
+        let mut cur = root;
+        loop {
+            let bytes = reader.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match sp.kind()? {
+                PageKind::TableLeaf => {
+                    let valid = sp.cell_count() > 0;
+                    stack.push((cur, 0));
+                    return Ok(TableCursor { stack, valid });
+                }
+                PageKind::TableInterior => {
+                    let next = table_interior_child(&sp, 0)?;
+                    stack.push((cur, 0));
+                    cur = next;
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unexpected page kind {other:?} in TableBTree"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Opens a cursor positioned at the first entry with `row_id >= target`.
+    pub fn cursor_seek_ge<R: PageReader>(
+        reader: &R,
+        root: PageId,
+        target: RowId,
+    ) -> Result<TableCursor> {
+        let mut stack = Vec::new();
+        let mut cur = root;
+        loop {
+            let bytes = reader.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match sp.kind()? {
+                PageKind::TableLeaf => {
+                    let idx = match search_table_leaf(&sp, target)? {
+                        Ok(i) | Err(i) => i,
+                    };
+                    if idx < sp.cell_count() {
+                        stack.push((cur, idx));
+                        return Ok(TableCursor { stack, valid: true });
+                    }
+                    stack.push((cur, sp.cell_count()));
+                    let mut cursor = TableCursor { stack, valid: true };
+                    cursor.advance_to_next_leaf(reader)?;
+                    return Ok(cursor);
+                }
+                PageKind::TableInterior => {
+                    let slot = search_table_interior(&sp, target)?;
+                    let next = table_interior_child(&sp, slot)?;
+                    stack.push((cur, slot));
+                    cur = next;
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unexpected page kind {other:?} in TableBTree"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Verifies physical invariants of the TableBTree and collects all visited `PageId`s.
+    pub fn verify<R: PageReader>(
+        reader: &R,
+        root: PageId,
+        visited: &mut HashSet<PageId>,
+    ) -> Result<u64> {
+        let mut count = 0u64;
+        let mut prev_key: Option<RowId> = None;
+        let mut stack: Vec<(PageId, Option<RowId>, Option<RowId>)> = vec![(root, None, None)];
+        // Traverse in-order (push right-to-left) so prev_key strictly increases!
+        while let Some((pid, min_exclusive, max_inclusive)) = stack.pop() {
+            if !visited.insert(pid) {
+                return Err(StorageError::Corrupt(format!(
+                    "page {pid} referenced twice in TableBTree"
+                )));
+            }
+            let bytes = reader.read_page(pid)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match sp.kind()? {
+                PageKind::TableLeaf => {
+                    for i in 0..sp.cell_count() {
+                        let cell = sp.cell(i)?;
+                        let (k, total_len, ov, inline) = table_leaf_meta(cell)?;
+                        if let Some(prev) = prev_key {
+                            if k <= prev {
+                                return Err(StorageError::Corrupt(format!(
+                                    "TableBTree keys out of order: {k} <= {prev}"
+                                )));
+                            }
+                        }
+                        if let Some(min) = min_exclusive {
+                            if k <= min {
+                                return Err(StorageError::Corrupt(format!(
+                                    "TableBTree key {k} violates lower separator {min}"
+                                )));
+                            }
+                        }
+                        if let Some(max) = max_inclusive {
+                            if k > max {
+                                return Err(StorageError::Corrupt(format!(
+                                    "TableBTree key {k} violates upper separator {max}"
+                                )));
+                            }
+                        }
+                        if ov != NO_PAGE {
+                            let mut h = ov;
+                            let mut acc = inline.len();
+                            while h != NO_PAGE {
+                                if !visited.insert(h) {
+                                    return Err(StorageError::Corrupt(format!(
+                                        "overflow page {h} referenced twice"
+                                    )));
+                                }
+                                let op = reader.read_page(h)?;
+                                let (next, chunk) = OverflowPage::read(&op)?;
+                                acc += chunk.len();
+                                h = next;
+                            }
+                            if acc != total_len {
+                                return Err(StorageError::Corrupt(
+                                    "overflow length mismatch during verify".into(),
+                                ));
+                            }
+                        } else if inline.len() != total_len {
+                            return Err(StorageError::Corrupt(
+                                "inline length mismatch during verify".into(),
+                            ));
+                        }
+                        prev_key = Some(k);
+                        count += 1;
+                    }
+                }
+                PageKind::TableInterior => {
+                    let n = sp.cell_count();
+                    let mut children = Vec::with_capacity(n + 1);
+                    let mut prev_sep = min_exclusive;
+                    for i in 0..n {
+                        let (left, sep) = table_interior_cell(sp.cell(i)?)?;
+                        if let Some(p) = prev_sep {
+                            if sep < p {
+                                return Err(StorageError::Corrupt(
+                                    "TableInterior separators out of order".into(),
+                                ));
+                            }
+                        }
+                        children.push((left, prev_sep, Some(sep)));
+                        prev_sep = Some(sep);
+                    }
+                    children.push((sp.right_or_next(), prev_sep, max_inclusive));
+                    for c in children.into_iter().rev() {
+                        stack.push(c);
+                    }
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unexpected page kind {other:?} in TableBTree verify"
+                    )));
+                }
+            }
+        }
+        Ok(count)
+    }
+}
+
+/// Bidirectional cursor over a [`TableBTree`].
+pub struct TableCursor {
+    stack: Vec<(PageId, usize)>,
+    valid: bool,
+}
+
+impl TableCursor {
+    pub fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    /// Reads the `(RowId, payload)` at the current cursor position.
+    pub fn current<R: PageReader>(&self, reader: &R) -> Result<Option<(RowId, Vec<u8>)>> {
+        if !self.valid {
+            return Ok(None);
+        }
+        let &(pid, idx) = self.stack.last().unwrap();
+        let bytes = reader.read_page(pid)?;
+        let sp = SlottedPageRef::new(&bytes)?;
+        if idx >= sp.cell_count() {
+            return Ok(None);
+        }
+        let cell = sp.cell(idx)?;
+        let key = table_leaf_key(cell)?;
+        let payload = read_table_leaf_payload(reader, cell)?;
+        Ok(Some((key, payload)))
+    }
+
+    /// Advances to the next entry in ascending `RowId` order.
+    pub fn next<R: PageReader>(&mut self, reader: &R) -> Result<bool> {
+        if !self.valid {
+            return Ok(false);
+        }
+        let (pid, idx) = self.stack.last_mut().unwrap();
+        let bytes = reader.read_page(*pid)?;
+        let sp = SlottedPageRef::new(&bytes)?;
+        if *idx + 1 < sp.cell_count() {
+            *idx += 1;
+            return Ok(true);
+        }
+        self.advance_to_next_leaf(reader)
+    }
+
+    fn advance_to_next_leaf<R: PageReader>(&mut self, reader: &R) -> Result<bool> {
+        self.stack.pop(); // pop exhausted leaf
+        while let Some((parent_pid, slot)) = self.stack.pop() {
+            let bytes = reader.read_page(parent_pid)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            let next_slot = slot + 1;
+            if next_slot <= sp.cell_count() {
+                let mut cur = table_interior_child(&sp, next_slot)?;
+                self.stack.push((parent_pid, next_slot));
+                loop {
+                    let cbytes = reader.read_page(cur)?;
+                    let csp = SlottedPageRef::new(&cbytes)?;
+                    match csp.kind()? {
+                        PageKind::TableLeaf => {
+                            if csp.cell_count() > 0 {
+                                self.stack.push((cur, 0));
+                                self.valid = true;
+                                return Ok(true);
+                            }
+                            // Empty leaf (rare): keep climbing.
+                            break;
+                        }
+                        PageKind::TableInterior => {
+                            let child = table_interior_child(&csp, 0)?;
+                            self.stack.push((cur, 0));
+                            cur = child;
+                        }
+                        other => {
+                            return Err(StorageError::Corrupt(format!(
+                                "unexpected page kind {other:?} in TableCursor"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        self.valid = false;
+        Ok(false)
+    }
+}
+
+fn split_table_leaf<V: Vfs>(
+    tx: &mut WriteTx<V>,
+    left_id: PageId,
+    replace_idx: Option<usize>,
+    insert_idx: usize,
+    new_cell: Vec<u8>,
+) -> Result<(RowId, PageId)> {
+    let mut cells: Vec<Vec<u8>> = {
+        let bytes = tx.read_page(left_id)?;
+        let sp = SlottedPageRef::new(&bytes)?;
+        let mut v = Vec::with_capacity(sp.cell_count() + 1);
+        for i in 0..sp.cell_count() {
+            if Some(i) != replace_idx {
+                v.push(sp.cell(i)?.to_vec());
+            }
+        }
+        v
+    };
+    cells.insert(insert_idx, new_cell);
+
+    // Split roughly by byte weight so both halves fit comfortably.
+    let total_bytes: usize = cells.iter().map(|c| c.len() + 4).sum();
+    let mut acc = 0usize;
+    let mut split_at = cells.len() / 2;
+    for (i, c) in cells.iter().enumerate() {
+        acc += c.len() + 4;
+        if acc >= total_bytes / 2 && i + 1 < cells.len() {
+            split_at = i + 1;
+            break;
+        }
+    }
+    split_at = split_at.clamp(1, cells.len() - 1);
+
+    let right_cells = cells.split_off(split_at);
+    let separator = table_leaf_key(cells.last().unwrap())?;
+
+    let right_id = tx.allocate_page()?;
+    let old_next = {
+        let bytes = tx.read_page(left_id)?;
+        SlottedPageRef::new(&bytes)?.right_or_next()
+    };
+
+    {
+        let buf = tx.page_mut(left_id)?;
+        let mut sp = SlottedPageMut::init(buf, PageKind::TableLeaf);
+        sp.set_right_or_next(right_id);
+        for (i, c) in cells.iter().enumerate() {
+            sp.insert_cell(i, c)?;
+        }
+    }
+    {
+        let buf = tx.page_mut(right_id)?;
+        let mut sp = SlottedPageMut::init(buf, PageKind::TableLeaf);
+        sp.set_right_or_next(old_next);
+        for (i, c) in right_cells.iter().enumerate() {
+            sp.insert_cell(i, c)?;
+        }
+    }
+
+    Ok((separator, right_id))
+}
+
+fn propagate_table_split<V: Vfs>(
+    tx: &mut WriteTx<V>,
+    root: &mut PageId,
+    mut path: Vec<(PageId, usize)>,
+    mut left_child: PageId,
+    mut separator: RowId,
+    mut right_child: PageId,
+) -> Result<()> {
+    while let Some((parent_id, slot)) = path.pop() {
+        let new_entry = encode_table_interior_cell(left_child, separator);
+        let fits = {
+            let buf = tx.page_mut(parent_id)?;
+            let mut sp = SlottedPageMut::from_existing(buf)?;
+            // Slot `slot` previously pointed to `left_child`. Now `left_child`
+            // becomes the left pointer of `new_entry` inserted at `slot`, and
+            // whatever was at `slot` (either next cell's left_child or right_or_next)
+            // must point to `right_child`!
+            if slot < sp.cell_count() {
+                // Temporarily update existing cell's left_child to right_child after insert.
+                match sp.insert_cell(slot, &new_entry) {
+                    Ok(()) => {
+                        let (_, next_sep) = table_interior_cell(sp.as_ref().cell(slot + 1)?)?;
+                        let updated = encode_table_interior_cell(right_child, next_sep);
+                        sp.replace_cell(slot + 1, &updated)?;
+                        true
+                    }
+                    Err(StorageError::PageFull) => false,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                match sp.insert_cell(slot, &new_entry) {
+                    Ok(()) => {
+                        sp.set_right_or_next(right_child);
+                        true
+                    }
+                    Err(StorageError::PageFull) => false,
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+        if fits {
+            return Ok(());
+        }
+
+        // Split interior node.
+        let (promoted_sep, new_right_parent) =
+            split_table_interior(tx, parent_id, slot, left_child, separator, right_child)?;
+        left_child = parent_id;
+        separator = promoted_sep;
+        right_child = new_right_parent;
+    }
+
+    // Root split: allocate new root interior page.
+    let new_root = tx.allocate_page()?;
+    let buf = tx.page_mut(new_root)?;
+    let mut sp = SlottedPageMut::init(buf, PageKind::TableInterior);
+    sp.insert_cell(0, &encode_table_interior_cell(left_child, separator))?;
+    sp.set_right_or_next(right_child);
+    *root = new_root;
+    Ok(())
+}
+
+fn split_table_interior<V: Vfs>(
+    tx: &mut WriteTx<V>,
+    parent_id: PageId,
+    slot: usize,
+    left_child: PageId,
+    separator: RowId,
+    right_child: PageId,
+) -> Result<(RowId, PageId)> {
+    let mut entries: Vec<(PageId, RowId)> = Vec::new();
+    let mut rightmost: PageId;
+    {
+        let bytes = tx.read_page(parent_id)?;
+        let sp = SlottedPageRef::new(&bytes)?;
+        for i in 0..sp.cell_count() {
+            entries.push(table_interior_cell(sp.cell(i)?)?);
+        }
+        rightmost = sp.right_or_next();
+    }
+    entries.insert(slot, (left_child, separator));
+    if slot + 1 < entries.len() {
+        entries[slot + 1].0 = right_child;
+    } else {
+        rightmost = right_child;
+    }
+
+    let mid = entries.len() / 2;
+    let right_entries = entries.split_off(mid + 1);
+    let (mid_left, promoted_sep) = entries.pop().unwrap();
+
+    let right_id = tx.allocate_page()?;
+    {
+        let buf = tx.page_mut(parent_id)?;
+        let mut sp = SlottedPageMut::init(buf, PageKind::TableInterior);
+        for (i, &(child, sep)) in entries.iter().enumerate() {
+            sp.insert_cell(i, &encode_table_interior_cell(child, sep))?;
+        }
+        sp.set_right_or_next(mid_left);
+    }
+    {
+        let buf = tx.page_mut(right_id)?;
+        let mut sp = SlottedPageMut::init(buf, PageKind::TableInterior);
+        for (i, &(child, sep)) in right_entries.iter().enumerate() {
+            sp.insert_cell(i, &encode_table_interior_cell(child, sep))?;
+        }
+        sp.set_right_or_next(rightmost);
+    }
+    Ok((promoted_sep, right_id))
+}
+
+// ===========================================================================
+// Shared empty-child reclamation (for both TableBTree and IndexBTree)
+// ===========================================================================
+
+fn reclaim_empty_child<V: Vfs>(
+    tx: &mut WriteTx<V>,
+    root: &mut PageId,
+    mut path: Vec<(PageId, usize)>,
+    mut empty_pid: PageId,
+    interior_kind: PageKind,
+) -> Result<()> {
+    while let Some((parent_id, slot)) = path.pop() {
+        tx.free_page(empty_pid)?;
+
+        let (remaining_cells, sole_child) = {
+            let buf = tx.page_mut(parent_id)?;
+            let mut sp = SlottedPageMut::from_existing(buf)?;
+            let count = sp.cell_count();
+            if count == 0 {
+                // Parent had only `right_or_next` (shouldn't happen in valid tree,
+                // but handle gracefully).
+                (0, NO_PAGE)
+            } else if slot < count {
+                // Removing child at `slot`: simply delete cell `slot` (its right
+                // neighbor now covers the key range).
+                sp.delete_cell(slot)?;
+                let rem = sp.cell_count();
+                let sole = if rem == 0 {
+                    sp.right_or_next()
+                } else {
+                    NO_PAGE
+                };
+                (rem, sole)
+            } else {
+                // Removing `right_or_next`: promote last cell's left_child into `right_or_next`
+                // and delete the last cell.
+                let last_idx = count - 1;
+                let last_left =
+                    u32::from_le_bytes(sp.as_ref().cell(last_idx)?[0..4].try_into().unwrap());
+                sp.delete_cell(last_idx)?;
+                sp.set_right_or_next(last_left);
+                let rem = sp.cell_count();
+                let sole = if rem == 0 { last_left } else { NO_PAGE };
+                (rem, sole)
+            }
+        };
+
+        if remaining_cells > 0 {
+            return Ok(());
+        }
+
+        // Parent interior node now has 0 separator cells and 1 remaining child (`sole_child`).
+        if parent_id == *root {
+            if sole_child != NO_PAGE {
+                tx.free_page(parent_id)?;
+                *root = sole_child;
+            }
+            return Ok(());
+        }
+
+        if sole_child != NO_PAGE {
+            // Collapse this redundant interior level by pointing grandparent directly to `sole_child`.
+            let (gp_id, gp_slot) = *path.last().unwrap();
+            let buf = tx.page_mut(gp_id)?;
+            let mut sp = SlottedPageMut::from_existing(buf)?;
+            if gp_slot < sp.cell_count() {
+                let mut cell = sp.as_ref().cell(gp_slot)?.to_vec();
+                cell[0..4].copy_from_slice(&sole_child.to_le_bytes());
+                sp.replace_cell(gp_slot, &cell)?;
+            } else {
+                sp.set_right_or_next(sole_child);
+            }
+            tx.free_page(parent_id)?;
+            return Ok(());
+        }
+
+        // Otherwise parent itself became completely empty; climb up and reclaim it.
+        let _ = interior_kind;
+        empty_pid = parent_id;
+    }
+    Ok(())
+}
+
+// ===========================================================================
+// IndexBTree (`EncodedKey -> ()`, variable-length byte keys with overflow)
+// ===========================================================================
+//
+// IndexLeaf cell layout:
+//   [0..4]   total_len: u32 (LE)
+//   [4..8]   overflow_head: PageId (LE, 0 = none)
+//   [8..]    inline key bytes
+//
+// IndexInterior cell layout:
+//   [0..4]   left_child: PageId (LE)
+//   [4..8]   total_len: u32 (LE)
+//   [8..12]  overflow_head: PageId (LE, 0 = none)
+//   [12..]   inline separator key bytes (left_child contains keys <= separator)
+
+const INDEX_LEAF_HDR: usize = 8;
+const INDEX_INTERIOR_HDR: usize = 12;
+
+fn encode_index_leaf_cell<V: Vfs>(tx: &mut WriteTx<V>, key: &[u8]) -> Result<Vec<u8>> {
+    let max_inline = max_inline_payload(tx.page_size());
+    let (inline, overflow) = if key.len() <= max_inline {
+        (key, NO_PAGE)
+    } else {
+        let head = write_overflow_chain(tx, &key[max_inline..])?;
+        (&key[..max_inline], head)
+    };
+    let mut cell = Vec::with_capacity(INDEX_LEAF_HDR + inline.len());
+    cell.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    cell.extend_from_slice(&overflow.to_le_bytes());
+    cell.extend_from_slice(inline);
+    Ok(cell)
+}
+
+fn read_index_leaf_key<R: PageReader>(reader: &R, cell: &[u8]) -> Result<Vec<u8>> {
+    if cell.len() < INDEX_LEAF_HDR {
+        return Err(StorageError::Corrupt("truncated index leaf cell".into()));
+    }
+    let total_len = u32::from_le_bytes(cell[0..4].try_into().unwrap()) as usize;
+    let overflow = u32::from_le_bytes(cell[4..8].try_into().unwrap());
+    let inline = &cell[INDEX_LEAF_HDR..];
+    if overflow == NO_PAGE {
+        return Ok(inline.to_vec());
+    }
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(inline);
+    read_overflow_chain(reader, overflow, total_len, &mut out)?;
+    Ok(out)
+}
+
+fn index_leaf_overflow(cell: &[u8]) -> Result<PageId> {
+    if cell.len() < INDEX_LEAF_HDR {
+        return Err(StorageError::Corrupt("truncated index leaf cell".into()));
+    }
+    Ok(u32::from_le_bytes(cell[4..8].try_into().unwrap()))
+}
+
+fn encode_index_interior_cell<V: Vfs>(
+    tx: &mut WriteTx<V>,
+    left_child: PageId,
+    sep_key: &[u8],
+) -> Result<Vec<u8>> {
+    let max_inline = max_inline_payload(tx.page_size());
+    let (inline, overflow) = if sep_key.len() <= max_inline {
+        (sep_key, NO_PAGE)
+    } else {
+        let head = write_overflow_chain(tx, &sep_key[max_inline..])?;
+        (&sep_key[..max_inline], head)
+    };
+    let mut cell = Vec::with_capacity(INDEX_INTERIOR_HDR + inline.len());
+    cell.extend_from_slice(&left_child.to_le_bytes());
+    cell.extend_from_slice(&(sep_key.len() as u32).to_le_bytes());
+    cell.extend_from_slice(&overflow.to_le_bytes());
+    cell.extend_from_slice(inline);
+    Ok(cell)
+}
+
+fn index_interior_left(cell: &[u8]) -> Result<PageId> {
+    if cell.len() < INDEX_INTERIOR_HDR {
+        return Err(StorageError::Corrupt(
+            "truncated index interior cell".into(),
+        ));
+    }
+    Ok(u32::from_le_bytes(cell[0..4].try_into().unwrap()))
+}
+
+fn index_interior_overflow(cell: &[u8]) -> Result<PageId> {
+    if cell.len() < INDEX_INTERIOR_HDR {
+        return Err(StorageError::Corrupt(
+            "truncated index interior cell".into(),
+        ));
+    }
+    Ok(u32::from_le_bytes(cell[8..12].try_into().unwrap()))
+}
+
+fn read_index_interior_key<R: PageReader>(reader: &R, cell: &[u8]) -> Result<Vec<u8>> {
+    if cell.len() < INDEX_INTERIOR_HDR {
+        return Err(StorageError::Corrupt(
+            "truncated index interior cell".into(),
+        ));
+    }
+    let total_len = u32::from_le_bytes(cell[4..8].try_into().unwrap()) as usize;
+    let overflow = u32::from_le_bytes(cell[8..12].try_into().unwrap());
+    let inline = &cell[INDEX_INTERIOR_HDR..];
+    if overflow == NO_PAGE {
+        return Ok(inline.to_vec());
+    }
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(inline);
+    read_overflow_chain(reader, overflow, total_len, &mut out)?;
+    Ok(out)
+}
+
+fn cmp_index_leaf_cell<R: PageReader>(
+    reader: &R,
+    cell: &[u8],
+    target: &[u8],
+) -> Result<std::cmp::Ordering> {
+    if cell.len() < INDEX_LEAF_HDR {
+        return Err(StorageError::Corrupt("truncated index leaf cell".into()));
+    }
+    let overflow = u32::from_le_bytes(cell[4..8].try_into().unwrap());
+    let inline = &cell[INDEX_LEAF_HDR..];
+    if overflow == NO_PAGE {
+        return Ok(inline.cmp(target));
+    }
+    // Fast-path compare on inline prefix before touching overflow pages.
+    let prefix_cmp = inline.cmp(&target[..target.len().min(inline.len())]);
+    if prefix_cmp != std::cmp::Ordering::Equal {
+        return Ok(prefix_cmp);
+    }
+    let full = read_index_leaf_key(reader, cell)?;
+    Ok(full.as_slice().cmp(target))
+}
+
+fn cmp_index_interior_cell<R: PageReader>(
+    reader: &R,
+    cell: &[u8],
+    target: &[u8],
+) -> Result<std::cmp::Ordering> {
+    if cell.len() < INDEX_INTERIOR_HDR {
+        return Err(StorageError::Corrupt(
+            "truncated index interior cell".into(),
+        ));
+    }
+    let overflow = u32::from_le_bytes(cell[8..12].try_into().unwrap());
+    let inline = &cell[INDEX_INTERIOR_HDR..];
+    if overflow == NO_PAGE {
+        return Ok(inline.cmp(target));
+    }
+    let prefix_cmp = inline.cmp(&target[..target.len().min(inline.len())]);
+    if prefix_cmp != std::cmp::Ordering::Equal {
+        return Ok(prefix_cmp);
+    }
+    let full = read_index_interior_key(reader, cell)?;
+    Ok(full.as_slice().cmp(target))
+}
+
+fn search_index_leaf<R: PageReader>(
+    reader: &R,
+    page: &SlottedPageRef<'_>,
+    key: &[u8],
+) -> Result<std::result::Result<usize, usize>> {
+    let mut lo = 0usize;
+    let mut hi = page.cell_count();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match cmp_index_leaf_cell(reader, page.cell(mid)?, key)? {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => return Ok(Ok(mid)),
+        }
+    }
+    Ok(Err(lo))
+}
+
+fn search_index_interior<R: PageReader>(
+    reader: &R,
+    page: &SlottedPageRef<'_>,
+    key: &[u8],
+) -> Result<usize> {
+    let mut lo = 0usize;
+    let mut hi = page.cell_count();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if cmp_index_interior_cell(reader, page.cell(mid)?, key)? != std::cmp::Ordering::Less {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Ok(lo)
+}
+
+fn index_interior_child(page: &SlottedPageRef<'_>, slot: usize) -> Result<PageId> {
+    if slot < page.cell_count() {
+        index_interior_left(page.cell(slot)?)
+    } else {
+        Ok(page.right_or_next())
+    }
+}
+
+/// Operations on an `IndexBTree` (`EncodedKey -> ()`).
+pub struct IndexBTree;
+
+impl IndexBTree {
+    pub fn create<V: Vfs>(tx: &mut WriteTx<V>) -> Result<PageId> {
+        let root = tx.allocate_page()?;
+        let buf = tx.page_mut(root)?;
+        SlottedPageMut::init(buf, PageKind::IndexLeaf);
+        Ok(root)
+    }
+
+    pub fn contains<R: PageReader>(reader: &R, root: PageId, key: &[u8]) -> Result<bool> {
+        let mut cur = root;
+        loop {
+            let bytes = reader.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match sp.kind()? {
+                PageKind::IndexLeaf => return Ok(search_index_leaf(reader, &sp, key)?.is_ok()),
+                PageKind::IndexInterior => {
+                    let slot = search_index_interior(reader, &sp, key)?;
+                    cur = index_interior_child(&sp, slot)?;
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unexpected page kind {other:?} in IndexBTree"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Inserts `key` into the index tree. Returns `true` if inserted, `false` if already present.
+    pub fn insert<V: Vfs>(tx: &mut WriteTx<V>, root: &mut PageId, key: &[u8]) -> Result<bool> {
+        let mut path: Vec<(PageId, usize)> = Vec::new();
+        let mut cur = *root;
+        loop {
+            let bytes = tx.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match sp.kind()? {
+                PageKind::IndexLeaf => break,
+                PageKind::IndexInterior => {
+                    let slot = search_index_interior(tx, &sp, key)?;
+                    let next = index_interior_child(&sp, slot)?;
+                    path.push((cur, slot));
+                    cur = next;
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unexpected page kind {other:?} in IndexBTree"
+                    )));
+                }
+            }
+        }
+
+        let insert_idx = {
+            let bytes = tx.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match search_index_leaf(tx, &sp, key)? {
+                Ok(_) => return Ok(false),
+                Err(idx) => idx,
+            }
+        };
+
+        let new_cell = encode_index_leaf_cell(tx, key)?;
+        let inserted = {
+            let buf = tx.page_mut(cur)?;
+            let mut sp = SlottedPageMut::from_existing(buf)?;
+            sp.insert_cell(insert_idx, &new_cell)
+        };
+        match inserted {
+            Ok(()) => Ok(true),
+            Err(StorageError::PageFull) => {
+                let (sep_key, right_id) = split_index_leaf(tx, cur, insert_idx, new_cell)?;
+                propagate_index_split(tx, root, path, cur, sep_key, right_id)?;
+                Ok(true)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Removes `key` from the index tree. Returns `true` if it existed.
+    pub fn delete<V: Vfs>(tx: &mut WriteTx<V>, root: &mut PageId, key: &[u8]) -> Result<bool> {
+        let mut path: Vec<(PageId, usize)> = Vec::new();
+        let mut cur = *root;
+        loop {
+            let bytes = tx.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match sp.kind()? {
+                PageKind::IndexLeaf => break,
+                PageKind::IndexInterior => {
+                    let slot = search_index_interior(tx, &sp, key)?;
+                    let next = index_interior_child(&sp, slot)?;
+                    path.push((cur, slot));
+                    cur = next;
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unexpected page kind {other:?} in IndexBTree"
+                    )));
+                }
+            }
+        }
+
+        let (idx, overflow) = {
+            let bytes = tx.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match search_index_leaf(tx, &sp, key)? {
+                Ok(idx) => (idx, index_leaf_overflow(sp.cell(idx)?)?),
+                Err(_) => return Ok(false),
+            }
+        };
+
+        if overflow != NO_PAGE {
+            free_overflow_chain(tx, overflow)?;
+        }
+
+        let remaining = {
+            let buf = tx.page_mut(cur)?;
+            let mut sp = SlottedPageMut::from_existing(buf)?;
+            sp.delete_cell(idx)?;
+            sp.cell_count()
+        };
+
+        if remaining == 0 && !path.is_empty() {
+            // Note: if an interior separator had overflow pages, free them before deleting the cell.
+            reclaim_empty_index_child(tx, root, path, cur)?;
+        }
+
+        Ok(true)
+    }
+
+    /// Frees every page (interior, leaf, and overflow) of this index tree.
+    pub fn drop_tree<V: Vfs>(tx: &mut WriteTx<V>, root: PageId) -> Result<()> {
+        let mut stack = vec![root];
+        while let Some(pid) = stack.pop() {
+            let (children, overflows) = {
+                let bytes = tx.read_page(pid)?;
+                let sp = SlottedPageRef::new(&bytes)?;
+                let mut children = Vec::new();
+                let mut overflows = Vec::new();
+                match sp.kind()? {
+                    PageKind::IndexInterior => {
+                        for i in 0..sp.cell_count() {
+                            let c = sp.cell(i)?;
+                            children.push(index_interior_left(c)?);
+                            let ov = index_interior_overflow(c)?;
+                            if ov != NO_PAGE {
+                                overflows.push(ov);
+                            }
+                        }
+                        if sp.right_or_next() != NO_PAGE {
+                            children.push(sp.right_or_next());
+                        }
+                    }
+                    PageKind::IndexLeaf => {
+                        for i in 0..sp.cell_count() {
+                            let ov = index_leaf_overflow(sp.cell(i)?)?;
+                            if ov != NO_PAGE {
+                                overflows.push(ov);
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(StorageError::Corrupt(format!(
+                            "unexpected page kind {other:?} dropping IndexBTree"
+                        )));
+                    }
+                }
+                (children, overflows)
+            };
+            for ov in overflows {
+                free_overflow_chain(tx, ov)?;
+            }
+            stack.extend(children);
+            tx.free_page(pid)?;
+        }
+        Ok(())
+    }
+
+    pub fn cursor_first<R: PageReader>(reader: &R, root: PageId) -> Result<IndexCursor> {
+        let mut stack = Vec::new();
+        let mut cur = root;
+        loop {
+            let bytes = reader.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match sp.kind()? {
+                PageKind::IndexLeaf => {
+                    let valid = sp.cell_count() > 0;
+                    stack.push((cur, 0));
+                    return Ok(IndexCursor { stack, valid });
+                }
+                PageKind::IndexInterior => {
+                    let next = index_interior_child(&sp, 0)?;
+                    stack.push((cur, 0));
+                    cur = next;
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unexpected page kind {other:?} in IndexBTree"
+                    )));
+                }
+            }
+        }
+    }
+
+    pub fn cursor_last<R: PageReader>(reader: &R, root: PageId) -> Result<IndexCursor> {
+        let mut stack = Vec::new();
+        let mut cur = root;
+        loop {
+            let bytes = reader.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match sp.kind()? {
+                PageKind::IndexLeaf => {
+                    let count = sp.cell_count();
+                    if count > 0 {
+                        stack.push((cur, count - 1));
+                        return Ok(IndexCursor { stack, valid: true });
+                    }
+                    stack.push((cur, 0));
+                    return Ok(IndexCursor {
+                        stack,
+                        valid: false,
+                    });
+                }
+                PageKind::IndexInterior => {
+                    let slot = sp.cell_count();
+                    let next = index_interior_child(&sp, slot)?;
+                    stack.push((cur, slot));
+                    cur = next;
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unexpected page kind {other:?} in IndexBTree"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Positions cursor at the first key `>= target`.
+    pub fn cursor_seek_ge<R: PageReader>(
+        reader: &R,
+        root: PageId,
+        target: &[u8],
+    ) -> Result<IndexCursor> {
+        let mut stack = Vec::new();
+        let mut cur = root;
+        loop {
+            let bytes = reader.read_page(cur)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match sp.kind()? {
+                PageKind::IndexLeaf => {
+                    let idx = match search_index_leaf(reader, &sp, target)? {
+                        Ok(i) | Err(i) => i,
+                    };
+                    if idx < sp.cell_count() {
+                        stack.push((cur, idx));
+                        return Ok(IndexCursor { stack, valid: true });
+                    }
+                    stack.push((cur, sp.cell_count()));
+                    let mut cursor = IndexCursor { stack, valid: true };
+                    cursor.advance_to_next_leaf(reader)?;
+                    return Ok(cursor);
+                }
+                PageKind::IndexInterior => {
+                    let slot = search_index_interior(reader, &sp, target)?;
+                    let next = index_interior_child(&sp, slot)?;
+                    stack.push((cur, slot));
+                    cur = next;
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unexpected page kind {other:?} in IndexBTree"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Positions cursor at the largest key `<= target` (for reverse scans).
+    pub fn cursor_seek_le<R: PageReader>(
+        reader: &R,
+        root: PageId,
+        target: &[u8],
+    ) -> Result<IndexCursor> {
+        let mut cursor = Self::cursor_seek_ge(reader, root, target)?;
+        if !cursor.is_valid() {
+            return Self::cursor_last(reader, root);
+        }
+        if let Some(cur_key) = cursor.current(reader)? {
+            if cur_key.as_slice() > target {
+                cursor.prev(reader)?;
+            }
+        }
+        Ok(cursor)
+    }
+
+    /// Counts entries whose keys fall within `[low, high]` directly at leaf-page
+    /// granularity (zero `Vec<u8>` allocations and $O(1)$ per interior leaf).
+    pub fn count_range<R: PageReader>(
+        reader: &R,
+        root: PageId,
+        low: Option<&[u8]>,
+        high: Option<&[u8]>,
+    ) -> Result<u64> {
+        if let (Some(lo), Some(hi)) = (low, high) {
+            if lo > hi {
+                return Ok(0);
+            }
+        }
+        let mut cur = match low {
+            Some(lo) => Self::cursor_seek_ge(reader, root, lo)?,
+            None => Self::cursor_first(reader, root)?,
+        };
+        let mut count = 0u64;
+        while cur.valid {
+            let Some(&(leaf_pid, start_slot)) = cur.stack.last() else {
+                break;
+            };
+            let bytes = reader.read_page(leaf_pid)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            let n = sp.cell_count();
+            if start_slot < n {
+                match high {
+                    None => {
+                        count += (n - start_slot) as u64;
+                    }
+                    Some(hi) => {
+                        if cmp_index_leaf_cell(reader, sp.cell(n - 1)?, hi)?
+                            != std::cmp::Ordering::Greater
+                        {
+                            count += (n - start_slot) as u64;
+                        } else {
+                            let mut lo_i = start_slot;
+                            let mut hi_i = n;
+                            while lo_i < hi_i {
+                                let mid = lo_i + (hi_i - lo_i) / 2;
+                                if cmp_index_leaf_cell(reader, sp.cell(mid)?, hi)?
+                                    != std::cmp::Ordering::Greater
+                                {
+                                    lo_i = mid + 1;
+                                } else {
+                                    hi_i = mid;
+                                }
+                            }
+                            count += (lo_i - start_slot) as u64;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !cur.advance_to_next_leaf(reader)? {
+                break;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Verifies physical invariants of the IndexBTree and records visited `PageId`s.
+    pub fn verify<R: PageReader>(
+        reader: &R,
+        root: PageId,
+        visited: &mut HashSet<PageId>,
+    ) -> Result<u64> {
+        let mut count = 0u64;
+        let mut prev_key: Option<Vec<u8>> = None;
+        let mut stack = vec![root];
+        while let Some(pid) = stack.pop() {
+            if !visited.insert(pid) {
+                return Err(StorageError::Corrupt(format!(
+                    "page {pid} referenced twice in IndexBTree"
+                )));
+            }
+            let bytes = reader.read_page(pid)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            match sp.kind()? {
+                PageKind::IndexLeaf => {
+                    for i in 0..sp.cell_count() {
+                        let c = sp.cell(i)?;
+                        let ov = index_leaf_overflow(c)?;
+                        if ov != NO_PAGE {
+                            let mut h = ov;
+                            while h != NO_PAGE {
+                                if !visited.insert(h) {
+                                    return Err(StorageError::Corrupt(
+                                        "index overflow page referenced twice".into(),
+                                    ));
+                                }
+                                let op = reader.read_page(h)?;
+                                let (next, _) = OverflowPage::read(&op)?;
+                                h = next;
+                            }
+                        }
+                        let k = read_index_leaf_key(reader, c)?;
+                        if let Some(prev) = &prev_key {
+                            if k <= *prev {
+                                return Err(StorageError::Corrupt(
+                                    "IndexBTree keys out of order".into(),
+                                ));
+                            }
+                        }
+                        prev_key = Some(k);
+                        count += 1;
+                    }
+                }
+                PageKind::IndexInterior => {
+                    let mut children = Vec::with_capacity(sp.cell_count() + 1);
+                    for i in 0..sp.cell_count() {
+                        let c = sp.cell(i)?;
+                        let ov = index_interior_overflow(c)?;
+                        if ov != NO_PAGE {
+                            let mut h = ov;
+                            while h != NO_PAGE {
+                                if !visited.insert(h) {
+                                    return Err(StorageError::Corrupt(
+                                        "index interior overflow page referenced twice".into(),
+                                    ));
+                                }
+                                let op = reader.read_page(h)?;
+                                let (next, _) = OverflowPage::read(&op)?;
+                                h = next;
+                            }
+                        }
+                        children.push(index_interior_left(c)?);
+                    }
+                    children.push(sp.right_or_next());
+                    for ch in children.into_iter().rev() {
+                        stack.push(ch);
+                    }
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unexpected page kind {other:?} in IndexBTree verify"
+                    )));
+                }
+            }
+        }
+        Ok(count)
+    }
+}
+
+/// Bidirectional cursor over an [`IndexBTree`].
+pub struct IndexCursor {
+    stack: Vec<(PageId, usize)>,
+    valid: bool,
+}
+
+impl IndexCursor {
+    pub fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    pub fn current<R: PageReader>(&self, reader: &R) -> Result<Option<Vec<u8>>> {
+        if !self.valid {
+            return Ok(None);
+        }
+        let &(pid, idx) = self.stack.last().unwrap();
+        let bytes = reader.read_page(pid)?;
+        let sp = SlottedPageRef::new(&bytes)?;
+        if idx >= sp.cell_count() {
+            return Ok(None);
+        }
+        Ok(Some(read_index_leaf_key(reader, sp.cell(idx)?)?))
+    }
+
+    pub fn next<R: PageReader>(&mut self, reader: &R) -> Result<bool> {
+        if !self.valid {
+            return Ok(false);
+        }
+        let (pid, idx) = self.stack.last_mut().unwrap();
+        let bytes = reader.read_page(*pid)?;
+        let sp = SlottedPageRef::new(&bytes)?;
+        if *idx + 1 < sp.cell_count() {
+            *idx += 1;
+            return Ok(true);
+        }
+        self.advance_to_next_leaf(reader)
+    }
+
+    pub fn prev<R: PageReader>(&mut self, reader: &R) -> Result<bool> {
+        if !self.valid {
+            return Ok(false);
+        }
+        let (_, idx) = self.stack.last_mut().unwrap();
+        if *idx > 0 {
+            *idx -= 1;
+            return Ok(true);
+        }
+        self.retreat_to_prev_leaf(reader)
+    }
+
+    fn advance_to_next_leaf<R: PageReader>(&mut self, reader: &R) -> Result<bool> {
+        self.stack.pop();
+        while let Some((parent_pid, slot)) = self.stack.pop() {
+            let bytes = reader.read_page(parent_pid)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            let next_slot = slot + 1;
+            if next_slot <= sp.cell_count() {
+                let mut cur = index_interior_child(&sp, next_slot)?;
+                self.stack.push((parent_pid, next_slot));
+                loop {
+                    let cbytes = reader.read_page(cur)?;
+                    let csp = SlottedPageRef::new(&cbytes)?;
+                    match csp.kind()? {
+                        PageKind::IndexLeaf => {
+                            if csp.cell_count() > 0 {
+                                self.stack.push((cur, 0));
+                                self.valid = true;
+                                return Ok(true);
+                            }
+                            break;
+                        }
+                        PageKind::IndexInterior => {
+                            let child = index_interior_child(&csp, 0)?;
+                            self.stack.push((cur, 0));
+                            cur = child;
+                        }
+                        other => {
+                            return Err(StorageError::Corrupt(format!(
+                                "unexpected page kind {other:?} in IndexCursor"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        self.valid = false;
+        Ok(false)
+    }
+
+    fn retreat_to_prev_leaf<R: PageReader>(&mut self, reader: &R) -> Result<bool> {
+        self.stack.pop();
+        while let Some((parent_pid, slot)) = self.stack.pop() {
+            if slot > 0 {
+                let bytes = reader.read_page(parent_pid)?;
+                let sp = SlottedPageRef::new(&bytes)?;
+                let prev_slot = slot - 1;
+                let mut cur = index_interior_child(&sp, prev_slot)?;
+                self.stack.push((parent_pid, prev_slot));
+                loop {
+                    let cbytes = reader.read_page(cur)?;
+                    let csp = SlottedPageRef::new(&cbytes)?;
+                    match csp.kind()? {
+                        PageKind::IndexLeaf => {
+                            if csp.cell_count() > 0 {
+                                self.stack.push((cur, csp.cell_count() - 1));
+                                self.valid = true;
+                                return Ok(true);
+                            }
+                            break;
+                        }
+                        PageKind::IndexInterior => {
+                            let last_slot = csp.cell_count();
+                            let child = index_interior_child(&csp, last_slot)?;
+                            self.stack.push((cur, last_slot));
+                            cur = child;
+                        }
+                        other => {
+                            return Err(StorageError::Corrupt(format!(
+                                "unexpected page kind {other:?} in IndexCursor"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        self.valid = false;
+        Ok(false)
+    }
+}
+
+fn split_index_leaf<V: Vfs>(
+    tx: &mut WriteTx<V>,
+    left_id: PageId,
+    insert_idx: usize,
+    new_cell: Vec<u8>,
+) -> Result<(Vec<u8>, PageId)> {
+    let mut cells: Vec<Vec<u8>> = {
+        let bytes = tx.read_page(left_id)?;
+        let sp = SlottedPageRef::new(&bytes)?;
+        let mut v = Vec::with_capacity(sp.cell_count() + 1);
+        for i in 0..sp.cell_count() {
+            v.push(sp.cell(i)?.to_vec());
+        }
+        v
+    };
+    cells.insert(insert_idx, new_cell);
+
+    let total_bytes: usize = cells.iter().map(|c| c.len() + 4).sum();
+    let mut acc = 0usize;
+    let mut split_at = cells.len() / 2;
+    for (i, c) in cells.iter().enumerate() {
+        acc += c.len() + 4;
+        if acc >= total_bytes / 2 && i + 1 < cells.len() {
+            split_at = i + 1;
+            break;
+        }
+    }
+    split_at = split_at.clamp(1, cells.len() - 1);
+
+    let right_cells = cells.split_off(split_at);
+    let sep_key = read_index_leaf_key(tx, cells.last().unwrap())?;
+
+    let right_id = tx.allocate_page()?;
+    let old_next = {
+        let bytes = tx.read_page(left_id)?;
+        SlottedPageRef::new(&bytes)?.right_or_next()
+    };
+
+    {
+        let buf = tx.page_mut(left_id)?;
+        let mut sp = SlottedPageMut::init(buf, PageKind::IndexLeaf);
+        sp.set_right_or_next(right_id);
+        for (i, c) in cells.iter().enumerate() {
+            sp.insert_cell(i, c)?;
+        }
+    }
+    {
+        let buf = tx.page_mut(right_id)?;
+        let mut sp = SlottedPageMut::init(buf, PageKind::IndexLeaf);
+        sp.set_right_or_next(old_next);
+        for (i, c) in right_cells.iter().enumerate() {
+            sp.insert_cell(i, c)?;
+        }
+    }
+    Ok((sep_key, right_id))
+}
+
+fn propagate_index_split<V: Vfs>(
+    tx: &mut WriteTx<V>,
+    root: &mut PageId,
+    mut path: Vec<(PageId, usize)>,
+    mut left_child: PageId,
+    mut sep_key: Vec<u8>,
+    mut right_child: PageId,
+) -> Result<()> {
+    while let Some((parent_id, slot)) = path.pop() {
+        let new_entry = encode_index_interior_cell(tx, left_child, &sep_key)?;
+        let fits = {
+            let buf = tx.page_mut(parent_id)?;
+            let mut sp = SlottedPageMut::from_existing(buf)?;
+            if slot < sp.cell_count() {
+                match sp.insert_cell(slot, &new_entry) {
+                    Ok(()) => {
+                        let mut next = sp.as_ref().cell(slot + 1)?.to_vec();
+                        next[0..4].copy_from_slice(&right_child.to_le_bytes());
+                        sp.replace_cell(slot + 1, &next)?;
+                        true
+                    }
+                    Err(StorageError::PageFull) => false,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                match sp.insert_cell(slot, &new_entry) {
+                    Ok(()) => {
+                        sp.set_right_or_next(right_child);
+                        true
+                    }
+                    Err(StorageError::PageFull) => false,
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+        if fits {
+            return Ok(());
+        }
+
+        // Split interior page (new_entry is already encoded; pass it directly to avoid leaking overflow).
+        let (promoted_sep, new_right_parent) =
+            split_index_interior(tx, parent_id, slot, new_entry, right_child)?;
+        left_child = parent_id;
+        sep_key = promoted_sep;
+        right_child = new_right_parent;
+    }
+
+    let new_root = tx.allocate_page()?;
+    let entry = encode_index_interior_cell(tx, left_child, &sep_key)?;
+    let buf = tx.page_mut(new_root)?;
+    let mut sp = SlottedPageMut::init(buf, PageKind::IndexInterior);
+    sp.insert_cell(0, &entry)?;
+    sp.set_right_or_next(right_child);
+    *root = new_root;
+    Ok(())
+}
+
+/// Finds a split index `1..cells.len()` balancing byte weight across both halves.
+/// When `drop_mid` is true (for interior nodes where the middle entry is promoted),
+/// guarantees both `..mid` and `mid+1..` fit well within a single page.
+fn byte_balanced_split(cells: &[Vec<u8>], drop_mid: bool) -> usize {
+    let weights: Vec<usize> = cells.iter().map(|c| c.len() + 4).collect();
+    let total: usize = weights.iter().sum();
+    let half = total / 2;
+    let mut acc = 0usize;
+    if drop_mid {
+        for (i, &w) in weights.iter().enumerate() {
+            if i >= 1 && i + 1 < cells.len() && acc + w >= half {
+                return i;
+            }
+            acc += w;
+        }
+        return (cells.len() / 2).clamp(1, cells.len() - 2);
+    }
+    for (i, &w) in weights.iter().enumerate() {
+        acc += w;
+        if acc >= half && i + 1 < cells.len() {
+            return (i + 1).clamp(1, cells.len() - 1);
+        }
+    }
+    (cells.len() / 2).clamp(1, cells.len() - 1)
+}
+
+fn split_index_interior<V: Vfs>(
+    tx: &mut WriteTx<V>,
+    parent_id: PageId,
+    slot: usize,
+    new_entry: Vec<u8>,
+    right_child: PageId,
+) -> Result<(Vec<u8>, PageId)> {
+    let mut entries: Vec<Vec<u8>> = Vec::new();
+    let mut rightmost: PageId;
+    {
+        let bytes = tx.read_page(parent_id)?;
+        let sp = SlottedPageRef::new(&bytes)?;
+        for i in 0..sp.cell_count() {
+            entries.push(sp.cell(i)?.to_vec());
+        }
+        rightmost = sp.right_or_next();
+    }
+    entries.insert(slot, new_entry);
+    if slot + 1 < entries.len() {
+        entries[slot + 1][0..4].copy_from_slice(&right_child.to_le_bytes());
+    } else {
+        rightmost = right_child;
+    }
+
+    let mid = byte_balanced_split(&entries, true);
+    let right_entries = entries.split_off(mid + 1);
+    let mid_cell = entries.pop().unwrap();
+    let mid_left = index_interior_left(&mid_cell)?;
+    let promoted_sep = read_index_interior_key(tx, &mid_cell)?;
+    let mid_ov = index_interior_overflow(&mid_cell)?;
+    if mid_ov != NO_PAGE {
+        free_overflow_chain(tx, mid_ov)?;
+    }
+
+    let right_id = tx.allocate_page()?;
+    {
+        let buf = tx.page_mut(parent_id)?;
+        let mut sp = SlottedPageMut::init(buf, PageKind::IndexInterior);
+        for (i, c) in entries.iter().enumerate() {
+            sp.insert_cell(i, c)?;
+        }
+        sp.set_right_or_next(mid_left);
+    }
+    {
+        let buf = tx.page_mut(right_id)?;
+        let mut sp = SlottedPageMut::init(buf, PageKind::IndexInterior);
+        for (i, c) in right_entries.iter().enumerate() {
+            sp.insert_cell(i, c)?;
+        }
+        sp.set_right_or_next(rightmost);
+    }
+    Ok((promoted_sep, right_id))
+}
+
+fn reclaim_empty_index_child<V: Vfs>(
+    tx: &mut WriteTx<V>,
+    root: &mut PageId,
+    path: Vec<(PageId, usize)>,
+    empty_pid: PageId,
+) -> Result<()> {
+    // Free any overflow chain attached to the interior separator cell that will be deleted.
+    if let Some(&(parent_id, slot)) = path.last() {
+        let ov_to_free = {
+            let bytes = tx.read_page(parent_id)?;
+            let sp = SlottedPageRef::new(&bytes)?;
+            if sp.cell_count() > 0 {
+                let idx = if slot < sp.cell_count() {
+                    slot
+                } else {
+                    sp.cell_count() - 1
+                };
+                index_interior_overflow(sp.cell(idx)?)?
+            } else {
+                NO_PAGE
+            }
+        };
+        if ov_to_free != NO_PAGE {
+            free_overflow_chain(tx, ov_to_free)?;
+        }
+    }
+    reclaim_empty_child(tx, root, path, empty_pid, PageKind::IndexInterior)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{
+        pager::{OpenOptions, Pager},
+        record::{encode_index_entry, StorageValue},
+        vfs::MemoryVfs,
+    };
+
+    #[test]
+    fn table_btree_insert_update_delete_overflow_and_cursor() {
+        let vfs = Arc::new(MemoryVfs::new());
+        let pager = Pager::open(vfs, "btree_table.ferrous", OpenOptions::default()).unwrap();
+
+        let mut root = {
+            let mut tx = pager.begin_write().unwrap();
+            let r = TableBTree::create(&mut tx).unwrap();
+            tx.commit().unwrap();
+            r
+        };
+
+        // Insert 1,500 rows (forcing multi-level splits), including huge overflow rows.
+        {
+            let mut tx = pager.begin_write().unwrap();
+            for i in 1..=1500i64 {
+                let payload = if i % 100 == 0 {
+                    vec![(i % 251) as u8; 10_000] // triggers multi-page overflow chain!
+                } else {
+                    format!("row-payload-{i:06}").into_bytes()
+                };
+                assert!(TableBTree::put(&mut tx, &mut root, i, &payload).unwrap());
+            }
+            tx.commit().unwrap();
+        }
+
+        // Verify all 1,500 rows via point lookup and cursor scan.
+        {
+            let view = pager.begin_read().unwrap();
+            let mut visited = HashSet::new();
+            assert_eq!(TableBTree::verify(&view, root, &mut visited).unwrap(), 1500);
+
+            assert_eq!(
+                TableBTree::get(&view, root, 300).unwrap().unwrap(),
+                vec![(300 % 251) as u8; 10_000]
+            );
+            assert_eq!(
+                TableBTree::get(&view, root, 42).unwrap().unwrap(),
+                b"row-payload-000042"
+            );
+
+            let mut cur = TableBTree::cursor_first(&view, root).unwrap();
+            let mut seen = 0i64;
+            while let Some((k, _)) = cur.current(&view).unwrap() {
+                seen += 1;
+                assert_eq!(k, seen);
+                cur.next(&view).unwrap();
+            }
+            assert_eq!(seen, 1500);
+        }
+
+        // Update overflow -> small and small -> overflow, then delete 1,400 rows.
+        {
+            let mut tx = pager.begin_write().unwrap();
+            assert!(!TableBTree::put(&mut tx, &mut root, 100, b"shrunk").unwrap());
+            assert!(!TableBTree::put(&mut tx, &mut root, 1, &vec![7u8; 9000]).unwrap());
+            for i in 101..=1500i64 {
+                assert!(TableBTree::delete(&mut tx, &mut root, i).unwrap());
+            }
+            tx.commit().unwrap();
+        }
+
+        {
+            let view = pager.begin_read().unwrap();
+            let mut visited = HashSet::new();
+            assert_eq!(TableBTree::verify(&view, root, &mut visited).unwrap(), 100);
+            assert_eq!(
+                TableBTree::get(&view, root, 100).unwrap().unwrap(),
+                b"shrunk"
+            );
+            assert_eq!(
+                TableBTree::get(&view, root, 1).unwrap().unwrap(),
+                vec![7u8; 9000]
+            );
+            assert_eq!(TableBTree::get(&view, root, 101).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn index_btree_insert_delete_and_bidirectional_range_scan() {
+        let vfs = Arc::new(MemoryVfs::new());
+        let pager = Pager::open(vfs, "btree_index.ferrous", OpenOptions::default()).unwrap();
+
+        let mut root = {
+            let mut tx = pager.begin_write().unwrap();
+            let r = IndexBTree::create(&mut tx).unwrap();
+            tx.commit().unwrap();
+            r
+        };
+
+        let mut expected: Vec<Vec<u8>> = Vec::new();
+        {
+            let mut tx = pager.begin_write().unwrap();
+            for i in (0..800i64).rev() {
+                let val = if i % 97 == 0 {
+                    // Long key triggering index overflow!
+                    StorageValue::Text(format!("{i:04}-{}", "x".repeat(1500)))
+                } else {
+                    StorageValue::Integer(i * 3 - 500)
+                };
+                let k = encode_index_entry(&[(&val, false)], i);
+                assert!(IndexBTree::insert(&mut tx, &mut root, &k).unwrap());
+                expected.push(k);
+            }
+            tx.commit().unwrap();
+        }
+        expected.sort();
+
+        // Forward and reverse full scans match `expected`.
+        {
+            let view = pager.begin_read().unwrap();
+            let mut visited = HashSet::new();
+            assert_eq!(IndexBTree::verify(&view, root, &mut visited).unwrap(), 800);
+
+            let mut fwd = Vec::new();
+            let mut cur = IndexBTree::cursor_first(&view, root).unwrap();
+            while let Some(k) = cur.current(&view).unwrap() {
+                fwd.push(k);
+                cur.next(&view).unwrap();
+            }
+            assert_eq!(fwd, expected);
+
+            let mut rev = Vec::new();
+            let mut cur = IndexBTree::cursor_last(&view, root).unwrap();
+            while let Some(k) = cur.current(&view).unwrap() {
+                rev.push(k);
+                cur.prev(&view).unwrap();
+            }
+            rev.reverse();
+            assert_eq!(rev, expected);
+        }
+
+        // Delete half the keys and re-verify.
+        {
+            let mut tx = pager.begin_write().unwrap();
+            for (idx, k) in expected.iter().enumerate() {
+                if idx % 2 == 0 {
+                    assert!(IndexBTree::delete(&mut tx, &mut root, k).unwrap());
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        {
+            let view = pager.begin_read().unwrap();
+            let mut visited = HashSet::new();
+            assert_eq!(IndexBTree::verify(&view, root, &mut visited).unwrap(), 400);
+        }
+    }
+}

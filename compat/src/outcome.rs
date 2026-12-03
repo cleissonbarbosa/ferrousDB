@@ -6,7 +6,7 @@ use std::{
     panic::{self, AssertUnwindSafe},
 };
 
-use ferrous_db::{DataType, FerrousDB, Output, ResultSet};
+use ferrous_db::{Connection as FerrousConn, DataType, Output, ResultSet};
 use rusqlite::{types::ValueRef, Connection};
 
 /// A value as SQLite has it. SQLite has no booleans, so FerrousDB's `true` is
@@ -286,7 +286,7 @@ fn changes_rows(sql: &str) -> bool {
 
 /// Runs `sql`, one statement, in FerrousDB. A panic is caught: the database
 /// undoes what the statement did, whatever stopped it.
-pub fn run_ferrous(db: &mut FerrousDB, sql: &str) -> Outcome {
+pub fn run_ferrous(db: &mut FerrousConn, sql: &str) -> Outcome {
     match panic::catch_unwind(AssertUnwindSafe(|| db.execute(sql))) {
         Ok(Ok(Output::Rows(set))) => Outcome::Rows(Rows::from_ferrous(set)),
         Ok(Ok(Output::Affected { rows, .. })) => Outcome::Ran {
@@ -299,7 +299,7 @@ pub fn run_ferrous(db: &mut FerrousDB, sql: &str) -> Outcome {
 }
 
 /// Runs `sql`, a query that changes nothing, in FerrousDB.
-pub fn query_ferrous(db: &FerrousDB, sql: &str) -> Outcome {
+pub fn query_ferrous(db: &FerrousConn, sql: &str) -> Outcome {
     match panic::catch_unwind(AssertUnwindSafe(|| db.query(sql))) {
         Ok(Ok(set)) => Outcome::Rows(Rows::from_ferrous(set)),
         Ok(Err(err)) => Outcome::Error(err.to_string()),
@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn what_each_engine_gives() {
         let sqlite = Connection::open_in_memory().unwrap();
-        let mut ferrous = FerrousDB::in_memory();
+        let mut ferrous = ferrous_db::Database::in_memory().connect();
         for sql in [
             "CREATE TABLE t (a INTEGER)",
             "INSERT INTO t VALUES (1), (2)",

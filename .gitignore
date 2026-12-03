@@ -1,10 +1,13 @@
 *.ferrous
+*.ferrous.wal
 *.socket
 *.log
 target/
 *.ferrous.lock
 *.ferrous.tmp
 *.log.1
+.mypy_cache/
+.ruff_cache/
 */tests/**/*.png
 gui/tests/snapshots/*.png
 /dist/

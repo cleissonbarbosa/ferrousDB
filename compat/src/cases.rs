@@ -134,7 +134,7 @@ mod tests {
             -- # Second\n\
             -- one row\n\
             SELECT count(*) FROM t;\n\
-            SELECT * FROM t UNION SELECT 3;\n";
+            CREATE TEMP TABLE tmp (x INT);\n";
         let case = run("x.sql", script);
         assert_eq!(case.title, "Example");
         let titles: Vec<Option<&str>> = case

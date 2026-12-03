@@ -8,10 +8,10 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Kind | Statements | What it means |
 |---|---:|---|
-| Same | 506 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
-| Other names | 11 | The same values, under other column names. SQLite promises names only for columns with `AS`. |
-| Not supported | 93 | SQLite runs it; FerrousDB refuses it as something it does not support. |
-| Stricter | 66 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
+| Same | 525 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
+| Other names | 12 | The same values, under other column names. SQLite promises names only for columns with `AS`. |
+| Not supported | 70 | SQLite runs it; FerrousDB refuses it as something it does not support. |
+| Stricter | 69 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
 | Different | 40 | Both run it, and the rows, the count or the tables after it differ. |
 | Looser | 8 | FerrousDB runs what SQLite refuses. |
 | Crashed | 0 | FerrousDB panicked. |
@@ -23,9 +23,9 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | [Values and types](#values-and-types) | 30 | 12 | 18 |
 | [Constraints](#constraints) | 69 | 57 | 12 |
 | [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 41 | 25 | 16 |
-| [SELECT](#select) | 53 | 42 | 11 |
-| [Joins](#joins) | 25 | 19 | 6 |
-| [Subqueries, WITH and compound SELECT](#subqueries-with-and-compound-select) | 19 | 2 | 17 |
+| [SELECT](#select) | 53 | 46 | 7 |
+| [Joins](#joins) | 25 | 21 | 4 |
+| [Subqueries, WITH and compound SELECT](#subqueries-with-and-compound-select) | 19 | 14 | 5 |
 | [Expressions](#expressions) | 63 | 46 | 17 |
 | [Functions](#functions) | 116 | 83 | 33 |
 | [Indexes](#indexes) | 30 | 25 | 5 |
@@ -33,7 +33,7 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | [Triggers](#triggers) | 41 | 33 | 8 |
 | [Transactions](#transactions) | 58 | 52 | 6 |
 | [ALTER TABLE](#alter-table) | 23 | 20 | 3 |
-| [PRAGMA, the schema and other statements](#pragma-the-schema-and-other-statements) | 28 | 9 | 19 |
+| [PRAGMA, the schema and other statements](#pragma-the-schema-and-other-statements) | 28 | 10 | 18 |
 | [Deliberate differences in engine semantics](#deliberate-differences-in-engine-semantics) | 23 | 14 | 9 |
 
 ## Tables and columns
@@ -236,7 +236,7 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | A column that is not grouped | Stricter | 0 | 2 |
 | group_concat and string_agg | Same | 5 | 0 |
 | FILTER | Not supported | 0 | 1 |
-| Window functions | Not supported | 0 | 4 |
+| Window functions | Same | 4 | 0 |
 | VALUES as a query | Not supported | 0 | 1 |
 | rowid | Partial | 0 | 2 |
 
@@ -246,10 +246,6 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | [89](../compat/cases/05-select.sql#L89) | `SELECT region, product FROM sales WHERE product = 'apple' GROUP BY region;` | `[region, product] ('east', 'apple'), ('north', 'apple'), ('south', 'apple')` | **Stricter** `Parse error: Column 'product' has to be in GROUP BY or in an aggregate such as MIN(product)`<br>*SQLite takes it from one of the rows of the group.* |
 | [91](../compat/cases/05-select.sql#L91) | `SELECT region, product, max(amount) FROM sales GROUP BY region;` | `[region, product, max(amount)] ('east', 'pear', 8), ('north', 'apple', 10), ('south', 'apple', 7)` | **Stricter** `Parse error: Column 'product' has to be in GROUP BY or in an aggregate such as MIN(product)`<br>*With max, from the row that has the max.* |
 | [103](../compat/cases/05-select.sql#L103) | `SELECT count(*) FILTER (WHERE amount > 5) FROM sales;` | `[count(*) FILTER (WHERE amount > 5)] (3)` | **Not supported** `Parse error: sql parser error: Expected: end of statement, found: ( at Line: 1, Column: 24` |
-| [107](../compat/cases/05-select.sql#L107) | `SELECT id, row_number() OVER (ORDER BY price DESC, id) AS n FROM sales ORDER BY id;` | `[id, n] (1, 4), (2, 2), (3, 5) and 3 more` | **Not supported** `Parse error: SELECT does not support window functions (OVER)` |
-| [108](../compat/cases/05-select.sql#L108) | `SELECT id, sum(amount) OVER (PARTITION BY region) FROM sales;` | `[id, sum(amount) OVER (PARTITION BY region)] (1, 15), (2, 15), (3, 7) and 3 more` | **Not supported** `Parse error: SELECT does not support window functions (OVER)` |
-| [109](../compat/cases/05-select.sql#L109) | `SELECT id, rank() OVER (ORDER BY price) AS r FROM sales ORDER BY id;` | `[id, r] (1, 2), (2, 4), (3, 2) and 3 more` | **Not supported** `Parse error: SELECT does not support window functions (OVER)` |
-| [110](../compat/cases/05-select.sql#L110) | `SELECT id, lag(amount) OVER (ORDER BY id) AS before FROM sales ORDER BY id;` | `[id, before] (1, NULL), (2, 10), (3, 5) and 3 more` | **Not supported** `Parse error: SELECT does not support window functions (OVER)` |
 | [114](../compat/cases/05-select.sql#L114) | `VALUES (1, 'a'), (2, 'b');` | `[column1, column2] (1, 'a'), (2, 'b')` | **Not supported** `Parse error: Unsupported query type` |
 | [118](../compat/cases/05-select.sql#L118) | `SELECT rowid, id FROM sales WHERE id < 3;` | `[id, id] (1, 1), (2, 2)` | **Other names** `[rowid, id] (1, 1), (2, 2)` |
 | [119](../compat/cases/05-select.sql#L119) | `SELECT oid, _rowid_ FROM sales WHERE id = 1;` | `[id, id] (1, 1)` | **Stricter** `Column 'oid' not found` |
@@ -264,8 +260,8 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | LEFT JOIN | Same | 3 | 0 |
 | CROSS JOIN | Same | 1 | 0 |
 | Tables parted by commas | Not supported | 0 | 1 |
-| RIGHT JOIN | Not supported | 0 | 1 |
-| FULL JOIN | Not supported | 0 | 1 |
+| RIGHT JOIN | Same | 1 | 0 |
+| FULL JOIN | Same | 1 | 0 |
 | USING | Not supported | 0 | 1 |
 | NATURAL JOIN | Not supported | 0 | 1 |
 | A table joined to itself | Other names | 0 | 1 |
@@ -275,8 +271,6 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
 | [31](../compat/cases/06-joins.sql#L31) | `SELECT a.name, b.title FROM authors AS a, books AS b WHERE b.author = a.id;` | `[name, title] ('Ana', 'Mar'), ('Ana', 'Rio'), ('Bruno', 'Sol')` | **Not supported** `Parse error: SELECT does not support more than one table in FROM without JOIN` |
-| [35](../compat/cases/06-joins.sql#L35) | `SELECT a.name, b.title FROM authors AS a RIGHT JOIN books AS b ON b.author = a.id;` | `[name, title] (NULL, 'Lua'), ('Ana', 'Mar'), ('Ana', 'Rio') and 1 more` | **Not supported** `Parse error: SELECT does not support RIGHT JOIN; use LEFT JOIN from the other side` |
-| [39](../compat/cases/06-joins.sql#L39) | `SELECT a.name, b.title FROM authors AS a FULL OUTER JOIN books AS b ON b.author = a.id;` | `[name, title] (NULL, 'Lua'), ('Ana', 'Mar'), ('Ana', 'Rio') and 2 more` | **Not supported** `Parse error: SELECT does not support FULL JOIN` |
 | [43](../compat/cases/06-joins.sql#L43) | `SELECT title, prize FROM books JOIN prizes USING (author);` | `[title, prize] ('Mar', 'gold'), ('Rio', 'gold')` | **Not supported** `Parse error: SELECT does not support USING in JOIN; use ON` |
 | [47](../compat/cases/06-joins.sql#L47) | `SELECT name, age FROM authors NATURAL JOIN ages;` | `[name, age] ('Ana', 40), ('Bruno', 35)` | **Not supported** `Parse error: SELECT does not support NATURAL JOIN; use ON` |
 | [51](../compat/cases/06-joins.sql#L51) | `SELECT x.title, y.title FROM books AS x JOIN books AS y ON x.author = y.author AND x.id < y.id;` | `[title, title] ('Rio', 'Mar')` | **Other names** `[x.title, y.title] ('Rio', 'Mar')` |
@@ -287,35 +281,23 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Feature | Status | Same | Not the same |
 |---|---|---:|---:|
-| Scalar subqueries | Not supported | 0 | 2 |
-| IN (SELECT ...) | Not supported | 0 | 2 |
-| EXISTS | Not supported | 0 | 2 |
-| Correlated subqueries | Not supported | 0 | 1 |
-| Subqueries in FROM | Not supported | 0 | 2 |
-| WITH | Not supported | 0 | 2 |
-| WITH RECURSIVE | Not supported | 0 | 1 |
-| UNION and UNION ALL | Not supported | 0 | 3 |
-| INTERSECT and EXCEPT | Not supported | 0 | 2 |
+| Scalar subqueries | Other names | 1 | 1 |
+| IN (SELECT ...) | Same | 2 | 0 |
+| EXISTS | Stricter | 0 | 2 |
+| Correlated subqueries | Stricter | 0 | 1 |
+| Subqueries in FROM | Partial | 1 | 1 |
+| WITH | Same | 2 | 0 |
+| WITH RECURSIVE | Same | 1 | 0 |
+| UNION and UNION ALL | Same | 3 | 0 |
+| INTERSECT and EXCEPT | Same | 2 | 0 |
 
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
-| [8](../compat/cases/07-subqueries.sql#L8) | `SELECT id, (SELECT max(n) FROM t) FROM t;` | `[id, (SELECT max(n) FROM t)] (1, 30), (2, 30), (3, 30) and 1 more` | **Not supported** `Parse error: Subqueries are not supported, as in (SELECT max(n) FROM t)` |
-| [9](../compat/cases/07-subqueries.sql#L9) | `SELECT id FROM t WHERE n = (SELECT max(n) FROM t);` | `[id] (3)` | **Not supported** `Parse error: Subqueries are not supported, as in (SELECT max(n) FROM t)` |
-| [13](../compat/cases/07-subqueries.sql#L13) | `SELECT id FROM t WHERE grp IN (SELECT grp FROM t WHERE n > 15);` | `[id] (1), (2), (3)` | **Not supported** `Parse error: Unsupported condition "grp IN (SELECT grp FROM t WHERE n > 15)": use =, !=, <, <=, >, >=, LIKE, I…` |
-| [14](../compat/cases/07-subqueries.sql#L14) | `SELECT id FROM t WHERE id NOT IN (SELECT id FROM t WHERE n IS NULL);` | `[id] (1), (2), (3)` | **Not supported** `Parse error: Unsupported condition "id NOT IN (SELECT id FROM t WHERE n IS NULL)": use =, !=, <, <=, >, >=, LI…` |
-| [18](../compat/cases/07-subqueries.sql#L18) | `SELECT id FROM t AS x WHERE EXISTS (SELECT 1 FROM t AS y WHERE y.grp = x.grp AND y.id <> x.id);` | `[id] (1), (2)` | **Not supported** `Parse error: Unsupported condition "EXISTS (SELECT 1 FROM t AS y WHERE y.grp = x.grp AND y.id <> x.id)": use =…` |
-| [19](../compat/cases/07-subqueries.sql#L19) | `SELECT id FROM t AS x WHERE NOT EXISTS (SELECT 1 FROM t AS y WHERE y.n > x.n);` | `[id] (3), (4)` | **Not supported** `Parse error: Unsupported condition "NOT EXISTS (SELECT 1 FROM t AS y WHERE y.n > x.n)": use =, !=, <, <=, >, >…` |
-| [23](../compat/cases/07-subqueries.sql#L23) | `SELECT id, (SELECT count(*) FROM t AS y WHERE y.grp = x.grp) FROM t AS x;` | `[id, (SELECT count(*) FROM t AS y WHERE y.grp = x.grp)] (1, 2), (2, 2), (3, 1) and 1 more` | **Not supported** `Parse error: Subqueries are not supported, as in (SELECT count(*) FROM t AS y WHERE y.grp = x.grp)` |
-| [27](../compat/cases/07-subqueries.sql#L27) | `SELECT grp, total FROM (SELECT grp, sum(n) AS total FROM t GROUP BY grp) WHERE total > 15;` | `[grp, total] ('a', 30), ('b', 30)` | **Not supported** `Parse error: SELECT does not support a subquery in FROM` |
-| [28](../compat/cases/07-subqueries.sql#L28) | `SELECT * FROM (VALUES (1), (2));` | `[column1] (1), (2)` | **Not supported** `Parse error: SELECT does not support a subquery in FROM` |
-| [32](../compat/cases/07-subqueries.sql#L32) | `WITH big AS (SELECT * FROM t WHERE n > 15) SELECT id FROM big;` | `[id] (2), (3)` | **Not supported** `Parse error: SELECT does not support WITH` |
-| [33](../compat/cases/07-subqueries.sql#L33) | `WITH a AS (SELECT 1 AS x), b AS (SELECT x + 1 AS y FROM a) SELECT y FROM b;` | `[y] (2)` | **Not supported** `Parse error: SELECT does not support WITH` |
-| [37](../compat/cases/07-subqueries.sql#L37) | `WITH RECURSIVE c (x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT x FROM c;` | `[x] (1), (2), (3) and 2 more` | **Not supported** `Parse error: SELECT does not support WITH` |
-| [41](../compat/cases/07-subqueries.sql#L41) | `SELECT grp FROM t UNION SELECT 'z';` | `[grp] ('a'), ('b'), ('c') and 1 more` | **Not supported** `Parse error: SELECT does not support UNION` |
-| [42](../compat/cases/07-subqueries.sql#L42) | `SELECT grp FROM t UNION ALL SELECT grp FROM t WHERE n > 15;` | `[grp] ('a'), ('a'), ('a') and 3 more` | **Not supported** `Parse error: SELECT does not support UNION` |
-| [43](../compat/cases/07-subqueries.sql#L43) | `SELECT id FROM t UNION SELECT n FROM t ORDER BY 1;` | `[id] (NULL), (1), (2) and 5 more` | **Not supported** `Parse error: SELECT does not support UNION` |
-| [47](../compat/cases/07-subqueries.sql#L47) | `SELECT grp FROM t INTERSECT SELECT grp FROM t WHERE n > 15;` | `[grp] ('a'), ('b')` | **Not supported** `Parse error: SELECT does not support INTERSECT` |
-| [48](../compat/cases/07-subqueries.sql#L48) | `SELECT grp FROM t EXCEPT SELECT grp FROM t WHERE n > 15;` | `[grp] ('c')` | **Not supported** `Parse error: SELECT does not support EXCEPT` |
+| [8](../compat/cases/07-subqueries.sql#L8) | `SELECT id, (SELECT max(n) FROM t) FROM t;` | `[id, (SELECT max(n) FROM t)] (1, 30), (2, 30), (3, 30) and 1 more` | **Other names** `[id, 30] (1, 30), (2, 30), (3, 30) and 1 more` |
+| [18](../compat/cases/07-subqueries.sql#L18) | `SELECT id FROM t AS x WHERE EXISTS (SELECT 1 FROM t AS y WHERE y.grp = x.grp AND y.id <> x.id);` | `[id] (1), (2)` | **Stricter** `Column 'x.grp' not found` |
+| [19](../compat/cases/07-subqueries.sql#L19) | `SELECT id FROM t AS x WHERE NOT EXISTS (SELECT 1 FROM t AS y WHERE y.n > x.n);` | `[id] (3), (4)` | **Stricter** `Column 'x.n' not found` |
+| [23](../compat/cases/07-subqueries.sql#L23) | `SELECT id, (SELECT count(*) FROM t AS y WHERE y.grp = x.grp) FROM t AS x;` | `[id, (SELECT count(*) FROM t AS y WHERE y.grp = x.grp)] (1, 2), (2, 2), (3, 1) and 1 more` | **Stricter** `Column 'x.grp' not found` |
+| [28](../compat/cases/07-subqueries.sql#L28) | `SELECT * FROM (VALUES (1), (2));` | `[column1] (1), (2)` | **Not supported** `Parse error: Unsupported query body` |
 
 ## Expressions
 
@@ -565,7 +547,7 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | Other PRAGMAs | Not supported | 0 | 3 |
 | sqlite_schema | Stricter | 0 | 2 |
 | EXPLAIN | Different | 0 | 1 |
-| ANALYZE and VACUUM | Not supported | 0 | 2 |
+| ANALYZE and VACUUM | Partial | 1 | 1 |
 | ATTACH | Not supported | 0 | 3 |
 | Schema-qualified names | Not supported | 3 | 2 |
 | Comments | Other names | 1 | 1 |
@@ -583,8 +565,7 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | [31](../compat/cases/15-schema.sql#L31) | `SELECT type, name FROM sqlite_schema;` | `[type, name] ('index', 't_name'), ('table', 't')` | **Stricter** `Table 'sqlite_schema' not found` |
 | [32](../compat/cases/15-schema.sql#L32) | `SELECT name FROM sqlite_master WHERE type = 'table';` | `[name] ('t')` | **Stricter** `Table 'sqlite_master' not found` |
 | [36](../compat/cases/15-schema.sql#L36) | `EXPLAIN QUERY PLAN SELECT * FROM t WHERE name = 'a';` | `[id, parent, notused, detail] (2, 0, 56, 'SEARCH t USING COVERING INDEX t_name (na…')` | **Different** `[id, parent, detail] (1, 0, 'SEARCH t USING INDEX t_name (name = ?)')` |
-| [40](../compat/cases/15-schema.sql#L40) | `ANALYZE;` | `ran` | **Not supported** `Parse error: sql parser error: Expected: TABLE, found: ; at Line: 1, Column: 8` |
-| [41](../compat/cases/15-schema.sql#L41) | `VACUUM;` | `ran` | **Not supported**, after one above `Parse error: sql parser error: Expected: an SQL statement, found: VACUUM at Line: 1, Column: 1` |
+| [41](../compat/cases/15-schema.sql#L41) | `VACUUM;` | `ran` | **Not supported** `Parse error: sql parser error: Expected: an SQL statement, found: VACUUM at Line: 1, Column: 1` |
 | [45](../compat/cases/15-schema.sql#L45) | `ATTACH DATABASE ':memory:' AS other;` | `ran` | **Not supported** `Parse error: Unsupported SQL command: ATTACH DATABASE` |
 | [46](../compat/cases/15-schema.sql#L46) | `CREATE TABLE other.x (a INTEGER);` | `ran` | **Not supported**, after one above `Parse error: A schema before the name of a table, as in other.x, is not supported` |
 | [47](../compat/cases/15-schema.sql#L47) | `DETACH other;` | `ran` | **Not supported**, after one above `Parse error: Unsupported SQL command: DETACH other` |

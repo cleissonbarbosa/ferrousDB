@@ -1,11 +1,14 @@
 # FerrousDB
 
-An SQL database engine written in Rust, inspired by SQLite. The whole database is kept
-in memory and saved to one file. It is three things:
+An embedded SQL database engine written in Rust with PostgreSQL-strict typing and a
+paged B+Tree + Write-Ahead Log (WAL) storage engine. Organized as a Cargo workspace:
 
-- `ferrous_db`, a library
-- `ferrousdb`, a command-line shell
-- `ferrousdb-gui`, a desktop client in [gui/](gui), with its interface in Portuguese
+- `ferrous_storage` ([crates/ferrous-storage/](crates/ferrous-storage)) — Format v2 paged storage engine (VFS, 4 KiB slotted pages with CRC-32C, Clock-Sweep buffer pool, binary WAL with multi-reader Snapshot Isolation & WAL-frame replication, XChaCha20-Poly1305 encryption at rest, async I/O, on-disk `TableBTree` & `IndexBTree`, persistent `SystemCatalog`)
+- `ferrous_db` (root crate) — SQL parser, cost-based planner (`ANALYZE`), Volcano streaming executor, advanced relational engine (CTEs, set ops, subqueries, window functions), optimistic MVCC (`BEGIN CONCURRENT`), CDC, Full-Text Search (BM25), Vector Search (HNSW), and public `Database` / `Connection` / `AsyncDatabase` APIs
+- `ferrousdb` ([crates/ferrous-cli/](crates/ferrous-cli)) — interactive command-line shell
+- `ferrous_ffi` ([crates/ferrous-ffi/](crates/ferrous-ffi)) — stable C-ABI (`cdylib`/`staticlib`) with `include/ferrousdb.h`
+- `ferrous_wasm` ([crates/ferrous-wasm/](crates/ferrous-wasm)) — `wasm32-unknown-unknown` runtime and browser OPFS/IndexedDB storage bridge
+- `ferrousdb-gui` ([gui/](gui)) — desktop client with its interface in Portuguese
 
 > [!CAUTION]
 > This project is only for educational purposes. It is not recommended for production.
@@ -14,31 +17,41 @@ in memory and saved to one file. It is three things:
 
 - **Tables:** `CREATE`, `ALTER` and `DROP TABLE`, with `NOT NULL`, `UNIQUE`,
   `PRIMARY KEY`, `CHECK`, `DEFAULT` and `REFERENCES` (with `CASCADE` and `SET NULL`). The types
-  are `INTEGER`, `REAL`, `TEXT`, `BOOLEAN` and `BLOB`.
+  are `INTEGER`, `REAL`, `TEXT`, `BOOLEAN`, `BLOB`, and `VECTOR`.
 - **Triggers:** `AFTER INSERT`, `UPDATE` or `DELETE`, for each row.
 - **Views:** `CREATE` and `DROP VIEW`. They are read-only.
 - **Data:** `INSERT` of one or many rows, `UPDATE`, `DELETE`, `NULL`, and generated columns
   (`GENERATED ALWAYS AS (...)`, `STORED` or `VIRTUAL`).
-- **Queries:** `JOIN`, `LEFT JOIN` and `CROSS JOIN`, `WHERE`, `DISTINCT`, `GROUP BY`, `HAVING`,
-  `ORDER BY` (with `COLLATE`), `LIMIT`, `OFFSET`, `COUNT`, `SUM`, `AVG`, `TOTAL`, `MIN`, `MAX`,
-  `GROUP_CONCAT`, `STRING_AGG` and `rowid`.
+- **Queries:** `JOIN`, `LEFT JOIN`, `RIGHT JOIN`, `FULL OUTER JOIN` and `CROSS JOIN`, `WHERE`,
+  `DISTINCT`, `GROUP BY`, `HAVING`, `ORDER BY` (with `COLLATE`), `LIMIT`, `OFFSET`, `COUNT`,
+  `SUM`, `AVG`, `TOTAL`, `MIN`, `MAX`, `GROUP_CONCAT`, `STRING_AGG`, `rowid`, CTEs
+  (`WITH` and `WITH RECURSIVE`), set operations (`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`),
+  subqueries (`FROM (SELECT ...)`, `IN (SELECT ...)`, `EXISTS`, scalar), and window functions
+  (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, window
+  `SUM`/`COUNT`/`AVG`/`MIN`/`MAX`).
 - **Expressions:** arithmetic, the bits of numbers, `||`, `LIKE`, `GLOB`, `IS`, `IN`, `BETWEEN`,
-  `COLLATE`, `CASE`, `CAST`, `->` and `->>`, and SQLite's functions of text (`TRIM`, `INSTR`,
-  `PRINTF`, ...), of numbers (`ROUND`, `MOD`, ...), of dates (`DATE`, `STRFTIME`, ...) and of
-  JSON (`JSON_OBJECT`, `JSON_EXTRACT`, ...), in queries, in `VALUES` and in `SET`.
-- **Transactions:** `BEGIN`, `COMMIT`, `ROLLBACK` and named savepoints.
-- **Indexes:** `CREATE INDEX`, an index of its own for each `PRIMARY KEY` and `UNIQUE`, and
-  `EXPLAIN QUERY PLAN`.
-- **Library:** statement parameters, prepared statements, batch row edits, integrity check and
-  copy of the database.
+  `COLLATE`, `CASE`, `CAST`, `->` and `->>`, SQLite's functions of text (`TRIM`, `INSTR`,
+  `PRINTF`, ...), numbers (`ROUND`, `MOD`, ...), dates (`DATE`, `STRFTIME`, ...) and JSON
+  (`JSON_OBJECT`, `JSON_EXTRACT`, ...), plus Full-Text (`FTS_MATCH`, `FTS_SCORE`) and Vector
+  (`VEC`, `VEC_DIMS`, `VEC_NORM`, `VEC_COSINE_DISTANCE`, `VEC_L2_DISTANCE`, `VEC_DOT`) functions.
+- **Transactions & Concurrency:** `BEGIN`, `BEGIN CONCURRENT` (optimistic MVCC with
+  First-Committer-Wins conflict detection), `COMMIT`, `ROLLBACK` and named savepoints.
+- **Indexes & Optimizer:** `CREATE INDEX` (single & composite), `CREATE FULLTEXT INDEX` (persisted
+  BM25 inverted index), `CREATE VECTOR INDEX` (persisted HNSW graph with cosine/L2 metrics),
+  `ANALYZE` statistics, cost-based query planner, streaming Top-N executor, and `EXPLAIN QUERY PLAN`.
+- **Security, Replication & Async:** transparent XChaCha20-Poly1305 encryption at rest
+  (`Database::open_encrypted`), Change Data Capture (`Database::subscribe_cdc`), physical WAL
+  frame replication (`export_wal_frames_since` / `apply_wal_frames`), and runtime-agnostic
+  `AsyncDatabase` + `AsyncVfs`.
+- **Ecosystem & Library:** C-ABI (`crates/ferrous-ffi`), WebAssembly (`crates/ferrous-wasm`),
+  statement parameters, prepared statements, batch row edits, integrity check and database copy.
 - **GUI:** grid to sort, filter and edit rows, with changes reviewed as SQL before they
   are written; SQL editor; schema editor and diagram; views; import and export of CSV,
   JSON and SQL.
 
-Not supported: `RIGHT`, `FULL` and `NATURAL JOIN`, subqueries, `UNION`, `WITH`,
-`BEFORE` and `INSTEAD OF` triggers, keys of several columns, exact decimal types, window
-functions, functions in `FROM` such as `json_each`, local time (`localtime`), and schemas
-or attached databases (`other.t`). Each is refused with an error.
+Not supported: `NATURAL JOIN`, `BEFORE` and `INSTEAD OF` triggers, exact decimal types,
+table-valued functions in `FROM` such as `json_each`, local time (`localtime`), `CREATE TEMP TABLE`,
+and schemas or attached databases (`other.t`). Each is refused with an error.
 [docs/compat.md](docs/compat.md) shows the results of the SQLite compatibility suite.
 
 ## Install
@@ -100,7 +113,7 @@ Ann  |   31
 (3 rows)
 ```
 
-`.help` lists the dot commands: `.tables`, `.schema`, `.indexes`, `.read`, `.exit`.
+`.help` lists the dot commands: `.analyze`, `.checkpoint`, `.tables`, `.schema`, `.indexes`, `.read`, `.exit`.
 
 ## Run the GUI
 
@@ -116,17 +129,20 @@ ferrous_db = { path = "/path/to/FerrousDB" }
 ```
 
 ```rust
-use ferrous_db::{params, FerrousDB, Output};
+use ferrous_db::{params, Database, Output};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut db = FerrousDB::open("example.ferrous")?; // or FerrousDB::in_memory()
+    let db = Database::open("example.ferrous")?; // or Database::in_memory()
+    let mut conn = db.connect();
 
-    db.execute_sql("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT)")?;
+    conn.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT)")?;
     // Values for `?` are never read as SQL, whatever is in them. `None` is NULL.
-    db.execute_with("INSERT INTO users VALUES (?, ?), (?, ?)", params![1, "Ann", 2, "Bob; --"])?;
+    conn.execute_with(
+        "INSERT INTO users VALUES (?, ?), (?, ?)",
+        params![1, "Ann", 2, "Bob; --"],
+    )?;
 
-    // `execute` returns values; `execute_sql`, the text the REPL prints.
-    if let Output::Rows(result) = db.execute("SELECT * FROM users WHERE id > 1")? {
+    if let Output::Rows(result) = conn.execute("SELECT * FROM users WHERE id > 1")? {
         println!("{:?}", result.rows); // [[Some(Integer(2)), Some(Text("Bob; --"))]]
     }
     Ok(())
@@ -147,20 +163,16 @@ cargo run --release -- random                            # random statements in 
 
 ## Good to know
 
-- One session at a time can have a database open. The lock is an empty `<name>.lock`
-  beside it, which is never removed.
-- Each change outside a transaction rewrites the whole file, so group many of them in
-  `BEGIN` ... `COMMIT`. The file is replaced in one step and is never left half written;
-  a crash loses only the open transaction.
-- The file has a version and checksums. Files made before format 1 are refused and left
-  as they are.
-- Every statement that parses is recorded in `ferrousdb.log` (`ferrousdb-<name>.log` if
-  the database is not `data.ferrous`), with its values. Nothing reads it back. At 4 MiB it
-  becomes `<log>.1`.
-- An index of one column, or of a `PRIMARY KEY` or `UNIQUE` one, is used by `JOIN`, by a
-  `WHERE` that says what the column is equal to or between which values it is, and by an
-  `ORDER BY` of the column with a `LIMIT`. Other conditions read every row, and other
-  `ORDER BY`s sort them all. `EXPLAIN QUERY PLAN` tells which is used.
+- **Paged storage + WAL (Format v2):** Data and indexes live in 4 KiB slotted B+Tree pages
+  protected by per-page CRC-32C checksums. Writes append only modified pages to `<name>.wal`
+  and checkpoint back into the main file automatically (`CheckpointMode::Passive` / `Truncate`).
+- **Concurrency:** `Database` is `Clone + Send + Sync` and supports multiple concurrent
+  `Connection` readers with Snapshot Isolation alongside a single serialized writer.
+- **Format versioning:** Format v2 replaces legacy v1 files. Earlier format versions are
+  refused cleanly and left untouched.
+- **Indexes:** Single-column indexes, `PRIMARY KEY` and `UNIQUE` indexes are persisted on disk
+  and used for equality, range scans, joins, `COUNT(*)`, and `ORDER BY ... LIMIT`. `EXPLAIN QUERY PLAN`
+  shows the chosen access path.
 - `VARCHAR(n)` does not limit the length. `INTEGER` and `REAL` are 64-bit.
 
 ## Documentation

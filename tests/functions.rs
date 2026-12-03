@@ -4,9 +4,6 @@
 
 mod common;
 
-use std::io::Write;
-use std::process::{Command, Stdio};
-
 use common::{run_all, TempDir};
 use ferrous_db::{DataType, FerrousDB, FerrousDBError};
 
@@ -53,27 +50,6 @@ fn each_typed(cases: &[(&str, &str)]) {
     for (expressions, expected) in cases {
         assert_eq!(typed(expressions), *expected, "{expressions}");
     }
-}
-
-/// What the shell writes for `arguments` and `input`, run in `dir`.
-fn shell(dir: &TempDir, arguments: &[&str], input: &str) -> String {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
-        .current_dir(dir.path())
-        .arg("data.ferrous")
-        .args(arguments)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(input.as_bytes()).unwrap();
-    drop(stdin);
-    let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stderr}");
-    assert!(stderr.is_empty(), "{stderr}");
-    String::from_utf8(output.stdout).unwrap()
 }
 
 /// Checks that each statement fails with an error that has its words, and
@@ -1410,38 +1386,4 @@ fn times_are_kept_to_the_millisecond_and_years_may_be_negative() {
             "after 9999-12-31",
         ),
     ]);
-}
-
-#[test]
-fn what_schema_writes_of_is_isnull_and_notnull_reads_back() {
-    const SCRIPT: &str = "\
-        CREATE TABLE t (a INT, b TEXT, \
-          CHECK (a IS NOT 1 AND b ISNULL OR b NOTNULL AND a IS 2), \
-          CHECK (a IS NOT DISTINCT FROM 3 OR a IS DISTINCT FROM 4));\n\
-        CREATE TABLE log (a INT);\n\
-        CREATE VIEW v AS SELECT a IS NOT 2 AS x, a ISNULL AS y, b NOTNULL AS z FROM t \
-          WHERE a IS NOT NULL;\n\
-        CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (NEW.a); \
-          UPDATE log SET a = 0 WHERE a IS NOT NEW.a AND a NOTNULL; END;\n";
-    let dir = TempDir::new();
-    shell(&dir, &["-c", SCRIPT], "");
-    let schema = shell(&dir, &["-c", ".schema"], "");
-    // A CHECK and a view are written as their conditions write themselves,
-    // and a trigger as it was written.
-    for words in [
-        "a IS NOT 1 AND b IS NULL OR b IS NOT NULL AND a IS 2",
-        "a IS NOT DISTINCT FROM 3 OR a IS DISTINCT FROM 4",
-        "(a IS NOT 2) AS x, (a IS NULL) AS y",
-        "WHERE a IS NOT NEW.a AND a NOTNULL",
-    ] {
-        assert!(schema.contains(words), "{words}: {schema}");
-    }
-    let other = TempDir::new();
-    shell(&other, &[], &schema);
-    assert_eq!(shell(&other, &["-c", ".schema"], ""), schema);
-    let insert = "INSERT INTO t VALUES (2, 'x'); SELECT * FROM log; SELECT * FROM v";
-    assert_eq!(
-        shell(&other, &["-c", insert], ""),
-        shell(&dir, &["-c", insert], "")
-    );
 }

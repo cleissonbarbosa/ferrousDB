@@ -223,14 +223,17 @@ mod tests {
 
     #[test]
     fn a_page_has_the_counts_and_each_difference() {
-        let script = "-- Little\n\nCREATE TABLE t (a INTEGER);\n\n-- # Union\n\n\
-                      -- Not yet.\nSELECT a FROM t UNION SELECT 1;\n\n-- # Count\n\nSELECT count(*) FROM t;\n";
+        let script = "-- Little\n\nCREATE TABLE t (a INTEGER);\n\n-- # Temp table\n\n\
+                      -- Not yet.\nCREATE TEMP TABLE tmp (a INTEGER);\n\n-- # Count\n\nSELECT count(*) FROM t;\n";
         let page = page(&[cases::run("01-little.sql", script)], "3.0.0");
         assert!(page.contains("| [Little](#little) | 3 | 2 | 1 |"), "{page}");
-        assert!(page.contains("| Union | Not supported | 0 | 1 |"), "{page}");
+        assert!(
+            page.contains("| Temp table | Not supported | 0 | 1 |"),
+            "{page}"
+        );
         assert!(page.contains("| Count | Same | 1 | 0 |"), "{page}");
         assert!(
-            page.contains("| [8](../compat/cases/01-little.sql#L8) | `SELECT a FROM t UNION SELECT 1;` | `[a] (1)` | **Not supported** `Parse error: SELECT does not support UNION`<br>*Not yet.* |"),
+            page.contains("| [8](../compat/cases/01-little.sql#L8) | `CREATE TEMP TABLE tmp (a INTEGER);` | `ran` | **Not supported** `Parse error: TEMPORARY in CREATE TABLE is not supported`<br>*Not yet.* |"),
             "{page}"
         );
     }

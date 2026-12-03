@@ -109,7 +109,12 @@ pub(crate) fn parse_sql_for_row(
 pub(crate) fn check_written(sql: &str, has_parameters: bool) -> Result<(), FerrousDBError> {
     let check = |parser: &mut Parser| {
         let words = Words::ahead_of(parser);
-        if words.trigger_verb().is_some() || words.is_pragma() {
+        if words.trigger_verb().is_some()
+            || words.is_pragma()
+            || matches!(&parser.peek_token().token, Token::Word(w) if w.keyword == Keyword::ANALYZE)
+            || is_begin_concurrent(parser)
+            || is_create_special_index(parser)
+        {
             return match has_parameters {
                 true => Err(no_parameters()),
                 false => Ok(()),
@@ -123,7 +128,13 @@ pub(crate) fn check_written(sql: &str, has_parameters: bool) -> Result<(), Ferro
         }
         let ast = statements_of(parser)?;
         match the_statement(&ast, has_parameters)? {
-            Statement::Query(query) => supported_select(query).map(|_| ()),
+            Statement::Query(query) => {
+                if crate::core::advanced_sql::is_advanced_query(query) {
+                    crate::core::advanced_sql::validate_query(query)
+                } else {
+                    supported_select(query).map(|_| ())
+                }
+            }
             Statement::Update {
                 table,
                 from,
@@ -236,6 +247,56 @@ fn read_command(
         }
         return statements::pragma(parser);
     }
+    if is_create_special_index(parser) {
+        if has_parameters {
+            return Err(no_parameters());
+        }
+        return parse_create_special_index(parser);
+    }
+    if is_begin_concurrent(parser) {
+        if has_parameters {
+            return Err(no_parameters());
+        }
+        parser.next_token(); // BEGIN
+        parser.next_token(); // CONCURRENT
+        if matches!(&parser.peek_token().token, Token::Word(w) if w.keyword == Keyword::TRANSACTION)
+        {
+            parser.next_token();
+        }
+        while parser.peek_token().token == Token::SemiColon {
+            parser.next_token();
+        }
+        if parser.peek_token().token != Token::EOF {
+            return Err(FerrousDBError::ParseError(format!(
+                "Unexpected {} after BEGIN CONCURRENT",
+                parser.peek_token().token
+            )));
+        }
+        return Ok(SQLCommand::BeginConcurrent);
+    }
+    if matches!(&parser.peek_token().token, Token::Word(w) if w.keyword == Keyword::ANALYZE) {
+        if has_parameters {
+            return Err(no_parameters());
+        }
+        parser.next_token();
+        let table = match parser.peek_token().token {
+            Token::EOF | Token::SemiColon => None,
+            _ => {
+                let name = parser.parse_object_name(false).map_err(parser_error)?;
+                Some(names::plain(&name, "a table")?)
+            }
+        };
+        while parser.peek_token().token == Token::SemiColon {
+            parser.next_token();
+        }
+        if parser.peek_token().token != Token::EOF {
+            return Err(FerrousDBError::ParseError(format!(
+                "Unexpected {} after ANALYZE",
+                parser.peek_token().token
+            )));
+        }
+        return Ok(SQLCommand::Analyze { table });
+    }
     if words.is_explain_query_plan() {
         for _ in 0..3 {
             parser.next_token();
@@ -263,7 +324,14 @@ fn read_command(
             })
         }
         Statement::Insert(insert) => statements::insert(insert, &words),
-        Statement::Query(query) => Select::from_ast(query).map(SQLCommand::SelectFrom),
+        Statement::Query(query) => {
+            if crate::core::advanced_sql::is_advanced_query(query) {
+                crate::core::advanced_sql::validate_query(query)?;
+                Ok(SQLCommand::ExtendedQuery(query.to_string()))
+            } else {
+                Select::from_ast(query).map(SQLCommand::SelectFrom)
+            }
+        }
         Statement::Update {
             table,
             assignments,
@@ -306,6 +374,79 @@ fn read_command(
             words
         ))),
     }
+}
+
+/// Returns `true` when the next three tokens are `CREATE FULLTEXT INDEX` or
+/// `CREATE VECTOR INDEX`.
+fn is_create_special_index(parser: &Parser) -> bool {
+    let t0 =
+        matches!(&parser.peek_nth_token(0).token, Token::Word(w) if w.keyword == Keyword::CREATE);
+    let t1 = matches!(&parser.peek_nth_token(1).token, Token::Word(w) if w.value.eq_ignore_ascii_case("FULLTEXT") || w.value.eq_ignore_ascii_case("VECTOR"));
+    let t2 =
+        matches!(&parser.peek_nth_token(2).token, Token::Word(w) if w.keyword == Keyword::INDEX);
+    t0 && t1 && t2
+}
+
+/// Parses `CREATE FULLTEXT INDEX [IF NOT EXISTS] name ON table (col)` or
+/// `CREATE VECTOR INDEX [IF NOT EXISTS] name ON table (col) [USING cosine|l2]`.
+fn parse_create_special_index(parser: &mut Parser) -> Result<SQLCommand, FerrousDBError> {
+    parser.next_token(); // CREATE
+    let is_vector = matches!(&parser.next_token().token, Token::Word(w) if w.value.eq_ignore_ascii_case("VECTOR"));
+    parser.next_token(); // INDEX
+
+    let if_not_exists = parser.parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+    let idx_obj = parser.parse_object_name(false).map_err(parser_error)?;
+    let name = names::plain(&idx_obj, "an index")?;
+
+    parser.expect_keyword(Keyword::ON).map_err(parser_error)?;
+    let table_obj = parser.parse_object_name(false).map_err(parser_error)?;
+    let table = names::plain(&table_obj, "a table")?;
+
+    parser.expect_token(&Token::LParen).map_err(parser_error)?;
+    let col_ident = parser.parse_identifier(false).map_err(parser_error)?;
+    let column = col_ident.value;
+    parser.expect_token(&Token::RParen).map_err(parser_error)?;
+
+    let mut metric = "cosine".to_string();
+    if is_vector && parser.parse_keyword(Keyword::USING) {
+        let metric_ident = parser.parse_identifier(false).map_err(parser_error)?;
+        let parsed = crate::core::vector::VectorMetric::parse(&metric_ident.value)?;
+        metric = parsed.as_str().to_string();
+    }
+
+    while parser.peek_token().token == Token::SemiColon {
+        parser.next_token();
+    }
+    if parser.peek_token().token != Token::EOF {
+        return Err(FerrousDBError::ParseError(format!(
+            "Unexpected {} after CREATE {} INDEX",
+            parser.peek_token().token,
+            if is_vector { "VECTOR" } else { "FULLTEXT" }
+        )));
+    }
+
+    if is_vector {
+        Ok(SQLCommand::CreateVectorIndex {
+            name,
+            table,
+            column,
+            metric,
+            if_not_exists,
+        })
+    } else {
+        Ok(SQLCommand::CreateFullTextIndex {
+            name,
+            table,
+            column,
+            if_not_exists,
+        })
+    }
+}
+
+/// Returns `true` when the next two tokens are `BEGIN CONCURRENT`.
+fn is_begin_concurrent(parser: &Parser) -> bool {
+    matches!(&parser.peek_nth_token(0).token, Token::Word(w) if w.keyword == Keyword::BEGIN)
+        && matches!(&parser.peek_nth_token(1).token, Token::Word(w) if w.value.eq_ignore_ascii_case("CONCURRENT"))
 }
 
 /// Converts a literal written in the SQL text to the value it stands for.
@@ -927,7 +1068,6 @@ mod tests {
             "DELETE FROM t WHERE b = 1 = 2",
             "DELETE FROM t WHERE b = 2 OR c = 1e400",
             "SELECT * FROM t WHERE soundex(b) = 'x'",
-            "SELECT * FROM t WHERE b = (SELECT 1)",
         ] {
             assert!(parse_sql(sql).is_err(), "{}", sql);
         }

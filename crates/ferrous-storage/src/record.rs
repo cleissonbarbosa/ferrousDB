@@ -1,0 +1,401 @@
+//! Compact binary record encoding and order-preserving index key encoding.
+//!
+//! - **Row records**: compact tagged values (LEB128 varints, zigzag signed
+//!   integers, IEEE-754 LE reals, length-prefixed UTF-8/blobs).
+//! - **Index keys**: byte-comparable encoding where `[u8]::cmp` matches
+//!   FerrousDB's total SQL ordering (`NULL` smallest in ASC, largest in DESC;
+//!   `Text < Integer < Boolean < Real < Blob`), suffixed with the 8-byte
+//!   order-preserving `RowId` so every entry in an `IndexBTree` is unique.
+
+use crate::error::{Result, StorageError};
+
+/// Row identifier (monotonic 64-bit signed integer).
+pub type RowId = i64;
+
+/// Storage-layer column value (decoupled from SQL-layer types).
+#[derive(Debug, Clone, PartialEq)]
+pub enum StorageValue {
+    Null,
+    Text(String),
+    Integer(i64),
+    Boolean(bool),
+    Real(f64),
+    Blob(Box<[u8]>),
+}
+
+// ---------------------------------------------------------------------------
+// LEB128 & ZigZag helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+#[inline]
+pub fn get_uvarint(input: &[u8], cursor: &mut usize) -> Result<u64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if *cursor >= input.len() {
+            return Err(StorageError::Corrupt("truncated varint".into()));
+        }
+        let byte = input[*cursor];
+        *cursor += 1;
+        if shift >= 64 || (shift == 63 && byte > 1) {
+            return Err(StorageError::Corrupt("varint overflow".into()));
+        }
+        result |= u64::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+    }
+}
+
+#[inline]
+pub fn zigzag_encode(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+#[inline]
+pub fn zigzag_decode(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ (-((v & 1) as i64))
+}
+
+// ---------------------------------------------------------------------------
+// Row Record Codec
+// ---------------------------------------------------------------------------
+
+const REC_NULL: u8 = 0;
+const REC_INT: u8 = 1;
+const REC_TEXT: u8 = 2;
+const REC_FALSE: u8 = 3;
+const REC_TRUE: u8 = 4;
+const REC_REAL: u8 = 5;
+const REC_BLOB: u8 = 6;
+
+/// Encodes a slice of column values into compact binary record bytes.
+pub fn encode_record(values: &[StorageValue]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 8 + 4);
+    put_uvarint(&mut out, values.len() as u64);
+    for v in values {
+        match v {
+            StorageValue::Null => out.push(REC_NULL),
+            StorageValue::Integer(n) => {
+                out.push(REC_INT);
+                put_uvarint(&mut out, zigzag_encode(*n));
+            }
+            StorageValue::Text(s) => {
+                out.push(REC_TEXT);
+                put_uvarint(&mut out, s.len() as u64);
+                out.extend_from_slice(s.as_bytes());
+            }
+            StorageValue::Boolean(false) => out.push(REC_FALSE),
+            StorageValue::Boolean(true) => out.push(REC_TRUE),
+            StorageValue::Real(r) => {
+                out.push(REC_REAL);
+                // Normalize -0.0 to +0.0 for deterministic representation.
+                let normalized = if *r == 0.0 { 0.0f64 } else { *r };
+                out.extend_from_slice(&normalized.to_le_bytes());
+            }
+            StorageValue::Blob(bytes) => {
+                out.push(REC_BLOB);
+                put_uvarint(&mut out, bytes.len() as u64);
+                out.extend_from_slice(bytes);
+            }
+        }
+    }
+    out
+}
+
+/// Decodes binary record bytes back into column values.
+pub fn decode_record(bytes: &[u8]) -> Result<Vec<StorageValue>> {
+    let mut cur = 0usize;
+    let count = get_uvarint(bytes, &mut cur)? as usize;
+    if count > bytes.len() {
+        return Err(StorageError::Corrupt(format!(
+            "record column count {count} exceeds byte length {}",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if cur >= bytes.len() {
+            return Err(StorageError::Corrupt("truncated record column".into()));
+        }
+        let tag = bytes[cur];
+        cur += 1;
+        let val = match tag {
+            REC_NULL => StorageValue::Null,
+            REC_INT => StorageValue::Integer(zigzag_decode(get_uvarint(bytes, &mut cur)?)),
+            REC_TEXT => {
+                let len = get_uvarint(bytes, &mut cur)? as usize;
+                let end = cur
+                    .checked_add(len)
+                    .ok_or_else(|| StorageError::Corrupt("text length overflow".into()))?;
+                if end > bytes.len() {
+                    return Err(StorageError::Corrupt("truncated text value".into()));
+                }
+                let s = std::str::from_utf8(&bytes[cur..end])
+                    .map_err(|_| StorageError::Corrupt("invalid UTF-8 in text value".into()))?
+                    .to_string();
+                cur = end;
+                StorageValue::Text(s)
+            }
+            REC_FALSE => StorageValue::Boolean(false),
+            REC_TRUE => StorageValue::Boolean(true),
+            REC_REAL => {
+                let end = cur + 8;
+                if end > bytes.len() {
+                    return Err(StorageError::Corrupt("truncated real value".into()));
+                }
+                let r = f64::from_le_bytes(bytes[cur..end].try_into().unwrap());
+                if !r.is_finite() {
+                    return Err(StorageError::Corrupt("non-finite real value".into()));
+                }
+                cur = end;
+                StorageValue::Real(r)
+            }
+            REC_BLOB => {
+                let len = get_uvarint(bytes, &mut cur)? as usize;
+                let end = cur
+                    .checked_add(len)
+                    .ok_or_else(|| StorageError::Corrupt("blob length overflow".into()))?;
+                if end > bytes.len() {
+                    return Err(StorageError::Corrupt("truncated blob value".into()));
+                }
+                let b: Box<[u8]> = bytes[cur..end].into();
+                cur = end;
+                StorageValue::Blob(b)
+            }
+            other => {
+                return Err(StorageError::Corrupt(format!(
+                    "unknown record value tag {other}"
+                )));
+            }
+        };
+        out.push(val);
+    }
+    if cur != bytes.len() {
+        return Err(StorageError::Corrupt(format!(
+            "trailing {} bytes in record",
+            bytes.len() - cur
+        )));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Order-Preserving Index Key Codec
+// ---------------------------------------------------------------------------
+
+const KEY_NULL: u8 = 0x00;
+const KEY_TEXT: u8 = 0x10;
+const KEY_INT: u8 = 0x20;
+const KEY_BOOL: u8 = 0x30;
+const KEY_REAL: u8 = 0x40;
+const KEY_BLOB: u8 = 0x50;
+
+/// Encodes a signed `i64` into 8 big-endian bytes preserving signed order.
+#[inline]
+pub fn encode_ordered_i64(v: i64) -> [u8; 8] {
+    ((v as u64) ^ (1u64 << 63)).to_be_bytes()
+}
+
+/// Decodes 8 big-endian order-preserving bytes back into `i64`.
+#[inline]
+pub fn decode_ordered_i64(bytes: [u8; 8]) -> i64 {
+    (u64::from_be_bytes(bytes) ^ (1u64 << 63)) as i64
+}
+
+/// Encodes a finite `f64` into 8 big-endian bytes preserving total numeric order.
+#[inline]
+pub fn encode_ordered_f64(v: f64) -> [u8; 8] {
+    let v = if v == 0.0 { 0.0 } else { v };
+    let bits = v.to_bits();
+    let ordered = if bits >> 63 == 0 {
+        bits ^ (1u64 << 63)
+    } else {
+        !bits
+    };
+    ordered.to_be_bytes()
+}
+
+/// Encodes one key component in ascending order into `out`, then bitwise-inverts
+/// those bytes when `descending` is true.
+pub fn encode_key_part(out: &mut Vec<u8>, value: &StorageValue, descending: bool) {
+    let start = out.len();
+    match value {
+        StorageValue::Null => out.push(KEY_NULL),
+        StorageValue::Text(s) => {
+            out.push(KEY_TEXT);
+            encode_escaped_bytes(out, s.as_bytes());
+        }
+        StorageValue::Integer(n) => {
+            out.push(KEY_INT);
+            out.extend_from_slice(&encode_ordered_i64(*n));
+        }
+        StorageValue::Boolean(b) => {
+            out.push(KEY_BOOL);
+            out.push(u8::from(*b));
+        }
+        StorageValue::Real(r) => {
+            out.push(KEY_REAL);
+            out.extend_from_slice(&encode_ordered_f64(*r));
+        }
+        StorageValue::Blob(bytes) => {
+            out.push(KEY_BLOB);
+            encode_escaped_bytes(out, bytes);
+        }
+    }
+    if descending {
+        for b in &mut out[start..] {
+            *b = !*b;
+        }
+    }
+}
+
+/// Escapes `0x00` bytes as `0x00 0xFF` and terminates with `0x00 0x00`,
+/// preserving exact lexicographic byte order for arbitrary byte slices.
+fn encode_escaped_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &b in bytes {
+        if b == 0x00 {
+            out.push(0x00);
+            out.push(0xFF);
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(0x00);
+    out.push(0x00);
+}
+
+/// Encodes a full unique index entry key: `(parts..., row_id)`.
+pub fn encode_index_entry(parts: &[(&StorageValue, bool)], row_id: RowId) -> Vec<u8> {
+    let mut out = Vec::with_capacity(parts.len() * 12 + 8);
+    for &(val, desc) in parts {
+        encode_key_part(&mut out, val, desc);
+    }
+    out.extend_from_slice(&encode_ordered_i64(row_id));
+    out
+}
+
+/// Extracts the trailing `RowId` from a full index entry key.
+pub fn decode_index_entry_rowid(key: &[u8]) -> Result<RowId> {
+    if key.len() < 8 {
+        return Err(StorageError::Corrupt(
+            "index key shorter than 8 bytes".into(),
+        ));
+    }
+    let tail: [u8; 8] = key[key.len() - 8..].try_into().unwrap();
+    Ok(decode_ordered_i64(tail))
+}
+
+/// Encodes the minimum possible index entry key matching prefix `parts`
+/// (appending `i64::MIN` as the row_id sentinel).
+pub fn encode_index_prefix_low(parts: &[(&StorageValue, bool)]) -> Vec<u8> {
+    encode_index_entry(parts, i64::MIN)
+}
+
+/// Encodes the maximum possible index entry key matching prefix `parts`
+/// (appending `i64::MAX` as the row_id sentinel).
+pub fn encode_index_prefix_high(parts: &[(&StorageValue, bool)]) -> Vec<u8> {
+    encode_index_entry(parts, i64::MAX)
+}
+
+/// Encodes an index key prefix without the trailing `RowId` (useful for
+/// multi-column prefix range bounds).
+pub fn encode_index_prefix_raw(parts: &[(&StorageValue, bool)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(parts.len() * 12);
+    for &(val, desc) in parts {
+        encode_key_part(&mut out, val, desc);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_roundtrip_all_types() {
+        let row = vec![
+            StorageValue::Null,
+            StorageValue::Integer(i64::MIN),
+            StorageValue::Integer(0),
+            StorageValue::Integer(i64::MAX),
+            StorageValue::Text("olá\0mundo".to_string()),
+            StorageValue::Boolean(false),
+            StorageValue::Boolean(true),
+            StorageValue::Real(-123.456),
+            StorageValue::Real(-0.0),
+            StorageValue::Blob(vec![0, 1, 2, 255].into_boxed_slice()),
+        ];
+        let enc = encode_record(&row);
+        let dec = decode_record(&enc).unwrap();
+        assert_eq!(dec.len(), row.len());
+        assert_eq!(dec[0], StorageValue::Null);
+        assert_eq!(dec[1], StorageValue::Integer(i64::MIN));
+        assert_eq!(dec[3], StorageValue::Integer(i64::MAX));
+        assert_eq!(dec[4], StorageValue::Text("olá\0mundo".to_string()));
+        assert_eq!(dec[8], StorageValue::Real(0.0));
+        assert_eq!(
+            dec[9],
+            StorageValue::Blob(vec![0, 1, 2, 255].into_boxed_slice())
+        );
+    }
+
+    #[test]
+    fn ordered_index_keys_preserve_sql_order_asc_and_desc() {
+        let ints = [i64::MIN, -1000, -1, 0, 1, 1000, i64::MAX];
+        for w in ints.windows(2) {
+            let a = encode_index_entry(&[(&StorageValue::Integer(w[0]), false)], 1);
+            let b = encode_index_entry(&[(&StorageValue::Integer(w[1]), false)], 1);
+            assert!(a < b, "ASC integer order failed for {:?}", w);
+
+            let da = encode_index_entry(&[(&StorageValue::Integer(w[0]), true)], 1);
+            let db = encode_index_entry(&[(&StorageValue::Integer(w[1]), true)], 1);
+            assert!(da > db, "DESC integer order failed for {:?}", w);
+        }
+
+        let reals = [f64::MIN, -100.5, -0.001, 0.0, 0.001, 100.5, f64::MAX];
+        for w in reals.windows(2) {
+            let a = encode_index_entry(&[(&StorageValue::Real(w[0]), false)], 1);
+            let b = encode_index_entry(&[(&StorageValue::Real(w[1]), false)], 1);
+            assert!(a < b, "ASC real order failed for {:?}", w);
+        }
+
+        // Strings with embedded NUL bytes maintain exact lexicographic order.
+        let texts = ["", "\0", "\0\0", "\0a", "a", "a\0", "a\0b", "a\x01", "ab"];
+        for w in texts.windows(2) {
+            let a = encode_index_entry(&[(&StorageValue::Text(w[0].into()), false)], 1);
+            let b = encode_index_entry(&[(&StorageValue::Text(w[1].into()), false)], 1);
+            assert!(a < b, "ASC text order failed for {:?}", w);
+        }
+
+        // NULL < non-NULL in ASC, NULL > non-NULL in DESC.
+        let null_asc = encode_index_entry(&[(&StorageValue::Null, false)], 1);
+        let txt_asc = encode_index_entry(&[(&StorageValue::Text(String::new()), false)], 1);
+        assert!(null_asc < txt_asc);
+
+        let null_desc = encode_index_entry(&[(&StorageValue::Null, true)], 1);
+        let txt_desc = encode_index_entry(&[(&StorageValue::Text(String::new()), true)], 1);
+        assert!(null_desc > txt_desc);
+
+        // RowId extraction roundtrip.
+        assert_eq!(decode_index_entry_rowid(&null_asc).unwrap(), 1);
+        let neg = encode_index_entry(&[(&StorageValue::Integer(5), false)], -42);
+        assert_eq!(decode_index_entry_rowid(&neg).unwrap(), -42);
+    }
+}

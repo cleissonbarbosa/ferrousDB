@@ -1,124 +1,83 @@
 # AGENTS.md
 
-This file provides guidance to Codex (claude.ai/code) when working with code in this repository.
+This file provides guidance to Codex / AI agents when working with code in this repository.
 
-FerrousDB is an educational SQL database inspired by SQLite: the whole database lives in memory and is saved to one file.
+FerrousDB is an embedded SQL database written in Rust with PostgreSQL-strict typing and a Format v2 paged B+Tree + Write-Ahead Log (WAL) storage engine.
 
 ## Cargo workspaces
 
-- **Root** — crate `ferrous_db`: the library (`src/lib.rs`, `src/core/`) and the shell binary `ferrousdb` (`src/bin/repl/`).
-- **`gui/`** — crate `ferrous_gui`, binary `ferrousdb-gui` (egui/eframe). It declares its own `[workspace]`, with its own `Cargo.lock` and `target/`, and depends on the engine by path.
-- **`compat/`** — SQLite compatibility tests, importer, and benchmarks. The bundled SQLite dependency has a separate lock file.
-- **`fuzz/`** — engine fuzz targets and their helpers. The helpers are tested on stable Rust. The targets use nightly.
+- **Root workspace (`Cargo.toml`)** — 5 crates:
+  - `ferrous_storage` (`crates/ferrous-storage/`) — Format v2 paged storage engine (VFS, 4 KiB slotted pages + CRC-32C, Clock-Sweep Buffer Pool, binary WAL with Snapshot Isolation & frame replication, XChaCha20-Poly1305 `EncryptedVfs`, `AsyncVfs`, `TableBTree`, `IndexBTree`, `SystemCatalog`, physical integrity checker).
+  - `ferrous_db` (`src/`) — Core SQL database engine (`Database` / `Connection` / `AsyncDatabase` + `FerrousDB`).
+  - `ferrous_cli` (`crates/ferrous-cli/`) — Interactive shell binary `ferrousdb`.
+  - `ferrous_ffi` (`crates/ferrous-ffi/`) — Stable C-ABI (`cdylib` / `staticlib`) with `include/ferrousdb.h`.
+  - `ferrous_wasm` (`crates/ferrous-wasm/`) — `wasm32-unknown-unknown` runtime and `BrowserStorageBackend` (OPFS/IndexedDB) bridge.
+- **`gui/`** — crate `ferrous_gui`, binary `ferrousdb-gui` (egui/eframe). Separate `[workspace]` with its own `Cargo.lock` and `target/`.
+- **`compat/`** — SQLite 3.54.1 compatibility suite, importer, differential fuzzer, and release benchmarks. Separate `[workspace]` so bundled SQLite never enters the root lock file.
+- **`fuzz/`** — engine fuzz targets and helpers. Helpers are tested on stable Rust; targets use nightly + `cargo-fuzz`.
 
-Cargo commands at the root cover the engine and shell. After changing the public API in `src/lib.rs`, build `gui/` and test the affected tooling workspaces.
+Cargo commands at the root cover all 5 root workspace crates. After changing the public API in `src/lib.rs`, build and test `gui/`, `compat/`, and `fuzz/`.
 
-The `version` in `Cargo.toml` and `gui/Cargo.toml` must be the same.
+The `version` in `Cargo.toml` (`[workspace.package]`) and `gui/Cargo.toml` must stay identical.
 
 ## Commands
 
-Engine and shell, from the root:
+Root workspace (5 crates):
 
 ```sh
-cargo build --locked
-cargo test --locked                                        # everything, about 40 s
-cargo test --locked --test select                          # one file of tests/
-cargo test --locked --test select -- a_sum_out_of_range    # one test of it
-cargo test --locked --lib core::like                       # the unit tests of one module
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked --workspace
+cargo test --locked --workspace
+cargo test --locked --test select                          # one integration test file
+cargo test --locked --lib core::expr::like                 # unit tests of one module
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo build --locked --target wasm32-unknown-unknown -p ferrous_wasm
 cargo run --bin ferrousdb -- some.ferrous -c "SELECT 1 FROM t"
-cargo run --release --example bench                        # cost of a statement as the database grows
+cargo run --release --example bench
 ```
 
-GUI, from `gui/`:
+GUI (`gui/`), compat (`compat/`), fuzz (`fuzz/`):
 
 ```sh
-cargo build --locked
-cargo test --locked --lib                                  # what CI runs
-cargo test --locked                                        # also the window tests, which compare images
-UPDATE_SNAPSHOTS=1 cargo test --locked --test window       # accept new images
-cargo test --release --test speed -- --nocapture           # frame time, only checked in release
-cargo run -- some.ferrous
+cargo test --locked --manifest-path gui/Cargo.toml --lib
+cargo test --locked --manifest-path compat/Cargo.toml
+UPDATE_SNAPSHOTS=1 cargo test --locked --manifest-path compat/Cargo.toml --test cases
+cargo run --release --manifest-path compat/Cargo.toml -- bench /tmp
+cargo test --locked --manifest-path fuzz/Cargo.toml --lib
 ```
 
-- The engine and the shell must build with Rust 1.89 (`rust-version` in `Cargo.toml`; the CI job `msrv` tests it). Do not use newer std APIs there. The GUI needs 1.95.
-- CI (`.github/workflows/ci.yml`) builds and tests both crates on Linux, macOS and Windows and runs `cargo audit` on both lock files. Its `fmt` and `clippy` jobs are `continue-on-error`, but the root crate passes both today: keep it that way.
-- Running the shell or `FerrousDB::new()` without a path uses `data.ferrous` in the current directory and leaves `data.ferrous.lock` and `ferrousdb.log` beside it. All three are ignored by git. Tests use `FerrousDB::in_memory()` or a `TempDir` from `tests/common`.
-
-## Tests
-
-- `tests/*.rs` are integration tests, each with `mod common;` (`tests/common/mod.rs`: `TempDir`, a seeded `Rng`, `run_all`, child-process helpers).
-- Randomized tests have fixed seeds and print the seed on failure. `FERROUS_TEST_SEED=n` picks another sequence and `FERROUS_TEST_ROUNDS=n` multiplies their length. `tests/model.rs` checks random statements against a small model kept in plain vectors.
-- `tests/repl.rs` and `tests/repl_shell.rs` run the real binary (`CARGO_BIN_EXE_ferrousdb`).
-- What can only be seen from outside, such as a stack overflow, is tested by running the same test binary as a child process (`common::child`, `say`, `run`).
-- The one `#[ignore]` in `tests/durability.rs` documents a known bug: a clone of a `FerrousDB` and the original save over each other.
-- GUI: `gui/tests/*.rs` drive the whole `App` without a display through `egui_kittest` with wgpu (`gui/tests/common`: `shop_window`, `settle`), and compare the window with PNGs in `gui/tests/snapshots/`. The images depend on the graphics driver, so CI skips these tests and most snapshots are local, ignored by git.
+- Root workspace crates must build with Rust 1.89 (`rust-version` literal in root `Cargo.toml`; CI job `msrv` tests it). Do not use newer std APIs there. The GUI needs 1.95.
+- CI (`.github/workflows/ci.yml`) runs builds, tests, `fmt`, `clippy`, `wasm32-unknown-unknown`, `compat`, `fuzz` helpers, `gui`, and `cargo audit` on all 4 lock files. `.github/workflows/fuzz-dst.yml` runs extended DST rounds and nightly `cargo-fuzz` smoke runs.
+- Running `ferrousdb` or `FerrousDB::new()` without a path uses `data.ferrous` in the current directory (`*.ferrous`, `*.ferrous.wal`, `*.ferrous.lock`, `*.log` are git-ignored). Tests use `Database::in_memory()`, `FerrousDB::in_memory()`, or `TempDir` from `tests/common`.
 
 ## Engine architecture (`src/core/`)
 
-`FerrousDB` (`db.rs`) is four public maps: `tables`, `indexes`, `views` and `triggers`. Its path, lock and open transaction are not part of the saved data.
+`src/core/` is organized into 7 cohesive domain modules (re-exported via `src/lib.rs`):
 
-### From SQL to a change
+- **`parser/`** — `FerrousDialect` (`sqlparser` 0.51), token-based depth limits (`limits.rs`), AST → `SQLCommand` (`command.rs`, `sql_parser.rs`, `statements.rs`, `triggers.rs`, `statement_end.rs`).
+  - **Nothing is silently ignored.** Destructure syntax trees explicitly without `..` so unsupported clauses are refused with an error.
+  - **Depth limits:** avoid per-operator recursion on AST chains; `Scalar` stores operator chains iteratively.
+- **`expr/`** — `scalar.rs`, `condition.rs` (three-valued logic + `never_fails`), `dates.rs`, `format.rs`, `json.rs`, `like.rs`, `params.rs`, `names.rs`.
+- **`schema/`** — `table.rs`, `row.rs`, `constraints.rs`, `defaults.rs`, `generated.rs`, `alter.rs`, `index.rs`, `keys.rs`, `view.rs`, `trigger.rs`, `definitions.rs`.
+- **`query/`** — `select.rs` (core `SELECT` AST & evaluator), `stats.rs` (`ANALYZE`), `planner.rs` (Cost-Based `LogicalPlan` → `PhysicalPlan`), `executor.rs` (Volcano pull-based streaming iterators & Top-N heap), `advanced_sql.rs` (CTEs `WITH [RECURSIVE]`, `UNION`/`INTERSECT`/`EXCEPT`, subqueries, `RIGHT`/`FULL OUTER JOIN`, window functions), `aggregate.rs`, `join.rs`, `filter.rs`, `explain.rs`, `wanted.rs`, `prepared.rs`.
+- **`engine/`** — `database.rs` (`Database`, `Connection`, `AsyncDatabase`, optimistic MVCC `BEGIN CONCURRENT`, WAL replication), `paged.rs` (Format v2 `CatalogState` & paged storage bridge), `paged_dml.rs` (direct paged `INSERT`/`UPDATE`/`DELETE` + index/FTS/HNSW maintenance), `cdc.rs` (`CdcHub`, `CdcEvent`, `CdcSubscription`), `db.rs` (`FerrousDB` compatibility handle used by GUI & in-memory helpers), `changes.rs`, `edits.rs`, `transaction.rs`, `undo.rs`, `copies.rs`, `integrity.rs`.
+- **`search/`** — `fts.rs` (Okapi BM25 + persisted inverted `IndexBTree` for `CREATE FULLTEXT INDEX`), `vector.rs` (`VECTOR` codec, `VEC_*` metrics, persisted HNSW graph for `CREATE VECTOR INDEX`).
+- **`runtime/`** — `error_handling.rs` (`FerrousDBError`), `clock.rs`, `lock.rs`, `permissions.rs`, `log_rotation.rs`, `write_ahead_log.rs` (JSON statement audit log for `FerrousDB`).
 
-`execute` / `execute_with` → `parser::sql_parser::parse_sql_with` → `SQLCommand` (`parser/command.rs`) → `FerrousDB::run`, which logs the statement and dispatches. `query` runs a `SELECT` only, without logging.
+## Storage (`crates/ferrous-storage/`)
 
-- Parsing uses `sqlparser` 0.51 and `FerrousDialect`, which builds on the generic dialect. The modules under `parser/`, and `query.rs` for `SELECT`, turn its syntax tree into `SQLCommand`. Prepared statements use the same parser.
-- **Nothing is silently ignored.** A clause that cannot be carried out is refused with an error, never dropped. `parser/statements.rs` and `query.rs` therefore destructure the syntax tree field by field, without `..`, so a field is either used or refused and a new one does not compile until someone decides. Keep to this when adding SQL support.
-- **Depth limits.** `parser/limits.rs` measures how deep a statement is from its tokens, before there is a tree, and reads larger statements on a thread whose stack fits them. The shell runs statements on a thread with a 512 MiB stack. Anything new that walks a tree must not recurse per operator: `Scalar` keeps a chain such as `a + b - c` as a list for this reason.
-- Parameters (`params.rs`) take the place of `?` and `?1` after the text is split in tokens, so a value is never read as SQL.
+- **Format v2 (`page.rs`, `btree.rs`, `catalog.rs`, `record.rs`):** 4 KiB slotted pages, overflow chains, freelist trunks, page-ID-bound CRC-32C checksums, Page 1 `SystemCatalog` (`Table`, `Index`, `View`, `Trigger`, `Stats`, `FullTextIndex`, `VectorIndex`). Format v1 files are refused cleanly.
+- **WAL & Buffer Pool (`wal.rs`, `pager.rs`):** Clock-Sweep page cache, binary `<db>.wal` with chained 64-bit CRC-32C, multi-reader Snapshot Isolation, optimistic concurrent commits (First-Committer-Wins), `CheckpointMode::Passive`/`Truncate`, and physical frame export/apply.
+- **VFS, Encryption & Async (`vfs.rs`, `crypto.rs`, `async_io.rs`):** `OsVfs`, `MemoryVfs`, `FaultInjectVfs` (DST power loss + torn writes), transparent XChaCha20-Poly1305 `EncryptedVfs` with WAL-frame-aligned AEAD blocks, and runtime-agnostic `AsyncVfs` / `ThreadedAsyncVfs` / `block_on`.
 
-### Expressions and conditions
+## Shell (`crates/ferrous-cli/`) & GUI (`gui/src/`)
 
-`scalar.rs` has the expressions with a value (operators, functions, `CAST`); `condition.rs` has `WHERE`, `ON`, `CHECK` and `HAVING`, with three-valued logic. Both are read in two steps: `from_expr` looks at how it is written, and `bind` at the columns and types of what it is about (a `Table`, or the `Sources` of a join). Only then can one be computed.
-
-Conditions travel as SQL text: `SQLCommand::Update` and `DeleteFrom` hold `condition: Option<String>`, `Constraint::Check` holds a `String`, an `Index` its expressions and its `WHERE`, a `Trigger` its statements, and a `View` its `SELECT`. They are parsed again against the table when run (`Condition::parse`). So `Condition::to_sql` and the `Display` of `Select` must write text that reads back as the same value; tests check that.
-
-`CURRENT_TIMESTAMP` and `RANDOMBLOB` are *volatile* (`Scalar::volatile`): they are never computed while a statement is parsed, and are refused in what has to be the same whenever it is looked at (`CHECK`, generated columns, indexes). `clock.rs` gives a statement one time: whatever runs statements starts it.
-
-**A `WHERE` is tested early only where it cannot fail.** `join.rs` tests each part of a `WHERE` (what its `AND`s join) as soon as a row has the tables it names (`Tests`), and `filter.rs` asks an index instead of reading every row. Both leave rows out before the rest of the statement sees them, so they act only on what `Condition::never_fails` says, and only when nothing that may fail, a later part or an `ON`, is left untested for those rows: a statement fails for the same rows as it is written. A new operator or function needs its line in `never_fails`. `tests/filters.rs` compares every `WHERE` with its condition computed on all the rows.
-
-`SELECT`: `query.rs` reads it and runs it, `join.rs` puts together the rows of the tables in `FROM` (`Sources`, `Joined`), and `aggregate.rs` has `COUNT`, `SUM` and the like. `FerrousDB::select` is in `view.rs`, where `sources()` gives each table of the `FROM`, or what a view shows, as a `Table`. Which clauses are read and which are refused changes often: `docs/sql.md` says, not this file.
-
-### Changing the database
-
-The rule: a statement that fails changes nothing, in memory or in the file.
-
-- Every change goes through `FerrousDB::apply(Scope, closure)` in `db.rs`. `undo::Attempt` keeps only what the `Scope` says the statement can change, and puts it back when dropped, after an error or a panic, unless it is kept. The closure must change nothing outside its scope.
-- Rows are changed by `changes.rs`, through `FerrousDB::attempt`, in steps that each say what they are about to change (`Attempt::about_to_change`) and are undone in reverse: the changes asked for, the rows whose foreign keys follow them (`CASCADE`, `SET NULL`), the checks, and the triggers (`trigger.rs`), whose statements are made in the same way. The `planned_*` methods of `db.rs` find out what a statement does without changing anything. A new way of changing rows goes through here, or it skips foreign keys and triggers.
-- Constraints (`constraints.rs`) are checked after the change, on the tables as the statement leaves them, and rely on the `Attempt` to undo it. Those with a name or about several columns are in `Table::constraints`; the others are in their column. `Table::foreign_keys` has those of both places.
-- On success outside a transaction, `save()` writes the **whole file** again: a temporary file, fsync, a rename over the database, fsync of the directory (`replace_file`). In a transaction (`transaction.rs`) nothing is written until `COMMIT`; `BEGIN` keeps a copy of the contents for `ROLLBACK`.
-- Other ways in, with the same guarantee: `alter.rs` (`ALTER TABLE`, through a `Plan`), `edits.rs` (`edit_rows`: many rows by id, all or nothing, which the GUI saves with), `definitions.rs` (indexes, `DROP TABLE`) and `view.rs`.
-
-### Storage
-
-- `file.rs` is the file format, version 1: a header and one section per table, index, view, trigger and set of table constraints, each with a CRC-32. What is new gets a new kind of section or constraint, so that files without it stay the same byte by byte. The module documentation is the specification, so change them together. Equal databases give equal bytes. Files from before format 1 are refused; there is no migration.
-- `lock.rs`: the lock is the operating system's, on `<database>.lock`, which is never removed. One session per file.
-- `write_ahead_log.rs` is, despite its name, an append-only log of statements as JSON lines, moved aside at 4 MiB by `log_rotation.rs`. Nothing reads it back; durability comes from the rewrite of the file.
-- Indexes (`index.rs`, `bptree.rs`) are kept up to date by every change and rebuilt when a database is opened. The `PRIMARY KEY` and `UNIQUE` indexes in `keys.rs` are derived from the rows and schema. Eligible single-column indexes serve equality, ranges, joins and ordered scans. The query planner and `EXPLAIN QUERY PLAN` share the access-path selection. Code that writes directly to `Table::rows` must rebuild the affected indexes before running another statement.
-- A `Row` is an `id` and `values` in the order of the schema. An id never changes and is not used again.
-
-## Shell (`src/bin/repl/`)
-
-`statement.rs` finds where statements end in text that arrives line by line, `shell.rs` runs them and the dot commands of `commands.rs`. With `-c` the shell is strict: it stops at the first error and exits with status 1.
-
-## GUI (`gui/src/`)
-
-- What the person reads is in Portuguese, and so are the names of the snapshots. Code and comments are in English.
-- `engine.rs` is the bridge to `ferrous_db`: it wraps engine calls in `guard` (a panic becomes an error) and `explain.rs` words the errors.
-- The window never waits for the engine. `Session.db` is an `Option<Arc<FerrousDB>>`: work that changes the database takes it to another thread (`job::Job`) and gives it back with the answer. `app/work.rs` has the one piece of `Work` in progress and what is `Queued` behind it.
-- Edits in the grid are not written as they are made. `pending/` keeps them as an overlay on the stored rows, turns them into SQL for review (`app/review.rs`), and they are written with `FerrousDB::edit_rows`.
-- The structure editor writes whole columns again (`schema/sql.rs`), so whatever a column can have has to be carried by `ColumnDraft`, with a field or without one. What is of no column alone is only shown.
-- `grid/` draws only the rows on screen, from a `RowSource`.
-- `theme.rs`: neutrals carry the interface, and color only ever means state.
+- CLI supports `.analyze`, `.checkpoint`, `.tables`, `.schema`, `.indexes`, `.read`, `.help`, `.exit`. With `-c`, the shell stops at the first error (exit 1).
+- GUI user-facing text is in Portuguese; code and comments are in English. `gui/src/explain.rs` translates every `FerrousDBError` variant (including `Busy`, `ReadOnly`, `Conflict`).
 
 ## Documents that follow the code
 
-- `docs/sql.md` is the SQL reference. It lists exactly what is accepted and refused, and its output blocks are copied from runs of `ferrousdb`. Update it with any change to SQL behavior.
-- After changing SQL behavior, run `UPDATE_SNAPSHOTS=1 cargo test --locked --test cases` from `compat/` and review the resulting `docs/compat.md` diff. Run `cargo test --locked` in `compat/` to verify the generated page and differential tests.
-- `CHANGELOG.md`: add to `Unreleased`, under `Breaking changes`, `Added` or `Fixed`.
-- `README.md` has the list of what is not supported.
-
-## Releases
-
-`packaging/README.md` has the steps. `.github/workflows/release.yml` runs the scripts in `packaging/`; a tag `v<version>` publishes, and a manual run only builds and tests. Publishing to crates.io is off unless the repository variable `PUBLISH_CRATE` is `true`.
+- `docs/sql.md`: SQL reference.
+- `docs/compat.md`: generated by `UPDATE_SNAPSHOTS=1 cargo test --locked --manifest-path compat/Cargo.toml --test cases`.
+- `CHANGELOG.md`: update `Unreleased` under `Breaking changes`, `Added`, or `Fixed`.
+- `README.md`: feature summary and unsupported clauses list.

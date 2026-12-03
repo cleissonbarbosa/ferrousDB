@@ -7,6 +7,16 @@ commit `d1c4d81`.
 
 ### Breaking changes
 
+- **Format v2 paged storage engine:** Database files now use the 4 KiB paged B+Tree + binary
+  WAL format (`ferrous_storage`). Legacy Format v1 files are refused cleanly with an
+  unsupported-version error; there is no automatic migration.
+- **Workspace reorganization:** The repository root is now a 5-crate Cargo workspace
+  consisting of `crates/ferrous-storage` (`ferrous_storage`), root (`ferrous_db`),
+  `crates/ferrous-cli` (`ferrousdb` binary), `crates/ferrous-ffi` (stable C-ABI), and
+  `crates/ferrous-wasm` (`wasm32-unknown-unknown` runtime). Legacy `src/core/file.rs` and
+  `src/core/bptree.rs` were removed.
+- `FerrousDBError` has three new variants: `Busy` (write lock timeout), `ReadOnly`
+  (mutation attempted on a read-only database), and `Conflict` (optimistic MVCC write conflict).
 - Rust 1.89 or newer is required (`rust-version` in `Cargo.toml`). The lock on
   the database file uses `File::try_lock`, which needs it.
 - A database file can be open in one session at a time. A second
@@ -86,6 +96,54 @@ commit `d1c4d81`.
 
 ### Added
 
+- **Paged B+Tree + WAL storage engine (`crates/ferrous-storage`):**
+  - Pluggable `Vfs` abstraction with `OsVfs`, `MemoryVfs`, and `FaultInjectVfs` (simulating
+    power loss and torn sector writes for Deterministic Simulation Testing).
+  - Format v2 binary pages (4096-byte slotted pages, overflow chains, freelist trunks) with
+    page-ID-bound CRC-32C checksums.
+  - Clock-Sweep `BufferPool` + `Pager` with `OpenOptions` (`cache_bytes`, `sync_mode`,
+    `wal_autocheckpoint`, `busy_timeout`, `read_only`) and $O(\text{dirty pages})$ savepoints.
+  - Real binary `<db>.wal` with chained 64-bit CRC-32C, multi-reader / single-writer Snapshot
+    Isolation, crash recovery ignoring torn tails, and `CheckpointMode::Passive` / `Truncate`.
+  - Iterative on-disk `TableBTree` (`RowId -> Record`) and `IndexBTree` (`EncodedKey -> ()`)
+    with bidirectional cursors, persistent `SystemCatalog` on Page 1, and full physical
+    integrity verification (`check_physical_integrity`).
+- **Concurrent `Database` and `Connection` API** in `ferrous_db`: `Database` (`Clone + Send + Sync`)
+  shares the paged storage handle across concurrent readers and writers, with fast on-disk paths
+  for `COUNT(*)`, indexed `WHERE` lookups, `ORDER BY ... LIMIT`, and direct paged DML.
+- **Cost-Based Query Planner (`ANALYZE`) & Volcano Streaming Executor:**
+  - `ANALYZE [table]` persists table/column cardinality, null-fraction, and min/max statistics
+    in `SystemCatalog` (`CatalogKind::Stats`).
+  - `CostBasedPlanner` (`LogicalPlan` → `PhysicalPlan`) chooses between `O1TableCount`,
+    `IndexOnlyRangeCount` (via leaf-granular `IndexBTree::count_range`), composite `IndexPrefixScan`,
+    `IndexOrderLimit`, bounded-heap `TopNTableScan`, and `StreamingFilterLimit`.
+- **Advanced SQL Relational Engine:**
+  - CTEs (`WITH` and `WITH RECURSIVE`), set operations (`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`),
+    subqueries (`FROM (SELECT ...)`, `IN (SELECT ...)`, `EXISTS`, scalar), `RIGHT`/`FULL OUTER JOIN`,
+    and window functions (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`,
+    `LAST_VALUE`, and window `SUM`/`COUNT`/`AVG`/`MIN`/`MAX` with `PARTITION BY` / `ORDER BY`).
+- **Optimistic MVCC, CDC & WAL Replication:**
+  - `BEGIN CONCURRENT` / `Connection::begin_concurrent()` with First-Committer-Wins page and
+    table-version conflict detection (`FerrousDBError::Conflict`).
+  - `Database::subscribe_cdc()` streaming committed `CdcEvent`s (`Insert`, `Update`, `Delete`,
+    `Ddl`, `Commit`) with zero overhead when unused.
+  - Physical WAL frame export/apply (`export_wal_frames_since` / `apply_wal_frames`) for replica sync.
+- **Native Encryption-at-Rest & Async I/O:**
+  - Pure-Rust RFC 8439 **XChaCha20-Poly1305** block-level authenticated encryption (`EncryptedVfs`,
+    `Database::open_encrypted`, `OpenOptions::encryption_key`) with WAL-frame-aligned AEAD blocks
+    verified under Deterministic Simulation Testing (power loss + torn writes).
+  - Runtime-agnostic `AsyncVfs`, `ThreadedAsyncVfs`, `AsyncDatabase`, and `block_on`.
+- **Full-Text Search (BM25) & Vector Search (HNSW):**
+  - `CREATE FULLTEXT INDEX` persisted inverted `IndexBTree`, `Connection::fts_search` (Okapi BM25),
+    and SQL `FTS_MATCH` / `FTS_SCORE` functions.
+  - `VECTOR` column type, `VEC`, `VEC_DIMS`, `VEC_NORM`, `VEC_COSINE_DISTANCE`, `VEC_L2_DISTANCE`,
+    `VEC_DOT` SQL functions, persisted HNSW graph index (`CREATE VECTOR INDEX ... [USING cosine|l2]`),
+    and `Connection::vector_search`, automatically maintained on `INSERT`/`UPDATE`/`DELETE`.
+- **Ecosystem Crates, CLI & CI:**
+  - `crates/ferrous-ffi` (`cdylib`/`staticlib` + `include/ferrousdb.h`) and `crates/ferrous-wasm`
+    (`wasm32-unknown-unknown` + `BrowserStorageBackend` OPFS/IndexedDB bridge).
+  - CLI `.analyze` and `.checkpoint` dot commands, Portuguese conflict messages in `ferrousdb-gui`,
+    and `.github/workflows/fuzz-dst.yml` for scheduled extended DST, WASM builds, and `cargo-fuzz`.
 - SQL supports `INSERT ... SELECT` with the ordinary SELECT clauses and parameters.
   It reads the source before writing, even when it reads the destination table,
   and inserts the result as one atomic statement. `Statement::execute` runs prepared

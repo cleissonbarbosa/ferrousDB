@@ -46,12 +46,21 @@ dependencies = [
 
 [[package]]
 name = "ferrous_db"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
+ "ferrous_storage",
  "getrandom",
  "serde",
  "serde_json",
  "sqlparser",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ferrous_storage"
+version = "0.1.0-rc.2"
+dependencies = [
+ "getrandom",
  "thiserror 1.0.69",
 ]
 

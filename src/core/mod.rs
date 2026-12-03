@@ -1,42 +1,31 @@
-mod aggregate;
-pub mod alter;
-pub mod bptree;
-mod changes;
-mod clock;
-pub mod condition;
-mod constraints;
-mod copies;
-mod dates;
-pub mod db;
-mod defaults;
-mod definitions;
-pub mod edits;
-pub mod error_handling;
-mod explain;
-mod file;
-mod filter;
-mod format;
-pub mod generated;
-pub mod index;
-pub mod integrity;
-mod join;
-mod json;
-mod keys;
-mod like;
-mod lock;
-mod log_rotation;
-pub mod names;
-pub mod params;
-pub mod parser;
-mod permissions;
-pub mod prepared;
-pub mod query;
-pub mod row;
-mod scalar;
-pub mod table;
-mod transaction;
-pub mod trigger;
-mod undo;
-pub mod view;
-mod wanted;
-pub mod write_ahead_log;
+//! Core engine architecture organized by domain:
+//!
+//! - [`parser`]  — SQL lexer, dialect, depth limits, and AST → `SQLCommand`
+//! - [`expr`]    — Scalar expressions, conditions, dates, JSON, LIKE/GLOB, params
+//! - [`schema`]  — Tables, rows, constraints, indexes, views, triggers, `ALTER`
+//! - [`query`]   — `ANALYZE` stats, cost-based planner, Volcano executor, advanced SQL
+//! - [`engine`]  — `Database`/`Connection`, paged Format v2 adapter, MVCC, CDC, transactions
+//! - [`search`]  — Full-Text Search (BM25) and Vector Search (HNSW)
+//! - [`runtime`] — Errors, statement clock, OS locks, permissions, audit log
+
+pub(crate) mod engine;
+pub(crate) mod expr;
+pub(crate) mod parser;
+pub(crate) mod query;
+pub(crate) mod runtime;
+pub(crate) mod schema;
+pub(crate) mod search;
+
+// Internal crate-wide module aliases so sibling domains resolve cleanly via `crate::core::<mod>`.
+pub(crate) use engine::{
+    cdc, changes, database, db, edits, integrity, paged, paged_dml, transaction, undo,
+};
+pub(crate) use expr::{condition, dates, format, json, like, names, params, scalar};
+pub(crate) use query::{
+    advanced_sql, aggregate, executor, explain, filter, join, planner, prepared, stats, wanted,
+};
+pub(crate) use runtime::{clock, error_handling, lock, log_rotation, permissions, write_ahead_log};
+pub(crate) use schema::{
+    alter, constraints, defaults, generated, index, keys, row, table, trigger, view,
+};
+pub(crate) use search::{fts, vector};

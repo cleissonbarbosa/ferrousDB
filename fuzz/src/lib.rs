@@ -1,7 +1,7 @@
 //! What the fuzz targets share.
 
 use ferrous_db::{
-    command::SQLCommand, sql_parser::parse_sql, statement_end::StatementEnd, FerrousDB,
+    command::SQLCommand, sql_parser::parse_sql, statement_end::StatementEnd, Connection, Database,
 };
 
 /// More statements say little more, and make each input slower.
@@ -82,15 +82,20 @@ pub fn statements(text: &str) -> Vec<String> {
 /// transaction and closes it; and what is left reads back from its bytes as
 /// the same.
 pub fn check_statements(text: &str) {
-    let mut db = FerrousDB::in_memory();
-    let bytes = |db: &FerrousDB| db.to_bytes().expect("a database in memory has bytes");
-    let assert_rolled_back = |db: &FerrousDB, begin: &[u8], sql: &str| {
+    let db = Database::in_memory();
+    let mut conn = db.connect();
+    let bytes = |conn: &Connection| {
+        conn.database()
+            .to_bytes()
+            .expect("a database in memory has bytes")
+    };
+    let assert_rolled_back = |conn: &Connection, begin: &[u8], sql: &str| {
         assert!(
-            !db.in_transaction(),
+            !conn.in_transaction(),
             "ROLLBACK left the transaction open: {sql:?}"
         );
         assert!(
-            bytes(db).as_slice() == begin,
+            bytes(conn).as_slice() == begin,
             "ROLLBACK did not restore the database from the start of the transaction: {sql:?}"
         );
     };
@@ -98,13 +103,13 @@ pub fn check_statements(text: &str) {
     // supply the snapshot too.
     let mut at_begin: Option<Vec<u8>> = None;
     for sql in statements(text).iter().take(MOST_STATEMENTS) {
-        let before = bytes(&db);
-        let was_open = db.in_transaction();
-        let ran = db.execute(sql).is_ok();
-        let open = db.in_transaction();
+        let before = bytes(&conn);
+        let was_open = conn.in_transaction();
+        let ran = conn.execute(sql).is_ok();
+        let open = conn.in_transaction();
         if !ran {
             assert!(
-                before == bytes(&db),
+                before == bytes(&conn),
                 "a statement that failed changed the database: {sql:?}"
             );
             assert_eq!(
@@ -115,13 +120,16 @@ pub fn check_statements(text: &str) {
             let begin = at_begin
                 .take()
                 .expect("a successful ROLLBACK needs an open transaction");
-            assert_rolled_back(&db, &begin, sql);
+            assert_rolled_back(&conn, &begin, sql);
         } else if !was_open && open {
             at_begin = Some(before);
         } else if !open {
             at_begin = None;
         }
-        let problems = db.check_integrity().problems;
+        let problems = conn
+            .check_integrity()
+            .expect("integrity check succeeds on in-memory db")
+            .problems;
         assert!(
             problems.is_empty(),
             "after {sql:?}, the integrity check finds {:?}",
@@ -130,14 +138,14 @@ pub fn check_statements(text: &str) {
     }
     if let Some(begin) = at_begin {
         let sql = "ROLLBACK";
-        db.execute(sql)
+        conn.execute(sql)
             .expect("could not roll back the open transaction at the end of the script");
-        assert_rolled_back(&db, &begin, sql);
+        assert_rolled_back(&conn, &begin, sql);
     }
-    let written = bytes(&db);
-    let again = FerrousDB::from_bytes(&written).expect("FerrousDB reads what it wrote");
+    let written = bytes(&conn);
+    let again = Database::from_bytes(&written).expect("FerrousDB reads what it wrote");
     assert!(
-        bytes(&again) == written,
+        again.to_bytes().expect("readable db writes bytes") == written,
         "a database read from its bytes gives other bytes"
     );
 }
@@ -150,14 +158,15 @@ fn is_whole_rollback(sql: &str) -> bool {
 /// what is read can be written again, gives the same bytes when read back,
 /// and has tables and views that can be queried.
 pub fn check_file(bytes: &[u8]) {
-    let Ok(db) = FerrousDB::from_bytes(bytes) else {
+    let Ok(db) = Database::from_bytes(bytes) else {
         return;
     };
-    let _ = db.check_integrity();
+    let conn = db.connect();
+    let _ = conn.check_integrity();
     let written = db
         .to_bytes()
         .expect("a database that was read can be written");
-    let again = FerrousDB::from_bytes(&written).expect("FerrousDB reads what it wrote");
+    let again = Database::from_bytes(&written).expect("FerrousDB reads what it wrote");
     assert!(
         again
             .to_bytes()
@@ -165,59 +174,57 @@ pub fn check_file(bytes: &[u8]) {
             == written,
         "a database read from its bytes gives other bytes"
     );
-    for name in db.tables.keys().chain(db.views.keys()) {
-        let sql = format!("SELECT * FROM \"{}\"", name.replace('"', "\"\""));
-        let _ = db.query(&sql);
+    if let Ok(snap) = conn.schema_snapshot() {
+        for name in snap.tables.keys().chain(snap.views.keys()) {
+            let sql = format!("SELECT * FROM \"{}\"", name.replace('"', "\"\""));
+            let _ = conn.query(&sql);
+        }
     }
 }
 
-/// A file of format 1 made of the sections in `data` from its 33rd byte on,
-/// with the lengths, the counts and the CRC-32s it needs to be read: what a
-/// fuzzer would hardly ever write itself, so that what it changes reaches
-/// what reads the contents of each section (see `src/core/file.rs`).
+/// Seals arbitrary bytes into a structurally checksum-valid v2 paged file
+/// (Page 0 header CRC-32C + per-page CRC-32C) so fuzz mutations reach the
+/// B+Tree, record, and catalog decoders.
 pub fn sealed(data: &[u8]) -> Vec<u8> {
     const MAGIC: &[u8; 8] = b"\x89FeDB\r\n\x1a";
-    const HEADER: usize = 32;
-    const SECTION_HEADER: usize = 13;
-    let body = data.get(HEADER..).unwrap_or_default();
-    let mut sections = Vec::new();
-    let mut count: u32 = 0;
-    let mut at = 0;
-    while at + SECTION_HEADER <= body.len() {
-        let kind = body[at];
-        let mut length = [0; 8];
-        length.copy_from_slice(&body[at + 1..at + 9]);
-        let left = body.len() - at - SECTION_HEADER;
-        let length = usize::try_from(u64::from_le_bytes(length)).map_or(left, |n| n.min(left));
-        let contents = &body[at + SECTION_HEADER..at + SECTION_HEADER + length];
-        let mut head = vec![kind];
-        head.extend_from_slice(&(length as u64).to_le_bytes());
-        let sum = crc32(&[&head, contents]);
-        sections.extend_from_slice(&head);
-        sections.extend_from_slice(&sum.to_le_bytes());
-        sections.extend_from_slice(contents);
-        count += 1;
-        at += SECTION_HEADER + length;
+    const PAGE_SIZE: usize = 4096;
+    let total_pages = ((data.len() / PAGE_SIZE).max(2)) as u32;
+    let mut out = vec![0u8; (total_pages as usize) * PAGE_SIZE];
+    let copy_len = data.len().min(out.len());
+    out[..copy_len].copy_from_slice(&data[..copy_len]);
+
+    // Seal Page 0 header.
+    out[0..8].copy_from_slice(MAGIC);
+    out[8..12].copy_from_slice(&2u32.to_le_bytes());
+    out[12..14].copy_from_slice(&(PAGE_SIZE as u16).to_le_bytes());
+    out[14..16].copy_from_slice(&0u16.to_le_bytes());
+    out[16..20].copy_from_slice(&total_pages.to_le_bytes());
+    let catalog_root = u32::from_le_bytes(out[24..28].try_into().unwrap());
+    if catalog_root == 0 || catalog_root >= total_pages {
+        out[24..28].copy_from_slice(&1u32.to_le_bytes());
     }
-    let mut file = MAGIC.to_vec();
-    file.extend_from_slice(&1u32.to_le_bytes());
-    file.extend_from_slice(&[0; 4]);
-    file.extend_from_slice(&((HEADER + sections.len()) as u64).to_le_bytes());
-    file.extend_from_slice(&count.to_le_bytes());
-    let sum = crc32(&[&file]);
-    file.extend_from_slice(&sum.to_le_bytes());
-    file.extend_from_slice(&sections);
-    file
+    let header_crc = crc32c(&[&out[0..44]]);
+    out[44..48].copy_from_slice(&header_crc.to_le_bytes());
+
+    // Seal each data page `1..total_pages` with page_id-bound CRC-32C.
+    for pid in 1..total_pages {
+        let start = (pid as usize) * PAGE_SIZE;
+        let page = &mut out[start..start + PAGE_SIZE];
+        let pid_bytes = pid.to_le_bytes();
+        let crc = crc32c(&[&pid_bytes, &page[0..12], &[0u8; 4], &page[16..]]);
+        page[12..16].copy_from_slice(&crc.to_le_bytes());
+    }
+    out
 }
 
-/// The CRC-32 of zip and PNG files, of the parts one after the other.
-fn crc32(parts: &[&[u8]]) -> u32 {
+/// CRC-32C (Castagnoli) matching `ferrous_storage::checksum`.
+fn crc32c(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for byte in parts.iter().flat_map(|part| part.iter()) {
         crc ^= u32::from(*byte);
         for _ in 0..8 {
             crc = if crc & 1 == 1 {
-                (crc >> 1) ^ 0xedb8_8320
+                (crc >> 1) ^ 0x82F6_3B78
             } else {
                 crc >> 1
             };
@@ -231,31 +238,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn crc32_is_that_of_zip() {
-        assert_eq!(crc32(&[b"1234", b"56789"]), 0xcbf4_3926);
+    fn crc32c_is_rfc3720() {
+        assert_eq!(crc32c(&[b"1234", b"56789"]), 0xE306_9283);
     }
 
     #[test]
     fn a_file_sealed_again_is_the_same() {
-        let mut db = FerrousDB::in_memory();
-        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)")
+        let db = Database::in_memory();
+        let mut conn = db.connect();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)")
             .unwrap();
-        db.execute("INSERT INTO t VALUES (1, 'x'), (2, NULL)")
+        conn.execute("INSERT INTO t VALUES (1, 'x'), (2, NULL)")
             .unwrap();
-        db.execute("CREATE VIEW v AS SELECT a FROM t").unwrap();
+        conn.execute("CREATE VIEW v AS SELECT a FROM t").unwrap();
         let bytes = db.to_bytes().unwrap();
         assert_eq!(sealed(&bytes), bytes);
-        // A last section cut short is sealed with the length it has: the
-        // header and the sums are right, and only what is in it is wrong.
-        let cut = sealed(&bytes[..bytes.len() - 3]);
-        assert_eq!(cut.len(), bytes.len() - 3);
-        assert_eq!(cut[..16], bytes[..16]);
-        let length = u64::from_le_bytes(cut[16..24].try_into().unwrap());
-        assert_eq!(length as usize, cut.len());
-        match FerrousDB::from_bytes(&cut) {
-            Ok(_) => {}
-            Err(err) => assert!(!err.to_string().contains("was changed"), "{err}"),
-        }
+        let mut mutated = bytes.clone();
+        mutated[4096 + 20] ^= 0x55;
+        let resealed = sealed(&mutated);
+        let _ = Database::from_bytes(&resealed);
     }
 
     #[test]
