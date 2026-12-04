@@ -17,7 +17,7 @@ use crate::core::{
         dialect::{is_written, GLOB},
         limits::{parse_within_limits, parser_error},
     },
-    row::Real,
+    row::{Real, Slot},
     scalar::{
         self, AsWritten, Collation, Column, Columns, Kind, Names, Record, Scalar, Unqualified,
     },
@@ -815,15 +815,22 @@ impl Condition {
                 high,
                 negated,
             } => {
-                let value = operand.eval(row)?;
+                let simple = (operand.simple(row), low.simple(row), high.simple(row));
+                let (value, low_value, high_value) = match simple {
+                    (Some(value), Some(low), Some(high)) => (value, low, high),
+                    _ => (operand.eval(row)?, low.eval(row)?, high.eval(row)?),
+                };
                 let holds = |limit: &Scalar, found: Option<Cow<DataType>>, wrong: Ordering| {
-                    let collation = Collation::of(operand, limit);
-                    let ordering =
-                        Collation::compare(collation, value.as_deref()?, found.as_deref()?)?;
+                    let (value, found) = (value.as_deref()?, found.as_deref()?);
+                    let collation = match (value, found) {
+                        (DataType::Text(_), DataType::Text(_)) => Collation::of(operand, limit),
+                        _ => None,
+                    };
+                    let ordering = Collation::compare(collation, value, found)?;
                     Some(ordering != wrong)
                 };
-                let low = holds(low, low.eval(row)?, Ordering::Less);
-                let high = holds(high, high.eval(row)?, Ordering::Greater);
+                let low = holds(low, low_value, Ordering::Less);
+                let high = holds(high, high_value, Ordering::Greater);
                 let within = match (low, high) {
                     (Some(false), _) | (_, Some(false)) => Some(false),
                     (Some(true), Some(true)) => Some(true),
@@ -975,6 +982,167 @@ impl Comparison {
             Comparison::Gt => ordering == Ordering::Greater,
             Comparison::GtEq => ordering != Ordering::Less,
         }
+    }
+}
+
+/// What a row has to pass for a condition to be true of it, that can be told
+/// from what is stored of the row, before any of it is read: the parts that
+/// compare a column with a number.
+pub(crate) struct Quick {
+    /// In the order of their columns.
+    tests: Vec<QuickTest>,
+}
+
+struct QuickTest {
+    column: usize,
+    kind: QuickKind,
+}
+
+enum QuickKind {
+    /// `column comparison number`, or `number comparison column` when
+    /// `reversed`.
+    Compare {
+        comparison: Comparison,
+        number: DataType,
+        reversed: bool,
+    },
+    Between {
+        low: DataType,
+        high: DataType,
+    },
+}
+
+impl QuickTest {
+    fn of(part: &Condition) -> Option<QuickTest> {
+        let column = |scalar: &Scalar| match scalar {
+            Scalar::Column(column) => match column.slot {
+                Some(Slot::Column(at)) => Some(at),
+                _ => None,
+            },
+            _ => None,
+        };
+        let number = |scalar: &Scalar| match scalar {
+            Scalar::Value(number @ (DataType::Integer(_) | DataType::Real(_))) => {
+                Some(number.clone())
+            }
+            _ => None,
+        };
+        match part {
+            Condition::Compare(left, comparison, right) => {
+                let (column, number, reversed) = match (column(left), column(right)) {
+                    (Some(column), None) => (column, number(right)?, false),
+                    (None, Some(column)) => (column, number(left)?, true),
+                    _ => return None,
+                };
+                let comparison = *comparison;
+                let kind = QuickKind::Compare {
+                    comparison,
+                    number,
+                    reversed,
+                };
+                Some(QuickTest { column, kind })
+            }
+            Condition::Between {
+                operand,
+                low,
+                high,
+                negated: false,
+            } => {
+                let (low, high) = (number(low)?, number(high)?);
+                let kind = QuickKind::Between { low, high };
+                Some(QuickTest {
+                    column: column(operand)?,
+                    kind,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `value` passes it. What is not a number has no order with one.
+    fn passes(&self, value: &DataType) -> bool {
+        match &self.kind {
+            QuickKind::Compare {
+                comparison,
+                number,
+                reversed,
+            } => {
+                let ordering = match reversed {
+                    true => compare(number, value),
+                    false => compare(value, number),
+                };
+                ordering.is_some_and(|ordering| comparison.holds(ordering))
+            }
+            QuickKind::Between { low, high } => {
+                compare(value, low).is_some_and(Ordering::is_ge)
+                    && compare(value, high).is_some_and(Ordering::is_le)
+            }
+        }
+    }
+}
+
+impl Quick {
+    /// Whether the condition may be true of the row that is stored as
+    /// `record`, where the place of a column among those stored is its place
+    /// in the schema. It is not when a test fails, and it may be when what is
+    /// stored cannot be read: reading the row then says what is wrong.
+    pub(crate) fn may_hold(&self, record: &[u8]) -> bool {
+        self.holds(record).unwrap_or(true)
+    }
+
+    fn holds(&self, record: &[u8]) -> Option<bool> {
+        use ferrous_storage::record::{
+            get_uvarint, skip_record_value, zigzag_decode, REC_BLOB, REC_FALSE, REC_INT, REC_NULL,
+            REC_REAL, REC_TEXT, REC_TRUE,
+        };
+        let mut cursor = 0usize;
+        let count = get_uvarint(record, &mut cursor).ok()? as usize;
+        let mut column = 0usize;
+        for test in &self.tests {
+            if test.column >= count {
+                return None;
+            }
+            while column < test.column {
+                let tag = *record.get(cursor)?;
+                cursor += 1;
+                skip_record_value(tag, record, &mut cursor).ok()?;
+                column += 1;
+            }
+            // It stays before the column, which may have another test.
+            let mut at = cursor + 1;
+            let value = match *record.get(cursor)? {
+                REC_INT => DataType::Integer(zigzag_decode(get_uvarint(record, &mut at).ok()?)),
+                REC_REAL => {
+                    let mut real = [0u8; 8];
+                    real.copy_from_slice(record.get(at..at + 8)?);
+                    DataType::Real(Real::new(f64::from_le_bytes(real))?)
+                }
+                REC_NULL | REC_TEXT | REC_FALSE | REC_TRUE | REC_BLOB => return Some(false),
+                _ => return None,
+            };
+            if !test.passes(&value) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+}
+
+impl Condition {
+    /// What can be told of a row before it is read, see [`Quick`]. There is
+    /// none when the condition may fail: a row that is left out would not
+    /// say so.
+    pub(crate) fn quick(&self) -> Option<Quick> {
+        if !self.never_fails() {
+            return None;
+        }
+        let parts = match self {
+            Condition::And(parts) => parts.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        let mut tests: Vec<QuickTest> = parts.iter().filter_map(QuickTest::of).collect();
+        tests.sort_by_key(|test| test.column);
+        (!tests.is_empty()).then_some(Quick { tests })
     }
 }
 

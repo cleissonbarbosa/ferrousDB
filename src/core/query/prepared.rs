@@ -174,6 +174,29 @@ impl Statement {
                 return Ok(Output::Rows(rs));
             }
         }
+        // The rows of an INSERT are made with their values in them, and the
+        // rest of the statement is not copied.
+        if let SQLCommand::InsertInto {
+            table,
+            columns,
+            rows,
+        } = command.as_ref()
+        {
+            let filled = |one: &Inserted| match one {
+                Inserted::Value(Some(DataType::Blob(bytes))) => {
+                    let number = Marks::number(bytes).and_then(|number| number.checked_sub(1));
+                    match number.and_then(|at| values.get(at)) {
+                        Some(given) => Inserted::Value(given.clone()),
+                        None => one.clone(),
+                    }
+                }
+                other => other.clone(),
+            };
+            let rows = rows.iter().map(|row| row.iter().map(filled).collect());
+            let rows = rows.collect();
+            let _running = Running::with(Arc::clone(&self.texts), values);
+            return conn.run_insert_values(command, table, columns.as_deref(), rows);
+        }
         let mut command = (**command).clone();
         fill_values(&mut command, &values);
         let _running = Running::with(Arc::clone(&self.texts), values);

@@ -10,10 +10,8 @@ use rusqlite::Connection as SqliteConn;
 
 #[test]
 fn pure_rust_sqlite_importer_reads_real_sqlite3_database() {
-    let dir = std::env::temp_dir().join(format!(
-        "ferrous_pure_sqlite_import_{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("ferrous_pure_sqlite_import_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let sqlite_path = dir.join("source.sqlite");
@@ -84,7 +82,9 @@ fn pure_rust_sqlite_importer_reads_real_sqlite3_database() {
     let active_cnt = conn.query("SELECT COUNT(*) FROM active_users").unwrap();
     assert_eq!(active_cnt.rows[0][0], Some(DataType::Integer(60)));
 
-    let big = conn.query("SELECT LENGTH(body) FROM posts WHERE id = 1").unwrap();
+    let big = conn
+        .query("SELECT LENGTH(body) FROM posts WHERE id = 1")
+        .unwrap();
     assert_eq!(big.rows[0][0], Some(DataType::Integer(6500)));
 
     let _ = fs::remove_dir_all(&dir);

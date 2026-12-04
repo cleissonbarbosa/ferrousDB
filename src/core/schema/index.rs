@@ -546,9 +546,18 @@ enum KeyReader {
 impl Reader {
     /// Reads what an index is on. Fails if the table does not have that.
     pub(crate) fn of(index: &Index, table: &Table) -> Result<Self, FerrousDBError> {
+        Reader::of_keys(&index.keys, index.condition.as_deref(), table)
+    }
+
+    /// [`Reader::of`] an index of these keys and this `WHERE`.
+    pub(crate) fn of_keys(
+        index_keys: &[IndexKey],
+        index_condition: Option<&str>,
+        table: &Table,
+    ) -> Result<Self, FerrousDBError> {
         let mut columns = Vec::new();
-        let mut keys = Vec::with_capacity(index.keys.len());
-        for key in &index.keys {
+        let mut keys = Vec::with_capacity(index_keys.len());
+        for key in index_keys {
             let reader = match &key.on {
                 IndexedValue::Column(name) => {
                     let position = table.position(name);
@@ -585,7 +594,7 @@ impl Reader {
             };
             keys.push((key.clone(), reader));
         }
-        let condition = match &index.condition {
+        let condition = match index_condition {
             Some(text) => {
                 let condition = Condition::parse(table, text)?;
                 if let Some(function) = condition.volatile() {

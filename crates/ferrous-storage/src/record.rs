@@ -44,6 +44,23 @@ pub fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
 
 #[inline]
 pub fn get_uvarint(input: &[u8], cursor: &mut usize) -> Result<u64> {
+    // Most are of one byte or of two.
+    if let Some(&first) = input.get(*cursor) {
+        if first < 0x80 {
+            *cursor += 1;
+            return Ok(u64::from(first));
+        }
+        if let Some(&second) = input.get(*cursor + 1) {
+            if second < 0x80 {
+                *cursor += 2;
+                return Ok(u64::from(first & 0x7F) | u64::from(second) << 7);
+            }
+        }
+    }
+    get_long_uvarint(input, cursor)
+}
+
+fn get_long_uvarint(input: &[u8], cursor: &mut usize) -> Result<u64> {
     let mut result = 0u64;
     let mut shift = 0u32;
     loop {
@@ -77,28 +94,81 @@ pub fn zigzag_decode(v: u64) -> i64 {
 // Row Record Codec
 // ---------------------------------------------------------------------------
 
-const REC_NULL: u8 = 0;
-const REC_INT: u8 = 1;
-const REC_TEXT: u8 = 2;
-const REC_FALSE: u8 = 3;
-const REC_TRUE: u8 = 4;
-const REC_REAL: u8 = 5;
-const REC_BLOB: u8 = 6;
+pub const REC_NULL: u8 = 0;
+pub const REC_INT: u8 = 1;
+pub const REC_TEXT: u8 = 2;
+pub const REC_FALSE: u8 = 3;
+pub const REC_TRUE: u8 = 4;
+pub const REC_REAL: u8 = 5;
+pub const REC_BLOB: u8 = 6;
+
+/// Skips one encoded column payload given its `tag`, advancing `*cursor`.
+#[inline]
+pub fn skip_record_value(tag: u8, bytes: &[u8], cursor: &mut usize) -> Result<()> {
+    match tag {
+        REC_NULL | REC_FALSE | REC_TRUE => Ok(()),
+        REC_INT => {
+            // No more bytes than a number of 64 bits takes, the last of which
+            // is the first without its high bit.
+            let mut at = *cursor;
+            loop {
+                match bytes.get(at) {
+                    Some(byte) if byte & 0x80 == 0 => {
+                        *cursor = at + 1;
+                        return Ok(());
+                    }
+                    Some(_) if at - *cursor < 9 => at += 1,
+                    // It says what is wrong with it.
+                    _ => return get_uvarint(bytes, cursor).map(|_| ()),
+                }
+            }
+        }
+        REC_REAL => {
+            let end = *cursor + 8;
+            if end > bytes.len() {
+                return Err(StorageError::Corrupt("truncated real value".into()));
+            }
+            *cursor = end;
+            Ok(())
+        }
+        REC_TEXT | REC_BLOB => {
+            let len = get_uvarint(bytes, cursor)? as usize;
+            let end = cursor
+                .checked_add(len)
+                .ok_or_else(|| StorageError::Corrupt("length overflow".into()))?;
+            if end > bytes.len() {
+                return Err(StorageError::Corrupt("truncated variable value".into()));
+            }
+            *cursor = end;
+            Ok(())
+        }
+        other => Err(StorageError::Corrupt(format!(
+            "unknown record value tag {other}"
+        ))),
+    }
+}
 
 /// Encodes a slice of column values into compact binary record bytes.
 pub fn encode_record(values: &[StorageValue]) -> Vec<u8> {
     let mut out = Vec::with_capacity(values.len() * 8 + 4);
-    put_uvarint(&mut out, values.len() as u64);
+    encode_record_into(values, &mut out);
+    out
+}
+
+/// Appends encoded column values into `out` (clearing `out` first).
+pub fn encode_record_into(values: &[StorageValue], out: &mut Vec<u8>) {
+    out.clear();
+    put_uvarint(out, values.len() as u64);
     for v in values {
         match v {
             StorageValue::Null => out.push(REC_NULL),
             StorageValue::Integer(n) => {
                 out.push(REC_INT);
-                put_uvarint(&mut out, zigzag_encode(*n));
+                put_uvarint(out, zigzag_encode(*n));
             }
             StorageValue::Text(s) => {
                 out.push(REC_TEXT);
-                put_uvarint(&mut out, s.len() as u64);
+                put_uvarint(out, s.len() as u64);
                 out.extend_from_slice(s.as_bytes());
             }
             StorageValue::Boolean(false) => out.push(REC_FALSE),
@@ -111,12 +181,11 @@ pub fn encode_record(values: &[StorageValue]) -> Vec<u8> {
             }
             StorageValue::Blob(bytes) => {
                 out.push(REC_BLOB);
-                put_uvarint(&mut out, bytes.len() as u64);
+                put_uvarint(out, bytes.len() as u64);
                 out.extend_from_slice(bytes);
             }
         }
     }
-    out
 }
 
 /// Decodes binary record bytes back into column values.
@@ -312,6 +381,102 @@ pub fn encode_index_prefix_low(parts: &[(&StorageValue, bool)]) -> Vec<u8> {
 /// (appending `i64::MAX` as the row_id sentinel).
 pub fn encode_index_prefix_high(parts: &[(&StorageValue, bool)]) -> Vec<u8> {
     encode_index_entry(parts, i64::MAX)
+}
+
+/// Stack-allocated buffer for encoding short single-column index keys / bounds
+/// without heap allocation (`Null`, `Integer`, `Boolean`, `Real`, or short `Text`/`Blob`).
+pub struct StackKeyBuf {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl StackKeyBuf {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    /// Tries to encode `(value, descending, row_id)` on the stack.
+    /// Returns `None` if the escaped key exceeds 64 bytes.
+    #[inline]
+    pub fn try_encode_single_entry(
+        value: &StorageValue,
+        descending: bool,
+        row_id: RowId,
+    ) -> Option<Self> {
+        let mut out = Self {
+            buf: [0u8; 64],
+            len: 0,
+        };
+        match value {
+            StorageValue::Null => {
+                out.buf[0] = KEY_NULL;
+                out.len = 1;
+            }
+            StorageValue::Integer(n) => {
+                out.buf[0] = KEY_INT;
+                out.buf[1..9].copy_from_slice(&encode_ordered_i64(*n));
+                out.len = 9;
+            }
+            StorageValue::Boolean(b) => {
+                out.buf[0] = KEY_BOOL;
+                out.buf[1] = u8::from(*b);
+                out.len = 2;
+            }
+            StorageValue::Real(r) => {
+                out.buf[0] = KEY_REAL;
+                out.buf[1..9].copy_from_slice(&encode_ordered_f64(*r));
+                out.len = 9;
+            }
+            StorageValue::Text(s) => {
+                out.push_escaped(KEY_TEXT, s.as_bytes())?;
+            }
+            StorageValue::Blob(b) => {
+                out.push_escaped(KEY_BLOB, b)?;
+            }
+        }
+        if descending {
+            for b in &mut out.buf[..out.len] {
+                *b = !*b;
+            }
+        }
+        if out.len + 8 > out.buf.len() {
+            return None;
+        }
+        out.buf[out.len..out.len + 8].copy_from_slice(&encode_ordered_i64(row_id));
+        out.len += 8;
+        Some(out)
+    }
+
+    #[inline]
+    fn push_escaped(&mut self, tag: u8, bytes: &[u8]) -> Option<()> {
+        // Need 1 (tag) + escaped bytes + 2 (terminator) + 8 (rowid) <= 64.
+        if bytes.len() > 50 {
+            return None;
+        }
+        self.buf[0] = tag;
+        let mut pos = 1usize;
+        for &b in bytes {
+            if pos + 12 > self.buf.len() {
+                return None;
+            }
+            if b == 0x00 {
+                self.buf[pos] = 0x00;
+                self.buf[pos + 1] = 0xFF;
+                pos += 2;
+            } else {
+                self.buf[pos] = b;
+                pos += 1;
+            }
+        }
+        if pos + 10 > self.buf.len() {
+            return None;
+        }
+        self.buf[pos] = 0x00;
+        self.buf[pos + 1] = 0x00;
+        self.len = pos + 2;
+        Some(())
+    }
 }
 
 /// Encodes an index key prefix without the trailing `RowId` (useful for

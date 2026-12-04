@@ -710,13 +710,16 @@ fn decode_hnsw_node(bytes: &[u8]) -> Result<HnswNode, FerrousDBError> {
     }
     let dims = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
     let mut cur = 4usize;
-    let vec_bytes = dims * 4;
-    if cur + vec_bytes + 2 > bytes.len() {
+    // Besides the dimensions, of four bytes each, there are the six of the two counts.
+    // What the file says is not multiplied before it is compared: where a `usize` is
+    // of 32 bits the product can pass its end.
+    if dims > (bytes.len() - 6) / 4 {
         return Err(FerrousDBError::CorruptDatabase {
             path: "<vector-index>".to_string(),
             reason: "truncated HNSW node vector".to_string(),
         });
     }
+    let vec_bytes = dims * 4;
     let mut vector = Vec::with_capacity(dims);
     for chunk in bytes[cur..cur + vec_bytes].chunks_exact(4) {
         vector.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
@@ -1183,6 +1186,10 @@ pub(crate) fn hnsw_remove_paged(
     Ok(true)
 }
 
+/// The most nodes that room is made for before any is read. An index with more makes
+/// the rest of its room as they are read.
+const NODES_ROOM: u64 = 1 << 16;
+
 /// Loads a persisted [`HnswIndex`] from its `TableBTree` (supports both binary
 /// per-node v2 format and legacy JSON chunks).
 pub(crate) fn load_hnsw_from_btree<R: PageReader>(
@@ -1191,7 +1198,9 @@ pub(crate) fn load_hnsw_from_btree<R: PageReader>(
 ) -> Result<HnswIndex, FerrousDBError> {
     if let Some(hdr_bytes) = TableBTree::get(reader, root, 0)? {
         let hdr = PagedHnswHeader::decode(&hdr_bytes)?;
-        let mut nodes = HashMap::with_capacity(hdr.count as usize);
+        // The count is whatever the file says: it only says how much room to make
+        // before the nodes are read, and never more than `NODES_ROOM`.
+        let mut nodes = HashMap::with_capacity(hdr.count.min(NODES_ROOM) as usize);
         let mut cur = TableBTree::cursor_seek_ge(reader, root, 1)?;
         while let Some((rid, payload)) = cur.current(reader)? {
             nodes.insert(rid as u64, decode_hnsw_node(&payload)?);
@@ -1302,5 +1311,47 @@ mod tests {
         let truth: HashSet<u64> = exact.iter().take(5).map(|(id, _)| *id).collect();
         let hits = ann.iter().filter(|(id, _)| truth.contains(id)).count();
         assert!(hits >= 4, "expected >= 80% top-5 recall, got {hits}/5");
+    }
+
+    #[test]
+    fn a_count_of_nodes_that_the_index_does_not_have_makes_no_room() {
+        use crate::core::paged::PagedBackend;
+        use ferrous_storage::OpenOptions;
+
+        let backend = PagedBackend::open_memory(OpenOptions::default()).unwrap();
+        let mut tx = backend.begin_write().unwrap();
+        let mut index = HnswIndex::new(VectorMetric::L2);
+        index.insert(1, vec![1.0, 0.0]).unwrap();
+        index.insert(2, vec![0.0, 1.0]).unwrap();
+        let mut root = save_hnsw_to_btree(&mut tx, None, &index).unwrap();
+        // The header says how many nodes follow it, and a file may say anything. The
+        // largest first: room for that many cannot even be asked for, so before the
+        // count was bounded this was a panic and not the end of the process.
+        for count in [u64::MAX, 1 << 40] {
+            let written = TableBTree::get(&tx, root, 0).unwrap().unwrap();
+            let mut hdr = PagedHnswHeader::decode(&written).unwrap();
+            hdr.count = count;
+            tx.table_put(&mut root, 0, &hdr.encode()).unwrap();
+            let read = load_hnsw_from_btree(&tx, root).unwrap();
+            assert_eq!(read.nodes.len(), 2, "with a count of {count}");
+        }
+    }
+
+    #[test]
+    fn a_node_with_more_dimensions_than_its_bytes_is_refused() {
+        let mut node = encode_hnsw_node(&HnswNode {
+            vector: vec![1.0],
+            neighbors: Vec::new(),
+        });
+        assert_eq!(decode_hnsw_node(&node).unwrap().vector, vec![1.0]);
+        // The bytes of one dimension, and a count of more. Four times the last three
+        // does not fit 32 bits, which is the size of a `usize` in WebAssembly.
+        for dims in [2u32, 0x4000_0000, 0x4000_0001, u32::MAX] {
+            node[0..4].copy_from_slice(&dims.to_le_bytes());
+            assert!(
+                decode_hnsw_node(&node).is_err(),
+                "{dims} dimensions were read from the bytes of one"
+            );
+        }
     }
 }

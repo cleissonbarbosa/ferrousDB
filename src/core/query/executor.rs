@@ -13,7 +13,7 @@ use std::{
 
 use ferrous_storage::{
     decode_index_entry_rowid, encode_index_prefix_high, encode_index_prefix_low, IndexBTree,
-    PageId, PageReader, RowId, TableBTree,
+    IndexScan, PageId, PageReader, RowId, TableBTree,
 };
 
 use crate::core::{
@@ -22,12 +22,12 @@ use crate::core::{
     generated::Generated,
     join::{Source, Sources},
     paged::{
-        decode_table_row_with_gen, index_scan_raw_range, table_get_row, to_storage_value,
-        CatalogState, TableMeta,
+        decode_table_row_with_gen, index_scan_raw_range, table_get_row, table_get_row_into,
+        table_scan_lent, to_storage_value, CatalogState, TableMeta,
     },
     planner::PhysicalPlan,
-    query::{Prepared, ResultSet, Select},
-    row::{DataType, Row},
+    query::{Prepared, ResultSet, Select, Sink},
+    row::{keep, DataType, Row},
 };
 
 /// Pull-based streaming row operator (Volcano iterator interface).
@@ -174,12 +174,15 @@ impl<R: PageReader> RowStream for IndexScanStream<'_, R> {
 
 /// Executes a [`PhysicalPlan`] directly on `reader`. Returns `Ok(None)` when the
 /// plan is [`PhysicalPlan::GeneralFallback`] so the caller can invoke the full
-/// relational engine.
+/// relational engine. `read` is what
+/// [`CostBasedPlanner::plan_select_keeping`](crate::core::planner::CostBasedPlanner::plan_select_keeping)
+/// left of the `WHERE` of `select` when it made `plan`.
 pub(crate) fn execute_physical_plan<R: PageReader>(
     reader: &R,
     catalog: &CatalogState,
     plan: &PhysicalPlan,
     select: &Select,
+    read: Option<Condition>,
 ) -> Result<Option<ResultSet>, FerrousDBError> {
     match plan {
         PhysicalPlan::O1TableCount {
@@ -326,13 +329,25 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
             let tmeta = &catalog.tables[table];
             let sources = Sources::new(vec![Source {
                 qualifier: qualifier.clone(),
-                table: Cow::Owned(tmeta.empty_table()),
+                table: Cow::Borrowed(tmeta.shell()),
                 indexes: Vec::new(),
                 rows_known: true,
             }]);
-            let prepared = Prepared::new(select, &sources)?;
-            let mut stream = TableScanStream::new(reader, tmeta)?;
-            Ok(Some(prepared.run_streaming_rows(|| stream.next_row())?))
+            // The planner read the WHERE on these same sources.
+            let prepared = match read {
+                Some(filter) => Prepared::with_filter(select, &sources, Some(filter))?,
+                None => Prepared::new(select, &sources)?,
+            };
+            let wanted = until_last(prepared.columns_wanted(tmeta.schema.len()));
+            // What is in the WHERE alone leaves rows out: nothing else may
+            // fail for them.
+            let filter = prepared.filter.as_ref();
+            let filter = filter.filter(|_| prepared.reads_without_failing());
+            let quick = filter.and_then(Condition::quick);
+            let rows = |sink: &mut Sink<'_>| {
+                table_scan_lent(reader, tmeta, Some(&wanted), quick.as_ref(), sink)
+            };
+            Ok(Some(prepared.run_lent(rows)?))
         }
 
         PhysicalPlan::PagedHashJoin {
@@ -350,67 +365,82 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
             let sources = Sources::new(vec![
                 Source {
                     qualifier: left_qualifier.clone(),
-                    table: Cow::Owned(left_meta.empty_table()),
+                    table: Cow::Borrowed(left_meta.shell()),
                     indexes: Vec::new(),
                     rows_known: true,
                 },
                 Source {
                     qualifier: right_qualifier.clone(),
-                    table: Cow::Owned(right_meta.empty_table()),
+                    table: Cow::Borrowed(right_meta.shell()),
                     indexes: Vec::new(),
                     rows_known: true,
                 },
             ]);
             let prepared = Prepared::new(select, &sources)?;
+            let left_width = left_meta.schema.len();
+            let right_width = right_meta.schema.len();
+            // The columns that are read of each side, and those they are
+            // joined by.
+            let mut wanted = prepared.columns_wanted(left_width + right_width);
+            let mut right_wanted = wanted.split_off(left_width);
+            for (wanted, joined) in [(&mut wanted, left_col), (&mut right_wanted, right_col)] {
+                if let Some(wanted) = wanted.get_mut(*joined) {
+                    *wanted = true;
+                }
+            }
+            let (wanted, right_wanted) = (until_last(wanted), until_last(right_wanted));
 
             // Build hash table on the inner (right) table by streaming pages once.
             let mut build: HashMap<DataType, Vec<Vec<Option<DataType>>>> = HashMap::new();
-            let mut right_stream = TableScanStream::new(reader, right_meta)?;
-            while let Some(rrow) = right_stream.next_row()? {
-                if let Some(Some(key)) = rrow.values.get(*right_col) {
-                    build.entry(key.clone()).or_default().push(rrow.values);
-                }
-            }
-
-            let right_width = right_meta.schema.len();
-            let mut left_stream = TableScanStream::new(reader, left_meta)?;
-            let mut cur_left: Option<Vec<Option<DataType>>> = None;
-            let mut cur_matches: Vec<Vec<Option<DataType>>> = Vec::new();
-            let mut match_idx: usize = 0;
-
-            let rs = prepared.run_streaming_rows(|| loop {
-                if match_idx < cur_matches.len() {
-                    let lvals = cur_left.as_ref().unwrap();
-                    let rvals = &cur_matches[match_idx];
-                    match_idx += 1;
-                    let mut combined = Vec::with_capacity(lvals.len() + right_width);
-                    combined.extend(lvals.iter().cloned());
-                    combined.extend(rvals.iter().cloned());
-                    return Ok(Some(Row {
-                        id: 0,
-                        values: combined,
-                    }));
-                }
-                let Some(lrow) = left_stream.next_row()? else {
-                    return Ok(None);
-                };
-                if let Some(Some(key)) = lrow.values.get(*left_col) {
-                    if let Some(hits) = build.get(key) {
-                        cur_matches = hits.clone();
-                        cur_left = Some(lrow.values);
-                        match_idx = 0;
-                        continue;
+            table_scan_lent(
+                reader,
+                right_meta,
+                Some(&right_wanted),
+                None,
+                &mut |right| {
+                    if let Some(Some(key)) = right.values.get(*right_col) {
+                        match build.get_mut(key) {
+                            Some(rows) => rows.push(right.values.clone()),
+                            None => {
+                                build.insert(key.clone(), vec![right.values.clone()]);
+                            }
+                        }
                     }
-                }
-                if *is_left_join {
-                    let mut combined = Vec::with_capacity(lrow.values.len() + right_width);
-                    combined.extend(lrow.values);
-                    combined.resize(combined.len() + right_width, None);
-                    return Ok(Some(Row {
-                        id: 0,
-                        values: combined,
-                    }));
-                }
+                    Ok(true)
+                },
+            )?;
+
+            // The row of both sides, which is the same one for every pair.
+            let mut both = Row {
+                id: 0,
+                values: vec![None; left_width + right_width],
+            };
+            let rs = prepared.run_lent(|sink| {
+                table_scan_lent(reader, left_meta, Some(&wanted), None, &mut |left| {
+                    let key = left.values.get(*left_col).and_then(Option::as_ref);
+                    let hits = key.and_then(|key| build.get(key));
+                    if hits.is_none() && !*is_left_join {
+                        return Ok(true);
+                    }
+                    let (left_values, right_values) = both.values.split_at_mut(left_width);
+                    for (held, value) in left_values.iter_mut().zip(&left.values) {
+                        keep(held, value.as_ref());
+                    }
+                    let Some(hits) = hits else {
+                        right_values.fill(None);
+                        return sink(&both);
+                    };
+                    for hit in hits {
+                        let right_values = &mut both.values[left_width..];
+                        for (held, value) in right_values.iter_mut().zip(hit) {
+                            keep(held, value.as_ref());
+                        }
+                        if !sink(&both)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })
             })?;
             Ok(Some(rs))
         }
@@ -431,73 +461,92 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
             let sources = Sources::new(vec![
                 Source {
                     qualifier: left_qualifier.clone(),
-                    table: Cow::Owned(left_meta.empty_table()),
+                    table: Cow::Borrowed(left_meta.shell()),
                     indexes: Vec::new(),
                     rows_known: true,
                 },
                 Source {
                     qualifier: right_qualifier.clone(),
-                    table: Cow::Owned(right_meta.empty_table()),
+                    table: Cow::Borrowed(right_meta.shell()),
                     indexes: Vec::new(),
                     rows_known: true,
                 },
             ]);
             let prepared = Prepared::new(select, &sources)?;
-
+            let left_width = left_meta.schema.len();
             let right_width = right_meta.schema.len();
-            let mut left_stream = TableScanStream::new(reader, left_meta)?;
-            let mut cur_left: Option<Vec<Option<DataType>>> = None;
-            let mut cur_rids: Vec<RowId> = Vec::new();
-            let mut rid_idx: usize = 0;
+            let mut wanted = prepared.columns_wanted(left_width + right_width);
+            let right_wanted = until_last(wanted.split_off(left_width));
+            if let Some(wanted) = wanted.get_mut(*left_col) {
+                *wanted = true;
+            }
+            let wanted = until_last(wanted);
+            let right_gen = if right_meta.has_virtual() {
+                Some(Generated::virtual_of(right_meta.shell())?)
+            } else {
+                None
+            };
 
-            let rs = prepared.run_streaming_rows(|| loop {
-                while rid_idx < cur_rids.len() {
-                    let rid = cur_rids[rid_idx];
-                    rid_idx += 1;
-                    if let Some(rrow) = table_get_row(reader, right_meta, rid)? {
-                        let lvals = cur_left.as_ref().unwrap();
-                        let mut combined = Vec::with_capacity(lvals.len() + right_width);
-                        combined.extend(lvals.iter().cloned());
-                        combined.extend(rrow.values);
-                        return Ok(Some(Row {
-                            id: 0,
-                            values: combined,
-                        }));
-                    }
-                }
-                let Some(lrow) = left_stream.next_row()? else {
-                    return Ok(None);
-                };
-                if let Some(Some(key)) = lrow.values.get(*left_col) {
-                    let sv = to_storage_value(Some(key));
-                    let lo = encode_index_prefix_low(&[(&sv, *right_index_desc)]);
-                    let hi = encode_index_prefix_high(&[(&sv, *right_index_desc)]);
-                    let mut rids = index_scan_raw_range(
-                        reader,
-                        *right_index_root,
-                        Some(&lo),
-                        Some(&hi),
-                        false,
-                        usize::MAX,
-                    )?;
-                    if !rids.is_empty() {
+            // The row of both sides, which is the same one for every pair, and
+            // the one of the right side that is copied into it.
+            let mut both = Row {
+                id: 0,
+                values: vec![None; left_width + right_width],
+            };
+            let mut right = Row {
+                id: 0,
+                values: Vec::with_capacity(right_width),
+            };
+            let mut rids: Vec<RowId> = Vec::new();
+            let rs = prepared.run_lent(|sink| {
+                table_scan_lent(reader, left_meta, Some(&wanted), None, &mut |left| {
+                    rids.clear();
+                    if let Some(Some(key)) = left.values.get(*left_col) {
+                        let sv = to_storage_value(Some(key));
+                        let lo = encode_index_prefix_low(&[(&sv, *right_index_desc)]);
+                        let hi = encode_index_prefix_high(&[(&sv, *right_index_desc)]);
+                        let mut keys = IndexScan::new(reader, *right_index_root, Some(&lo))?;
+                        while let Some(key) = keys.next()? {
+                            if key > hi.as_slice() {
+                                break;
+                            }
+                            rids.push(decode_index_entry_rowid(key)?);
+                        }
                         rids.sort_unstable();
                         rids.dedup();
-                        cur_rids = rids;
-                        cur_left = Some(lrow.values);
-                        rid_idx = 0;
-                        continue;
                     }
-                }
-                if *is_left_join {
-                    let mut combined = Vec::with_capacity(lrow.values.len() + right_width);
-                    combined.extend(lrow.values);
-                    combined.resize(combined.len() + right_width, None);
-                    return Ok(Some(Row {
-                        id: 0,
-                        values: combined,
-                    }));
-                }
+                    if rids.is_empty() && !*is_left_join {
+                        return Ok(true);
+                    }
+                    for (held, value) in both.values.iter_mut().zip(&left.values) {
+                        keep(held, value.as_ref());
+                    }
+                    for rid in &rids {
+                        let read = table_get_row_into(
+                            reader,
+                            right_meta,
+                            *rid,
+                            Some(&right_wanted),
+                            right_gen.as_ref(),
+                            &mut right,
+                        )?;
+                        if !read {
+                            continue;
+                        }
+                        let right_values = &mut both.values[left_width..];
+                        for (held, value) in right_values.iter_mut().zip(&right.values) {
+                            keep(held, value.as_ref());
+                        }
+                        if !sink(&both)? {
+                            return Ok(false);
+                        }
+                    }
+                    if !rids.is_empty() {
+                        return Ok(true);
+                    }
+                    both.values[left_width..].fill(None);
+                    sink(&both)
+                })
             })?;
             Ok(Some(rs))
         }
@@ -566,6 +615,15 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
 
         PhysicalPlan::GeneralFallback => Ok(None),
     }
+}
+
+/// Which columns are wanted, without those after the last that is: what is
+/// stored of a row after it is not read.
+fn until_last(mut wanted: Vec<bool>) -> Vec<bool> {
+    while wanted.last() == Some(&false) {
+        wanted.pop();
+    }
+    wanted
 }
 
 fn finish_single_table(

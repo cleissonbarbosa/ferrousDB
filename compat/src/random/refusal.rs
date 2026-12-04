@@ -85,10 +85,10 @@ impl fmt::Display for Refusal {
 /// column or index wrappers.
 fn evaluation(message: &str) -> Option<&str> {
     let mut core = message.trim();
-    while let Some((inside, _)) = core
-        .strip_suffix("')")
-        .and_then(|rest| rest.rsplit_once(" (in trigger '"))
-    {
+    while let Some((inside, _)) = core.strip_suffix("')").and_then(|rest| {
+        rest.rsplit_once(" (in trigger '")
+            .or_else(|| rest.rsplit_once(" (in index '"))
+    }) {
         core = inside;
     }
     core = if let Some(check) = core.strip_prefix("Constraint violation: CHECK ") {
@@ -175,6 +175,10 @@ mod tests {
             ),
             (
                 "Evaluation error: 22 * 9223372036854775785 does not fit an INTEGER",
+                Refusal::IntegerOverflow,
+            ),
+            (
+                "Evaluation error: 9223372036854775807 * 10 does not fit an INTEGER (in index 'i12')",
                 Refusal::IntegerOverflow,
             ),
             (

@@ -6,8 +6,8 @@ use std::fs;
 
 use common::TempDir;
 use ferrous_db::{
-    ColumnSchema, Constraint, DataType, Fault, FerrousDB, FerrousDBError, Index, IndexType,
-    Reference,
+    ColumnSchema, Connection, Constraint, DataType, Database, Fault, FerrousDB, FerrousDBError,
+    Index, IndexType, Reference,
 };
 
 fn db_with(statements: &[&str]) -> FerrousDB {
@@ -288,4 +288,152 @@ fn a_copy_is_as_private_as_the_database() {
     db.save_copy(&copy).unwrap();
     let mode = fs::metadata(&copy).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+/// Runs `sql` in a transaction, one statement at a time, and checks after
+/// each that nothing is wrong, as seen from inside the transaction.
+fn sound_after_each(conn: &mut Connection, statements: &[&str]) {
+    for sql in statements {
+        conn.execute(sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        let checked = conn
+            .check_integrity()
+            .unwrap_or_else(|err| panic!("after {sql}: {err}"));
+        assert!(
+            checked.problems.is_empty(),
+            "after {sql}: {:?}",
+            checked.problems
+        );
+    }
+}
+
+/// What a transaction made, dropped or moved is in its own catalog until
+/// COMMIT, and not yet in the one written in the file: the check inside the
+/// transaction counts the pages of the trees as the transaction has them.
+#[test]
+fn a_transaction_that_changed_the_schema_is_sound_from_inside() {
+    let ways = ["BEGIN", "BEGIN CONCURRENT"]
+        .into_iter()
+        .flat_map(|begin| [(begin, "ROLLBACK"), (begin, "COMMIT")]);
+    for (begin, end) in ways {
+        let db = Database::in_memory();
+        let mut conn = db.connect();
+        sound_after_each(
+            &mut conn,
+            &[
+                "CREATE TABLE t (a INTEGER)",
+                "INSERT INTO t VALUES (1)",
+                "CREATE TABLE old (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
+                "INSERT INTO old VALUES (1, 'a'), (2, 'b')",
+                "CREATE INDEX old_name ON old (name)",
+                "CREATE INDEX t_a ON t (a)",
+            ],
+        );
+        let before = db.to_bytes().unwrap();
+        let at_start = conn.check_physical_integrity().unwrap();
+        sound_after_each(
+            &mut conn,
+            &[
+                begin,
+                "CREATE TABLE u (b TEXT)",
+                "INSERT INTO u VALUES ('x')",
+                "CREATE TABLE keyed (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
+                "INSERT INTO keyed VALUES (1, 'a')",
+                "CREATE INDEX u_b ON u (b)",
+                "DROP INDEX t_a",
+                "DROP TABLE old",
+                "ALTER TABLE t ADD COLUMN c TEXT",
+                "CREATE VIEW v AS SELECT a FROM t",
+                "SAVEPOINT s",
+                "CREATE TABLE w (a INTEGER)",
+                "DROP TABLE u",
+                "ROLLBACK TO s",
+                "RELEASE s",
+                "DROP TABLE keyed",
+            ],
+        );
+        let inside = conn.check_physical_integrity().unwrap();
+        // The check reads; it leaves the transaction as it was.
+        assert!(conn.in_transaction());
+        assert!(db.to_bytes().unwrap() == before);
+        sound_after_each(&mut conn, &[end]);
+        let after = conn.check_physical_integrity().unwrap();
+        if end == "ROLLBACK" {
+            assert!(db.to_bytes().unwrap() == before);
+            assert_eq!(after, at_start);
+        } else {
+            // t, u and its index, and v.
+            assert_eq!(inside.catalog_entries, 4, "{inside:?}");
+            assert_eq!(after.catalog_entries, 4, "{after:?}");
+            let again = Database::from_bytes(&db.to_bytes().unwrap()).unwrap();
+            assert!(again
+                .connect()
+                .check_integrity()
+                .unwrap()
+                .problems
+                .is_empty());
+        }
+    }
+}
+
+/// The root of a tree moves when it splits, with no change to the schema.
+#[test]
+fn a_transaction_that_grew_a_table_is_sound_from_inside() {
+    let db = Database::in_memory();
+    let mut conn = db.connect();
+    sound_after_each(
+        &mut conn,
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)",
+            "CREATE INDEX t_a ON t (a)",
+            "INSERT INTO t VALUES (1, 'x')",
+        ],
+    );
+    let before = db.to_bytes().unwrap();
+    let pages = conn.check_physical_integrity().unwrap().total_pages;
+    conn.execute("BEGIN").unwrap();
+    let wide = "w".repeat(200);
+    for id in 2..400 {
+        conn.execute(&format!("INSERT INTO t VALUES ({id}, '{wide}{id}')"))
+            .unwrap();
+    }
+    sound_after_each(&mut conn, &["DELETE FROM t WHERE id % 3 = 0"]);
+    let inside = conn.check_physical_integrity().unwrap();
+    assert!(inside.total_pages > pages + 20, "{inside:?}");
+    sound_after_each(&mut conn, &["DELETE FROM t WHERE id > 1"]);
+    sound_after_each(&mut conn, &["ROLLBACK"]);
+    assert!(db.to_bytes().unwrap() == before);
+}
+
+/// The trees of a full-text and of a vector index are counted as well.
+#[test]
+fn a_transaction_that_made_search_indexes_is_sound_from_inside() {
+    let db = Database::in_memory();
+    let mut conn = db.connect();
+    sound_after_each(
+        &mut conn,
+        &[
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL, emb VECTOR)",
+            "INSERT INTO items VALUES (1, 'paged trees in rust', VEC('[1.0, 0.0, 0.0]'))",
+            "CREATE FULLTEXT INDEX old_body ON items (body)",
+        ],
+    );
+    let before = db.to_bytes().unwrap();
+    sound_after_each(
+        &mut conn,
+        &[
+            "BEGIN",
+            "CREATE FULLTEXT INDEX items_body ON items (body)",
+            "CREATE VECTOR INDEX items_emb ON items (emb) USING cosine",
+            "INSERT INTO items VALUES (2, 'a log written ahead', VEC('[0.0, 1.0, 0.0]'))",
+            "DROP INDEX old_body",
+            "PRAGMA user_version = 7",
+            "ANALYZE",
+        ],
+    );
+    // items and its key, two search indexes, the statistics and the version.
+    let inside = conn.check_physical_integrity().unwrap();
+    assert_eq!(inside.catalog_entries, 6, "{inside:?}");
+    sound_after_each(&mut conn, &["ROLLBACK"]);
+    assert!(db.to_bytes().unwrap() == before);
 }

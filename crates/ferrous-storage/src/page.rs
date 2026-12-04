@@ -242,6 +242,12 @@ impl<'a> SlottedPageRef<'a> {
         Ok(Self { data })
     }
 
+    /// A view over a page that [`SlottedPageRef::new`] was already given.
+    #[inline]
+    pub(crate) fn known(data: &'a [u8]) -> Self {
+        Self { data }
+    }
+
     pub fn kind(&self) -> Result<PageKind> {
         PageKind::from_u8(self.data[0])
     }

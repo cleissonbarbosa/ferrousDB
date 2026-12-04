@@ -179,3 +179,125 @@ fn streaming_top_n_heap_and_filter_limit_match_full_sort() {
         .rows;
     assert_eq!(fast_lim, ref_lim[2..7]);
 }
+
+#[test]
+fn a_limit_is_of_the_one_row_that_aggregates_make() {
+    let db = Database::in_memory();
+    let mut conn = db.connect();
+    conn.execute("CREATE TABLE t (n INT)").unwrap();
+    conn.execute("INSERT INTO t (n) VALUES (1), (2), (3), (4), (5)")
+        .unwrap();
+    let integer = |value| Some(DataType::Integer(value));
+
+    // Every row is counted, however few rows the statement may give.
+    let sql = "SELECT COUNT(n), MAX(n) FROM t LIMIT 2";
+    let plan = conn.plan_select(sql).unwrap();
+    assert!(
+        matches!(plan, PhysicalPlan::StreamingTableScan { .. }),
+        "expected StreamingTableScan, got {plan:?}"
+    );
+    assert_eq!(conn.query(sql).unwrap().rows, [[integer(5), integer(5)]]);
+    assert_eq!(
+        conn.query("SELECT SUM(n) FROM t WHERE n > 1 LIMIT 1")
+            .unwrap()
+            .rows,
+        [[integer(14)]]
+    );
+    let none = conn.query("SELECT COUNT(n) FROM t LIMIT 1 OFFSET 1");
+    assert!(none.unwrap().rows.is_empty());
+    let none = conn.query("SELECT COUNT(n) FROM t LIMIT 0");
+    assert!(none.unwrap().rows.is_empty());
+
+    // Without an aggregate the rows are read only until there are enough.
+    let plan = conn.plan_select("SELECT n FROM t LIMIT 2").unwrap();
+    assert!(matches!(plan, PhysicalPlan::StreamingFilterLimit { .. }));
+}
+
+/// The first values of the rows that a statement gives, as integers.
+fn integers(conn: &ferrous_db::Connection, sql: &str) -> Vec<i64> {
+    let rows = conn.query(sql).unwrap().rows;
+    rows.iter()
+        .map(|row| match row[0] {
+            Some(DataType::Integer(value)) => value,
+            ref other => panic!("{sql}: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn an_index_of_one_descending_column_is_read_in_the_order_it_is_kept() {
+    let db = Database::in_memory();
+    let mut conn = db.connect();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INT NOT NULL)")
+        .unwrap();
+    conn.execute("CREATE INDEX t_a ON t (a DESC)").unwrap();
+    conn.execute("INSERT INTO t VALUES (22, 5), (17, 7), (30, 9)")
+        .unwrap();
+
+    let sql = "SELECT id FROM t WHERE a <= 7 ORDER BY id";
+    let plan = conn.plan_select(sql).unwrap();
+    assert!(
+        matches!(plan, PhysicalPlan::IndexPrefixScan { .. }),
+        "expected IndexPrefixScan, got {plan:?}"
+    );
+    assert_eq!(integers(&conn, sql), [17, 22]);
+    assert_eq!(integers(&conn, "SELECT id FROM t WHERE a < 7"), [22]);
+    assert_eq!(integers(&conn, "SELECT id FROM t WHERE a = 7"), [17]);
+    assert_eq!(
+        integers(&conn, "SELECT id FROM t WHERE 6 < a ORDER BY id"),
+        [17, 30]
+    );
+    assert_eq!(
+        integers(&conn, "SELECT id FROM t WHERE a IN (5, 9) ORDER BY id"),
+        [22, 30]
+    );
+    assert_eq!(integers(&conn, "SELECT COUNT(*) FROM t WHERE a <= 7"), [2]);
+    assert_eq!(
+        integers(&conn, "SELECT id FROM t ORDER BY a LIMIT 2"),
+        [22, 17]
+    );
+    assert_eq!(
+        integers(&conn, "SELECT id FROM t ORDER BY a DESC LIMIT 2"),
+        [30, 17]
+    );
+}
+
+#[test]
+fn a_key_of_several_columns_is_not_read_for_the_rows_it_does_not_have() {
+    let db = Database::in_memory();
+    let mut conn = db.connect();
+    // A row with a NULL in a column of a UNIQUE has no entry in its index.
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a REAL, c TEXT NOT NULL, UNIQUE (c, a))")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (4, NULL, 'x'), (5, 1.5, 'x'), (6, NULL, 'y')")
+        .unwrap();
+    conn.execute("CREATE TABLE u (c TEXT)").unwrap();
+    conn.execute("INSERT INTO u VALUES ('x')").unwrap();
+    // A primary key has no NULL in it, and its index has every row.
+    conn.execute("CREATE TABLE p (a INT, b INT, n INT, PRIMARY KEY (a, b))")
+        .unwrap();
+    conn.execute("INSERT INTO p VALUES (1, 1, 10), (1, 2, 20), (2, 1, 30)")
+        .unwrap();
+
+    let by_id = |sql: &str| {
+        let mut ids = integers(&conn, sql);
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(by_id("SELECT id FROM t WHERE c = 'x'"), [4, 5]);
+    assert_eq!(by_id("SELECT id FROM t WHERE c >= 'x'"), [4, 5, 6]);
+    assert_eq!(by_id("SELECT id FROM t WHERE c IN ('y', 'z')"), [6]);
+    assert_eq!(by_id("SELECT id FROM t WHERE c = 'x' AND a = 1.5"), [5]);
+    assert_eq!(by_id("SELECT COUNT(*) FROM t WHERE c = 'x'"), [2]);
+    assert_eq!(by_id("SELECT id FROM t WHERE id <= 5 GROUP BY id"), [4, 5]);
+    assert_eq!(by_id("SELECT t.id FROM u JOIN t ON u.c = t.c"), [4, 5]);
+    assert_eq!(by_id("SELECT id FROM t ORDER BY c LIMIT 3"), [4, 5, 6]);
+
+    let sql = "SELECT n FROM p WHERE a = 1";
+    let plan = conn.plan_select(sql).unwrap();
+    assert!(
+        matches!(plan, PhysicalPlan::IndexPrefixScan { .. }),
+        "expected IndexPrefixScan, got {plan:?}"
+    );
+    assert_eq!(by_id(sql), [10, 20]);
+}

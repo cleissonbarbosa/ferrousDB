@@ -169,45 +169,79 @@ pub struct PhysicalIntegrityReport {
 /// - Freelist trunk chain and leaf entries (no cycles, no overlap with live pages)
 /// - Every page `1..total_pages` is accounted for exactly once (no leaked pages)
 pub fn verify_physical_integrity<R: PageReader>(reader: &R) -> Result<PhysicalIntegrityReport> {
-    let header = reader.header();
-    let total_pages = header.total_pages;
+    let visited = verify_catalog_tree(reader)?;
+    let entries = SystemCatalog::load_all(reader)?;
+    let objects = entries
+        .iter()
+        .map(|entry| (entry.kind, entry.name.as_str(), entry.root_page));
+    verify_objects(reader, visited, objects)
+}
+
+/// [`verify_physical_integrity`], of a catalog that is not yet the one written
+/// in the system catalog B+Tree.
+///
+/// A write transaction may keep its catalog in memory and write it only when
+/// it commits. Until then the written one does not have the trees that the
+/// transaction made, still has the ones it dropped, whose pages are in the
+/// freelist by now, and has the roots that splits and merges have since moved.
+/// `objects` is every object of the catalog as the transaction has it, each
+/// with its kind, its name and its root page (`NO_PAGE` for what has no tree).
+/// The system catalog B+Tree is verified as it is written.
+pub fn verify_physical_integrity_of<'a, R: PageReader>(
+    reader: &R,
+    objects: impl IntoIterator<Item = (CatalogKind, &'a str, PageId)>,
+) -> Result<PhysicalIntegrityReport> {
+    let visited = verify_catalog_tree(reader)?;
+    verify_objects(reader, visited, objects)
+}
+
+/// Verifies the system catalog B+Tree, and gives its pages and page 0.
+fn verify_catalog_tree<R: PageReader>(reader: &R) -> Result<HashSet<PageId>> {
     let mut visited: HashSet<PageId> = HashSet::new();
     visited.insert(0);
+    let _ = TableBTree::verify(reader, reader.header().catalog_root, &mut visited)?;
+    Ok(visited)
+}
 
-    // 1. Verify system catalog B+Tree.
-    let _ = TableBTree::verify(reader, header.catalog_root, &mut visited)?;
-    let entries = SystemCatalog::load_all(reader)?;
+/// Verifies the trees of `objects` and the freelist, and that with the pages
+/// in `visited` they are every page of the file, each once.
+fn verify_objects<'a, R: PageReader>(
+    reader: &R,
+    mut visited: HashSet<PageId>,
+    objects: impl IntoIterator<Item = (CatalogKind, &'a str, PageId)>,
+) -> Result<PhysicalIntegrityReport> {
+    let header = reader.header();
+    let total_pages = header.total_pages;
 
-    // 2. Verify every registered TableBTree and IndexBTree.
-    for entry in &entries {
-        match entry.kind {
+    // Verify every registered TableBTree and IndexBTree.
+    let mut catalog_entries = 0usize;
+    for (kind, name, root_page) in objects {
+        catalog_entries += 1;
+        match kind {
             CatalogKind::Table => {
-                if entry.root_page == NO_PAGE || entry.root_page >= total_pages {
+                if root_page == NO_PAGE || root_page >= total_pages {
                     return Err(StorageError::Corrupt(format!(
-                        "table '{}' has invalid root page {}",
-                        entry.name, entry.root_page
+                        "table '{name}' has invalid root page {root_page}"
                     )));
                 }
-                let _ = TableBTree::verify(reader, entry.root_page, &mut visited)?;
+                let _ = TableBTree::verify(reader, root_page, &mut visited)?;
             }
             CatalogKind::Index | CatalogKind::FullTextIndex => {
-                if entry.root_page == NO_PAGE || entry.root_page >= total_pages {
+                if root_page == NO_PAGE || root_page >= total_pages {
                     return Err(StorageError::Corrupt(format!(
-                        "index '{}' has invalid root page {}",
-                        entry.name, entry.root_page
+                        "index '{name}' has invalid root page {root_page}"
                     )));
                 }
-                let _ = IndexBTree::verify(reader, entry.root_page, &mut visited)?;
+                let _ = IndexBTree::verify(reader, root_page, &mut visited)?;
             }
             CatalogKind::VectorIndex => {
-                if entry.root_page != NO_PAGE {
-                    if entry.root_page >= total_pages {
+                if root_page != NO_PAGE {
+                    if root_page >= total_pages {
                         return Err(StorageError::Corrupt(format!(
-                            "vector index '{}' has invalid root page {}",
-                            entry.name, entry.root_page
+                            "vector index '{name}' has invalid root page {root_page}"
                         )));
                     }
-                    let _ = TableBTree::verify(reader, entry.root_page, &mut visited)?;
+                    let _ = TableBTree::verify(reader, root_page, &mut visited)?;
                 }
             }
             CatalogKind::View
@@ -218,7 +252,7 @@ pub fn verify_physical_integrity<R: PageReader>(reader: &R) -> Result<PhysicalIn
     }
     let live_pages = visited.len();
 
-    // 3. Walk the freelist chain and verify no cycle or overlap with live pages.
+    // Walk the freelist chain and verify no cycle or overlap with live pages.
     let mut free_count = 0usize;
     let mut trunk = header.freelist_head;
     while trunk != NO_PAGE {
@@ -251,7 +285,7 @@ pub fn verify_physical_integrity<R: PageReader>(reader: &R) -> Result<PhysicalIn
         trunk = next;
     }
 
-    // 4. Verify zero leaked/unaccounted pages in `0..total_pages`.
+    // Verify zero leaked/unaccounted pages in `0..total_pages`.
     if visited.len() != total_pages as usize {
         return Err(StorageError::Corrupt(format!(
             "page accounting mismatch: accounted for {} pages out of {total_pages}",
@@ -263,7 +297,7 @@ pub fn verify_physical_integrity<R: PageReader>(reader: &R) -> Result<PhysicalIn
         total_pages,
         live_pages,
         freelist_pages: free_count,
-        catalog_entries: entries.len(),
+        catalog_entries,
     })
 }
 
@@ -341,5 +375,33 @@ mod tests {
             let entries = SystemCatalog::load_all(&view).unwrap();
             assert_eq!(entries[0].object_id, t_id);
         }
+    }
+
+    #[test]
+    fn trees_the_written_catalog_does_not_have_are_counted_when_given() {
+        let vfs = Arc::new(MemoryVfs::new());
+        let pager = Pager::open(vfs, "cat.ferrous", OpenOptions::default()).unwrap();
+        let mut tx = pager.begin_write().unwrap();
+        let t_root = TableBTree::create(&mut tx).unwrap();
+        let i_root = IndexBTree::create(&mut tx).unwrap();
+
+        // Made by this transaction, and in no catalog entry yet.
+        let err = verify_physical_integrity(&tx).unwrap_err().to_string();
+        assert!(err.contains("page accounting mismatch"), "{err}");
+        let table = (CatalogKind::Table, "t", t_root);
+        let index = (CatalogKind::Index, "i", i_root);
+        let view = (CatalogKind::View, "v", NO_PAGE);
+        let report = verify_physical_integrity_of(&tx, [table, index, view]).unwrap();
+        assert_eq!(report.catalog_entries, 3);
+        assert_eq!(report.freelist_pages, 0);
+        assert_eq!(report.live_pages, report.total_pages as usize);
+
+        // Dropped by it: a tree still given is told, and one left out is free.
+        IndexBTree::drop_tree(&mut tx, i_root).unwrap();
+        assert!(verify_physical_integrity_of(&tx, [table, index]).is_err());
+        let report = verify_physical_integrity_of(&tx, [table]).unwrap();
+        assert_eq!(report.catalog_entries, 1);
+        assert_eq!(report.freelist_pages, 1);
+        tx.rollback();
     }
 }

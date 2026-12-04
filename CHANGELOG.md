@@ -97,6 +97,29 @@ commit `d1c4d81`.
 
 ### Added
 
+- **Faster reads and loads.** In `ferrous-compat bench`, next to SQLite 3.54.1 and at 10,000
+  orders, a `COUNT` of a range went from 9.3 times SQLite's time to 0.9, `ORDER BY ... LIMIT`
+  from 11 to 1.0, `GROUP BY` from 1.8 to 0.6, a `JOIN` with `GROUP BY` from 2.0 to 0.6, the
+  rows of an indexed value from 2.0 to 1.1, and loading every row in one transaction from 6.7
+  to 3.0. But for what is under `Fixed`, no statement gives another answer for it, and the
+  file format is the same.
+  - A scan lends each row to the statement that reads it, where it gave a copy
+    (`ferrous_storage::TableScan`, `IndexScan`, `TableBTree::get_with`,
+    `IndexBTree::for_each_from`). Only the columns that the statement names are read from the
+    bytes of a row, and a comparison of a number in a `WHERE` that cannot fail is tested on
+    those bytes first. Joins of two tables, by hash or through an index, read lent rows too.
+  - `ORDER BY ... LIMIT n` keeps the first `n` rows as they come, where its keys cannot fail,
+    and sorts no more than them.
+  - The catalog is shared by the statements that read it, and the `WHERE` of a scan is read
+    once for each run of the statement.
+  - An insert goes down each B-tree once. A leaf that fills up at the end of a tree is left
+    full and the next one started, so rows loaded in the order of their key fill their pages.
+    The checks of `UNIQUE` and of a foreign key ask the index without a copy of the key.
+  - The CRC-32C of a page is computed with the SSE4.2 instructions of the processor, where it
+    has them. It is the one `unsafe` this adds, and it reads nothing through a pointer.
+  - A new database and its log are made durable with four `fsync`s where six were called: the
+    directory is synced once for both files, and the log is not synced again after a
+    checkpoint has emptied it, since the database file, which is, already has what it held.
 - **AI-agent diagnostics, program output, MCP, safety limits, branching & hybrid search:**
   - `Diagnostic`, `ErrorCode`, and `ErrorLocation` alongside `FerrousDBError` (`Connection::diagnose`), with stable `FERROUS_ERR_*` codes, source line/column, Levenshtein closest-name suggestions, and 100% hint coverage for *Not supported* refusals tracked in `docs/compat.md`.
   - CLI `--json` (NDJSON per statement/command/error), `--read-only`, `--mcp` (`crates/ferrous-mcp`, dual MCP `2026-07-28` stateless + legacy handshake), `--mcp-config <claude|codex|cursor|gemini|all>`, and documented exit statuses (`0`, `1`, `2`).
@@ -409,6 +432,49 @@ commit `d1c4d81`.
 
 ### Fixed
 
+- A statement whose `RETURNING` could not be read or computed told its error after its rows
+  were written, and they stayed: `INSERT INTO t VALUES (10, 'j', 100) RETURNING id, nope` gave
+  `Column 'nope' not found` and left the row in `t`. So did an `UPDATE`, a `DELETE` and an
+  `INSERT ... ON CONFLICT`, for a column that is not there and for a value that cannot be
+  computed, such as `RETURNING n + 1` where it does not fit an INTEGER, outside a transaction
+  and inside one. The statement now fails with nothing changed. An `UPDATE ... FROM` with such
+  a `RETURNING` also left open a transaction that no one began; in a transaction, one that
+  failed at a row, with a `RETURNING` or without, kept its changes to the rows before it; and
+  with no row to change it did not read what `RETURNING` names, and gave a result with no
+  columns.
+- `Connection::check_integrity` and `Connection::check_physical_integrity` failed inside a
+  transaction that had made or dropped a table or an index, or had added the rows that make
+  the root of a tree move, with
+  `page accounting mismatch: accounted for 3 pages out of 4`, until its `COMMIT` or
+  `ROLLBACK`. They counted the pages from the catalog written in the file, which a transaction
+  writes only when it commits; inside one they now count them from the catalog the transaction
+  has. `ferrous_storage::verify_physical_integrity_of` is that check, of the objects it is
+  given.
+- `Database::from_bytes` panicked with `capacity overflow` on a file whose checksums are right
+  and whose catalog says that a trigger has more columns than can be held in memory: room was
+  made for as many as the file said before any was read. The entries of tables, indexes and
+  views were read the same way, for their columns, constraints, keys and statements. A count
+  larger than the bytes left of its catalog entry, where each thing counted takes a byte or
+  more, is now refused as a corrupt database, and so is a default value longer than what is
+  left of its entry.
+- Reading a whole vector index, as `VACUUM` does, panicked with `Hash table capacity overflow`
+  when the header of the index in the file said it had more nodes than can be held in memory:
+  room was made for as many as the header said before a node was read. Room is now made for
+  65,536 at most, and for the others as they are read. The count of dimensions of a node is
+  no longer multiplied before it is compared with the bytes the node has: where a `usize` is
+  of 32 bits, as in WebAssembly, the product could pass its end.
+- A `SELECT` with an aggregate, no `GROUP BY` and a `LIMIT` read only as many rows as the
+  `LIMIT` said: `SELECT COUNT(a) FROM t LIMIT 2` gave 2 for a table of five rows. The `LIMIT`
+  is of the one row that the aggregate makes.
+- An index on one `DESC` column (`CREATE INDEX i ON t (a DESC)`) was searched as if its entries
+  were kept from the last to the first, which they are not. `WHERE a = 7`, `WHERE a <= 7` and
+  `COUNT(*)` of them found no rows through it, and `ORDER BY a LIMIT n` gave the rows of the
+  other end.
+- A `UNIQUE` or `PRIMARY KEY` of several columns keeps no entry for a row with a NULL in one of
+  them, and what was searched through its index missed those rows: with `UNIQUE (c, a)`,
+  `WHERE c = 'x'` left out the rows whose `a` is NULL, in a `JOIN` on `c` too. It is now read
+  in the place of the rows only where the columns that the search does not give can have no
+  NULL. Which index was taken, and so the answer, could change from one run to the next.
 - Multi-process `Database::open` safety: `Wal` now holds a shared OS lock while open and `Pager` serializes `open`, `checkpoint`, `copy_to`, and `apply_wal_frames` with `db_file` exclusive locks, preventing a closing second process from truncating WAL frames under an active reader or wiping concurrent commits, and allowing read-only processes to pick up WAL files created after open.
   Not on Windows, whose locks also stop reads and writes: there a shared lock on the WAL
   made every write to a database in a file fail with

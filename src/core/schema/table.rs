@@ -27,7 +27,23 @@ pub(crate) fn canonical_type(declared: &str) -> Option<&'static str> {
         },
         None => declared,
     };
-    match base.trim().to_uppercase().as_str() {
+    let base = base.trim();
+    // Every insert asks this of each of its values, so a name in ASCII, which
+    // nearly every one is, is put in capitals without a copy of it. None of
+    // the names is longer than the sixteen bytes of DOUBLE PRECISION.
+    let mut capitals = [0u8; 16];
+    if base.is_ascii() {
+        let capitals = capitals.get_mut(..base.len())?;
+        capitals.copy_from_slice(base.as_bytes());
+        capitals.make_ascii_uppercase();
+        return std::str::from_utf8(capitals).ok().and_then(type_named);
+    }
+    type_named(&base.to_uppercase())
+}
+
+/// The type that a name in capitals is of.
+fn type_named(name: &str) -> Option<&'static str> {
+    match name {
         "INTEGER" | "INT" | "BIGINT" | "SMALLINT" | "TINYINT" | "INT8" | "MEDIUMINT" => {
             Some("INTEGER")
         }

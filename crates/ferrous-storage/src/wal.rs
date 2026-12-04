@@ -19,10 +19,10 @@
 //!   checkpointed and no readers are active.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, RwLock,
     },
 };
@@ -190,8 +190,8 @@ struct WalIndex {
     checkpointed_frame: u32,
     /// For each PageId, sorted list of committed frame numbers.
     page_frames: HashMap<PageId, Vec<u32>>,
-    /// Active concurrent readers: `reader_id -> max_frame`.
-    active_readers: BTreeMap<u64, u32>,
+    /// Active concurrent readers: `(reader_id, max_frame)`.
+    active_readers: Vec<(u64, u32)>,
 }
 
 /// Snapshot held by an active reader. Drops its read mark automatically.
@@ -242,7 +242,13 @@ impl<V: Vfs> ReadSnapshot<V> {
 impl<V: Vfs> Drop for ReadSnapshot<V> {
     fn drop(&mut self) {
         let mut idx = self.wal.index.write().unwrap();
-        idx.active_readers.remove(&self.reader_id);
+        if let Some(pos) = idx
+            .active_readers
+            .iter()
+            .rposition(|&(id, _)| id == self.reader_id)
+        {
+            idx.active_readers.swap_remove(pos);
+        }
     }
 }
 
@@ -256,6 +262,9 @@ pub struct Wal<V: Vfs> {
     read_only: bool,
     index: RwLock<WalIndex>,
     next_reader_id: AtomicU64,
+    /// Whether the directory is known to have the file, so that it is not
+    /// synced again each time the log starts over.
+    dir_synced: AtomicBool,
 }
 
 impl<V: Vfs> Drop for Wal<V> {
@@ -378,14 +387,13 @@ impl<V: Vfs> Wal<V> {
             Err(err) => return Err(StorageError::Io(err)),
         };
 
-        let (s1, s2) = random_salt();
         let default_header = WalHeader {
             page_size: page_size as u32,
             checkpoint_seq: 1,
-            salt1: s1,
-            salt2: s2,
+            salt1: 0,
+            salt2: 0,
         };
-        let initial_crc = default_header.initial_chain_crc();
+        let initial_crc = (0, 0);
 
         let wal = Arc::new(Self {
             vfs,
@@ -402,9 +410,10 @@ impl<V: Vfs> Wal<V> {
                 committed_db_pages: 0,
                 checkpointed_frame: 0,
                 page_frames: HashMap::new(),
-                active_readers: BTreeMap::new(),
+                active_readers: Vec::with_capacity(8),
             }),
             next_reader_id: AtomicU64::new(1),
+            dir_synced: AtomicBool::new(false),
         });
 
         wal.recover()?;
@@ -629,7 +638,7 @@ impl<V: Vfs> Wal<V> {
         let max_frame = idx.committed_frame;
         let generation = idx.generation;
         let db_pages = idx.committed_db_pages;
-        idx.active_readers.insert(reader_id, max_frame);
+        idx.active_readers.push((reader_id, max_frame));
         ReadSnapshot {
             wal: Arc::clone(self),
             reader_id,
@@ -642,6 +651,12 @@ impl<V: Vfs> Wal<V> {
     /// Returns the number of committed frames currently in the WAL.
     pub fn committed_frames(&self) -> u32 {
         self.index.read().unwrap().committed_frame
+    }
+
+    /// Says that the directory was synced after the file of the log was made
+    /// in it, so that the first commit does not sync it again.
+    pub(crate) fn mark_dir_synced(&self) {
+        self.dir_synced.store(true, Ordering::Relaxed);
     }
 
     /// Returns the current WAL generation (monotonically incremented on reset/recovery).
@@ -666,7 +681,7 @@ impl<V: Vfs> Wal<V> {
         debug_assert!(db_size_after_commit >= 2);
 
         // Snapshot WAL header & current frame watermark (safe: writer is exclusive).
-        let (header, start_frame, mut chain_crc, write_header) = {
+        let (mut header, start_frame, mut chain_crc, write_header) = {
             let idx = self.index.read().unwrap();
             (
                 idx.header,
@@ -679,6 +694,11 @@ impl<V: Vfs> Wal<V> {
         let file_guard = self.file.read().unwrap();
         let file = file_guard.as_ref().ok_or(StorageError::ReadOnly)?;
         if write_header {
+            if header.salt1 == 0 {
+                let (s1, s2) = random_salt();
+                header.salt1 = s1;
+                header.salt2 = s2;
+            }
             let hdr_bytes = header.encode();
             file.write_all_at(0, &hdr_bytes)?;
             chain_crc = header.initial_chain_crc();
@@ -712,7 +732,8 @@ impl<V: Vfs> Wal<V> {
 
         if self.sync_mode == SyncMode::Full {
             file.sync_all()?;
-            if write_header {
+            // The file is new to its directory only the first time.
+            if write_header && !self.dir_synced.swap(true, Ordering::Relaxed) {
                 let _ = self.vfs.sync_dir(&self.wal_path);
             }
         }
@@ -721,6 +742,9 @@ impl<V: Vfs> Wal<V> {
         // Publish atomically to WalIndex.
         {
             let mut idx = self.index.write().unwrap();
+            if write_header {
+                idx.header = header;
+            }
             for (pid, fno) in appended {
                 idx.page_frames.entry(pid).or_default().push(fno);
             }
@@ -833,7 +857,7 @@ impl<V: Vfs> Wal<V> {
             }
             // Never overwrite a page in the main DB with a version newer than
             // the oldest active reader's snapshot.
-            let min_reader = idx.active_readers.values().copied().min();
+            let min_reader = idx.active_readers.iter().map(|&(_, f)| f).min();
             let safe_frame = match min_reader {
                 Some(mark) => wal_frames.min(mark),
                 None => wal_frames,
@@ -890,9 +914,12 @@ impl<V: Vfs> Wal<V> {
             if mode == CheckpointMode::Truncate {
                 file.set_len(WAL_HEADER_SIZE as u64)?;
             }
-            if self.sync_mode != SyncMode::Off {
-                file.sync_all()?;
-            }
+            // The log is not synced here: every page of its frames is in the
+            // database file, which was. If the new header or the new length is
+            // lost, the frames that come back are either all there under the
+            // old header, and say what the file already has, or under a header
+            // whose salts are not theirs, and are not read. The next commit
+            // syncs the log with its own frames.
             idx.header = next_header;
             idx.generation = idx.generation.wrapping_add(1).max(1);
             idx.committed_frame = 0;

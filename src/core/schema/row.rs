@@ -65,10 +65,18 @@ impl Real {
 
     /// Compares with a whole number, without rounding either.
     pub(crate) fn cmp_integer(self, number: i64) -> Ordering {
-        if self.0 >= 2.0_f64.powi(63) {
+        // A whole number this small is the same as a real one.
+        const EXACT: i64 = 1 << 53;
+        if (-EXACT..=EXACT).contains(&number) {
+            let ordering = self.0.partial_cmp(&(number as f64));
+            return ordering.unwrap_or(Ordering::Equal);
+        }
+        // Two to the power of 63, past which no whole number of 64 bits is.
+        const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+        if self.0 >= LIMIT {
             return Ordering::Greater;
         }
-        if self.0 < -(2.0_f64.powi(63)) {
+        if self.0 < -LIMIT {
             return Ordering::Less;
         }
         let whole = self.0.trunc();
@@ -235,6 +243,19 @@ pub struct Row {
 pub(crate) enum Slot {
     Column(usize),
     RowId,
+}
+
+/// Puts a copy of `value` in `held`. A text takes the place of the one that
+/// was there, where there was one, instead of a place of its own.
+#[inline]
+pub(crate) fn keep(held: &mut Option<DataType>, value: Option<&DataType>) {
+    match (held, value) {
+        (Some(DataType::Text(held)), Some(DataType::Text(text))) => {
+            held.clear();
+            held.push_str(text);
+        }
+        (held, value) => *held = value.cloned(),
+    }
 }
 
 impl Row {

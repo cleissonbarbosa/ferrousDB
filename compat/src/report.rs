@@ -105,7 +105,10 @@ fn write_hint_coverage(out: &mut String, all: &[&Checked]) {
     let all_total = unsup_total + strict_total;
     let all_hint = unsup_hint + strict_hint;
 
-    let _ = writeln!(out, "| Refusals (SQLite ran) | Total | With hint | Coverage |");
+    let _ = writeln!(
+        out,
+        "| Refusals (SQLite ran) | Total | With hint | Coverage |"
+    );
     let _ = writeln!(out, "|---|---:|---:|---:|");
     let _ = writeln!(
         out,

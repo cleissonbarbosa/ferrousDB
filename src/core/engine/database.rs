@@ -37,10 +37,10 @@ use crate::core::{
     index::{Index, IndexKey, IndexType, IndexedValue, Reader as IndexReader},
     integrity::Integrity,
     paged::{
-        check_physical, create_key_indexes_for_table, encode_table_row, populate_key_index,
-        populate_named_index, table_get_row, table_scan_all, table_scan_window, CatalogState,
-        IndexMeta, PagedBackend, PagedWriteTx, SchemaSnapshot, TableMeta, TableSchema, TriggerMeta,
-        ViewMeta,
+        check_physical, check_physical_of, create_key_indexes_for_table, encode_table_row,
+        populate_key_index, populate_named_index, table_get_row, table_scan_all, table_scan_window,
+        CatalogState, IndexMeta, PagedBackend, PagedWriteTx, SchemaSnapshot, TableMeta,
+        TableSchema, TriggerMeta, ViewMeta,
     },
     paged_dml::{
         paged_add_rows, paged_check_constraints, paged_delete_rows, paged_edit_rows,
@@ -133,7 +133,7 @@ fn is_mutating_command(command: &SQLCommand) -> bool {
 struct DatabaseInner {
     backend: PagedBackend,
     /// Cached schema catalog keyed by `(change_counter, schema_cookie)`.
-    catalog_cache: RwLock<Option<(u32, u32, CatalogState)>>,
+    catalog_cache: RwLock<Option<(u32, u32, Arc<CatalogState>)>>,
     /// Per-table monotonic commit version for MVCC optimistic conflict detection.
     table_versions: RwLock<HashMap<String, u64>>,
     /// Monotonic schema version bumped on DDL commits.
@@ -154,20 +154,31 @@ impl Drop for DatabaseInner {
     }
 }
 impl DatabaseInner {
+    /// The catalog as `reader` sees it, to be changed: a copy of its own.
     fn load_catalog<R: PageReader>(&self, reader: &R) -> Result<CatalogState, FerrousDBError> {
+        Ok(CatalogState::clone(&*self.load_catalog_shared(reader)?))
+    }
+
+    /// The catalog as `reader` sees it, to be read: the one that is kept
+    /// while the file has no other, which is not copied.
+    fn load_catalog_shared<R: PageReader>(
+        &self,
+        reader: &R,
+    ) -> Result<Arc<CatalogState>, FerrousDBError> {
         let h = reader.header();
         let key = (h.change_counter, h.schema_cookie);
         if let Some((cc, sc, cached)) = self.catalog_cache.read().unwrap().as_ref() {
             if (*cc, *sc) == key {
-                return Ok(cached.clone());
+                return Ok(Arc::clone(cached));
             }
         }
-        let fresh = CatalogState::load(reader)?;
-        *self.catalog_cache.write().unwrap() = Some((key.0, key.1, fresh.clone()));
+        let fresh = Arc::new(CatalogState::load(reader)?);
+        *self.catalog_cache.write().unwrap() = Some((key.0, key.1, Arc::clone(&fresh)));
         Ok(fresh)
     }
 
     fn update_cached_catalog(&self, change_counter: u32, schema_cookie: u32, cat: CatalogState) {
+        let cat = Arc::new(cat);
         *self.catalog_cache.write().unwrap() = Some((change_counter, schema_cookie, cat));
     }
 
@@ -1137,11 +1148,40 @@ impl Connection {
         &mut self,
         op: impl FnOnce(&mut Connection) -> Result<T, FerrousDBError>,
     ) -> Result<T, FerrousDBError> {
+        self.with_atomic(false, op)
+    }
+
+    /// [`Connection::with_atomic_write`] for a statement that changes rows and
+    /// nothing else of the schema: no table, index, view or trigger is made,
+    /// changed or dropped by it or by the triggers it fires. In a transaction,
+    /// what is kept to undo it is then not a copy of the whole catalog.
+    fn with_atomic_rows<T>(
+        &mut self,
+        op: impl FnOnce(&mut Connection) -> Result<T, FerrousDBError>,
+    ) -> Result<T, FerrousDBError> {
+        self.with_atomic(true, op)
+    }
+
+    fn with_atomic<T>(
+        &mut self,
+        only_rows: bool,
+        op: impl FnOnce(&mut Connection) -> Result<T, FerrousDBError>,
+    ) -> Result<T, FerrousDBError> {
+        /// The catalog as it was before a statement.
+        enum Saved {
+            Marks(crate::core::paged::CatalogMarks),
+            Whole(Box<CatalogState>),
+        }
         if self.active_tx.is_some() {
-            let (saved_cat, saved_cdc_len) = {
+            let (saved, saved_cdc_len) = {
                 let active = self.active_tx.as_mut().unwrap();
-                active.tx.savepoint(STMT_SAVEPOINT);
-                (active.catalog.clone(), active.pending_cdc.len())
+                active.tx.savepoint_static(STMT_SAVEPOINT);
+                let marks = only_rows.then(|| active.catalog.marks()).flatten();
+                let saved = match marks {
+                    Some(marks) => Saved::Marks(marks),
+                    None => Saved::Whole(Box::new(active.catalog.clone())),
+                };
+                (saved, active.pending_cdc.len())
             };
             let res = op(self);
             match res {
@@ -1155,7 +1195,10 @@ impl Connection {
                     if let Some(active) = self.active_tx.as_mut() {
                         let _ = active.tx.rollback_to(STMT_SAVEPOINT);
                         let _ = active.tx.release(STMT_SAVEPOINT);
-                        active.catalog = saved_cat;
+                        match saved {
+                            Saved::Marks(marks) => active.catalog.put_back(&marks),
+                            Saved::Whole(catalog) => active.catalog = *catalog,
+                        }
                         active.pending_cdc.truncate(saved_cdc_len);
                     }
                     Err(err)
@@ -1665,9 +1708,12 @@ impl Connection {
     }
 
     /// Physical verification of all pages, B+Trees, overflow chains, and freelist.
+    ///
+    /// Inside a transaction it is the database as the transaction has it,
+    /// with the tables and indexes it made or dropped since it began.
     pub fn check_physical_integrity(&self) -> Result<PhysicalIntegrityReport, FerrousDBError> {
         if let Some(active) = &self.active_tx {
-            return check_physical(&active.tx);
+            return check_physical_of(&active.tx, &active.catalog);
         }
         let view = self.db.backend.begin_read()?;
         check_physical(&view)
@@ -2056,7 +2102,7 @@ impl Connection {
                 table,
                 columns,
                 rows,
-            } => self.exec_insert_values(&table, columns, rows),
+            } => self.exec_insert_values(&table, columns.as_deref(), rows),
             SQLCommand::InsertSelect {
                 table,
                 columns,
@@ -2111,7 +2157,7 @@ impl Connection {
             return exec_fast_point_select(&active.tx, &active.catalog, spec, values);
         }
         let view = self.db.backend.begin_read()?;
-        let cat = self.db.load_catalog(&view)?;
+        let cat = self.db.load_catalog_shared(&view)?;
         exec_fast_point_select(&view, &cat, spec, values)
     }
 
@@ -2127,7 +2173,7 @@ impl Connection {
             return f(&active.tx, &active.catalog);
         }
         let view = self.db.backend.begin_read()?;
-        let cat = self.db.load_catalog(&view)?;
+        let cat = self.db.load_catalog_shared(&view)?;
         f(&view, &cat)
     }
 
@@ -2136,7 +2182,7 @@ impl Connection {
             return execute_select_paged(&active.tx, &active.catalog, select);
         }
         let view = self.db.backend.begin_read()?;
-        let cat = self.db.load_catalog(&view)?;
+        let cat = self.db.load_catalog_shared(&view)?;
         execute_select_paged(&view, &cat, select)
     }
 
@@ -2147,7 +2193,7 @@ impl Connection {
             return crate::core::advanced_sql::execute_advanced_sql(&temp, sql);
         }
         let view = self.db.backend.begin_read()?;
-        let cat = self.db.load_catalog(&view)?;
+        let cat = self.db.load_catalog_shared(&view)?;
         let needed = referenced_tables_in_sql(&cat, sql);
         let temp = materialize_subset(&view, &cat, &needed, &needed)?;
         crate::core::advanced_sql::execute_advanced_sql(&temp, sql)
@@ -2158,7 +2204,7 @@ impl Connection {
             return execute_explain_paged(&active.tx, &active.catalog, select);
         }
         let view = self.db.backend.begin_read()?;
-        let cat = self.db.load_catalog(&view)?;
+        let cat = self.db.load_catalog_shared(&view)?;
         execute_explain_paged(&view, &cat, select)
     }
 
@@ -2166,14 +2212,36 @@ impl Connection {
     // Direct Paged DML
     // -----------------------------------------------------------------------
 
+    /// Runs an `INSERT ... VALUES` whose rows a prepared statement filled
+    /// in, as [`Connection::run_command`] runs `command`, which is the
+    /// statement with marks in the place of its values.
+    pub(crate) fn run_insert_values(
+        &mut self,
+        command: &SQLCommand,
+        table_name: &str,
+        columns: Option<&[String]>,
+        rows: Vec<Vec<Inserted>>,
+    ) -> Result<Output, FerrousDBError> {
+        let _running = clock::start();
+        if self.firing_triggers.is_empty() {
+            self.limits.check_command(command)?;
+            if let Some(active) = self.active_tx.as_mut() {
+                active.stmt_rows_changed = 0;
+            }
+        }
+        self.exec_insert_values(table_name, columns, rows)
+    }
+
     fn exec_insert_values(
         &mut self,
         table_name: &str,
-        columns: Option<Vec<String>>,
+        columns: Option<&[String]>,
         rows: Vec<Vec<Inserted>>,
     ) -> Result<Output, FerrousDBError> {
-        let count = self.with_atomic_write(|conn| {
+        let count = self.with_atomic_rows(|conn| {
             let mut done = PagedDone::with_cdc(conn.should_record_events());
+            // The rows are checked as soon as they are added.
+            done.keep_fresh = true;
             let inserted = {
                 let active = conn.active_tx.as_mut().unwrap();
                 let tmeta = active
@@ -2181,9 +2249,9 @@ impl Connection {
                     .tables
                     .get(table_name)
                     .ok_or_else(|| table_or_view_err(&active.catalog, table_name))?;
-                let empty_table = tmeta.empty_table();
+                let empty_table = Arc::clone(tmeta.shell());
                 let defaults = Defaults::of(&empty_table)?;
-                let target_cols = resolve_insert_columns(&empty_table, columns.as_deref())?;
+                let target_cols = resolve_insert_columns(&empty_table, columns)?;
                 let data = fit_insert_rows(
                     &empty_table,
                     &defaults,
@@ -2583,6 +2651,7 @@ impl Connection {
                 schema: shell.schema,
                 constraints: shell.constraints,
                 dirty: true,
+                shell: Default::default(),
             };
             let key_indexes = create_key_indexes_for_table(&mut active.tx, &tmeta)?;
             for kidx in key_indexes {
@@ -2625,7 +2694,7 @@ impl Connection {
             self.exec_create_table(name.clone(), columns, Vec::new(), if_not_exists)?;
             let count = inserted_rows.len();
             if !inserted_rows.is_empty() {
-                self.exec_insert_values(&name, Some(col_names), inserted_rows)?;
+                self.exec_insert_values(&name, Some(&col_names), inserted_rows)?;
             }
             Ok(Output::Affected {
                 rows: count,
@@ -2710,68 +2779,53 @@ impl Connection {
             .join(", ");
         let update_sql = format!("UPDATE {} SET {sets} WHERE rowid = ?", sql_name(&table));
 
-        let was_in_tx = self.active_tx.is_some();
-        if !was_in_tx {
-            self.begin()?;
-        }
         let updated_ids: Vec<i64> = updates.iter().map(|(id, _)| *id).collect();
-        let apply_res: Result<usize, FerrousDBError> = (|| {
+        // The rows are written one statement each, and what RETURNING gives is
+        // read after them: all of it is one statement to undo, whether or not
+        // a transaction is open.
+        let (count, returned) = self.with_atomic_write(|conn| {
             let mut total = 0usize;
             for (rid, vals) in updates {
                 let mut params: Vec<Param> = vals.into_iter().map(Param::from).collect();
                 params.push(Param::from(rid));
                 let cmd = parse_sql_with(&update_sql, &params::values_of(params)?)?;
-                if let Output::Affected { rows, .. } = self.run_command(cmd)? {
+                if let Output::Affected { rows, .. } = conn.run_command(cmd)? {
                     total += rows;
                 }
             }
-            Ok(total)
-        })();
-
-        match apply_res {
-            Ok(count) => {
-                if let Some(ret_items) = returning {
-                    let mut out_rs = ResultSet {
-                        columns: Vec::new(),
-                        rows: Vec::new(),
-                    };
-                    if !updated_ids.is_empty() {
-                        let id_list = updated_ids
-                            .iter()
-                            .map(i64::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let ret_sql = ret_items
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let q = format!(
-                            "SELECT {ret_sql} FROM {} WHERE rowid IN ({id_list})",
-                            sql_name(&table)
-                        );
-                        out_rs = self.query(&q)?;
-                    }
-                    if !was_in_tx {
-                        self.commit()?;
-                    }
-                    Ok(Output::Rows(out_rs))
-                } else {
-                    if !was_in_tx {
-                        self.commit()?;
-                    }
-                    Ok(Output::Affected {
-                        rows: count,
-                        message: format!("{} row(s) updated in table '{}'", count, table),
-                    })
-                }
-            }
-            Err(err) => {
-                if !was_in_tx {
-                    let _ = self.rollback();
-                }
-                Err(err)
-            }
+            let Some(ret_items) = returning else {
+                return Ok((total, None));
+            };
+            let ret_sql = ret_items
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            // With no row changed, the items are still read, and refused if
+            // they cannot be.
+            let rows_changed = match updated_ids.is_empty() {
+                true => "1 = 0".to_string(),
+                false => format!(
+                    "rowid IN ({})",
+                    updated_ids
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            };
+            let q = format!(
+                "SELECT {ret_sql} FROM {} WHERE {rows_changed}",
+                sql_name(&table)
+            );
+            Ok((total, Some(conn.query(&q)?)))
+        })?;
+        match returned {
+            Some(rows) => Ok(Output::Rows(rows)),
+            None => Ok(Output::Affected {
+                rows: count,
+                message: format!("{} row(s) updated in table '{}'", count, table),
+            }),
         }
     }
 
@@ -2954,6 +3008,7 @@ impl Connection {
                 schema: altered.schema,
                 constraints: altered.constraints,
                 dirty: true,
+                shell: Default::default(),
             };
             let mut new_keys = create_key_indexes_for_table(&mut active.tx, &new_tmeta)?;
             for kidx in &mut new_keys {
@@ -2993,6 +3048,7 @@ impl Connection {
                     if meta.schema != other_t.schema || meta.constraints != other_t.constraints {
                         meta.schema = other_t.schema;
                         meta.constraints = other_t.constraints;
+                        meta.shell = Default::default();
                         meta.dirty = true;
                     }
                 }
@@ -3426,6 +3482,7 @@ impl Connection {
                         schema: old_t.schema.clone(),
                         constraints: old_t.constraints.clone(),
                         dirty: true,
+                        shell: Default::default(),
                     };
                     let mut keys = create_key_indexes_for_table(&mut tx, &tmeta)?;
                     for kidx in &mut keys {
@@ -3766,7 +3823,7 @@ impl Connection {
         conflict: Option<ConflictAction>,
         returning: Option<Vec<SelectItem>>,
     ) -> Result<Output, FerrousDBError> {
-        let (affected, returned_rows, schema_cols) = self.with_atomic_write(|conn| {
+        let (affected, returned) = self.with_atomic_write(|conn| {
             let mut done = PagedDone::with_cdc(conn.should_record_events());
             let mut affected_rows: Vec<Row> = Vec::new();
             let mut affected_count = 0usize;
@@ -3975,13 +4032,17 @@ impl Connection {
                 }
                 schema_cols
             };
+            // Inside the statement: one that cannot give what it was asked
+            // for fails, and leaves nothing behind.
+            let returned = returning
+                .map(|items| evaluate_returning(table_name, schema_cols, affected_rows, items))
+                .transpose()?;
             conn.fire_triggers(done.events)?;
-            Ok((affected_count, affected_rows, schema_cols))
+            Ok((affected_count, returned))
         })?;
 
-        if let Some(items) = returning {
-            let rs = evaluate_returning(table_name, schema_cols, returned_rows, items)?;
-            return Ok(Output::Rows(rs));
+        if let Some(rows) = returned {
+            return Ok(Output::Rows(rows));
         }
         Ok(Output::Affected {
             rows: affected,
@@ -3996,7 +4057,7 @@ impl Connection {
         condition: Option<String>,
         returning: Vec<SelectItem>,
     ) -> Result<Output, FerrousDBError> {
-        let (returned_rows, schema_cols) = self.with_atomic_write(|conn| {
+        let returned = self.with_atomic_write(|conn| {
             let mut done = PagedDone::with_cdc(conn.should_record_events());
             let (updated_rows, schema_cols) = {
                 let active = conn.active_tx.as_mut().unwrap();
@@ -4046,7 +4107,8 @@ impl Connection {
                     condition.as_deref(),
                 )?;
                 if matched_rows.is_empty() {
-                    return Ok((Vec::new(), schema_cols));
+                    // The items are read all the same, to refuse what is not there.
+                    return evaluate_returning(table_name, schema_cols, Vec::new(), returning);
                 }
                 let row_ids: Vec<RowId> = matched_rows.iter().map(|r| r.id).collect();
                 let dependent = generated.following(&set_cols, &[]);
@@ -4106,11 +4168,11 @@ impl Connection {
                 }
                 (out_rows, schema_cols)
             };
+            let returned = evaluate_returning(table_name, schema_cols, updated_rows, returning)?;
             conn.fire_triggers(done.events)?;
-            Ok((updated_rows, schema_cols))
+            Ok(returned)
         })?;
-        let rs = evaluate_returning(table_name, schema_cols, returned_rows, returning)?;
-        Ok(Output::Rows(rs))
+        Ok(Output::Rows(returned))
     }
 
     fn exec_delete_returning(
@@ -4119,7 +4181,7 @@ impl Connection {
         condition: Option<String>,
         returning: Vec<SelectItem>,
     ) -> Result<Output, FerrousDBError> {
-        let (deleted_rows, schema_cols) = self.with_atomic_write(|conn| {
+        let returned = self.with_atomic_write(|conn| {
             let mut done = PagedDone::with_cdc(conn.should_record_events());
             let (matched, schema_cols) = {
                 let active = conn.active_tx.as_mut().unwrap();
@@ -4147,11 +4209,11 @@ impl Connection {
                 paged_check_constraints(&active.tx, &active.catalog, &done)?;
                 (matched, schema_cols)
             };
+            let returned = evaluate_returning(table_name, schema_cols, matched, returning)?;
             conn.fire_triggers(done.events)?;
-            Ok((matched, schema_cols))
+            Ok(returned)
         })?;
-        let rs = evaluate_returning(table_name, schema_cols, deleted_rows, returning)?;
-        Ok(Output::Rows(rs))
+        Ok(Output::Rows(returned))
     }
 }
 
@@ -4380,9 +4442,11 @@ fn execute_select_paged<R: PageReader>(
     // 1. Cost-Based Planner -> Streaming Volcano Executor (O(1) COUNT,
     //    Index-Only Range Count, Composite/Single Index Prefix Scan, Indexed
     //    ORDER BY LIMIT, Streaming Top-N Heap, Streaming Filter+Limit).
-    let plan = crate::core::planner::CostBasedPlanner::plan_select(catalog, select)?;
-    if let Some(rs) = crate::core::executor::execute_physical_plan(reader, catalog, &plan, select)?
-    {
+    let mut read = None;
+    let plan =
+        crate::core::planner::CostBasedPlanner::plan_select_keeping(catalog, select, &mut read)?;
+    let run = crate::core::executor::execute_physical_plan(reader, catalog, &plan, select, read)?;
+    if let Some(rs) = run {
         return Ok(rs);
     }
 
@@ -4680,7 +4744,9 @@ fn exec_fast_point_select<R: PageReader>(
         .values()
         .chain(catalog.indexes.values())
         .find_map(|idx| {
-            if idx.table_name != tmeta.name {
+            // What is equal to a value is not NULL: the index must have
+            // every row that has a value in its first column.
+            if idx.table_name != tmeta.name || !idx.has_the_rows_with(tmeta, 1) {
                 return None;
             }
             let cols = idx.plain_columns()?;
@@ -4758,15 +4824,41 @@ fn exec_fast_point_select<R: PageReader>(
     rids.sort_unstable();
     rids.dedup();
 
+    // The columns that are asked for are the only ones read, and a row that
+    // is given whole is not copied.
+    let width = tmeta.schema.len();
+    let whole = out_indices.iter().copied().eq(0..width);
+    let wanted: Vec<bool> = (0..width).map(|at| out_indices.contains(&at)).collect();
+    let virtual_gen = match tmeta.has_virtual() {
+        true => Some(crate::core::generated::Generated::virtual_of(
+            tmeta.shell(),
+        )?),
+        false => None,
+    };
+    let mut row = crate::core::row::Row {
+        id: 0,
+        values: Vec::new(),
+    };
     let mut rows = Vec::with_capacity(rids.len());
     for rid in rids {
-        if let Some(row) = crate::core::paged::table_get_row(reader, tmeta, rid)? {
-            let projected = out_indices
-                .iter()
-                .map(|&i| row.values.get(i).cloned().flatten())
-                .collect();
-            rows.push(projected);
+        let found = crate::core::paged::table_get_row_into(
+            reader,
+            tmeta,
+            rid,
+            Some(&wanted),
+            virtual_gen.as_ref(),
+            &mut row,
+        )?;
+        if !found {
+            continue;
         }
+        rows.push(match whole {
+            true => std::mem::take(&mut row.values),
+            false => {
+                let value = |&at: &usize| row.values.get(at).cloned().flatten();
+                out_indices.iter().map(value).collect()
+            }
+        });
     }
     Ok(Some(ResultSet {
         columns: out_columns,

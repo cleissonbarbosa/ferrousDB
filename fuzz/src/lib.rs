@@ -298,6 +298,81 @@ mod tests {
         }
     }
 
+    /// The files of `reproducers/` whose line in `reproducers/README.md` says
+    /// the engine was fixed, each after its target.
+    const FIXED: &[(&str, &str)] = &[
+        ("statements", "returning-that-fails"),
+        ("statements", "table-made-in-a-transaction"),
+        ("sealed_file", "trigger-with-a-huge-count-of-columns"),
+    ];
+
+    /// CI runs these tests and not the targets. What once made a target fail
+    /// and was fixed is run here again, as its target runs it, so that it
+    /// does not come back unseen.
+    #[test]
+    fn what_made_a_target_fail_and_was_fixed_passes() {
+        let kept = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("reproducers");
+        for (target, name) in FIXED {
+            let file = kept.join(target).join(name);
+            let bytes =
+                std::fs::read(&file).unwrap_or_else(|err| panic!("{}: {err}", file.display()));
+            println!("{target}/{name}");
+            match *target {
+                "statements" => {
+                    check_statements(std::str::from_utf8(&bytes).expect("statements are text"))
+                }
+                "sealed_file" => check_file(&sealed(&bytes)),
+                other => panic!("the target {other} is not run here"),
+            }
+        }
+    }
+
+    /// The files of `seeds/<target>/`, by name, in the order of their names.
+    fn seeds(target: &str) -> Vec<(String, Vec<u8>)> {
+        let kept = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("seeds")
+            .join(target);
+        let mut files: Vec<_> = std::fs::read_dir(&kept)
+            .unwrap_or_else(|err| panic!("{}: {err}", kept.display()))
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "no seeds in {}", kept.display());
+        let read = |file: std::path::PathBuf| {
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            (name, std::fs::read(&file).unwrap())
+        };
+        files.into_iter().map(read).collect()
+    }
+
+    /// A target starts from its seeds, and CI runs these tests and not the
+    /// targets: a seed that `statements` fails on is told here. One of them,
+    /// `13-transactions-05`, once failed unseen. The seed that fails is the
+    /// last one printed.
+    #[test]
+    fn the_seeds_of_statements_pass() {
+        for (name, bytes) in seeds("statements") {
+            println!("{name}");
+            let text = String::from_utf8(bytes).unwrap_or_else(|err| panic!("{name}: {err}"));
+            check_statements(&text);
+        }
+    }
+
+    /// The same for the two targets that start from `seeds/from_bytes`. Each
+    /// seed is a database that is read: one that is not says nothing, and is
+    /// to be written again (`cargo run --example seeds`).
+    #[test]
+    fn the_seeds_of_from_bytes_pass() {
+        for (name, bytes) in seeds("from_bytes") {
+            println!("{name}");
+            if let Err(err) = Database::from_bytes(&bytes) {
+                panic!("{name} is not read: {err}");
+            }
+            check_file(&bytes);
+            check_file(&sealed(&bytes));
+        }
+    }
+
     #[test]
     fn a_script_that_keeps_to_the_rules_passes() {
         check_statements(

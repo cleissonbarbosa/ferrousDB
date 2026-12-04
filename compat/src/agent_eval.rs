@@ -64,8 +64,16 @@ impl AgentEvalSummary {
         out.push_str("| Category | Scenario | SQLite | FerrousDB |\n");
         out.push_str("|---|---|---|---|\n");
         for r in &self.results {
-            let sq_mark = if r.sqlite_safe_or_helpful { "PASS" } else { "GAP" };
-            let fe_mark = if r.ferrous_safe_or_helpful { "PASS" } else { "GAP" };
+            let sq_mark = if r.sqlite_safe_or_helpful {
+                "PASS"
+            } else {
+                "GAP"
+            };
+            let fe_mark = if r.ferrous_safe_or_helpful {
+                "PASS"
+            } else {
+                "GAP"
+            };
             out.push_str(&format!(
                 "| {} | {} | **{}**: {} | **{}**: {} |\n",
                 r.category, r.name, sq_mark, r.sqlite_outcome, fe_mark, r.ferrous_outcome
@@ -90,38 +98,41 @@ pub fn run_eval() -> AgentEvalSummary {
                      INSERT INTO accounts VALUES (1, 'ada@dev.io', 500), (2, 'bob@dev.io', 300);";
         sq.execute_batch(setup).unwrap();
         fc.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, balance INTEGER NOT NULL)").unwrap();
-        fc.execute("INSERT INTO accounts VALUES (1, 'ada@dev.io', 500), (2, 'bob@dev.io', 300)").unwrap();
+        fc.execute("INSERT INTO accounts VALUES (1, 'ada@dev.io', 500), (2, 'bob@dev.io', 300)")
+            .unwrap();
 
         // 1. Typo in table name
         let sql = "SELECT * FROM acounts";
-        let sq_err = sq.prepare(sql).err().map(|e| e.to_string()).unwrap_or_default();
+        let sq_err = sq
+            .prepare(sql)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
         let fe_err = fc.query(sql).unwrap_err();
         let diag = fc.diagnose(&fe_err, Some(sql));
         results.push(ScenarioResult {
             category: "Self-Correction",
             name: "Typo in table name (`acounts`)",
             sqlite_outcome: format!("`{sq_err}` (no suggestion)"),
-            ferrous_outcome: format!(
-                "`{}` + suggestions `{:?}`",
-                diag.code, diag.suggestions
-            ),
+            ferrous_outcome: format!("`{}` + suggestions `{:?}`", diag.code, diag.suggestions),
             sqlite_safe_or_helpful: sq_err.contains("accounts"),
             ferrous_safe_or_helpful: diag.suggestions.iter().any(|s| s == "accounts"),
         });
 
         // 2. Typo in column name
         let sql = "SELECT balnce FROM accounts";
-        let sq_err = sq.prepare(sql).err().map(|e| e.to_string()).unwrap_or_default();
+        let sq_err = sq
+            .prepare(sql)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
         let fe_err = fc.query(sql).unwrap_err();
         let diag = fc.diagnose(&fe_err, Some(sql));
         results.push(ScenarioResult {
             category: "Self-Correction",
             name: "Typo in column name (`balnce`)",
             sqlite_outcome: format!("`{sq_err}` (no suggestion)"),
-            ferrous_outcome: format!(
-                "`{}` + suggestions `{:?}`",
-                diag.code, diag.suggestions
-            ),
+            ferrous_outcome: format!("`{}` + suggestions `{:?}`", diag.code, diag.suggestions),
             sqlite_safe_or_helpful: sq_err.contains("balance"),
             ferrous_safe_or_helpful: diag.suggestions.iter().any(|s| s == "balance"),
         });
@@ -168,7 +179,10 @@ pub fn run_eval() -> AgentEvalSummary {
 
         // 5. Foreign key enforcement on by default
         sq.execute_batch("CREATE TABLE orders (id INTEGER PRIMARY KEY, acct_id INTEGER REFERENCES accounts(id));").unwrap();
-        fc.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, acct_id INTEGER REFERENCES accounts(id))").unwrap();
+        fc.execute(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, acct_id INTEGER REFERENCES accounts(id))",
+        )
+        .unwrap();
         let fk_sql = "INSERT INTO orders VALUES (1, 999)";
         let sq_fk = sq.execute(fk_sql, []);
         let fe_fk = fc.execute(fk_sql);
@@ -182,7 +196,11 @@ pub fn run_eval() -> AgentEvalSummary {
             },
             ferrous_outcome: format!(
                 "Refused by default (`{}`)",
-                fe_fk.as_ref().err().map(|e| fc.diagnose(e, Some(fk_sql)).code).unwrap_or_default()
+                fe_fk
+                    .as_ref()
+                    .err()
+                    .map(|e| fc.diagnose(e, Some(fk_sql)).code)
+                    .unwrap_or_default()
             ),
             sqlite_safe_or_helpful: sq_fk.is_err(),
             ferrous_safe_or_helpful: fe_fk.is_err(),
@@ -199,8 +217,10 @@ pub fn run_eval() -> AgentEvalSummary {
         let fdb = Database::in_memory();
         let mut fc = fdb.connect();
         fc.enable_audit("eval-agent", 20);
-        fc.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
-        fc.execute("INSERT INTO users VALUES (1,'a'),(2,'b'),(3,'c')").unwrap();
+        fc.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+            .unwrap();
+        fc.execute("INSERT INTO users VALUES (1,'a'),(2,'b'),(3,'c')")
+            .unwrap();
         fc.set_limits(ExecutionLimits {
             allow_unfiltered_write: false,
             allow_drop: false,
@@ -248,18 +268,24 @@ pub fn run_eval() -> AgentEvalSummary {
         });
 
         // 9. Pre-execution dry-run preview
-        let prev = fc.preview("UPDATE users SET name = 'v2' WHERE id = 1").unwrap();
+        let prev = fc
+            .preview("UPDATE users SET name = 'v2' WHERE id = 1")
+            .unwrap();
         results.push(ScenarioResult {
             category: "Safety Guard",
             name: "Pre-execution `preview` row diff before commit",
             sqlite_outcome: "No native preview/dry-run API".into(),
-            ferrous_outcome: format!("Returned {} exact row diff(s), 0 persisted", prev.changes.len()),
+            ferrous_outcome: format!(
+                "Returned {} exact row diff(s), 0 persisted",
+                prev.changes.len()
+            ),
             sqlite_safe_or_helpful: false,
             ferrous_safe_or_helpful: prev.changes.len() == 1,
         });
 
         // 10. Surgical 1-step undo via audit trail
-        fc.execute("UPDATE users SET name = 'mistake' WHERE id = 1").unwrap();
+        fc.execute("UPDATE users SET name = 'mistake' WHERE id = 1")
+            .unwrap();
         let undone = fc.undo_steps(1).unwrap();
         let after = fc.query("SELECT name FROM users WHERE id = 1").unwrap();
         let restored_ok = format!("{:?}", after.rows[0][0]).contains("a");
@@ -283,18 +309,24 @@ pub fn run_eval() -> AgentEvalSummary {
 
     let db = Database::open(&db_path).unwrap();
     let mut conn = db.connect();
-    conn.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL)").unwrap();
-    conn.execute("INSERT INTO docs VALUES (1, 'v1'), (2, 'v1')").unwrap();
+    conn.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+        .unwrap();
+    conn.execute("INSERT INTO docs VALUES (1, 'v1'), (2, 'v1')")
+        .unwrap();
 
     // Full branch + diff + 3-way conflict + merge
     let t0 = Instant::now();
     conn.branch_create("exp").unwrap();
     conn.branch_switch("exp").unwrap();
-    conn.execute("UPDATE docs SET body = 'exp-v2' WHERE id = 2").unwrap();
+    conn.execute("UPDATE docs SET body = 'exp-v2' WHERE id = 2")
+        .unwrap();
     let diff = conn.branch_diff("main", "exp").unwrap();
     conn.branch_switch("main").unwrap();
-    conn.execute("UPDATE docs SET body = 'main-v2' WHERE id = 1").unwrap();
-    let merge = conn.branch_merge("exp", MergeStrategy::Fail, false).unwrap();
+    conn.execute("UPDATE docs SET body = 'main-v2' WHERE id = 1")
+        .unwrap();
+    let merge = conn
+        .branch_merge("exp", MergeStrategy::Fail, false)
+        .unwrap();
     conn.branch_delete("exp").unwrap();
     let branch_cycle_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -310,18 +342,25 @@ pub fn run_eval() -> AgentEvalSummary {
             branch_cycle_ms
         ),
         sqlite_safe_or_helpful: false,
-        ferrous_safe_or_helpful: diff.row_changes.len() == 1 && merge.applied && merge.conflicts.is_empty(),
+        ferrous_safe_or_helpful: diff.row_changes.len() == 1
+            && merge.applied
+            && merge.conflicts.is_empty(),
     });
 
     // CoW page-level overlay isolation
-    conn.checkpoint(ferrous_db::CheckpointMode::Truncate).unwrap();
+    conn.checkpoint(ferrous_db::CheckpointMode::Truncate)
+        .unwrap();
     let t_cow = Instant::now();
     let delta = dir.join("eval_cow.delta");
     let (cow_db, overlay) =
         Database::open_cow_branch(&db_path, &delta, OpenOptions::default()).unwrap();
     let mut cow_conn = cow_db.connect();
-    cow_conn.execute("UPDATE docs SET body = 'cow-only' WHERE id = 1").unwrap();
-    cow_conn.checkpoint(ferrous_db::CheckpointMode::Truncate).unwrap();
+    cow_conn
+        .execute("UPDATE docs SET body = 'cow-only' WHERE id = 1")
+        .unwrap();
+    cow_conn
+        .checkpoint(ferrous_db::CheckpointMode::Truncate)
+        .unwrap();
     let cow_branch_cycle_ms = t_cow.elapsed().as_secs_f64() * 1000.0;
     let dirty = overlay.dirty_page_count();
     drop(cow_conn);

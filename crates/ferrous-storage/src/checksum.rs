@@ -1,12 +1,12 @@
-//! CRC-32C (Castagnoli) checksum in pure Rust.
+//! CRC-32C (Castagnoli) checksum with hardware acceleration and Slice-by-8 fallback.
 //!
 //! Used to validate database headers, every 4 KiB page (including its page ID
 //! to detect misdirected writes), and cumulative WAL frame chains.
 
 const POLY: u32 = 0x82F6_3B78;
 
-const TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+const TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = i as u32;
@@ -19,10 +19,20 @@ const TABLE: [u32; 256] = {
             }
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1;
+    while t < 8 {
+        let mut j = 0;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
 /// Computes the CRC-32C checksum of `bytes`.
@@ -34,9 +44,63 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 /// Extends an existing CRC-32C checksum `prev` with additional `bytes`.
 #[inline]
 pub fn crc32c_update(prev: u32, bytes: &[u8]) -> u32 {
-    let mut crc = !prev;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: SSE4.2 support was just verified at runtime.
+            return unsafe { crc32c_sse42(prev, bytes) };
+        }
+    }
+    crc32c_slice_by_8(prev, bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_sse42(prev: u32, mut bytes: &[u8]) -> u32 {
+    use core::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+
+    let mut crc = u64::from(!prev);
+    while bytes.len() >= 32 {
+        let a = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let b = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let c = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let d = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        crc = _mm_crc32_u64(crc, a);
+        crc = _mm_crc32_u64(crc, b);
+        crc = _mm_crc32_u64(crc, c);
+        crc = _mm_crc32_u64(crc, d);
+        bytes = &bytes[32..];
+    }
+    while bytes.len() >= 8 {
+        let word = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        crc = _mm_crc32_u64(crc, word);
+        bytes = &bytes[8..];
+    }
+    let mut crc32 = crc as u32;
     for &b in bytes {
-        crc = (crc >> 8) ^ TABLE[((crc ^ u32::from(b)) & 0xFF) as usize];
+        crc32 = _mm_crc32_u8(crc32, b);
+    }
+    !crc32
+}
+
+#[inline]
+fn crc32c_slice_by_8(prev: u32, mut bytes: &[u8]) -> u32 {
+    let mut crc = !prev;
+    while bytes.len() >= 8 {
+        let lo = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) ^ crc;
+        let hi = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        crc = TABLES[7][(lo & 0xFF) as usize]
+            ^ TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ TABLES[4][(lo >> 24) as usize]
+            ^ TABLES[3][(hi & 0xFF) as usize]
+            ^ TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ TABLES[0][(hi >> 24) as usize];
+        bytes = &bytes[8..];
+    }
+    for &b in bytes {
+        crc = (crc >> 8) ^ TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize];
     }
     !crc
 }
@@ -45,17 +109,33 @@ pub fn crc32c_update(prev: u32, bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
 
+    fn crc32c_reference(prev: u32, bytes: &[u8]) -> u32 {
+        let mut crc = !prev;
+        for &b in bytes {
+            crc = (crc >> 8) ^ TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize];
+        }
+        !crc
+    }
+
     #[test]
     fn rfc3720_standard_vector() {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
     }
 
     #[test]
-    fn incremental_matches_oneshot() {
+    fn incremental_and_large_pages_match_reference() {
         let full = crc32c(b"hello ferrousdb paged storage");
         let part1 = crc32c(b"hello ");
         let part2 = crc32c_update(part1, b"ferrousdb ");
         let part3 = crc32c_update(part2, b"paged storage");
         assert_eq!(full, part3);
+
+        let data: Vec<u8> = (0..4129).map(|i| (i * 131 + 17) as u8).collect();
+        for len in [0, 1, 7, 8, 9, 15, 16, 31, 32, 33, 64, 511, 4096, 4129] {
+            let slice = &data[..len];
+            let expected = crc32c_reference(0x1234_5678, slice);
+            assert_eq!(crc32c_slice_by_8(0x1234_5678, slice), expected, "len={len}");
+            assert_eq!(crc32c_update(0x1234_5678, slice), expected, "len={len}");
+        }
     }
 }

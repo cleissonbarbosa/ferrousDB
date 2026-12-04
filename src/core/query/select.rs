@@ -31,7 +31,7 @@ use crate::core::{
     index::Index,
     join::{Joining, Source, Sources},
     names,
-    row::{DataType, Row, Slot},
+    row::{keep, DataType, Row, Slot},
     scalar::{AsWritten, Collation, Column, Columns, Kind, Names, Record, Scalar},
     table::{Constraint, Table},
     wanted::Wanted,
@@ -913,6 +913,10 @@ pub(crate) fn run(select: &Select, sources: Sources) -> Result<ResultSet, Ferrou
     Prepared::new(select, &sources)?.run(sources)
 }
 
+/// What a row is handed to, one at a time and only lent. It says whether
+/// more rows are needed.
+pub(crate) type Sink<'s> = dyn FnMut(&Row) -> Result<bool, FerrousDBError> + 's;
+
 /// A `SELECT` that is ready to be run. What it names was found in what it
 /// reads, of which no row has been looked at.
 pub(crate) struct Prepared {
@@ -933,6 +937,16 @@ impl Prepared {
             .as_deref()
             .map(|condition| Condition::parse(sources, condition))
             .transpose()?;
+        Prepared::with_filter(select, sources, filter)
+    }
+
+    /// As [`Prepared::new`], with the `WHERE` of `select` as it was already
+    /// read on `sources`.
+    pub(crate) fn with_filter(
+        select: &Select,
+        sources: &Sources,
+        filter: Option<Condition>,
+    ) -> Result<Prepared, FerrousDBError> {
         Ok(Prepared {
             query: Query::new(select, sources)?,
             joins: sources.joinings(&select.joins),
@@ -979,13 +993,14 @@ impl Prepared {
         Ok(ResultSet { columns, rows })
     }
 
-    /// Executes this prepared `SELECT` directly over a pull-based Volcano stream
-    /// of owned [`Row`]s (single-table or pre-joined), streaming `WHERE`,
-    /// `GROUP BY` / `HAVING`, `DISTINCT`, `OFFSET`, and `LIMIT` without
-    /// buffering full tables in memory.
-    pub(crate) fn run_streaming_rows(
+    /// Runs it over rows that are handed over one at a time: `feed` is given
+    /// what to call with each row, which is only lent, and stops when that
+    /// says no more are needed. The `WHERE`, `GROUP BY` / `HAVING`, `DISTINCT`,
+    /// `ORDER BY`, `OFFSET` and `LIMIT` keep only what the result needs, so
+    /// that neither the table nor its rows are copied.
+    pub(crate) fn run_lent(
         self,
-        mut next_row: impl FnMut() -> Result<Option<Row>, FerrousDBError>,
+        feed: impl FnOnce(&mut Sink<'_>) -> Result<(), FerrousDBError>,
     ) -> Result<ResultSet, FerrousDBError> {
         let Prepared {
             filter,
@@ -1000,27 +1015,49 @@ impl Prepared {
             .collect();
         let wanted = wanted.into_iter().map(|one| one.condition);
         let filter = Condition::all(filter.into_iter().chain(wanted));
-
-        let mut next_matching = || -> Result<Option<Row>, FerrousDBError> {
-            while let Some(row) = next_row()? {
-                if let Some(cond) = &filter {
-                    if !cond.matches(&row)? {
-                        continue;
-                    }
-                }
-                return Ok(Some(row));
-            }
-            Ok(None)
+        let passes = |row: &Row| match &filter {
+            Some(filter) => filter.matches(row),
+            None => Ok(true),
         };
 
         let rows = match &query.grouping {
             Some(grouping) => {
-                let groups = grouping.groups_streaming(&mut next_matching)?;
+                let mut groups = LentGroups::new(grouping);
+                feed(&mut |row| {
+                    if passes(row)? {
+                        groups.add(row)?;
+                    }
+                    Ok(true)
+                })?;
+                let groups = groups.finish()?;
                 query.plan.rows(groups.iter().map(Vec::as_slice))?
             }
-            None => query.plan.rows_streaming(&mut next_matching)?,
+            None => query.plan.rows_lent(&passes, feed)?,
         };
         Ok(ResultSet { columns, rows })
+    }
+
+    /// Runs it over rows that are pulled one at a time, as [`Prepared::run_lent`]
+    /// does.
+    pub(crate) fn run_streaming_rows(
+        self,
+        mut next_row: impl FnMut() -> Result<Option<Row>, FerrousDBError>,
+    ) -> Result<ResultSet, FerrousDBError> {
+        self.run_lent(|sink| {
+            while let Some(row) = next_row()? {
+                if !sink(&row)? {
+                    break;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Which columns of a source of `width` columns it may ask for, when that
+    /// source is the only one.
+    pub(crate) fn columns_wanted(&self, width: usize) -> Vec<bool> {
+        let read = self.columns_read();
+        (0..width).map(|at| read.contains(&at)).collect()
     }
 
     /// The steps that running it on `sources` takes, as `EXPLAIN QUERY PLAN`
@@ -1459,6 +1496,14 @@ impl Query {
 }
 
 /// The columns of the result, with `*` replaced by the columns it stands for.
+/// Whether an item of `select` has an aggregate in it, which makes one row of
+/// all the rows that are read. Items that cannot be read have none: they are
+/// refused when the statement is run.
+pub(crate) fn has_aggregates(select: &Select, sources: &Sources) -> bool {
+    outputs(&select.items, sources)
+        .is_ok_and(|outputs| outputs.iter().any(|output| output.scalar.has_aggregate()))
+}
+
 fn outputs(items: &[SelectItem], sources: &Sources) -> Result<Vec<OutputColumn>, FerrousDBError> {
     let mut outputs = Vec::new();
     // Whether the name of each was given to it.
@@ -1805,49 +1850,76 @@ impl Plan {
         self.slice(sorted.into_iter().map(|index| records[index]))
     }
 
-    fn rows_streaming(
+    /// The rows of the result of records that are handed over one at a time
+    /// and only lent, of which `passes` says which are read. Keeps no more of
+    /// them than the result needs.
+    fn rows_lent(
         &self,
-        mut next_row: impl FnMut() -> Result<Option<Row>, FerrousDBError>,
+        passes: &dyn Fn(&Row) -> Result<bool, FerrousDBError>,
+        feed: impl FnOnce(&mut Sink<'_>) -> Result<(), FerrousDBError>,
     ) -> Result<Vec<Vec<Option<DataType>>>, FerrousDBError> {
         if self.order.is_empty() {
             let limit = self.limit.unwrap_or(usize::MAX);
+            let mut rows = Vec::new();
+            if limit == 0 {
+                return Ok(rows);
+            }
             let mut left_out = self.offset;
             let mut seen: HashSet<Vec<Option<DataType>>> = HashSet::new();
-            let mut rows = Vec::new();
-            while rows.len() < limit {
-                let Some(record) = next_row()? else {
-                    break;
-                };
+            feed(&mut |record| {
+                if !passes(record)? {
+                    return Ok(true);
+                }
+                // Only to tell equal rows are those that are left out computed.
                 if !self.distinct && left_out > 0 {
                     left_out -= 1;
-                    continue;
+                    return Ok(true);
                 }
                 let mut values = Vec::with_capacity(self.outputs.len());
                 for output in &self.outputs {
-                    values.push(output.eval(&record)?.map(Cow::into_owned));
+                    values.push(output.eval(record)?.map(Cow::into_owned));
                 }
-                if !self.distinct {
-                    rows.push(values);
-                    continue;
+                if self.distinct {
+                    if !seen.insert(values.clone()) {
+                        return Ok(true);
+                    }
+                    if left_out > 0 {
+                        left_out -= 1;
+                        return Ok(true);
+                    }
                 }
-                if !seen.insert(values.clone()) {
-                    continue;
-                }
-                if left_out > 0 {
-                    left_out -= 1;
-                } else {
-                    rows.push(values);
-                }
-            }
+                rows.push(values);
+                Ok(rows.len() < limit)
+            })?;
             return Ok(rows);
         }
 
-        // ORDER BY requires collecting the matching rows (post-WHERE).
-        let mut records = Vec::new();
-        while let Some(row) = next_row()? {
-            records.push(row);
-        }
-        self.rows(records.iter())
+        // With a LIMIT only the first rows in order are of use. They are told
+        // as the rows come only where that computes nothing that may fail, or
+        // not be the same twice, for a row that sorting them all would not.
+        let steady = |key: &SortKey| key.scalar.never_fails() && key.scalar.volatile().is_none();
+        let most = self
+            .limit
+            .filter(|_| !self.distinct && self.order.iter().all(steady));
+        let Some(most) = most.map(|limit| limit.saturating_add(self.offset)) else {
+            let mut records = Vec::new();
+            feed(&mut |record| {
+                if passes(record)? {
+                    records.push(record.clone());
+                }
+                Ok(true)
+            })?;
+            return self.rows(records.iter());
+        };
+        let mut first = First::new(&self.order, most);
+        feed(&mut |record| {
+            if passes(record)? {
+                first.offer(record)?;
+            }
+            Ok(true)
+        })?;
+        let records = first.in_order();
+        self.slice(records.iter())
     }
 
     /// The rows with the values that are at `places` of those that satisfy
@@ -1932,6 +2004,121 @@ impl Plan {
             seen.insert(values);
         }
         Ok(rows)
+    }
+}
+
+/// The first rows in an order, of those offered one at a time: no more than
+/// `most` are kept.
+struct First<'p> {
+    order: &'p [SortKey],
+    most: usize,
+    /// A heap: the one at the front is the last of them in the order, and
+    /// each is after the two that are at twice its place and one more.
+    kept: Vec<Kept>,
+    /// How many were offered.
+    offered: usize,
+}
+
+/// A row that is kept, with what it is ordered by.
+struct Kept {
+    keys: Vec<Option<DataType>>,
+    /// Which of those offered it is: of equal rows, the one that came first
+    /// stays first.
+    at: usize,
+    row: Row,
+}
+
+impl<'p> First<'p> {
+    fn new(order: &'p [SortKey], most: usize) -> Self {
+        First {
+            order,
+            most,
+            kept: Vec::new(),
+            offered: 0,
+        }
+    }
+
+    fn compare(order: &[SortKey], left: &Kept, right: &Kept) -> Ordering {
+        let keys = order.iter().zip(left.keys.iter().zip(&right.keys));
+        keys.map(|(key, (left, right))| key.direction.compare(left.as_ref(), right.as_ref()))
+            .find(|ordering| ordering.is_ne())
+            .unwrap_or_else(|| left.at.cmp(&right.at))
+    }
+
+    /// Keeps `record` if it is one of the first so far.
+    fn offer(&mut self, record: &Row) -> Result<(), FerrousDBError> {
+        let at = self.offered;
+        self.offered += 1;
+        if self.most == 0 {
+            return Ok(());
+        }
+        if let Some(last) = self.kept.first().filter(|_| self.kept.len() == self.most) {
+            // One that is equal to the last came after it.
+            let mut ordering = Ordering::Equal;
+            for (key, held) in self.order.iter().zip(&last.keys) {
+                let value = match key.scalar.simple(record) {
+                    Some(value) => value,
+                    None => key.scalar.eval(record)?,
+                };
+                ordering = key.direction.compare(value.as_deref(), held.as_ref());
+                if ordering.is_ne() {
+                    break;
+                }
+            }
+            if ordering.is_ge() {
+                return Ok(());
+            }
+        }
+        let mut keys = Vec::with_capacity(self.order.len());
+        for key in self.order {
+            keys.push(key.scalar.eval(record)?.map(Cow::into_owned));
+        }
+        let kept = Kept {
+            keys,
+            at,
+            row: record.clone(),
+        };
+        let order = self.order;
+        let after = |left: &Kept, right: &Kept| Self::compare(order, left, right).is_gt();
+        if self.kept.len() < self.most {
+            // It goes up while it is after the one above it.
+            self.kept.push(kept);
+            let mut place = self.kept.len() - 1;
+            while place > 0 {
+                let above = (place - 1) / 2;
+                if !after(&self.kept[place], &self.kept[above]) {
+                    break;
+                }
+                self.kept.swap(place, above);
+                place = above;
+            }
+            return Ok(());
+        }
+        // It takes the place of the last, and goes down while one below it is
+        // after it.
+        self.kept[0] = kept;
+        let mut place = 0;
+        loop {
+            let mut last = place;
+            for below in [2 * place + 1, 2 * place + 2] {
+                if below < self.kept.len() && after(&self.kept[below], &self.kept[last]) {
+                    last = below;
+                }
+            }
+            if last == place {
+                return Ok(());
+            }
+            self.kept.swap(place, last);
+            place = last;
+        }
+    }
+
+    /// The rows that were kept, in the order.
+    fn in_order(mut self) -> Vec<Row> {
+        let order = self.order;
+        self.kept
+            .sort_by(|left, right| Self::compare(order, left, right));
+        self.kept.into_iter().map(|kept| kept.row).collect()
     }
 }
 
@@ -2049,41 +2236,76 @@ impl Grouping {
         }
         Ok(kept)
     }
+}
 
-    /// Streaming variant of [`Grouping::groups`] that pulls owned [`Row`]s
-    /// one at a time, using $O(\text{groups})$ memory rather than buffering
-    /// all input rows.
-    fn groups_streaming(
-        &self,
-        mut next_row: impl FnMut() -> Result<Option<Row>, FerrousDBError>,
-    ) -> Result<Vec<Group<'_>>, FerrousDBError> {
-        let mut positions: HashMap<Vec<Option<DataType>>, usize> = HashMap::new();
-        let mut totals: Vec<Vec<Total<'_>>> = Vec::new();
-        let new_totals = || self.aggregates.iter().map(Total::new).collect();
-        if self.keys.is_empty() {
-            positions.insert(Vec::new(), 0);
-            totals.push(new_totals());
+/// The groups of rows that are handed over one at a time and only lent, as
+/// [`Grouping::groups`] makes them of rows that stay.
+struct LentGroups<'g> {
+    grouping: &'g Grouping,
+    positions: HashMap<Vec<Option<DataType>>, usize>,
+    totals: Vec<Vec<Total<'g>>>,
+    /// The keys of the row that is being added, kept to be used again.
+    key: Vec<Option<DataType>>,
+}
+
+impl<'g> LentGroups<'g> {
+    fn new(grouping: &'g Grouping) -> Self {
+        let mut groups = LentGroups {
+            grouping,
+            positions: HashMap::new(),
+            totals: Vec::new(),
+            key: vec![None; grouping.keys.len()],
+        };
+        if grouping.keys.is_empty() {
+            // Without keys all rows are one group, even when there are none.
+            groups.positions.insert(Vec::new(), 0);
+            groups.totals.push(groups.new_totals());
         }
+        groups
+    }
 
-        while let Some(row) = next_row()? {
-            let mut values = Vec::with_capacity(self.keys.len());
-            for key in &self.keys {
-                let v = match key.simple(&row) {
+    fn new_totals(&self) -> Vec<Total<'g>> {
+        self.grouping.aggregates.iter().map(Total::new).collect()
+    }
+
+    fn add(&mut self, row: &Row) -> Result<(), FerrousDBError> {
+        let mut position = 0;
+        if !self.grouping.keys.is_empty() {
+            for (held, key) in self.key.iter_mut().zip(&self.grouping.keys) {
+                let value = match key.simple(row) {
                     Some(value) => value,
-                    None => key.eval(&row)?,
+                    None => key.eval(row)?,
                 };
-                values.push(v.map(Cow::into_owned));
+                match value {
+                    Some(Cow::Owned(value)) => *held = Some(value),
+                    value => keep(held, value.as_deref()),
+                }
             }
-            let position = *positions.entry(values).or_insert_with(|| {
-                totals.push(new_totals());
-                totals.len() - 1
-            });
-            for total in &mut totals[position] {
-                total.add_owned(&row)?;
-            }
+            position = match self.positions.get(self.key.as_slice()) {
+                Some(position) => *position,
+                None => {
+                    self.totals.push(self.new_totals());
+                    let position = self.totals.len() - 1;
+                    self.positions.insert(self.key.clone(), position);
+                    position
+                }
+            };
         }
+        for total in &mut self.totals[position] {
+            total.add_owned(row)?;
+        }
+        Ok(())
+    }
 
-        let mut groups: Vec<Group<'_>> = totals.iter().map(|_| Group::new()).collect();
+    /// The groups that are kept, in the order of their first rows.
+    fn finish(self) -> Result<Vec<Group<'g>>, FerrousDBError> {
+        let LentGroups {
+            grouping,
+            positions,
+            totals,
+            ..
+        } = self;
+        let mut groups: Vec<Group<'g>> = totals.iter().map(|_| Group::new()).collect();
         for (values, position) in positions {
             groups[position].extend(values.into_iter().map(|v| v.map(Cow::Owned)));
         }
@@ -2092,7 +2314,7 @@ impl Grouping {
                 group.push(total.finish()?);
             }
         }
-        let Some(filter) = &self.filter else {
+        let Some(filter) = &grouping.filter else {
             return Ok(groups);
         };
         let mut kept = Vec::with_capacity(groups.len());

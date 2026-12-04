@@ -14,7 +14,7 @@ use crate::core::{
     index::IndexType,
     join::{Source, Sources},
     paged::{to_storage_value, CatalogState, IndexMeta, TableMeta},
-    query::{JoinKind, Key, OrderBy, Select, SelectItem, Term},
+    query::{has_aggregates, JoinKind, Key, OrderBy, Select, SelectItem, Term},
     row::{DataType, Row, Slot},
     scalar::{AsWritten, Function, Scalar},
     stats::TableStats,
@@ -326,6 +326,19 @@ impl CostBasedPlanner {
         catalog: &CatalogState,
         select: &Select,
     ) -> Result<PhysicalPlan, FerrousDBError> {
+        Self::plan_select_keeping(catalog, select, &mut None)
+    }
+
+    /// As [`CostBasedPlanner::plan_select`]. Where the plan is a
+    /// [`PhysicalPlan::StreamingTableScan`], the `WHERE` of `select` is left
+    /// in `read` as it was read on the table alone, for
+    /// [`execute_physical_plan`](crate::core::executor::execute_physical_plan)
+    /// not to read its text again.
+    pub(crate) fn plan_select_keeping(
+        catalog: &CatalogState,
+        select: &Select,
+        read: &mut Option<Condition>,
+    ) -> Result<PhysicalPlan, FerrousDBError> {
         let Some(rel) = &select.from else {
             return Ok(PhysicalPlan::GeneralFallback);
         };
@@ -357,10 +370,10 @@ impl CostBasedPlanner {
             }
         }
 
-        let empty_table = tmeta.empty_table();
+        let empty_table: &Table = tmeta.shell();
         let single_sources = Sources::new(vec![Source {
             qualifier: qualifier.clone(),
-            table: Cow::Borrowed(&empty_table),
+            table: Cow::Borrowed(empty_table),
             indexes: Vec::new(),
             rows_known: true,
         }]);
@@ -375,7 +388,7 @@ impl CostBasedPlanner {
                 if let Some(plan) = plan_indexed_where(
                     catalog,
                     tmeta,
-                    &empty_table,
+                    empty_table,
                     &qualifier,
                     stats,
                     filter,
@@ -431,7 +444,9 @@ impl CostBasedPlanner {
                             if let Some((idx, idx_desc)) =
                                 find_leading_order_index(catalog, &tmeta.name, col_name)
                             {
-                                if col_not_null || idx.entry_count == tmeta.row_count {
+                                if (col_not_null && idx.has_the_rows_with(tmeta, 1))
+                                    || idx.entry_count == tmeta.row_count
+                                {
                                     // Scan forward if index direction matches requested direction.
                                     let scan_desc = (*ascending) == idx_desc;
                                     return Ok(PhysicalPlan::IndexOrderLimit {
@@ -465,11 +480,14 @@ impl CostBasedPlanner {
             }
 
             // 4. Streaming filter + LIMIT (no ORDER BY / GROUP BY / HAVING / DISTINCT).
+            //    An aggregate makes one row of all the rows, and the LIMIT is
+            //    of that row: the rows it is made of are all read.
             if select.group_by.is_empty()
                 && select.having.is_none()
                 && !select.distinct
                 && select.order_by.is_empty()
                 && parsed_filter.as_ref().is_none_or(Condition::never_fails)
+                && !has_aggregates(select, &single_sources)
             {
                 let needed = select.offset.saturating_add(limit);
                 return Ok(PhysicalPlan::StreamingFilterLimit {
@@ -485,6 +503,7 @@ impl CostBasedPlanner {
         //    DISTINCT, ORDER BY, projections & filters directly over `PageReader`
         //    without materializing the table or rebuilding indexes in memory!).
         let grouped = !select.group_by.is_empty() || select.having.is_some();
+        *read = parsed_filter;
         Ok(PhysicalPlan::StreamingTableScan {
             table: tmeta.name.clone(),
             qualifier,
@@ -515,20 +534,20 @@ fn plan_two_table_join(
     let on_sql = join.on.as_deref()?;
     let right_meta = catalog.tables.get(&join.relation.table)?;
 
-    let left_empty = left_meta.empty_table();
-    let right_empty = right_meta.empty_table();
+    let left_empty: &Table = left_meta.shell();
+    let right_empty: &Table = right_meta.shell();
     let left_qual = left_rel.qualifier().to_string();
     let right_qual = join.relation.qualifier().to_string();
     let sources = Sources::new(vec![
         Source {
             qualifier: left_qual.clone(),
-            table: Cow::Borrowed(&left_empty),
+            table: Cow::Borrowed(left_empty),
             indexes: Vec::new(),
             rows_known: true,
         },
         Source {
             qualifier: right_qual.clone(),
-            table: Cow::Borrowed(&right_empty),
+            table: Cow::Borrowed(right_empty),
             indexes: Vec::new(),
             rows_known: true,
         },
@@ -614,8 +633,11 @@ fn find_leading_eq_index<'a>(
     table: &str,
     col_name: &str,
 ) -> Option<(&'a IndexMeta, bool)> {
+    let tmeta = catalog.tables.get(table)?;
     for idx in catalog.key_indexes.values().chain(catalog.indexes.values()) {
-        if idx.table_name != table {
+        // What is equal to a value is not NULL: the index must have every row
+        // that has a value in its first column.
+        if idx.table_name != table || !idx.has_the_rows_with(tmeta, 1) {
             continue;
         }
         if let Some(cols) = idx.plain_columns() {
@@ -1002,6 +1024,12 @@ fn plan_indexed_where(
         }
 
         if !matched_any {
+            continue;
+        }
+        // The rows that are looked for have a value in each column that was
+        // matched: the index must have them all.
+        let ranged = trailing_range.is_some() || trailing_in.is_some();
+        if !idx.has_the_rows_with(tmeta, prefix_svs.len() + usize::from(ranged)) {
             continue;
         }
         let covers_all = consumed.len() == conjuncts.len();

@@ -2,7 +2,10 @@
 //! and $O(\log N)$ constraint checking) operating on `TableBTree` and
 //! `IndexBTree` inside a [`PagedWriteTx`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
 
 use ferrous_storage::{PageReader, RowId};
 
@@ -36,6 +39,12 @@ pub(crate) struct PagedDone {
     pub(crate) events: Vec<Event>,
     pub(crate) misplaced: Option<FerrousDBError>,
     pub(crate) record_all_events: bool,
+    /// Asks [`paged_add_rows`] to leave the rows it adds in `fresh`. Only for
+    /// a statement that does nothing else to them before they are checked.
+    pub(crate) keep_fresh: bool,
+    /// The rows of the only entry of `written`, as they are in their table,
+    /// so that checking them does not read them again.
+    pub(crate) fresh: Option<Vec<Row>>,
 }
 
 impl PagedDone {
@@ -306,25 +315,29 @@ pub(crate) fn paged_add_rows(
 ) -> Result<Vec<RowId>, FerrousDBError> {
     let fires = done.record_all_events || has_triggers_on_insert(catalog, table_name);
     let key_ids = catalog.key_index_ids_of(table_name);
-    let named_names = catalog.named_index_names_of(table_name);
 
-    let (empty_table, schema_len) = {
+    let (shell, schema_len) = {
         let t = catalog
             .tables
             .get(table_name)
             .ok_or_else(|| not_found(table_name))?;
-        (t.empty_table(), t.schema.len())
+        (Arc::clone(t.shell()), t.schema.len())
     };
+    let empty_table: &Table = &shell;
 
-    // Prepare named index readers once for the batch.
-    let named_readers: Vec<(String, IndexReader)> = named_names
-        .iter()
-        .filter_map(|name| {
-            let imeta = catalog.indexes.get(name)?;
-            let reader = IndexReader::of(&imeta.empty_index(), &empty_table).ok()?;
-            Some((name.clone(), reader))
+    // Prepare named index readers once for the batch, in the order of their
+    // names, which is the order their trees are written in.
+    let mut named_readers: Vec<(String, IndexReader)> = catalog
+        .indexes
+        .values()
+        .filter(|imeta| imeta.table_name == table_name)
+        .filter_map(|imeta| {
+            let reader =
+                IndexReader::of_keys(&imeta.keys, imeta.condition.as_deref(), empty_table).ok()?;
+            Some((imeta.name.clone(), reader))
         })
         .collect();
+    named_readers.sort_by(|(left, _), (right, _)| left.cmp(right));
 
     let mut added_rows = Vec::with_capacity(rows.len());
     let mut added_ids = Vec::with_capacity(rows.len());
@@ -402,7 +415,7 @@ pub(crate) fn paged_add_rows(
     }
 
     // Update persisted FTS & Vector indexes attached to this table.
-    maintain_special_indexes_insert(tx, catalog, table_name, &empty_table, &added_rows)?;
+    maintain_special_indexes_insert(tx, catalog, table_name, empty_table, &added_rows)?;
 
     let written_cols: Vec<usize> = col_has_value
         .iter()
@@ -419,6 +432,9 @@ pub(crate) fn paged_add_rows(
         for row in &added_rows {
             done.events.push(Event::insert(table_name, row));
         }
+    }
+    if done.keep_fresh && done.written.len() == 1 {
+        done.fresh = Some(added_rows);
     }
     Ok(added_ids)
 }
@@ -1064,20 +1080,34 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
         entry.1.extend(&w.columns);
     }
 
+    // The rows that were only added are as they were written: nothing of
+    // theirs is computed when they are read.
+    let fresh = match (&done.fresh, done.written.as_slice()) {
+        (Some(rows), [_]) => Some(rows.as_slice()),
+        _ => None,
+    };
     for (table_name, (rid_set, written_cols)) in by_table {
         let Some(table) = catalog.tables.get(table_name) else {
             continue;
         };
-        let mut rows = Vec::with_capacity(rid_set.len());
-        for rid in rid_set {
-            if let Some(row) = table_get_row(reader, table, rid)? {
-                rows.push(row);
+        let read;
+        let rows: &[Row] = match fresh.filter(|_| !table.has_virtual()) {
+            Some(rows) => rows,
+            None => {
+                let mut rows = Vec::with_capacity(rid_set.len());
+                for rid in rid_set {
+                    if let Some(row) = table_get_row(reader, table, rid)? {
+                        rows.push(row);
+                    }
+                }
+                read = rows;
+                &read
             }
-        }
+        };
         if rows.is_empty() {
             continue;
         }
-        let empty_table = table.empty_table();
+        let empty_table: &Table = table.shell();
 
         // 1. Column constraints.
         for (col_idx, col) in table.schema.iter().enumerate() {
@@ -1094,20 +1124,20 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
                             return Err(violation("PRIMARY KEY", &col.name));
                         }
                         if col_written
-                            && !check_unique_paged(reader, catalog, table, &[col_idx], &rows)?
+                            && !check_unique_paged(reader, catalog, table, &[col_idx], rows)?
                         {
                             return Err(violation("PRIMARY KEY", &col.name));
                         }
                     }
                     Constraint::Unique => {
                         if col_written
-                            && !check_unique_paged(reader, catalog, table, &[col_idx], &rows)?
+                            && !check_unique_paged(reader, catalog, table, &[col_idx], rows)?
                         {
                             return Err(violation("UNIQUE", &col.name));
                         }
                     }
                     Constraint::ForeignKey(to) => {
-                        if col_written && !check_fk_paged(reader, catalog, to, &rows, col_idx)? {
+                        if col_written && !check_fk_paged(reader, catalog, to, rows, col_idx)? {
                             return Err(violation(
                                 "FOREIGN KEY",
                                 format!("{} references {}.{}", col.name, to.table, to.column),
@@ -1115,8 +1145,8 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
                         }
                     }
                     Constraint::Check(text) => {
-                        let cond = Condition::parse(&empty_table, text)?;
-                        for row in &rows {
+                        let cond = Condition::parse(empty_table, text)?;
+                        for row in rows {
                             if cond.is_false(row)? {
                                 return Err(violation("CHECK", text));
                             }
@@ -1144,7 +1174,7 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
                         })
                         .collect::<Result<_, _>>()?;
                     if cols.iter().any(|c| written_cols.contains(c))
-                        && !check_unique_paged(reader, catalog, table, &cols, &rows)?
+                        && !check_unique_paged(reader, catalog, table, &cols, rows)?
                     {
                         return Err(violation("UNIQUE", tc.told()));
                     }
@@ -1158,20 +1188,20 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
                                 .ok_or_else(|| FerrousDBError::ColumnNotFound(n.clone()))
                         })
                         .collect::<Result<_, _>>()?;
-                    for row in &rows {
+                    for row in rows {
                         if cols.iter().any(|&c| row.get(c).is_none()) {
                             return Err(violation("PRIMARY KEY", tc.told()));
                         }
                     }
                     if cols.iter().any(|c| written_cols.contains(c))
-                        && !check_unique_paged(reader, catalog, table, &cols, &rows)?
+                        && !check_unique_paged(reader, catalog, table, &cols, rows)?
                     {
                         return Err(violation("PRIMARY KEY", tc.told()));
                     }
                 }
                 TableRule::Check(text) => {
-                    let cond = Condition::parse(&empty_table, text)?;
-                    for row in &rows {
+                    let cond = Condition::parse(empty_table, text)?;
+                    for row in rows {
                         if cond.is_false(row)? {
                             return Err(violation("CHECK", tc.told()));
                         }
@@ -1182,7 +1212,7 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
                         .position(col_name)
                         .ok_or_else(|| FerrousDBError::ColumnNotFound(col_name.clone()))?;
                     if written_cols.contains(&col_idx)
-                        && !check_fk_paged(reader, catalog, to, &rows, col_idx)?
+                        && !check_fk_paged(reader, catalog, to, rows, col_idx)?
                     {
                         return Err(violation("FOREIGN KEY", tc.told()));
                     }
@@ -1195,9 +1225,12 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
             if imeta.table_name != table_name || !imeta.unique {
                 continue;
             }
-            let empty_idx = imeta.empty_index();
-            let idx_reader = crate::core::index::Reader::of(&empty_idx, &empty_table)?;
-            for row in &rows {
+            let idx_reader = crate::core::index::Reader::of_keys(
+                &imeta.keys,
+                imeta.condition.as_deref(),
+                empty_table,
+            )?;
+            for row in rows {
                 if let Some(place) = idx_reader.place(row)? {
                     if crate::core::paged::place_has_no_nulls(&place)
                         && index_place_exists(reader, imeta.root_page, &place, Some(row.id))?
@@ -1210,11 +1243,14 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
     }
 
     // 3. Check lost parent keys against every referencing child table.
-    let empty_tables: HashMap<String, Table> = catalog
-        .tables
-        .iter()
-        .map(|(k, v)| (k.clone(), v.empty_table()))
-        .collect();
+    let empty_tables: HashMap<String, Table> = match done.lost.is_empty() {
+        true => HashMap::new(),
+        false => catalog
+            .tables
+            .iter()
+            .map(|(k, v)| (k.clone(), v.empty_table()))
+            .collect(),
+    };
 
     for ((parent_name, parent_col), lost_vals) in &done.lost {
         let mut still_lost: HashSet<DataType> = lost_vals.clone();

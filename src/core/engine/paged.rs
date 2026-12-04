@@ -9,20 +9,22 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Bound,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use ferrous_storage::{
     decode_index_entry_rowid, decode_record, encode_index_entry, encode_index_prefix_high,
     encode_index_prefix_low, encode_record,
     record::{get_uvarint, put_uvarint, zigzag_decode, zigzag_encode},
-    verify_physical_integrity, CatalogEntry, CatalogKind, CheckpointMode, CheckpointStats,
-    DbHeader, DynVfs, DynVfsBackend, EncryptedVfs, FaultInjectVfs, IndexBTree, MemoryVfs,
-    OpenOptions, OsVfs, PageId, PageReader, Pager, PhysicalIntegrityReport, ReadView, RowId,
-    StorageError, StorageValue, SystemCatalog, TableBTree, WriteTx, NO_PAGE,
+    verify_physical_integrity, verify_physical_integrity_of, CatalogEntry, CatalogKind,
+    CheckpointMode, CheckpointStats, DbHeader, DynVfs, DynVfsBackend, EncryptedVfs, FaultInjectVfs,
+    IndexBTree, IndexScan, MemoryVfs, OpenOptions, OsVfs, PageId, PageReader, Pager,
+    PhysicalIntegrityReport, ReadView, RowId, StackKeyBuf, StorageError, StorageValue,
+    SystemCatalog, TableBTree, TableScan, WriteTx, NO_PAGE,
 };
 
 use crate::core::{
+    condition::Quick,
     db::FerrousDB,
     error_handling::FerrousDBError,
     generated::Generated,
@@ -520,6 +522,12 @@ impl PagedWriteTx {
         dispatch_tx!(self, tx => tx.savepoint(name));
     }
 
+    /// A savepoint of a name that is written in the engine, which is not
+    /// copied.
+    pub(crate) fn savepoint_static(&mut self, name: &'static str) {
+        dispatch_tx!(self, tx => tx.savepoint_static(name));
+    }
+
     pub(crate) fn rollback_to(&mut self, name: &str) -> Result<(), FerrousDBError> {
         dispatch_tx!(self, tx => tx.rollback_to(name)).map_err(Into::into)
     }
@@ -729,6 +737,26 @@ pub(crate) struct TableMeta {
     pub(crate) schema: Vec<ColumnSchema>,
     pub(crate) constraints: Vec<TableConstraint>,
     pub(crate) dirty: bool,
+    /// See [`TableMeta::shell`]. Whatever changes `schema` or `constraints`
+    /// has to empty it.
+    pub(crate) shell: Shell,
+}
+
+/// The table of a [`TableMeta`] without its rows, once it was asked for.
+#[derive(Clone, Default)]
+pub(crate) struct Shell(OnceLock<Arc<Table>>);
+
+/// It says nothing that the rest of a [`TableMeta`] does not say.
+impl PartialEq for Shell {
+    fn eq(&self, _: &Shell) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for Shell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Shell")
+    }
 }
 
 impl TableMeta {
@@ -751,12 +779,49 @@ impl TableMeta {
         t
     }
 
+    /// The table without its rows, to find its columns and read what is
+    /// written of them. It is made once and shared after, where
+    /// [`TableMeta::empty_table`] copies the schema each time, so its
+    /// `next_id` is not kept up: nothing that takes it reads that.
+    pub(crate) fn shell(&self) -> &Arc<Table> {
+        let shell = self.shell.0.get_or_init(|| Arc::new(self.empty_table()));
+        debug_assert!(
+            shell.name == self.name
+                && shell.schema == self.schema
+                && shell.constraints == self.constraints,
+            "the schema of '{}' changed after its shell was made",
+            self.name
+        );
+        shell
+    }
+
     pub(crate) fn position(&self, column: &str) -> Option<usize> {
         self.schema.iter().position(|c| c.name == column)
     }
 
     pub(crate) fn has_virtual(&self) -> bool {
         self.schema.iter().any(ColumnSchema::is_virtual)
+    }
+
+    /// Whether no row can have a NULL in the column at `position`: it is
+    /// `NOT NULL`, or of the primary key.
+    pub(crate) fn is_never_null(&self, position: usize) -> bool {
+        let Some(column) = self.schema.get(position) else {
+            return false;
+        };
+        let told = |constraint: &Constraint| {
+            matches!(constraint, Constraint::NotNull | Constraint::PrimaryKey)
+        };
+        column.constraints.iter().any(told)
+            || self
+                .constraints
+                .iter()
+                .any(|constraint| match &constraint.rule {
+                    TableRule::PrimaryKey(names) => names
+                        .iter()
+                        .any(|name| self.position(name) == Some(position)),
+                    _ => false,
+                })
     }
 }
 
@@ -809,14 +874,26 @@ impl IndexMeta {
         if self.condition.is_some() || self.keys.is_empty() {
             return None;
         }
+        // The entries of an index of one key are in ascending order whatever
+        // the key says (`Place::One`), and are read as they are written.
+        let several = self.keys.len() > 1;
         let mut cols = Vec::with_capacity(self.keys.len());
         for k in &self.keys {
             match &k.on {
-                IndexedValue::Column(name) => cols.push((name.as_str(), k.descending)),
+                IndexedValue::Column(name) => cols.push((name.as_str(), k.descending && several)),
                 _ => return None,
             }
         }
         Some(cols)
+    }
+
+    /// Whether it has an entry for every row of `table` that has a value in
+    /// each of its first `given` columns. One that was made for a key has none
+    /// for a row with a NULL in any of its columns, so it stands for the rows
+    /// only where the columns that are left can have no NULL.
+    pub(crate) fn has_the_rows_with(&self, table: &TableMeta, given: usize) -> bool {
+        let mut left = self.key_columns.iter().skip(given);
+        !self.is_internal_key || left.all(|&column| table.is_never_null(column))
     }
 
     pub(crate) fn empty_index(&self) -> Index {
@@ -867,7 +944,91 @@ pub(crate) struct CatalogState {
     pub(crate) deleted_objects: HashSet<u64>,
 }
 
+/// What a statement that only changes rows can change in a [`CatalogState`]:
+/// where the trees of its tables and indexes start and how much they hold.
+/// Taking it and putting it back copies no schema.
+pub(crate) struct CatalogMarks {
+    tables: Vec<(u64, PageId, i64, u64, bool)>,
+    indexes: Vec<(u64, PageId, u64, bool)>,
+    key_indexes: Vec<(u64, PageId, u64, bool)>,
+}
+
 impl CatalogState {
+    /// What a statement that only changes rows can change, to put back with
+    /// [`CatalogState::put_back`] if it fails. `None` where it can change
+    /// more than that: a full-text or a vector index keeps counts of its own.
+    pub(crate) fn marks(&self) -> Option<CatalogMarks> {
+        if !self.fts_indexes.is_empty() || !self.vector_indexes.is_empty() {
+            return None;
+        }
+        let of_index = |index: &IndexMeta| {
+            (
+                index.object_id,
+                index.root_page,
+                index.entry_count,
+                index.dirty,
+            )
+        };
+        Some(CatalogMarks {
+            tables: self
+                .tables
+                .values()
+                .map(|table| {
+                    (
+                        table.object_id,
+                        table.root_page,
+                        table.next_id,
+                        table.row_count,
+                        table.dirty,
+                    )
+                })
+                .collect(),
+            indexes: self.indexes.values().map(of_index).collect(),
+            key_indexes: self.key_indexes.values().map(of_index).collect(),
+        })
+    }
+
+    /// Puts back what [`CatalogState::marks`] took, after a statement that
+    /// added and dropped no table and no index.
+    pub(crate) fn put_back(&mut self, marks: &CatalogMarks) {
+        // A map that nothing was added to or taken from gives its values in
+        // the same order; the ids tell if that ever stops being so.
+        let in_order = self.tables.len() == marks.tables.len()
+            && self
+                .tables
+                .values()
+                .zip(&marks.tables)
+                .all(|(table, mark)| table.object_id == mark.0);
+        for (at, table) in self.tables.values_mut().enumerate() {
+            let mark = match in_order {
+                true => marks.tables.get(at),
+                false => marks.tables.iter().find(|mark| mark.0 == table.object_id),
+            };
+            if let Some(&(_, root_page, next_id, row_count, dirty)) = mark {
+                table.root_page = root_page;
+                table.next_id = next_id;
+                table.row_count = row_count;
+                table.dirty = dirty;
+            }
+        }
+        let put_back = |indexes: &mut dyn Iterator<Item = &mut IndexMeta>,
+                        marks: &[(u64, PageId, u64, bool)]| {
+            for (at, index) in indexes.enumerate() {
+                let mark = match marks.get(at) {
+                    Some(mark) if mark.0 == index.object_id => Some(mark),
+                    _ => marks.iter().find(|mark| mark.0 == index.object_id),
+                };
+                if let Some(&(_, root_page, entry_count, dirty)) = mark {
+                    index.root_page = root_page;
+                    index.entry_count = entry_count;
+                    index.dirty = dirty;
+                }
+            }
+        };
+        put_back(&mut self.indexes.values_mut(), &marks.indexes);
+        put_back(&mut self.key_indexes.values_mut(), &marks.key_indexes);
+    }
+
     pub(crate) fn load<R: PageReader>(reader: &R) -> Result<Self, FerrousDBError> {
         let entries = SystemCatalog::load_all(reader)?;
         let mut state = Self::default();
@@ -1003,6 +1164,57 @@ impl CatalogState {
         Ok(())
     }
 
+    /// Every object as [`CatalogState::flush`] would leave it on Page 1: its
+    /// kind, its name, and the root of its tree (`NO_PAGE` if it has none).
+    pub(crate) fn objects(&self) -> impl Iterator<Item = (CatalogKind, &str, PageId)> {
+        fn of_index(index: &IndexMeta) -> (CatalogKind, &str, PageId) {
+            (CatalogKind::Index, index.name.as_str(), index.root_page)
+        }
+        let tables = self
+            .tables
+            .values()
+            .map(|table| (CatalogKind::Table, table.name.as_str(), table.root_page));
+        let indexes = self.indexes.values().map(of_index);
+        let key_indexes = self.key_indexes.values().map(of_index);
+        let full_text = self.fts_indexes.values().map(|index| {
+            (
+                CatalogKind::FullTextIndex,
+                index.name.as_str(),
+                index.root_page,
+            )
+        });
+        let vectors = self.vector_indexes.values().map(|index| {
+            (
+                CatalogKind::VectorIndex,
+                index.name.as_str(),
+                index.root_page,
+            )
+        });
+        let views = self
+            .views
+            .keys()
+            .map(|name| (CatalogKind::View, name.as_str(), NO_PAGE));
+        let triggers = self
+            .triggers
+            .keys()
+            .map(|name| (CatalogKind::Trigger, name.as_str(), NO_PAGE));
+        let stats = self
+            .stats
+            .keys()
+            .map(|table| (CatalogKind::Stats, table.as_str(), NO_PAGE));
+        let user_version = (self.user_version_oid.is_some() || self.user_version_dirty)
+            .then_some((CatalogKind::Metadata, "user_version", NO_PAGE));
+        tables
+            .chain(indexes)
+            .chain(key_indexes)
+            .chain(full_text)
+            .chain(vectors)
+            .chain(views)
+            .chain(triggers)
+            .chain(stats)
+            .chain(user_version)
+    }
+
     pub(crate) fn snapshot(&self) -> SchemaSnapshot {
         SchemaSnapshot {
             tables: self
@@ -1130,34 +1342,11 @@ pub(crate) fn decode_table_row(
     row_id: RowId,
     bytes: &[u8],
 ) -> Result<Row, FerrousDBError> {
-    let raw = decode_record(bytes)?;
-    let mut values = Vec::with_capacity(meta.schema.len());
-    let mut raw_iter = raw.into_iter();
-    for col in &meta.schema {
-        if col.is_virtual() {
-            values.push(None);
-        } else {
-            let sv = raw_iter.next().ok_or_else(|| {
-                StorageError::Corrupt(format!(
-                    "row {row_id} in table '{}' has fewer columns than schema",
-                    meta.name
-                ))
-            })?;
-            values.push(from_storage_value(sv)?);
-        }
-    }
-    let mut row = Row { id: row_id, values };
-    if meta.has_virtual() {
-        let empty = meta.empty_table();
-        let generated = Generated::virtual_of(&empty)?;
-        generated
-            .fill(&mut row.values)
-            .map_err(|err| FerrousDBError::CorruptDatabase {
-                path: String::new(),
-                reason: format!("a row of '{}' cannot be computed: {err}", meta.name),
-            })?;
-    }
-    Ok(row)
+    let virtual_gen = match meta.has_virtual() {
+        true => Some(Generated::virtual_of(meta.shell())?),
+        false => None,
+    };
+    decode_table_row_with_gen(meta, row_id, bytes, virtual_gen.as_ref())
 }
 
 /// Fetches a single row by `RowId` in $O(\log N)$ page reads.
@@ -1166,10 +1355,10 @@ pub(crate) fn table_get_row<R: PageReader>(
     meta: &TableMeta,
     row_id: RowId,
 ) -> Result<Option<Row>, FerrousDBError> {
-    let Some(bytes) = TableBTree::get(reader, meta.root_page, row_id)? else {
-        return Ok(None);
-    };
-    decode_table_row(meta, row_id, &bytes).map(Some)
+    let read = TableBTree::get_with(reader, meta.root_page, row_id, |bytes| {
+        decode_table_row(meta, row_id, bytes)
+    })?;
+    read.transpose()
 }
 
 /// Streams a window (`offset..offset+limit`) of rows from `TableBTree`.
@@ -1236,31 +1425,215 @@ pub(crate) fn decode_table_row_with_gen(
     bytes: &[u8],
     virtual_gen: Option<&Generated>,
 ) -> Result<Row, FerrousDBError> {
-    let raw = decode_record(bytes)?;
-    let mut values = Vec::with_capacity(meta.schema.len());
-    let mut raw_iter = raw.into_iter();
-    for col in &meta.schema {
-        if col.is_virtual() {
-            values.push(None);
-        } else {
-            let sv = raw_iter.next().ok_or_else(|| {
-                StorageError::Corrupt(format!(
-                    "row {row_id} in table '{}' has fewer columns than schema",
-                    meta.name
-                ))
-            })?;
-            values.push(from_storage_value(sv)?);
+    let mut row = Row {
+        id: row_id,
+        values: Vec::with_capacity(meta.schema.len()),
+    };
+    if virtual_gen.is_none() {
+        // The stored columns alone: those that are computed are left NULL.
+        decode_stored_into(meta, row_id, bytes, None, meta.has_virtual(), &mut row)?;
+        return Ok(row);
+    }
+    decode_table_row_into(meta, row_id, bytes, None, virtual_gen, &mut row)?;
+    Ok(row)
+}
+
+/// Decodes a stored record into `row`, whose buffers are used again. When
+/// `wanted` is given, only the columns it says are read: the others, and
+/// those after the ones it tells of, are left NULL and what is stored of them
+/// is not looked at. A table with `VIRTUAL` columns is given `virtual_gen`,
+/// and then all its columns are read, as those may need any.
+pub(crate) fn decode_table_row_into(
+    meta: &TableMeta,
+    row_id: RowId,
+    bytes: &[u8],
+    wanted: Option<&[bool]>,
+    virtual_gen: Option<&Generated>,
+    row: &mut Row,
+) -> Result<(), FerrousDBError> {
+    debug_assert!(virtual_gen.is_some() || !meta.has_virtual());
+    let Some(gen) = virtual_gen else {
+        return decode_stored_into(meta, row_id, bytes, wanted, false, row);
+    };
+    decode_stored_into(meta, row_id, bytes, None, true, row)?;
+    gen.fill(&mut row.values)
+        .map_err(|err| FerrousDBError::CorruptDatabase {
+            path: String::new(),
+            reason: format!("a row of '{}' cannot be computed: {err}", meta.name),
+        })
+}
+
+/// Decodes what is stored of a row into `row`, as [`decode_table_row_into`]
+/// does, and leaves NULL the columns that are computed. `computed` says
+/// whether the table has any.
+fn decode_stored_into(
+    meta: &TableMeta,
+    row_id: RowId,
+    bytes: &[u8],
+    wanted: Option<&[bool]>,
+    computed: bool,
+    row: &mut Row,
+) -> Result<(), FerrousDBError> {
+    use ferrous_storage::record::{
+        skip_record_value, REC_BLOB, REC_FALSE, REC_INT, REC_NULL, REC_REAL, REC_TEXT, REC_TRUE,
+    };
+    let corrupt = |reason: &str| FerrousDBError::from(StorageError::Corrupt(reason.into()));
+    let mut cur = 0usize;
+    let count = get_uvarint(bytes, &mut cur)? as usize;
+    if count > bytes.len() {
+        return Err(corrupt("record column count exceeds its length"));
+    }
+    row.id = row_id;
+    if row.values.len() != meta.schema.len() {
+        row.values.resize(meta.schema.len(), None);
+    }
+    let mut stored = 0usize;
+    // Past these nothing is wanted.
+    let read = wanted.map_or(meta.schema.len(), |wanted| {
+        wanted.len().min(meta.schema.len())
+    });
+    let (values, others) = row.values.split_at_mut(read);
+    for other in others {
+        if other.is_some() {
+            *other = None;
         }
     }
-    let mut row = Row { id: row_id, values };
-    if let Some(gen) = virtual_gen {
-        gen.fill(&mut row.values)
-            .map_err(|err| FerrousDBError::CorruptDatabase {
-                path: String::new(),
-                reason: format!("a row of '{}' cannot be computed: {err}", meta.name),
-            })?;
+    for (at, (col, slot)) in meta.schema.iter().zip(values).enumerate() {
+        if computed && col.is_virtual() {
+            *slot = None;
+            continue;
+        }
+        if stored == count {
+            return Err(StorageError::Corrupt(format!(
+                "row {row_id} in table '{}' has fewer columns than schema",
+                meta.name
+            ))
+            .into());
+        }
+        stored += 1;
+        let Some(&tag) = bytes.get(cur) else {
+            return Err(corrupt("truncated record column"));
+        };
+        cur += 1;
+        if wanted.is_some_and(|wanted| !wanted[at]) {
+            skip_record_value(tag, bytes, &mut cur)?;
+            *slot = None;
+            continue;
+        }
+        match tag {
+            REC_NULL => *slot = None,
+            REC_INT => {
+                let number = zigzag_decode(get_uvarint(bytes, &mut cur)?);
+                *slot = Some(DataType::Integer(number));
+            }
+            REC_FALSE => *slot = Some(DataType::Boolean(false)),
+            REC_TRUE => *slot = Some(DataType::Boolean(true)),
+            REC_REAL => {
+                let Some(raw) = bytes.get(cur..cur + 8) else {
+                    return Err(corrupt("truncated real value"));
+                };
+                cur += 8;
+                let mut real = [0u8; 8];
+                real.copy_from_slice(raw);
+                let real = Real::new(f64::from_le_bytes(real))
+                    .ok_or_else(|| corrupt("non-finite real value"))?;
+                *slot = Some(DataType::Real(real));
+            }
+            REC_TEXT | REC_BLOB => {
+                let len = get_uvarint(bytes, &mut cur)? as usize;
+                let end = cur.checked_add(len).filter(|end| *end <= bytes.len());
+                let Some(end) = end else {
+                    return Err(corrupt("truncated variable value"));
+                };
+                let raw = &bytes[cur..end];
+                cur = end;
+                if tag == REC_BLOB {
+                    *slot = Some(DataType::Blob(raw.into()));
+                    continue;
+                }
+                let text =
+                    std::str::from_utf8(raw).map_err(|_| corrupt("invalid UTF-8 in text value"))?;
+                match slot {
+                    // The text that was there gives its place to this one.
+                    Some(DataType::Text(held)) => {
+                        held.clear();
+                        held.push_str(text);
+                    }
+                    _ => *slot = Some(DataType::Text(text.to_string())),
+                }
+            }
+            other => {
+                return Err(
+                    StorageError::Corrupt(format!("unknown record value tag {other}")).into(),
+                )
+            }
+        }
     }
-    Ok(row)
+    if wanted.is_none() {
+        // What is stored after the columns that the schema has.
+        for _ in stored..count {
+            let Some(&tag) = bytes.get(cur) else {
+                return Err(corrupt("truncated record column"));
+            };
+            cur += 1;
+            skip_record_value(tag, bytes, &mut cur)?;
+        }
+        if cur != bytes.len() {
+            return Err(corrupt("trailing bytes in record"));
+        }
+    }
+    Ok(())
+}
+
+/// Gives `each` the rows of a table in the order of their ids, until it says
+/// that it has enough. A row is only lent: it is the same one each time, with
+/// the columns that `wanted` says when it is given. The rows that `quick`
+/// says a condition is not true of are left out without being read.
+pub(crate) fn table_scan_lent<R: PageReader>(
+    reader: &R,
+    meta: &TableMeta,
+    wanted: Option<&[bool]>,
+    quick: Option<&Quick>,
+    each: &mut dyn FnMut(&Row) -> Result<bool, FerrousDBError>,
+) -> Result<(), FerrousDBError> {
+    let virtual_gen = if meta.has_virtual() {
+        Some(Generated::virtual_of(meta.shell())?)
+    } else {
+        None
+    };
+    let mut scan = TableScan::new(reader, meta.root_page)?;
+    let mut row = Row {
+        id: 0,
+        values: Vec::with_capacity(meta.schema.len()),
+    };
+    // What is stored of a row tells that only where its columns are all there.
+    let quick = quick.filter(|_| virtual_gen.is_none());
+    while let Some((row_id, bytes)) = scan.next()? {
+        if quick.is_some_and(|quick| !quick.may_hold(bytes)) {
+            continue;
+        }
+        decode_table_row_into(meta, row_id, bytes, wanted, virtual_gen.as_ref(), &mut row)?;
+        if !each(&row)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Reads the row with `row_id` into `row`, whose buffers are used again, with
+/// the columns that `wanted` says when it is given. Says whether there is one.
+pub(crate) fn table_get_row_into<R: PageReader>(
+    reader: &R,
+    meta: &TableMeta,
+    row_id: RowId,
+    wanted: Option<&[bool]>,
+    virtual_gen: Option<&Generated>,
+    row: &mut Row,
+) -> Result<bool, FerrousDBError> {
+    let read = TableBTree::get_with(reader, meta.root_page, row_id, |bytes| {
+        decode_table_row_into(meta, row_id, bytes, wanted, virtual_gen, row)
+    })?;
+    read.transpose().map(|read| read.is_some())
 }
 
 /// Encodes a [`Place`] (produced by [`IndexReader::place`]) + `RowId` into the
@@ -1349,19 +1722,38 @@ pub(crate) fn index_place_exists<R: PageReader>(
     place: &Place,
     except_row_id: Option<RowId>,
 ) -> Result<bool, FerrousDBError> {
-    let (low, high) = encode_place_bounds(place);
-    let mut cur = IndexBTree::cursor_seek_ge(reader, root, &low)?;
-    while let Some(k) = cur.current(reader)? {
-        if k.as_slice() > high.as_slice() {
-            break;
+    // The two ends of what one short value has are made without a place of
+    // their own.
+    if let Place::One(value) = place {
+        let value = to_storage_value(Some(value));
+        let low = StackKeyBuf::try_encode_single_entry(&value, false, i64::MIN);
+        let high = StackKeyBuf::try_encode_single_entry(&value, false, i64::MAX);
+        if let (Some(low), Some(high)) = (low, high) {
+            return index_has_between(reader, root, low.as_slice(), high.as_slice(), except_row_id);
         }
-        let rid = decode_index_entry_rowid(&k)?;
-        if Some(rid) != except_row_id {
-            return Ok(true);
-        }
-        cur.next(reader)?;
     }
-    Ok(false)
+    let (low, high) = encode_place_bounds(place);
+    index_has_between(reader, root, &low, &high, except_row_id)
+}
+
+/// Whether an index has a key from `low` to `high` that is not of the row
+/// `except_row_id`.
+fn index_has_between<R: PageReader>(
+    reader: &R,
+    root: PageId,
+    low: &[u8],
+    high: &[u8],
+    except_row_id: Option<RowId>,
+) -> Result<bool, FerrousDBError> {
+    let mut found = false;
+    IndexBTree::for_each_from(reader, root, low, |key| {
+        if key > high {
+            return Ok::<_, FerrousDBError>(false);
+        }
+        found = Some(decode_index_entry_rowid(key)?) != except_row_id;
+        Ok(!found)
+    })?;
+    Ok(found)
 }
 
 /// Returns `RowId`s matching `(low, high)` bounds in a single-column ascending `IndexBTree`.
@@ -1447,21 +1839,15 @@ pub(crate) fn index_scan_raw_range<R: PageReader>(
     }
     let mut out = Vec::new();
     if !descending {
-        let mut cur = match low {
-            Some(lo) => IndexBTree::cursor_seek_ge(reader, root, lo)?,
-            None => IndexBTree::cursor_first(reader, root)?,
-        };
+        let mut keys = IndexScan::new(reader, root, low)?;
         while out.len() < limit {
-            let Some(k) = cur.current(reader)? else {
+            let Some(key) = keys.next()? else {
                 break;
             };
-            if let Some(hi) = high {
-                if k.as_slice() > hi {
-                    break;
-                }
+            if high.is_some_and(|high| key > high) {
+                break;
             }
-            out.push(decode_index_entry_rowid(&k)?);
-            cur.next(reader)?;
+            out.push(decode_index_entry_rowid(key)?);
         }
     } else {
         let mut cur = match high {
@@ -1619,6 +2005,17 @@ pub(crate) fn check_physical<R: PageReader>(
     verify_physical_integrity(reader).map_err(Into::into)
 }
 
+/// [`check_physical`] inside a write transaction. Its `catalog` is written on
+/// Page 1 only by [`CatalogState::flush`], at COMMIT: until then the trees it
+/// made, dropped or moved are known to `catalog` alone, so the pages are
+/// counted from it and not from what Page 1 still says.
+pub(crate) fn check_physical_of<R: PageReader>(
+    reader: &R,
+    catalog: &CatalogState,
+) -> Result<PhysicalIntegrityReport, FerrousDBError> {
+    verify_physical_integrity_of(reader, catalog.objects()).map_err(Into::into)
+}
+
 // ===========================================================================
 // Binary Catalog Meta Codecs (compact, versioned, zero JSON overhead)
 // ===========================================================================
@@ -1650,6 +2047,22 @@ fn get_byte(buf: &[u8], cur: &mut usize) -> Result<u8, FerrousDBError> {
     let b = buf[*cur];
     *cur += 1;
     Ok(b)
+}
+
+/// How many of something follow in a catalog entry. Each takes a byte or more, so a
+/// count larger than what is left of the entry is not one that was written, and is
+/// refused before room is made for that many: the count is whatever the file says.
+fn get_count(buf: &[u8], cur: &mut usize) -> Result<usize, FerrousDBError> {
+    let count = get_uvarint(buf, cur)?;
+    let left = buf.len().saturating_sub(*cur);
+    // Compared as it was read: it may not fit a `usize`.
+    if count > left as u64 {
+        return Err(StorageError::Corrupt(format!(
+            "catalog count {count} is more than the {left} bytes left of its entry"
+        ))
+        .into());
+    }
+    Ok(count as usize)
 }
 
 fn put_action(out: &mut Vec<u8>, a: Action) {
@@ -1779,12 +2192,12 @@ fn decode_table_meta(entry: CatalogEntry) -> Result<TableMeta, FerrousDBError> {
     let mut cur = 0usize;
     let next_id = zigzag_decode(get_uvarint(b, &mut cur)?);
     let row_count = get_uvarint(b, &mut cur)?;
-    let col_count = get_uvarint(b, &mut cur)? as usize;
+    let col_count = get_count(b, &mut cur)?;
     let mut schema = Vec::with_capacity(col_count);
     for _ in 0..col_count {
         let name = get_str(b, &mut cur)?;
         let data_type = get_str(b, &mut cur)?;
-        let c_count = get_uvarint(b, &mut cur)? as usize;
+        let c_count = get_count(b, &mut cur)?;
         let mut constraints = Vec::with_capacity(c_count);
         for _ in 0..c_count {
             let tag = get_byte(b, &mut cur)?;
@@ -1795,11 +2208,12 @@ fn decode_table_meta(entry: CatalogEntry) -> Result<TableMeta, FerrousDBError> {
                 4 => Constraint::ForeignKey(get_reference(b, &mut cur)?),
                 5 => Constraint::Check(get_str(b, &mut cur)?),
                 6 => {
-                    let len = get_uvarint(b, &mut cur)? as usize;
-                    let end = cur + len;
-                    if end > b.len() {
-                        return Err(StorageError::Corrupt("truncated default value".into()).into());
-                    }
+                    let len = get_uvarint(b, &mut cur)?;
+                    let end = usize::try_from(len)
+                        .ok()
+                        .and_then(|len| cur.checked_add(len))
+                        .filter(|&end| end <= b.len())
+                        .ok_or_else(|| StorageError::Corrupt("truncated default value".into()))?;
                     let mut vals = decode_record(&b[cur..end])?;
                     cur = end;
                     let sv = vals
@@ -1828,7 +2242,7 @@ fn decode_table_meta(entry: CatalogEntry) -> Result<TableMeta, FerrousDBError> {
             constraints,
         });
     }
-    let tc_count = get_uvarint(b, &mut cur)? as usize;
+    let tc_count = get_count(b, &mut cur)?;
     let mut constraints = Vec::with_capacity(tc_count);
     for _ in 0..tc_count {
         let name = get_str(b, &mut cur)?;
@@ -1836,7 +2250,7 @@ fn decode_table_meta(entry: CatalogEntry) -> Result<TableMeta, FerrousDBError> {
         let tag = get_byte(b, &mut cur)?;
         let rule = match tag {
             1 => {
-                let n = get_uvarint(b, &mut cur)? as usize;
+                let n = get_count(b, &mut cur)?;
                 let mut cols = Vec::with_capacity(n);
                 for _ in 0..n {
                     cols.push(get_str(b, &mut cur)?);
@@ -1850,7 +2264,7 @@ fn decode_table_meta(entry: CatalogEntry) -> Result<TableMeta, FerrousDBError> {
                 TableRule::ForeignKey(col, r)
             }
             4 => {
-                let n = get_uvarint(b, &mut cur)? as usize;
+                let n = get_count(b, &mut cur)?;
                 let mut cols = Vec::with_capacity(n);
                 for _ in 0..n {
                     cols.push(get_str(b, &mut cur)?);
@@ -1874,6 +2288,7 @@ fn decode_table_meta(entry: CatalogEntry) -> Result<TableMeta, FerrousDBError> {
         schema,
         constraints,
         dirty: false,
+        shell: Shell::default(),
     })
 }
 
@@ -1925,12 +2340,12 @@ fn decode_index_meta(entry: CatalogEntry) -> Result<IndexMeta, FerrousDBError> {
     let is_internal_key = (flags & 1) != 0;
     let unique = (flags & 2) != 0 || is_internal_key;
     let entry_count = get_uvarint(b, &mut cur)?;
-    let kc_len = get_uvarint(b, &mut cur)? as usize;
+    let kc_len = get_count(b, &mut cur)?;
     let mut key_columns = Vec::with_capacity(kc_len);
     for _ in 0..kc_len {
         key_columns.push(get_uvarint(b, &mut cur)? as usize);
     }
-    let k_len = get_uvarint(b, &mut cur)? as usize;
+    let k_len = get_count(b, &mut cur)?;
     let mut keys = Vec::with_capacity(k_len);
     for _ in 0..k_len {
         let tag = get_byte(b, &mut cur)?;
@@ -1982,7 +2397,7 @@ fn encode_view_meta(meta: &ViewMeta) -> CatalogEntry {
 fn decode_view_meta(entry: CatalogEntry) -> Result<ViewMeta, FerrousDBError> {
     let b = &entry.meta_blob;
     let mut cur = 0usize;
-    let n = get_uvarint(b, &mut cur)? as usize;
+    let n = get_count(b, &mut cur)?;
     let mut columns = Vec::with_capacity(n);
     for _ in 0..n {
         columns.push(get_str(b, &mut cur)?);
@@ -2041,7 +2456,7 @@ fn decode_trigger_meta(entry: CatalogEntry) -> Result<TriggerMeta, FerrousDBErro
     let mut cur = 0usize;
     let table = get_str(b, &mut cur)?;
     let kind = get_byte(b, &mut cur)?;
-    let col_n = get_uvarint(b, &mut cur)? as usize;
+    let col_n = get_count(b, &mut cur)?;
     let mut cols = Vec::with_capacity(col_n);
     for _ in 0..col_n {
         cols.push(get_str(b, &mut cur)?);
@@ -2054,7 +2469,7 @@ fn decode_trigger_meta(entry: CatalogEntry) -> Result<TriggerMeta, FerrousDBErro
             return Err(StorageError::Corrupt(format!("unknown trigger event {other}")).into());
         }
     };
-    let stmt_n = get_uvarint(b, &mut cur)? as usize;
+    let stmt_n = get_count(b, &mut cur)?;
     let mut body = Vec::with_capacity(stmt_n);
     for _ in 0..stmt_n {
         body.push(get_str(b, &mut cur)?);
@@ -2133,6 +2548,7 @@ pub(crate) fn encode_ferrous_db_v2(db: &FerrousDB) -> Result<Vec<u8>, FerrousDBE
             schema: table.schema.clone(),
             constraints: table.constraints.clone(),
             dirty: true,
+            shell: Shell::default(),
         };
         let mut kidxs = create_key_indexes_for_table(&mut tx, &meta)?;
         for kidx in &mut kidxs {
@@ -2338,6 +2754,7 @@ mod tests {
             ],
             constraints: Vec::new(),
             dirty: true,
+            shell: Shell::default(),
         };
         let mut kidxs = create_key_indexes_for_table(&mut tx, &table).unwrap();
         let mut pk_idx = kidxs.pop().unwrap();
@@ -2376,5 +2793,143 @@ mod tests {
         assert_eq!(found, vec![25]);
         let row = table_get_row(&view, t, 25).unwrap().unwrap();
         assert_eq!(row.get(1), Some(&DataType::Text("item-25".into())));
+    }
+
+    /// Reads a catalog entry of `kind` whose bytes are `blob`, as a file gives them.
+    fn read_entry(kind: CatalogKind, blob: Vec<u8>) -> Result<(), FerrousDBError> {
+        let entry = CatalogEntry {
+            object_id: 1,
+            kind,
+            name: "x".into(),
+            root_page: NO_PAGE,
+            meta_blob: blob,
+        };
+        match kind {
+            CatalogKind::Table => decode_table_meta(entry).map(drop),
+            CatalogKind::Index => decode_index_meta(entry).map(drop),
+            CatalogKind::View => decode_view_meta(entry).map(drop),
+            CatalogKind::Trigger => decode_trigger_meta(entry).map(drop),
+            other => unreachable!("an entry of kind {other:?} is not read here"),
+        }
+    }
+
+    /// Each place where a catalog entry says how many of something follow, or how
+    /// many bytes: what it is, the kind of the entry, and the bytes before it.
+    fn before_each_count() -> Vec<(&'static str, CatalogKind, Vec<u8>)> {
+        /// A number, a text or a byte of an entry.
+        enum Piece {
+            N(u64),
+            S(&'static str),
+            B(u8),
+        }
+        use Piece::{B, N, S};
+        fn bytes(pieces: &[Piece]) -> Vec<u8> {
+            let mut out = Vec::new();
+            for piece in pieces {
+                match piece {
+                    N(v) => put_uvarint(&mut out, *v),
+                    S(v) => put_str(&mut out, v),
+                    B(v) => out.push(*v),
+                }
+            }
+            out
+        }
+        use CatalogKind::{Index, Table, Trigger, View};
+        // A table starts with its next id and its count of rows, an index with its
+        // table, its type, its flags and its count of entries, and a trigger with its
+        // table and its event.
+        vec![
+            ("the columns of a table", Table, bytes(&[N(0), N(0)])),
+            (
+                "the constraints of a column",
+                Table,
+                bytes(&[N(0), N(0), N(1), S("a"), S("INTEGER")]),
+            ),
+            (
+                "the bytes of a default value",
+                Table,
+                bytes(&[N(0), N(0), N(1), S("a"), S("INTEGER"), N(1), B(6)]),
+            ),
+            (
+                "the constraints of a table",
+                Table,
+                bytes(&[N(0), N(0), N(0)]),
+            ),
+            (
+                "the columns of a UNIQUE",
+                Table,
+                bytes(&[N(0), N(0), N(0), N(1), S(""), B(1)]),
+            ),
+            (
+                "the columns of a PRIMARY KEY",
+                Table,
+                bytes(&[N(0), N(0), N(0), N(1), S(""), B(4)]),
+            ),
+            (
+                "the key columns of an index",
+                Index,
+                bytes(&[S("t"), B(1), B(0), N(0)]),
+            ),
+            (
+                "the keys of an index",
+                Index,
+                bytes(&[S("t"), B(1), B(0), N(0), N(0)]),
+            ),
+            ("the columns of a view", View, Vec::new()),
+            ("the columns of a trigger", Trigger, bytes(&[S("t"), B(2)])),
+            (
+                "the statements of a trigger",
+                Trigger,
+                bytes(&[S("t"), B(1), N(0)]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_count_that_its_catalog_entry_cannot_hold_is_refused() {
+        // The largest first: room for that many cannot even be asked for, so before
+        // the count was looked at this was a panic and not the end of the process.
+        for count in [u64::MAX, 1 << 40, 1 << 20, 3] {
+            for (what, kind, mut blob) in before_each_count() {
+                put_uvarint(&mut blob, count);
+                // Fewer bytes follow than the count says, whatever it counts.
+                blob.extend_from_slice(&[0, 0]);
+                let err = read_entry(kind, blob)
+                    .expect_err(&format!("{count} for {what} was read from two bytes"));
+                assert!(
+                    matches!(err, FerrousDBError::CorruptDatabase { .. }),
+                    "{count} for {what}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_count_that_its_catalog_entry_holds_is_read() {
+        // Three columns of a view with the shortest names there are, then its query.
+        let entry = CatalogEntry {
+            object_id: 1,
+            kind: CatalogKind::View,
+            name: "v".into(),
+            root_page: NO_PAGE,
+            meta_blob: vec![3, 0, 0, 0, 0],
+        };
+        let view = decode_view_meta(entry).unwrap().view;
+        assert_eq!(view.columns, vec![String::new(); 3]);
+
+        // Each of these is as short as what it counts can be, and is all that is left.
+        let table = [0, 0, 0, 1, 0, 1, 2, 0, 0];
+        let entry = CatalogEntry {
+            object_id: 1,
+            kind: CatalogKind::Table,
+            name: "t".into(),
+            root_page: NO_PAGE,
+            meta_blob: table.to_vec(),
+        };
+        let table = decode_table_meta(entry).unwrap();
+        assert_eq!(
+            table.constraints[0].rule,
+            TableRule::Unique(vec![String::new(); 2])
+        );
     }
 }
