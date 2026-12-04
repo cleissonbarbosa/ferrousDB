@@ -5,14 +5,45 @@ paged B+Tree + Write-Ahead Log (WAL) storage engine. Organized as a Cargo worksp
 
 - `ferrous_storage` ([crates/ferrous-storage/](crates/ferrous-storage)) — Format v2 paged storage engine (VFS, 4 KiB slotted pages with CRC-32C, Clock-Sweep buffer pool, binary WAL with multi-reader Snapshot Isolation & WAL-frame replication, XChaCha20-Poly1305 encryption at rest, async I/O, on-disk `TableBTree` & `IndexBTree`, persistent `SystemCatalog`)
 - `ferrous_db` (root crate) — SQL parser, cost-based planner (`ANALYZE`), Volcano streaming executor, advanced relational engine (CTEs, set ops, subqueries, window functions), optimistic MVCC (`BEGIN CONCURRENT`), CDC, Full-Text Search (BM25), Vector Search (HNSW), and public `Database` / `Connection` / `AsyncDatabase` APIs
-- `ferrousdb` ([crates/ferrous-cli/](crates/ferrous-cli)) — interactive command-line shell (`--json`, `--read-only`, `--mcp`, `--mcp-config`, safety limits, `.preview`, `.restore`, `.branch`, `.diff`)
+- `ferrousdb` ([crates/ferrous-cli/](crates/ferrous-cli)) — interactive command-line shell (`--json`, `--read-only`, `--mcp`, `--mcp-config`, `--pgwire`, `--from-sqlite`, safety limits, `.preview`, `.history`, `.undo`, `.restore`, `.branch`, `.diff`, `.import-sqlite`)
 - `ferrous_mcp` ([crates/ferrous-mcp/](crates/ferrous-mcp)) — Model Context Protocol (MCP `2026-07-28` stateless & legacy) stdio server
-- `ferrous_ffi` ([crates/ferrous-ffi/](crates/ferrous-ffi)) — stable C-ABI (`cdylib`/`staticlib`) with `include/ferrousdb.h` and Python bindings ([packaging/python/](packaging/python))
-- `ferrous_wasm` ([crates/ferrous-wasm/](crates/ferrous-wasm)) — `wasm32-unknown-unknown` runtime, browser OPFS/IndexedDB bridge, and npm package ([packaging/npm/](packaging/npm))
+- `ferrous_pgwire` ([crates/ferrous-pgwire/](crates/ferrous-pgwire)) — zero-dependency PostgreSQL Wire Protocol v3 server (`ferrousdb --pgwire 127.0.0.1:5432`)
+- `ferrous_ffi` ([crates/ferrous-ffi/](crates/ferrous-ffi)) — stable C-ABI (`cdylib`/`staticlib`) with `include/ferrousdb.h` and Python PEP 249 DB-API 2.0 + LangGraph `FerrousSaver` package ([packaging/python/](packaging/python))
+- `ferrous_wasm` ([crates/ferrous-wasm/](crates/ferrous-wasm)) — `wasm32-unknown-unknown` runtime, browser OPFS/IndexedDB bridge, and npm package with `better-sqlite3`-compatible persistence & Drizzle ORM adapter ([packaging/npm/](packaging/npm))
 - `ferrousdb-gui` ([gui/](gui)) — desktop client with its interface in Portuguese
 
-> [!CAUTION]
-> This project is only for educational purposes. It is not recommended for production.
+> [!NOTE]
+> **Status: Early Beta (Pre-1.0).** FerrousDB's Format v2 storage engine is tested continuously with deterministic power-loss/torn-write simulation (DST), libFuzzer targets, and 724 differential SQLite compatibility tests (`0` crashes). APIs and minor on-disk metadata extensions may still evolve before `1.0`.
+
+## Why FerrousDB for AI Agents & Local-First Apps
+
+```sh
+# 1. Import an existing SQLite database in one command
+ferrousdb --from-sqlite app.sqlite app.ferrous
+
+# 2. Preview a risky change before it touches disk, with engine-enforced guardrails
+ferrousdb --require-where --no-drop --max-rows 100 app.ferrous
+sql> .preview UPDATE users SET role = 'member' WHERE active = false;
+sql> DELETE FROM users;
+Error: Limit exceeded: DELETE without WHERE is disallowed by connection limits
+Hint: Add a WHERE clause to restrict affected rows, or re-open without --require-where.
+
+# 3. Experiment on an isolated branch, inspect the diff, and 3-way merge back to main
+sql> .branch create migration-test
+sql> .branch switch migration-test
+sql> ALTER TABLE users ADD COLUMN verified BOOLEAN DEFAULT FALSE;
+sql> .diff main migration-test
+sql> .branch switch main
+sql> .branch merge migration-test --preview
+sql> .branch merge migration-test
+
+# 4. Inspect audited writes and surgically undo mistakes step-by-step
+sql> .history 10
+sql> .undo 1
+
+# 5. Connect any PostgreSQL client/ORM (psql, DBeaver, Drizzle, Prisma, SQLAlchemy)
+ferrousdb --pgwire 127.0.0.1:5432 app.ferrous
+```
 
 ## Features
 
@@ -51,8 +82,8 @@ paged B+Tree + Write-Ahead Log (WAL) storage engine. Organized as a Cargo worksp
   `subscribe_cdc_bounded`), physical WAL frame replication (`export_wal_frames_since` /
   `apply_wal_frames`), pluggable `DynVfsBackend` (`Database::open_with_vfs`), and runtime-agnostic
   `AsyncDatabase` + `AsyncVfs`.
-- **AI-Agent Safety & Tooling:** structured `Diagnostic` (`code`, `location`, actionable `hint`, Levenshtein `suggestions`, 100% hint coverage on *Not supported* SQLite refusals), NDJSON `--json` & `--read-only` CLI modes, MCP stdio server (`ferrousdb --mcp`), engine-enforced `ExecutionLimits` (`--require-where`, `--no-drop`, `--no-write`, `--no-schema`, `--max-rows`), savepoint `preview` with volatile-function detection, Format v2 restore points (`undo`), `.branch` / `.diff`, hybrid FTS + Vector RRF search (`Connection::hybrid_search`), [llms.txt](llms.txt), and Agent Skill ([skills/ferrousdb/SKILL.md](skills/ferrousdb/SKILL.md)).
-- **Ecosystem & Library:** C-ABI (`crates/ferrous-ffi`, with prepared statements, BLOBs, limits, preview, restore points & JSON diagnostics), Python package (`packaging/python`), paged WebAssembly runtime (`crates/ferrous-wasm`) & npm package (`packaging/npm`), statement parameters, fast-path prepared statements, batch row edits, integrity check and database copy.
+- **AI-Agent Safety & Tooling:** structured `Diagnostic` (`code`, `location`, actionable `hint`, Levenshtein `suggestions`, 100% hint coverage on *Not supported* SQLite refusals), NDJSON `--json` & `--read-only` CLI modes, MCP stdio server (`ferrousdb --mcp`), PostgreSQL v3 wire server (`ferrousdb --pgwire`), pure-Rust SQLite 3 importer (`--from-sqlite` / `.import-sqlite`), engine-enforced `ExecutionLimits` (`--require-where`, `--no-drop`, `--no-write`, `--no-schema`, `--max-rows`), savepoint `preview` with volatile-function detection, step-level audit trail (`PRAGMA audit_log`, `.history`, `.undo`, MCP `history`/`undo`), Format v2 restore points, `.branch` / `.diff` / `.branch merge` (3-way conflict detection) + page-level `CowOverlayVfs` (`Database::open_cow_branch`), hybrid FTS + Vector RRF search (`Connection::hybrid_search`), [llms.txt](llms.txt), and Agent Skill ([skills/ferrousdb/SKILL.md](skills/ferrousdb/SKILL.md)).
+- **Ecosystem & Library:** C-ABI (`crates/ferrous-ffi`), Python PEP 249 DB-API 2.0 + LangGraph `FerrousSaver` ([packaging/python](packaging/python)), paged WebAssembly runtime (`crates/ferrous-wasm`) & npm package with `better-sqlite3`-style persistence & Drizzle ORM adapter ([packaging/npm](packaging/npm)), Homebrew formula ([packaging/homebrew/ferrousdb.rb](packaging/homebrew/ferrousdb.rb)), curl installer ([packaging/install.sh](packaging/install.sh)), and `cargo-binstall` metadata.
 - **GUI:** grid to sort, filter and edit rows, with changes reviewed as SQL before they
   are written; SQL editor; schema editor and diagram; views; import and export of CSV,
   JSON and SQL.

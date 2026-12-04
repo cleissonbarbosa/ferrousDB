@@ -42,13 +42,24 @@ fn main() -> ExitCode {
             json,
             read_only,
             mcp,
+            pgwire,
+            from_sqlite,
             limits,
         } => thread::scope(|scope| {
             let run = || {
                 if mcp {
                     run_mcp(&database, read_only, limits.clone())
+                } else if let Some(addr) = pgwire.as_deref() {
+                    run_pgwire(&database, addr, read_only, limits.clone())
                 } else {
-                    run(&database, &commands, json, read_only, limits.clone())
+                    run(
+                        &database,
+                        &commands,
+                        json,
+                        read_only,
+                        from_sqlite.as_deref(),
+                        limits.clone(),
+                    )
                 }
             };
             let thread = thread::Builder::new()
@@ -62,6 +73,46 @@ fn main() -> ExitCode {
                 Err(_) => run(),
             }
         }),
+    }
+}
+
+fn run_pgwire(database: &Path, addr: &str, read_only: bool, limits: ExecutionLimits) -> ExitCode {
+    let db = match open_database(database, read_only) {
+        Ok(db) => db,
+        Err(err) => {
+            error_line(&format!("Error: {}", err));
+            return ExitCode::FAILURE;
+        }
+    };
+    let db_name = database
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ferrousdb")
+        .to_string();
+    let cfg = ferrous_pgwire::PgWireConfig {
+        limits,
+        database_name: db_name,
+        enable_audit: !read_only,
+    };
+    let server = match ferrous_pgwire::PgWireServer::bind(db, addr, cfg) {
+        Ok(s) => s,
+        Err(err) => {
+            error_line(&format!("Error: failed to bind pgwire on {addr}: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Ok(bound) = server.local_addr() {
+        eprintln!(
+            "FerrousDB pgwire listening on {bound} ({})",
+            database.display()
+        );
+    }
+    match server.serve() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            error_line(&format!("Error: {err}"));
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -92,9 +143,10 @@ fn run(
     commands: &[String],
     json_mode: bool,
     read_only: bool,
+    from_sqlite: Option<&Path>,
     limits: ExecutionLimits,
 ) -> ExitCode {
-    let db = match open(database, read_only, limits) {
+    let mut db = match open(database, read_only, limits) {
         Ok(db) => db,
         Err(err) => {
             if json_mode {
@@ -110,6 +162,55 @@ fn run(
             return ExitCode::FAILURE;
         }
     };
+    if let Some(sqlite_path) = from_sqlite {
+        match db.import_sqlite_file(sqlite_path) {
+            Ok(report) => {
+                if json_mode {
+                    let line = json!({
+                        "ok": true,
+                        "kind": "command",
+                        "command": "--from-sqlite",
+                        "report": report,
+                    })
+                    .to_string();
+                    let _ = Output::default().line(&line);
+                } else {
+                    let _ = Output::default().line(&format!(
+                        "Imported SQLite '{}': {} table(s), {} row(s) copied ({} failed), {} index(es), {} view(s), {} trigger(s)",
+                        sqlite_path.display(),
+                        report.tables_created,
+                        report.rows_copied,
+                        report.rows_failed,
+                        report.indexes_created,
+                        report.views_created,
+                        report.triggers_created,
+                    ));
+                    for w in &report.warnings {
+                        let _ = Output::default().line(&format!("  Warning: {w}"));
+                    }
+                }
+                if commands.is_empty() {
+                    return ExitCode::SUCCESS;
+                }
+            }
+            Err(err) => {
+                let diag = db.diagnose(&err, None);
+                if json_mode {
+                    let line = json!({ "ok": false, "kind": "error", "error": diag }).to_string();
+                    let _ = Output::default().line(&line);
+                } else {
+                    error_line(&format!("Error: {}", diag.message));
+                    if let Some(hint) = &diag.hint {
+                        error_line(&format!("Hint: {}", hint));
+                    }
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if !read_only {
+        db.enable_audit("cli", 50);
+    }
     let result = match commands {
         [] => run_session(db, database, json_mode),
         _ => run_commands(db, commands, json_mode),
@@ -129,13 +230,7 @@ fn run(
     }
 }
 
-/// Opens the database, which may not exist yet (unless `read_only` is set).
-fn open(
-    database: &Path,
-    read_only: bool,
-    limits: ExecutionLimits,
-) -> Result<Connection, FerrousDBError> {
-    // Said now rather than by the first change, when the work is done.
+fn open_database(database: &Path, read_only: bool) -> Result<Database, FerrousDBError> {
     let directory = database.parent().unwrap_or(Path::new(""));
     if !directory.as_os_str().is_empty() && !directory.is_dir() {
         return Err(FerrousDBError::IoError(io::Error::new(
@@ -147,7 +242,16 @@ fn open(
         read_only,
         ..OpenOptions::default()
     };
-    Ok(Database::open_with(database, options)?.connect_with_limits(limits))
+    Database::open_with(database, options)
+}
+
+/// Opens the database, which may not exist yet (unless `read_only` is set).
+fn open(
+    database: &Path,
+    read_only: bool,
+    limits: ExecutionLimits,
+) -> Result<Connection, FerrousDBError> {
+    Ok(open_database(database, read_only)?.connect_with_limits(limits))
 }
 
 /// Runs the standard input. Errors in statements are part of the session and

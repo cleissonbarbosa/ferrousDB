@@ -78,6 +78,10 @@ impl Dialect for FerrousDialect {
         GenericDialect.supports_match_recognize()
     }
 
+    fn supports_filter_during_aggregation(&self) -> bool {
+        true
+    }
+
     fn supports_start_transaction_modifier(&self) -> bool {
         GenericDialect.supports_start_transaction_modifier()
     }

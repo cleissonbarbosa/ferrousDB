@@ -534,6 +534,41 @@ impl Shell {
         match commands::parse(line) {
             Ok(Command::Quit) => Ok(Flow::Quit),
             Ok(Command::Read(path)) => self.read_file(source, path),
+            Ok(Command::ImportSqlite(path)) => {
+                match self.db.import_sqlite_file(std::path::Path::new(path)) {
+                    Ok(report) => {
+                        if self.json {
+                            let line = json!({
+                                "ok": true,
+                                "kind": "command",
+                                "command": ".import-sqlite",
+                                "report": report,
+                            })
+                            .to_string();
+                            self.out.line(&line)?;
+                        } else {
+                            self.out.line(&format!(
+                            "Imported SQLite '{}': {} table(s), {} row(s) copied ({} failed), {} index(es), {} view(s), {} trigger(s)",
+                            path,
+                            report.tables_created,
+                            report.rows_copied,
+                            report.rows_failed,
+                            report.indexes_created,
+                            report.views_created,
+                            report.triggers_created,
+                        ))?;
+                            for w in &report.warnings {
+                                self.out.line(&format!("  Warning: {w}"))?;
+                            }
+                        }
+                        Ok(Flow::Continue)
+                    }
+                    Err(err) => {
+                        let diag = self.db.diagnose(&err, None);
+                        self.report_diag(source, source.line..=source.line, diag)
+                    }
+                }
+            }
             Ok(Command::Analyze(table)) => {
                 let sql = match table {
                     Some(name) => format!("ANALYZE {}", ferrous_db::sql_name(name)),
@@ -634,6 +669,58 @@ impl Shell {
                             } else {
                                 self.out
                                     .line(&format!("Switched to branch '{}'", info.name))?;
+                            }
+                            Ok(Flow::Continue)
+                        }
+                        Err(err) => {
+                            let diag = self.db.diagnose(&err, None);
+                            self.report_diag(source, source.line..=source.line, diag)
+                        }
+                    },
+                    BranchAction::Merge {
+                        name,
+                        strategy,
+                        preview,
+                    } => match self.db.branch_merge(name, strategy, preview) {
+                        Ok(report) => {
+                            let conflict_fail = !report.applied && !report.preview;
+                            if conflict_fail {
+                                self.failed = true;
+                            }
+                            if self.json {
+                                let line = json!({
+                                    "ok": !conflict_fail,
+                                    "kind": "command",
+                                    "command": ".branch",
+                                    "action": "merge",
+                                    "merge": report,
+                                })
+                                .to_string();
+                                self.out.line(&line)?;
+                            } else {
+                                let status = if report.preview {
+                                    "preview"
+                                } else if report.applied {
+                                    "applied"
+                                } else {
+                                    "aborted (conflicts)"
+                                };
+                                self.out.line(&format!(
+                                    "Merge '{}' -> '{}' [{}]: {} schema change(s), {} row change(s), {} conflict(s)",
+                                    report.source,
+                                    report.target,
+                                    status,
+                                    report.schema_changes.len(),
+                                    report.row_changes.len(),
+                                    report.conflicts.len(),
+                                ))?;
+                                for c in &report.conflicts {
+                                    self.out
+                                        .line(&format!("  CONFLICT [{}]: {}", c.kind, c.detail))?;
+                                }
+                            }
+                            if conflict_fail && self.strict {
+                                return Ok(Flow::Quit);
                             }
                             Ok(Flow::Continue)
                         }
@@ -744,6 +831,68 @@ impl Shell {
                     self.out.print(commands::HELP)?;
                 }
                 Ok(Flow::Continue)
+            }
+            Ok(Command::History(limit)) => {
+                let cap = limit.unwrap_or(20);
+                match self.db.audit_history(Some(cap)) {
+                    Ok(entries) => {
+                        if self.json {
+                            let line = json!({
+                                "ok": true,
+                                "kind": "command",
+                                "command": ".history",
+                                "entries": entries,
+                            })
+                            .to_string();
+                            self.out.line(&line)?;
+                        } else if entries.is_empty() {
+                            self.out.line("(no audit history)")?;
+                        } else {
+                            for e in entries {
+                                self.out.line(&format!(
+                                    "#{} [{}] ({}) rows={} {}",
+                                    e.id, e.status, e.actor, e.rows_affected, e.sql
+                                ))?;
+                            }
+                        }
+                        Ok(Flow::Continue)
+                    }
+                    Err(err) => {
+                        let diag = self.db.diagnose(&err, None);
+                        self.report_diag(source, source.line..=source.line, diag)
+                    }
+                }
+            }
+            Ok(Command::Undo(target)) => {
+                use commands::UndoTarget;
+                let res = match target {
+                    UndoTarget::Steps(n) => self.db.undo_steps(n),
+                    UndoTarget::StepId(id) => self.db.undo_to(id),
+                };
+                match res {
+                    Ok(entry) => {
+                        if self.json {
+                            let line = json!({
+                                "ok": true,
+                                "kind": "command",
+                                "command": ".undo",
+                                "undone_step": entry,
+                            })
+                            .to_string();
+                            self.out.line(&line)?;
+                        } else {
+                            self.out.line(&format!(
+                                "Undid back to before step #{}: {}",
+                                entry.id, entry.sql
+                            ))?;
+                        }
+                        Ok(Flow::Continue)
+                    }
+                    Err(err) => {
+                        let diag = self.db.diagnose(&err, None);
+                        self.report_diag(source, source.line..=source.line, diag)
+                    }
+                }
             }
             Ok(Command::Tables) => {
                 let text = commands::tables(&self.db);

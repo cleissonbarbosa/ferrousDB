@@ -4,6 +4,7 @@ pub mod async_io;
 pub mod btree;
 pub mod catalog;
 pub mod checksum;
+pub mod cow;
 pub mod crypto;
 pub mod error;
 pub mod page;
@@ -20,6 +21,7 @@ pub use btree::{IndexBTree, IndexCursor, TableBTree, TableCursor};
 pub use catalog::{
     verify_physical_integrity, CatalogEntry, CatalogKind, PhysicalIntegrityReport, SystemCatalog,
 };
+pub use cow::CowOverlayVfs;
 pub use crypto::{
     chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, xchacha20_poly1305_decrypt,
     xchacha20_poly1305_encrypt, EncryptedVfs,

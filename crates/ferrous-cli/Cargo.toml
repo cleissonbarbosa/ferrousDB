@@ -15,5 +15,14 @@ test = false
 [dependencies]
 ferrous_db.workspace = true
 ferrous_mcp.workspace = true
+ferrous_pgwire.workspace = true
 serde_json.workspace = true
 sqlparser.workspace = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/ferrousdb-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "ferrousdb{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"

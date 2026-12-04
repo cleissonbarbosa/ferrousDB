@@ -268,6 +268,26 @@ fn check_constraints(tables: &HashMap<String, Table>, table: &Table, problems: &
                     _ => Err("a column of it is not there".to_string()),
                 }
             }
+            TableRule::PrimaryKey(columns) => {
+                let positions = columns.iter().map(|column| table.position(column));
+                match positions.collect::<Option<Vec<usize>>>() {
+                    Some(positions) if !positions.is_empty() => {
+                        let mut seen: HashSet<Vec<&DataType>> = HashSet::new();
+                        let broken: Vec<bool> = (table.rows.iter())
+                            .map(|row| {
+                                let key = positions.iter().map(|at| row.get(*at));
+                                match key.collect::<Option<Vec<&DataType>>>() {
+                                    None => true,
+                                    Some(key) => !seen.insert(key),
+                                }
+                            })
+                            .collect();
+                        let mut broken = broken.into_iter();
+                        Ok(in_rows(table, |_| broken.next().unwrap_or_default()))
+                    }
+                    _ => Err("a column of it is not there".to_string()),
+                }
+            }
             TableRule::Check(text) => broken_check(table, text),
             TableRule::ForeignKey(column, to) => broken_reference(tables, table, column, to),
         };
@@ -386,5 +406,6 @@ fn broken_rows(
             })
         }
         Constraint::Check(text) => broken_check(table, text)?,
+        Constraint::AutoIncrement => None,
     })
 }

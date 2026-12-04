@@ -198,3 +198,11 @@ export class FerrousDatabase {
     }
   }
 }
+
+export {
+  BetterFerrousDatabase,
+  BetterStatement,
+  bindSql,
+  openDatabase,
+} from "./better_sqlite3.mjs";
+export { createDrizzleProxy, createFerrousDrizzleDriver } from "./drizzle.mjs";

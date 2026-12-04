@@ -649,7 +649,10 @@ fn those_that_make_no_sense_are_refused() {
             does("UPDATE log SET id = 1 WHERE nope = 1"),
             "Column 'nope' not found",
         ),
-        (does("UPDATE log SET id = 1 FROM items"), "FROM in UPDATE"),
+        (
+            does("UPDATE log SET id = 1 FROM items"),
+            "A trigger can only INSERT, UPDATE and DELETE",
+        ),
         (does("DELETE FROM nope"), "Table 'nope' not found"),
         (does("DELETE FROM log WHERE id = ?"), "parameter"),
         (does("DELETE FROM log WHERE what = $$x$$"), "Parse error"),

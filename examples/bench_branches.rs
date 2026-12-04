@@ -102,6 +102,45 @@ fn main() {
     println!("Avg branch switch back:{:.2} ms", avg_ms(switch_back_total));
     println!("Avg branch delete:     {:.2} ms", avg_ms(delete_total));
 
+    // Also measure O(dirty pages) CoW overlay branching on the same 10 MiB base file.
+    conn.checkpoint(CheckpointMode::Truncate).unwrap();
+    let cow_start = Instant::now();
+    let mut cow_dirty_pages = 0usize;
+    let mut cow_delta_bytes = 0u64;
+    for i in 0..CYCLES {
+        let delta = dir.join(format!("cow_{i}.delta"));
+        let (cow_db, overlay) =
+            Database::open_cow_branch(&db_path, &delta, ferrous_db::OpenOptions::default())
+                .unwrap();
+        let mut cow_conn = cow_db.connect();
+        let _ = cow_conn.query("SELECT id FROM docs WHERE id = 1").unwrap();
+        cow_conn
+            .execute_with(
+                "UPDATE docs SET payload = ? WHERE id = 1",
+                [format!("cow-{i}")],
+            )
+            .unwrap();
+        cow_conn.checkpoint(CheckpointMode::Truncate).unwrap();
+        cow_dirty_pages = overlay.dirty_page_count();
+        cow_delta_bytes = overlay.delta_bytes().unwrap_or(0);
+        drop(cow_conn);
+        drop(cow_db);
+        let _ = fs::remove_file(&delta);
+        let _ = fs::remove_file(dir.join(format!("cow_{i}.delta.cow_{i}.cow.ferrous.wal")));
+    }
+    let cow_wall = cow_start.elapsed();
+    println!(
+        "--- {} CoW overlay cycles on {:.2} MiB DB ---",
+        CYCLES, db_mb
+    );
+    println!(
+        "Total wall time:       {:.2} s (avg {:.2} ms/cycle, {} dirty pages, {:.1} KiB delta)",
+        cow_wall.as_secs_f64(),
+        cow_wall.as_secs_f64() * 1000.0 / (CYCLES as f64),
+        cow_dirty_pages,
+        cow_delta_bytes as f64 / 1024.0
+    );
+
     drop(conn);
     drop(db);
     let _ = fs::remove_dir_all(&dir);

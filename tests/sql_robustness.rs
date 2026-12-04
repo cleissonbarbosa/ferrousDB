@@ -826,7 +826,9 @@ fn is_satisfied(db: &FerrousDB, table: &Table, column: &str, constraint: &Constr
                 keys.any(|row| referenced.value(row, &to.column) == Some(value))
             })
         }),
-        Constraint::Default(_) | Constraint::DefaultExpression(_) => true,
+        Constraint::Default(_) | Constraint::DefaultExpression(_) | Constraint::AutoIncrement => {
+            true
+        }
         // What a query computes from each row is what the row has.
         Constraint::Generated(expression) | Constraint::Virtual(expression) => {
             let name = ferrous_db::sql_name(&table.name);
@@ -1611,7 +1613,6 @@ fn a_delete_with_an_unknown_clause_is_refused() {
 #[test]
 fn an_update_with_an_unknown_clause_is_refused() {
     assert_refused(&[
-        "UPDATE t SET a = 5 FROM u",
         "UPDATE t SET a = 5 RETURNING a",
         "UPDATE t JOIN u ON t.a = u.a SET a = 5",
         "UPDATE t SET a = 5 LIMIT 1",
@@ -1651,7 +1652,6 @@ fn a_select_with_an_unknown_clause_is_refused() {
         "SELECT *",
         "SELECT COUNT(a)",
         "SELECT MEDIAN(a) FROM t",
-        "SELECT COUNT(*) FILTER (WHERE a = 1) FROM t",
         "SELECT a, COUNT(*) FROM t",
         "SELECT a FROM t GROUP BY b",
         "SELECT DISTINCT ON (a) * FROM t",
@@ -1698,10 +1698,8 @@ fn a_create_table_that_cannot_be_honoured_is_refused() {
         "CREATE TABLE d",
         "CREATE TABLE d ()",
         "CREATE TABLE d (a INT, a TEXT)",
-        "CREATE TABLE d AS SELECT * FROM t",
         "CREATE TABLE d (a INT) AS SELECT a FROM t",
         "CREATE TABLE d LIKE t",
-        "CREATE TEMPORARY TABLE d (a INT)",
         "CREATE EXTERNAL TABLE d (a INT) STORED AS PARQUET LOCATION 'x'",
         "CREATE OR REPLACE TABLE t (a INT)",
         "CREATE TABLE d (a INT DEFAULT 'x')",

@@ -268,7 +268,15 @@ impl<V: Vfs> Drop for Wal<V> {
     }
 }
 
+/// Takes the shared lock that tells other processes this one has the WAL open.
+///
+/// Not where locks are mandatory, as on Windows: a shared lock there stops every
+/// write to the file, the holder's included, so the WAL could not be written. There
+/// a checkpoint does not see the other processes, as before this lock was added.
 fn acquire_wal_shared<F: VfsFile>(file: &F) -> Result<()> {
+    if file.locks_are_mandatory() {
+        return Ok(());
+    }
     #[cfg(target_arch = "wasm32")]
     {
         match file.lock_shared() {
@@ -299,19 +307,27 @@ fn acquire_wal_shared<F: VfsFile>(file: &F) -> Result<()> {
 
 /// Restores the WAL presence shared lock when dropped.
 struct WalExclusiveGuard<'a, F: VfsFile> {
-    file: &'a F,
+    /// `None` where locks are mandatory: no lock was taken, and none is given back.
+    file: Option<&'a F>,
 }
 
 impl<'a, F: VfsFile> WalExclusiveGuard<'a, F> {
     fn try_acquire(file: &'a F) -> Result<Option<Self>> {
+        // Nobody holds the presence lock there (see `acquire_wal_shared`), and an
+        // exclusive lock would stop the reads of other processes.
+        if file.locks_are_mandatory() {
+            return Ok(Some(Self { file: None }));
+        }
         let _ = file.unlock();
         match file.try_lock_exclusive() {
-            Ok(true) => Ok(Some(Self { file })),
+            Ok(true) => Ok(Some(Self { file: Some(file) })),
             Ok(false) => {
                 let _ = acquire_wal_shared(file);
                 Ok(None)
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Ok(Some(Self { file })),
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                Ok(Some(Self { file: Some(file) }))
+            }
             Err(err) => {
                 let _ = acquire_wal_shared(file);
                 Err(err.into())
@@ -322,8 +338,10 @@ impl<'a, F: VfsFile> WalExclusiveGuard<'a, F> {
 
 impl<F: VfsFile> Drop for WalExclusiveGuard<'_, F> {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
-        let _ = acquire_wal_shared(self.file);
+        if let Some(file) = self.file {
+            let _ = file.unlock();
+            let _ = acquire_wal_shared(file);
+        }
     }
 }
 

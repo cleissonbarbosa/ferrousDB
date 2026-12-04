@@ -13,5 +13,6 @@ pub(crate) mod integrity;
 pub(crate) mod paged;
 pub(crate) mod paged_dml;
 pub(crate) mod safety;
+pub(crate) mod sqlite_import;
 pub(crate) mod transaction;
 pub(crate) mod undo;

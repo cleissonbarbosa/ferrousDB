@@ -129,7 +129,7 @@ fn a_new_column_that_needs_a_value_is_refused_when_there_are_rows() {
                 "ALTER TABLE people ADD COLUMN name INT",
                 "already has a column 'name'",
             ),
-            ("ALTER TABLE people ADD COLUMN x DATE", "DATE"),
+            ("ALTER TABLE people ADD COLUMN x NUMERIC", "NUMERIC"),
             (
                 "ALTER TABLE people ADD COLUMN x INT AFTER y",
                 "'y' not found",
@@ -761,7 +761,7 @@ fn what_cannot_be_done_is_refused() {
             ),
             (
                 "ALTER TABLE people ADD CONSTRAINT k PRIMARY KEY (name)",
-                "A PRIMARY KEY with a name",
+                "more than one PRIMARY KEY",
             ),
             (
                 "ALTER TABLE people DROP CONSTRAINT k",

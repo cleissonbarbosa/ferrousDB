@@ -63,7 +63,7 @@ fn json_mode_emits_ndjson_for_ddl_dml_query_commands_and_errors() {
         .unwrap();
         writeln!(stdin, ".tables").unwrap();
         writeln!(stdin, "SELECT * FROM usrs;").unwrap();
-        writeln!(stdin, "CREATE TEMP TABLE scratch (a INTEGER);").unwrap();
+        writeln!(stdin, "CREATE TABLE prices (amt DECIMAL(10, 2));").unwrap();
     }
 
     let output = child.wait_with_output().unwrap();
@@ -130,10 +130,7 @@ fn json_mode_emits_ndjson_for_ddl_dml_query_commands_and_errors() {
     // 6. Refused SQLite clause with hint
     assert_eq!(lines[5]["ok"], false);
     assert_eq!(lines[5]["error"]["code"], "FERROUS_ERR_SYNTAX");
-    assert!(lines[5]["error"]["hint"]
-        .as_str()
-        .unwrap()
-        .contains("Temporary tables are not supported"));
+    assert!(lines[5]["error"]["hint"].as_str().unwrap().contains("REAL"));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -205,16 +202,13 @@ fn text_mode_prints_hint_on_its_own_line_keeping_error_message_intact() {
     let out = bin()
         .arg(&db)
         .arg("-c")
-        .arg("CREATE TEMP TABLE tmp (a INTEGER)")
+        .arg("CREATE TABLE prices (amt DECIMAL(10, 2))")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8(out.stderr).unwrap();
     let lines: Vec<&str> = stderr.lines().collect();
-    assert_eq!(
-        lines[0],
-        "Error: Parse error: TEMPORARY in CREATE TABLE is not supported"
-    );
+    assert_eq!(lines[0], "Error: Unsupported column type 'DECIMAL(10,2)'");
     assert!(
         lines.get(1).is_some_and(|l| l.starts_with("Hint: ")),
         "expected Hint line after Error line, got: {stderr:?}"

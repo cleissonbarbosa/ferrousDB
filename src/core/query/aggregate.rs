@@ -5,6 +5,7 @@ use std::{borrow::Cow, cmp::Ordering, collections::HashSet};
 use sqlparser::ast;
 
 use crate::core::{
+    condition::Condition,
     error_handling::FerrousDBError,
     names,
     parser::sql_parser::literal,
@@ -24,6 +25,8 @@ pub(crate) struct Aggregate {
     /// What `GROUP_CONCAT` and `STRING_AGG` put between texts, if it is
     /// written.
     separator: Option<String>,
+    /// Optional `FILTER (WHERE ...)` predicate restricting which rows enter the aggregate.
+    filter: Option<Box<Condition>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,8 +111,12 @@ impl Aggregate {
             within_group,
         } = function;
         refuse(over.is_some(), "window functions (OVER)")?;
-        refuse(filter.is_some(), "FILTER")?;
         refuse(null_treatment.is_some(), "IGNORE NULLS or RESPECT NULLS")?;
+        let filter = filter
+            .as_deref()
+            .map(|expr| Condition::from_expr(expr, &Inside(names)))
+            .transpose()?
+            .map(Box::new);
         refuse(!within_group.is_empty(), "WITHIN GROUP")?;
         refuse(
             !matches!(parameters, ast::FunctionArguments::None),
@@ -175,6 +182,7 @@ impl Aggregate {
             distinct,
             on,
             separator,
+            filter,
         })
     }
 
@@ -187,17 +195,27 @@ impl Aggregate {
         self.on.as_deref_mut()
     }
 
+    pub(crate) fn filter(&self) -> Option<&Condition> {
+        self.filter.as_deref()
+    }
+
+    pub(crate) fn filter_mut(&mut self) -> Option<&mut Condition> {
+        self.filter.as_deref_mut()
+    }
+
     /// Whether it has a value, or NULL, for every group there can be. A total
     /// may not fit. See [`Scalar::never_fails`].
     pub(crate) fn never_fails(&self) -> bool {
-        match self.function {
-            // A text may get too long.
-            AggregateFunction::Sum | AggregateFunction::Avg | AggregateFunction::Total => false,
-            AggregateFunction::GroupConcat | AggregateFunction::StringAgg => false,
-            AggregateFunction::Count | AggregateFunction::Min | AggregateFunction::Max => {
-                self.on().is_none_or(Scalar::never_fails)
+        let filter_ok = self.filter.as_deref().is_none_or(Condition::never_fails);
+        filter_ok
+            && match self.function {
+                // A text may get too long.
+                AggregateFunction::Sum | AggregateFunction::Avg | AggregateFunction::Total => false,
+                AggregateFunction::GroupConcat | AggregateFunction::StringAgg => false,
+                AggregateFunction::Count | AggregateFunction::Min | AggregateFunction::Max => {
+                    self.on().is_none_or(Scalar::never_fails)
+                }
             }
-        }
     }
 
     pub(crate) fn write(&self, text: &mut String, sql_name: &dyn Fn(&Column) -> String) {
@@ -215,6 +233,11 @@ impl Aggregate {
             text.push_str(&DataType::Text(separator.clone()).to_sql());
         }
         text.push(')');
+        if let Some(filter) = &self.filter {
+            text.push_str(" FILTER (WHERE ");
+            filter.write(text, sql_name);
+            text.push(')');
+        }
     }
 
     /// It as it is called in the result and in messages.
@@ -227,6 +250,9 @@ impl Aggregate {
     /// Looks for the columns it is computed on, checks their types and gives
     /// that of the result.
     pub(crate) fn bind(&mut self, columns: &dyn Columns) -> Result<Kind, FerrousDBError> {
+        if let Some(filter) = &mut self.filter {
+            filter.bind(columns)?;
+        }
         let Some(on) = &mut self.on else {
             return Ok(Some("INTEGER"));
         };
@@ -288,6 +314,11 @@ impl<'a> Total<'a> {
     }
 
     pub(crate) fn add<'r: 'a, R: Record<'r>>(&mut self, row: R) -> Result<(), FerrousDBError> {
+        if let Some(filter) = &self.aggregate.filter {
+            if !filter.matches(row)? {
+                return Ok(());
+            }
+        }
         let Some(on) = &self.aggregate.on else {
             if let TotalValue::Count(count) = &mut self.value {
                 *count += 1;
@@ -351,6 +382,11 @@ impl<'a> Total<'a> {
     /// Streaming variant of [`Total::add`] that borrows `row` temporarily and
     /// clones only values retained across rows (for `MIN`/`MAX`/`DISTINCT`).
     pub(crate) fn add_owned(&mut self, row: &crate::core::row::Row) -> Result<(), FerrousDBError> {
+        if let Some(filter) = &self.aggregate.filter {
+            if !filter.matches(row)? {
+                return Ok(());
+            }
+        }
         let Some(on) = &self.aggregate.on else {
             if let TotalValue::Count(count) = &mut self.value {
                 *count += 1;

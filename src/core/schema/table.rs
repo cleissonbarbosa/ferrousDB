@@ -28,8 +28,11 @@ pub(crate) fn canonical_type(declared: &str) -> Option<&'static str> {
         None => declared,
     };
     match base.trim().to_uppercase().as_str() {
-        "INTEGER" | "INT" | "BIGINT" | "SMALLINT" => Some("INTEGER"),
-        "TEXT" | "VARCHAR" | "CHAR" | "STRING" => Some("TEXT"),
+        "INTEGER" | "INT" | "BIGINT" | "SMALLINT" | "TINYINT" | "INT8" | "MEDIUMINT" => {
+            Some("INTEGER")
+        }
+        "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER" | "NVARCHAR" | "NCHAR" | "CLOB" | "STRING"
+        | "DATE" | "DATETIME" | "TIMESTAMP" => Some("TEXT"),
         "BOOLEAN" | "BOOL" => Some("BOOLEAN"),
         "REAL" | "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" => Some("REAL"),
         "BLOB" | "VECTOR" => Some("BLOB"),
@@ -107,6 +110,7 @@ pub enum Constraint {
     NotNull,
     Unique,
     PrimaryKey,
+    AutoIncrement,
     ForeignKey(Reference),
     Check(String), // Expression to check
     /// What a row that leaves the column out has in it.
@@ -154,6 +158,8 @@ pub enum TableRule {
     /// No two rows have the same values in all these columns. Those that have
     /// NULL in one of them are never the same.
     Unique(Vec<String>),
+    /// Composite primary key: all listed columns are non-NULL and unique together.
+    PrimaryKey(Vec<String>),
     /// The condition, as SQL.
     Check(String),
     /// The column, and what it points to.
@@ -173,6 +179,10 @@ impl TableConstraint {
                 let columns: Vec<String> = columns.iter().map(|name| sql_name(name)).collect();
                 format!("UNIQUE ({})", columns.join(", "))
             }
+            TableRule::PrimaryKey(columns) => {
+                let columns: Vec<String> = columns.iter().map(|name| sql_name(name)).collect();
+                format!("PRIMARY KEY ({})", columns.join(", "))
+            }
             TableRule::Check(condition) => format!("CHECK ({condition})"),
             TableRule::ForeignKey(column, to) => {
                 format!("FOREIGN KEY ({}) {}", sql_name(column), to.to_sql())
@@ -185,7 +195,7 @@ impl TableConstraint {
     /// name if it has one.
     pub(crate) fn told(&self) -> String {
         let about = match &self.rule {
-            TableRule::Unique(columns) => columns.join(", "),
+            TableRule::Unique(columns) | TableRule::PrimaryKey(columns) => columns.join(", "),
             TableRule::Check(condition) => condition.clone(),
             TableRule::ForeignKey(column, to) => {
                 format!("{column} references {}.{}", to.table, to.column)
@@ -212,6 +222,7 @@ impl std::fmt::Display for Constraint {
             Constraint::NotNull => write!(f, "NOT NULL"),
             Constraint::Unique => write!(f, "UNIQUE"),
             Constraint::PrimaryKey => write!(f, "PRIMARY KEY"),
+            Constraint::AutoIncrement => write!(f, "AUTOINCREMENT"),
             Constraint::ForeignKey(to) => write!(f, "{to}"),
             Constraint::Check(condition) => write!(f, "CHECK ({})", condition),
             Constraint::Default(value) => write!(f, "DEFAULT {}", value.to_sql()),
@@ -560,6 +571,19 @@ impl Table {
             FerrousDBError::ParseError(format!("Table '{name}' has no more ids for its rows"))
         })?;
         values.resize(self.schema.len(), None);
+        if let Some(auto_idx) = self.schema.iter().position(|col| {
+            col.constraints
+                .iter()
+                .any(|c| matches!(c, Constraint::AutoIncrement))
+        }) {
+            match values[auto_idx] {
+                None => values[auto_idx] = Some(DataType::Integer(id)),
+                Some(DataType::Integer(explicit)) if explicit >= self.next_id => {
+                    self.next_id = explicit.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
         self.rows.push(Row { id, values });
         let position = self.rows.len() - 1;
         self.keys.added(&self.rows[position..], position);
@@ -721,12 +745,17 @@ mod tests {
             ("FLOAT(10)", "REAL"),
             ("bool", "BOOLEAN"),
             ("BLOB(8)", "BLOB"),
+            ("DATE", "TEXT"),
+            ("DATETIME", "TEXT"),
+            ("TIMESTAMP", "TEXT"),
+            ("TINYINT", "INTEGER"),
+            ("NVARCHAR(32)", "TEXT"),
         ] {
             assert_eq!(canonical_type(declared), Some(stored), "{declared}");
         }
         for declared in [
             "",
-            "DATE",
+            "NUMERIC",
             "TEXT[]",
             "VARCHAR(10)[]",
             "VARCHAR(10)[3]",

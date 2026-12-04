@@ -1,14 +1,16 @@
 //! The commands that start with a dot, and what they print.
 
-use ferrous_db::{Connection, FerrousDBError, TableSchema, Trigger};
+use ferrous_db::{Connection, FerrousDBError, MergeStrategy, TableSchema, Trigger};
 
 pub const HELP: &str = "\
 .analyze [TABLE]  Collect table/column statistics for the cost-based planner
-.branch ACTION    Manage branches: create NAME | list | switch NAME | delete NAME
+.branch ACTION    Manage branches: create NAME | list | switch NAME | merge NAME [--strategy fail|ours|theirs] [--preview] | delete NAME
 .checkpoint       Flush committed WAL frames back into the main database file
 .diff A B         Show schema SQL and row-level differences from branch A to B
 .exit             Leave (also .quit, exit, quit, or the end of the input)
 .help             Show this help
+.history [N]      Show the last N audited write/DDL steps (default: 20)
+.import-sqlite F  Import tables, rows, indexes, views, and triggers from a SQLite 3 file
 .indexes [TABLE]  List the indexes, or those of one table
 .preview SQL      Dry-run SQL in a savepoint and show changes without keeping them
 .read FILE        Run the statements in a file
@@ -16,6 +18,7 @@ pub const HELP: &str = "\
 .schema [TABLE]   Show how the tables, views and triggers, or one table or view,
                   were created
 .tables           List the tables and the views
+.undo [N|--to ID] Undo the last N steps (default: 1) or roll back before step ID
 
 A statement ends with ';'. One that is whole on a single line also runs without
 it. An UPDATE, DELETE or CREATE INDEX, or a statement that goes on for more lines,
@@ -29,6 +32,11 @@ pub enum BranchAction<'a> {
     Create(&'a str),
     List,
     Switch(&'a str),
+    Merge {
+        name: &'a str,
+        strategy: MergeStrategy,
+        preview: bool,
+    },
     Delete(&'a str),
 }
 
@@ -41,12 +49,20 @@ pub enum RestoreAction<'a> {
 }
 
 #[derive(Debug, PartialEq)]
+pub enum UndoTarget {
+    Steps(usize),
+    StepId(u64),
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Command<'a> {
     Analyze(Option<&'a str>),
     Branch(BranchAction<'a>),
     Checkpoint,
     Diff(&'a str, &'a str),
     Help,
+    History(Option<usize>),
+    ImportSqlite(&'a str),
     Indexes(Option<&'a str>),
     Preview(&'a str),
     Quit,
@@ -54,6 +70,7 @@ pub enum Command<'a> {
     Restore(RestoreAction<'a>),
     Schema(Option<&'a str>),
     Tables,
+    Undo(UndoTarget),
 }
 
 /// Whether `line` is a command, known or not, rather than SQL.
@@ -82,16 +99,44 @@ pub fn parse(line: &str) -> Result<Command<'_>, String> {
         ".analyze" => return Ok(Command::Analyze(argument)),
         ".branch" => {
             let arg = argument.ok_or_else(|| {
-                ".branch needs an action: create NAME | list | switch NAME | delete NAME"
+                ".branch needs an action: create NAME | list | switch NAME | merge NAME [--strategy fail|ours|theirs] [--preview] | delete NAME"
                     .to_string()
             })?;
             let mut parts = arg.split_whitespace();
             let sub = parts.next().unwrap_or("");
+            let sub_lower = sub.to_ascii_lowercase();
+            if sub_lower == "merge" {
+                let name = parts
+                    .next()
+                    .map(unquote)
+                    .ok_or_else(|| ".branch merge needs a source branch name".to_string())?;
+                let mut strategy = MergeStrategy::Fail;
+                let mut preview = false;
+                while let Some(tok) = parts.next() {
+                    if tok == "--preview" {
+                        preview = true;
+                    } else if tok == "--strategy" {
+                        let raw = parts.next().ok_or_else(|| {
+                            ".branch merge --strategy needs one of: fail, ours, theirs".to_string()
+                        })?;
+                        strategy = parse_merge_strategy(raw)?;
+                    } else if let Some(raw) = tok.strip_prefix("--strategy=") {
+                        strategy = parse_merge_strategy(raw)?;
+                    } else {
+                        return Err(format!("unknown option '{tok}' for .branch merge"));
+                    }
+                }
+                return Ok(Command::Branch(BranchAction::Merge {
+                    name,
+                    strategy,
+                    preview,
+                }));
+            }
             let rest = parts.next();
             if parts.next().is_some() {
                 return Err(format!(".branch {} takes at most one name", sub));
             }
-            return match sub.to_ascii_lowercase().as_str() {
+            return match sub_lower.as_str() {
                 "list" if rest.is_none() => Ok(Command::Branch(BranchAction::List)),
                 "list" => Err(".branch list takes no argument".to_string()),
                 "create" => rest
@@ -104,7 +149,7 @@ pub fn parse(line: &str) -> Result<Command<'_>, String> {
                     .map(|n| Command::Branch(BranchAction::Delete(unquote(n))))
                     .ok_or_else(|| ".branch delete needs a branch name".to_string()),
                 _ => Err(
-                    ".branch action must be one of: create NAME, list, switch NAME, delete NAME"
+                    ".branch action must be one of: create NAME, list, switch NAME, merge NAME, delete NAME"
                         .to_string(),
                 ),
             };
@@ -125,6 +170,49 @@ pub fn parse(line: &str) -> Result<Command<'_>, String> {
         }
         ".checkpoint" => Command::Checkpoint,
         ".help" => Command::Help,
+        ".history" => {
+            return match argument {
+                None => Ok(Command::History(None)),
+                Some(raw) => raw
+                    .parse::<usize>()
+                    .map(|n| Command::History(Some(n)))
+                    .map_err(|_| ".history takes an optional positive integer limit".to_string()),
+            };
+        }
+        ".undo" => {
+            return match argument {
+                None => Ok(Command::Undo(UndoTarget::Steps(1))),
+                Some(raw) => {
+                    let mut parts = raw.split_whitespace();
+                    let first = parts.next().unwrap_or("");
+                    if first == "--to" {
+                        let id_raw = parts
+                            .next()
+                            .ok_or_else(|| ".undo --to needs a step id".to_string())?;
+                        if parts.next().is_some() {
+                            return Err(".undo --to takes a single step id".to_string());
+                        }
+                        let id = id_raw.parse::<u64>().map_err(|_| {
+                            ".undo --to needs a positive integer step id".to_string()
+                        })?;
+                        Ok(Command::Undo(UndoTarget::StepId(id)))
+                    } else if let Some(id_raw) = first.strip_prefix("--to=") {
+                        let id = id_raw.parse::<u64>().map_err(|_| {
+                            ".undo --to needs a positive integer step id".to_string()
+                        })?;
+                        Ok(Command::Undo(UndoTarget::StepId(id)))
+                    } else {
+                        if parts.next().is_some() {
+                            return Err(".undo takes either N or --to ID".to_string());
+                        }
+                        let n = first.parse::<usize>().map_err(|_| {
+                            ".undo needs a positive step count or --to ID".to_string()
+                        })?;
+                        Ok(Command::Undo(UndoTarget::Steps(n)))
+                    }
+                }
+            };
+        }
         ".quit" | ".exit" => Command::Quit,
         ".tables" => Command::Tables,
         ".indexes" => return Ok(Command::Indexes(argument)),
@@ -169,6 +257,12 @@ pub fn parse(line: &str) -> Result<Command<'_>, String> {
                 _ => Err(".read needs the name of a file".to_string()),
             }
         }
+        ".import-sqlite" => {
+            return match argument {
+                Some(path) if !path.is_empty() => Ok(Command::ImportSqlite(path)),
+                _ => Err(".import-sqlite needs the path to a SQLite 3 file".to_string()),
+            }
+        }
         _ => {
             return Err(format!(
                 "unknown command '{}': type .help for the list",
@@ -179,6 +273,17 @@ pub fn parse(line: &str) -> Result<Command<'_>, String> {
     match argument {
         None => Ok(command),
         Some(_) => Err(format!("{} takes no argument", lower)),
+    }
+}
+
+fn parse_merge_strategy(raw: &str) -> Result<MergeStrategy, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "fail" => Ok(MergeStrategy::Fail),
+        "ours" => Ok(MergeStrategy::Ours),
+        "theirs" => Ok(MergeStrategy::Theirs),
+        other => Err(format!(
+            "unknown merge strategy '{other}': expected fail, ours, or theirs"
+        )),
     }
 }
 

@@ -1141,6 +1141,9 @@ impl Prepared {
                 for scalar in grouping.keys.iter().chain(aggregates) {
                     scalar.visit(&mut visit);
                 }
+                for filter in grouping.aggregates.iter().filter_map(Aggregate::filter) {
+                    filter.visit(&mut visit);
+                }
             }
             None => {
                 let order = query.plan.order.iter().map(|key| &key.scalar);

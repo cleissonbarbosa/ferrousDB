@@ -17,7 +17,8 @@ use std::{
 };
 
 use ferrous_db::{
-    Connection, Constraint, DataType, Diagnostic, ErrorCode, Output as QueryOutput, ResultSet,
+    Connection, Constraint, DataType, Diagnostic, ErrorCode, MergeStrategy, Output as QueryOutput,
+    ResultSet,
 };
 use serde_json::{json, Value};
 
@@ -46,8 +47,9 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    pub fn new(conn: Connection, db_path: Option<PathBuf>, read_only: bool) -> Self {
+    pub fn new(mut conn: Connection, db_path: Option<PathBuf>, read_only: bool) -> Self {
         let has_session_restore_point = if !read_only {
+            conn.enable_audit("mcp", 50);
             conn.create_restore_point(SESSION_RESTORE_POINT).is_ok()
         } else {
             false
@@ -249,14 +251,40 @@ impl McpServer {
                 }
             },
             {
-                "name": "undo",
-                "description": "Restore the database to a saved restore point (defaults to 'session_start', recorded automatically when this MCP session started).",
+                "name": "history",
+                "description": "List recent audited write/DDL steps with step IDs, actor, rows affected, status, and undo availability.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 500,
+                            "description": "Maximum number of most-recent entries to return (default 20)."
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "undo",
+                "description": "Undo recent mutations either by step count (steps), by target audit step ID (step_id), or by named restore point (name, defaulting to 'session_start').",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "steps": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Undo the last N audited write/DDL steps."
+                        },
+                        "step_id": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Restore to the state immediately before the given audit step ID."
+                        },
                         "name": {
                             "type": "string",
-                            "description": "Restore point name (defaults to 'session_start')."
+                            "description": "Named restore point (defaults to 'session_start' when neither steps nor step_id is given)."
                         }
                     },
                     "additionalProperties": false
@@ -300,6 +328,30 @@ impl McpServer {
                     "required": ["from", "to"],
                     "additionalProperties": false
                 }
+            },
+            {
+                "name": "merge_branch",
+                "description": "Merge a source branch into the active branch using three-way conflict detection, optionally as a dry-run preview.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source": {
+                            "type": "string",
+                            "description": "Source branch name to merge into the active branch."
+                        },
+                        "strategy": {
+                            "type": "string",
+                            "enum": ["fail", "ours", "theirs"],
+                            "description": "Conflict resolution strategy (defaults to 'fail')."
+                        },
+                        "preview": {
+                            "type": "boolean",
+                            "description": "If true, compute conflicts and changes without applying them."
+                        }
+                    },
+                    "required": ["source"],
+                    "additionalProperties": false
+                }
             }
         ]);
 
@@ -331,9 +383,11 @@ impl McpServer {
             "execute" => self.tool_execute(&args),
             "explain" => self.tool_explain(&args),
             "preview" => self.tool_preview(&args),
+            "history" => self.tool_history(&args),
             "undo" => self.tool_undo(&args),
             "branch" => self.tool_branch(&args),
             "diff" => self.tool_diff(&args),
+            "merge_branch" => self.tool_merge_branch(&args),
             other => {
                 let diag = Diagnostic::plain(
                     ErrorCode::NotFound,
@@ -384,6 +438,7 @@ impl McpServer {
                         for con in &c.constraints {
                             match con {
                                 Constraint::PrimaryKey => flags.push("PRIMARY KEY"),
+                                Constraint::AutoIncrement => flags.push("AUTOINCREMENT"),
                                 Constraint::NotNull => flags.push("NOT NULL"),
                                 Constraint::Unique => flags.push("UNIQUE"),
                                 Constraint::Check(expr) => {
@@ -660,7 +715,38 @@ impl McpServer {
         }
     }
 
+    fn tool_history(&self, args: &Value) -> Value {
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| (n as usize).clamp(1, 500))
+            .or(Some(20));
+        match self.conn.audit_history(limit) {
+            Ok(entries) => tool_ok(json!({ "entries": entries })),
+            Err(err) => tool_error(self.conn.diagnose(&err, None)),
+        }
+    }
+
     fn tool_undo(&mut self, args: &Value) -> Value {
+        if let Some(step_id) = args.get("step_id").and_then(Value::as_u64) {
+            return match self.conn.undo_to(step_id) {
+                Ok(entry) => tool_ok(json!({
+                    "mode": "step_id",
+                    "undone_step": entry,
+                })),
+                Err(err) => tool_error(self.conn.diagnose(&err, None)),
+            };
+        }
+        if let Some(steps) = args.get("steps").and_then(Value::as_u64) {
+            return match self.conn.undo_steps(steps as usize) {
+                Ok(entry) => tool_ok(json!({
+                    "mode": "steps",
+                    "steps": steps,
+                    "undone_step": entry,
+                })),
+                Err(err) => tool_error(self.conn.diagnose(&err, None)),
+            };
+        }
         let name = args
             .get("name")
             .and_then(Value::as_str)
@@ -759,6 +845,50 @@ impl McpServer {
         };
         match self.conn.branch_diff(from, to) {
             Ok(diff) => match serde_json::to_value(&diff) {
+                Ok(v) => tool_ok(v),
+                Err(err) => tool_error(Diagnostic::plain(
+                    ErrorCode::Internal,
+                    "SerializationError",
+                    err.to_string(),
+                    None,
+                )),
+            },
+            Err(err) => tool_error(self.conn.diagnose(&err, None)),
+        }
+    }
+
+    fn tool_merge_branch(&mut self, args: &Value) -> Value {
+        let Some(source) = args.get("source").and_then(Value::as_str) else {
+            return tool_error(Diagnostic::plain(
+                ErrorCode::Syntax,
+                "InvalidArguments",
+                "Missing required argument 'source'",
+                Some("Pass {\"source\": \"branch_name\"} to merge_branch.".to_string()),
+            ));
+        };
+        let strategy = match args
+            .get("strategy")
+            .and_then(Value::as_str)
+            .unwrap_or("fail")
+        {
+            "fail" => MergeStrategy::Fail,
+            "ours" => MergeStrategy::Ours,
+            "theirs" => MergeStrategy::Theirs,
+            other => {
+                return tool_error(Diagnostic::plain(
+                    ErrorCode::Syntax,
+                    "InvalidArguments",
+                    format!("Unknown merge strategy '{other}'"),
+                    Some("Use one of: 'fail', 'ours', or 'theirs'.".to_string()),
+                ));
+            }
+        };
+        let preview = args
+            .get("preview")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match self.conn.branch_merge(source, strategy, preview) {
+            Ok(report) => match serde_json::to_value(&report) {
                 Ok(v) => tool_ok(v),
                 Err(err) => tool_error(Diagnostic::plain(
                     ErrorCode::Internal,

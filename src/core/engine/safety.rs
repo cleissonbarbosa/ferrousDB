@@ -86,7 +86,8 @@ impl ExecutionLimits {
                 }
             }
             SQLCommand::Update { condition, .. }
-            | SQLCommand::UpdateReturning { condition, .. } => {
+            | SQLCommand::UpdateReturning { condition, .. }
+            | SQLCommand::UpdateFrom { condition, .. } => {
                 if !self.allow_write {
                     return Err(FerrousDBError::LimitExceeded(
                         "write statements are disallowed by connection limits".to_string(),
@@ -127,6 +128,7 @@ impl ExecutionLimits {
                 }
             }
             SQLCommand::CreateTable { .. }
+            | SQLCommand::CreateTableAs { .. }
             | SQLCommand::AlterTable { .. }
             | SQLCommand::CreateIndex { .. }
             | SQLCommand::CreateUniqueIndex { .. }
@@ -247,6 +249,19 @@ impl PreviewResult {
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
     }
+}
+
+/// A single recorded statement in the connection's step-level audit log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub actor: String,
+    pub sql: String,
+    pub rows_affected: usize,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_point: Option<String>,
 }
 
 /// Metadata describing a saved restore point.

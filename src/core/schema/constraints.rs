@@ -44,14 +44,17 @@ pub(crate) fn table_from_sql(
 ) -> Result<(Vec<ColumnSchema>, Vec<TableConstraint>), FerrousDBError> {
     for (written, clause) in [
         (create_table.or_replace, "OR REPLACE"),
-        (create_table.temporary, "TEMPORARY"),
-        (create_table.query.is_some(), "AS SELECT"),
         (create_table.like.is_some(), "LIKE"),
         (create_table.clone.is_some(), "CLONE"),
     ] {
         if written {
             return Err(unsupported(format!("{} in CREATE TABLE", clause)));
         }
+    }
+    if create_table.query.is_some() {
+        return Err(unsupported(
+            "AS SELECT in CREATE TABLE with explicit columns",
+        ));
     }
 
     let mut columns = create_table
@@ -78,6 +81,7 @@ pub(crate) fn table_from_sql(
         .columns(create_table.columns.clone())
         .constraints(create_table.constraints.clone())
         .if_not_exists(create_table.if_not_exists)
+        .temporary(create_table.temporary)
         .hive_formats(Some(HiveFormat::default()))
         // What always happens here: no column takes values of another type.
         .strict(create_table.strict)
@@ -159,6 +163,7 @@ pub(crate) fn refuse_forgotten_words(
             || match word.as_str() {
                 "ISNULL" => take("IS") && take("NULL"),
                 "NOTNULL" => take("IS") && take("NOT") && take("NULL"),
+                "TEMP" => take("TEMPORARY"),
                 _ => false,
             };
         if !kept {
@@ -213,6 +218,19 @@ pub(crate) fn check_schema(
                     defaults::Computed::of(column)?;
                 }
                 Constraint::PrimaryKey => primary_keys += 1,
+                Constraint::AutoIncrement => {
+                    let is_int = canonical_type(&column.data_type) == Some("INTEGER");
+                    let is_pk = column
+                        .constraints
+                        .iter()
+                        .any(|c| matches!(c, Constraint::PrimaryKey));
+                    if !is_int || !is_pk {
+                        return Err(FerrousDBError::ParseError(format!(
+                            "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY column (got '{}')",
+                            column.name
+                        )));
+                    }
+                }
                 Constraint::ForeignKey(to) => {
                     check_foreign_key(tables, table, &column.name, to)?;
                 }
@@ -238,6 +256,10 @@ pub(crate) fn check_schema(
         }
         match &constraint.rule {
             TableRule::Unique(columns) => check_listed(table, "UNIQUE", columns)?,
+            TableRule::PrimaryKey(columns) => {
+                primary_keys += 1;
+                check_listed(table, "PRIMARY KEY", columns)?;
+            }
             TableRule::Check(text) => check_check(table, text)?,
             TableRule::ForeignKey(column, to) => check_foreign_key(tables, table, column, to)?,
         }
@@ -316,7 +338,7 @@ pub(crate) fn check_rows(
     }
     for constraint in &table.constraints {
         let written = match &constraint.rule {
-            TableRule::Unique(columns) => {
+            TableRule::Unique(columns) | TableRule::PrimaryKey(columns) => {
                 (columns.iter()).any(|column| written.contains(column.as_str()))
             }
             TableRule::ForeignKey(column, _) => written.contains(column.as_str()),
@@ -341,6 +363,14 @@ pub(crate) fn check_table_constraint(
         position.ok_or_else(|| FerrousDBError::ColumnNotFound(column.clone()))
     };
     let (kind, holds) = match &constraint.rule {
+        TableRule::PrimaryKey(columns) => {
+            let positions: Vec<usize> = columns.iter().map(position).collect::<Result<_, _>>()?;
+            let no_nulls = rows
+                .iter()
+                .all(|row| positions.iter().all(|&pos| row.get(pos).is_some()));
+            let holds = no_nulls && (!written || all_unique_together(table, rows, &positions));
+            ("PRIMARY KEY", holds)
+        }
         _ if !written => return Ok(()),
         TableRule::Unique(columns) => {
             let columns: Vec<usize> = columns.iter().map(position).collect::<Result<_, _>>()?;
@@ -440,7 +470,7 @@ pub(crate) fn check_constraint(
             }
         }
         // It says what rows get, and they may have anything else.
-        Constraint::Default(_) | Constraint::DefaultExpression(_) => {}
+        Constraint::Default(_) | Constraint::DefaultExpression(_) | Constraint::AutoIncrement => {}
         // What the rows have was computed before they came here.
         Constraint::Generated(_) | Constraint::Virtual(_) => {}
     }
@@ -796,6 +826,14 @@ pub(crate) fn column_from_definition(
                 first_column(&condition)?;
                 constraints.push(Constraint::Check(condition.to_sql()?))
             }
+            ColumnOption::DialectSpecific(tokens)
+                if matches!(
+                    tokens.as_slice(),
+                    [Token::Word(w)] if w.value.eq_ignore_ascii_case("AUTOINCREMENT")
+                ) =>
+            {
+                constraints.push(Constraint::AutoIncrement);
+            }
             other => return Err(unsupported(format!("{} on column {}", other, name))),
         }
     }
@@ -877,13 +915,19 @@ fn table_constraint(constraint: &ast::TableConstraint) -> Result<Written, Ferrou
             index_options,
             characteristics: None,
         } if index_options.is_empty() => {
-            if let Some(name) = name {
-                return Err(unsupported(format!(
-                    "A PRIMARY KEY with a name (CONSTRAINT {name})"
-                )));
+            let names: Vec<String> = columns.iter().map(|column| column.value.clone()).collect();
+            if names.len() == 1 && name.is_none() {
+                Ok(Written::OfColumn(names[0].clone(), Constraint::PrimaryKey))
+            } else if names.is_empty() {
+                Err(FerrousDBError::ParseError(
+                    "PRIMARY KEY needs at least one column".to_string(),
+                ))
+            } else {
+                Ok(Written::OfTable(TableConstraint {
+                    name: name.as_ref().map(|n| n.value.clone()),
+                    rule: TableRule::PrimaryKey(names),
+                }))
             }
-            let column = single_column("PRIMARY KEY", columns)?;
-            Ok(Written::OfColumn(column, Constraint::PrimaryKey))
         }
         ast::TableConstraint::ForeignKey {
             name,

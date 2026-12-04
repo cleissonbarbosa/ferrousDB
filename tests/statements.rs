@@ -316,7 +316,6 @@ fn clauses_that_cannot_be_honoured_are_refused() {
             ("DELETE FROM t, u", "exactly one table"),
             ("DELETE FROM t AS x", "alias"),
             ("DELETE FROM t END WHERE a = 1", "END"),
-            ("UPDATE t SET b = 1 FROM u WHERE a = 1", "FROM"),
             ("UPDATE t JOIN u ON true SET b = 1", "JOIN"),
             ("UPDATE t SET b = 1 LIMIT 1", "LIMIT"),
             ("UPDATE t SET b = 1 END WHERE a = 1", "END"),
@@ -529,7 +528,7 @@ fn create_table_if_not_exists_leaves_an_existing_table_alone() {
         &mut db,
         &[
             ("CREATE TABLE t (b TEXT)", "already exists"),
-            ("CREATE TABLE IF NOT EXISTS u (b DATE)", "DATE"),
+            ("CREATE TABLE IF NOT EXISTS u (b NUMERIC)", "NUMERIC"),
             ("CREATE TABLE IF NOT EXISTS u (b INT DEFAULT b)", "b"),
         ],
     );

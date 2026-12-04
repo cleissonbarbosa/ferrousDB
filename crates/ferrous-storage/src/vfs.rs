@@ -63,6 +63,16 @@ pub trait VfsFile: Send + Sync + 'static {
     fn lock_exclusive(&self) -> io::Result<()>;
     fn try_lock_exclusive(&self) -> io::Result<bool>;
     fn unlock(&self) -> io::Result<()>;
+
+    /// Whether a lock also stops reads and writes, as on Windows (`LockFileEx`),
+    /// rather than only other locks, as `flock` does on Unix. Under a mandatory
+    /// shared lock nobody can write the file, not even the handle that holds it;
+    /// under an exclusive one only that handle can read or write it. A file whose
+    /// locks are mandatory cannot be both locked for as long as it is open and
+    /// written, which is what the WAL does with its lock where they are not.
+    fn locks_are_mandatory(&self) -> bool {
+        false
+    }
 }
 
 /// Object-safe wrapper around a boxed [`VfsFile`] for custom plugin VFS backends
@@ -104,6 +114,10 @@ impl VfsFile for DynVfsFile {
 
     fn unlock(&self) -> io::Result<()> {
         self.0.unlock()
+    }
+
+    fn locks_are_mandatory(&self) -> bool {
+        self.0.locks_are_mandatory()
     }
 }
 
@@ -295,6 +309,10 @@ impl VfsFile for OsFile {
     fn unlock(&self) -> io::Result<()> {
         self.file.unlock()
     }
+
+    fn locks_are_mandatory(&self) -> bool {
+        cfg!(windows)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -302,9 +320,13 @@ impl VfsFile for OsFile {
 // ---------------------------------------------------------------------------
 
 /// Shared in-memory filesystem.
+///
+/// Its locks are advisory, as on Unix, unless it is made by
+/// [`MemoryVfs::with_mandatory_locks`], whose files follow the rules of Windows.
 #[derive(Debug, Default, Clone)]
 pub struct MemoryVfs {
     files: Arc<Mutex<HashMap<PathBuf, Arc<MemFileInner>>>>,
+    mandatory_locks: bool,
 }
 
 #[derive(Debug, Default)]
@@ -319,11 +341,23 @@ pub struct MemoryFile {
     inner: Arc<MemFileInner>,
     writable: bool,
     held_lock: Arc<Mutex<i8>>, // 0 none, 1 shared, -1 exclusive
+    mandatory_locks: bool,
 }
 
 impl MemoryVfs {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A filesystem in memory whose locks are mandatory, as on Windows: a shared
+    /// lock stops every write to the file, and an exclusive lock stops reads and
+    /// writes through any other handle. It shows on any system what fails on
+    /// Windows only.
+    pub fn with_mandatory_locks() -> Self {
+        Self {
+            mandatory_locks: true,
+            ..Self::default()
+        }
     }
 
     /// Reads the raw bytes of a file in memory (useful for inspection and fuzzing).
@@ -366,6 +400,7 @@ impl Vfs for MemoryVfs {
             inner,
             writable: flags.write,
             held_lock: Arc::new(Mutex::new(0)),
+            mandatory_locks: self.mandatory_locks,
         })
     }
 
@@ -390,8 +425,37 @@ impl Drop for MemoryFile {
     }
 }
 
+impl MemoryFile {
+    /// Fails where Windows refuses the access with `ERROR_LOCK_VIOLATION`
+    /// (os error 33), if the locks of this file are mandatory.
+    fn check_mandatory_lock(&self, write: bool) -> io::Result<()> {
+        if !self.mandatory_locks {
+            return Ok(());
+        }
+        let held = *self.held_lock.lock().unwrap();
+        let state = *self.inner.lock_state.lock().unwrap();
+        let refused = if state < 0 {
+            held != -1
+        } else {
+            write && state > 0
+        };
+        if refused {
+            return Err(io::Error::other(
+                "the process cannot access the file because another process has locked a \
+                 portion of the file (mandatory lock, as on Windows)",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl VfsFile for MemoryFile {
+    fn locks_are_mandatory(&self) -> bool {
+        self.mandatory_locks
+    }
+
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.check_mandatory_lock(false)?;
         let data = self.inner.data.read().unwrap();
         let start = usize::try_from(offset)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
@@ -415,6 +479,7 @@ impl VfsFile for MemoryFile {
                 "MemoryFile opened read-only",
             ));
         }
+        self.check_mandatory_lock(true)?;
         let mut data = self.inner.data.write().unwrap();
         let start = usize::try_from(offset)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
@@ -443,6 +508,7 @@ impl VfsFile for MemoryFile {
                 "MemoryFile opened read-only",
             ));
         }
+        self.check_mandatory_lock(true)?;
         let mut data = self.inner.data.write().unwrap();
         let len = usize::try_from(size)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "size overflow"))?;

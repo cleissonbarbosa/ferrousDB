@@ -50,7 +50,7 @@ const SHOP: &str = "
     CREATE INDEX orders_customer ON orders (customer);
     CREATE VIEW names AS SELECT name FROM customers;
     CREATE TRIGGER early BEFORE INSERT ON orders BEGIN SELECT 1; END;
-    CREATE TABLE notes (id INTEGER PRIMARY KEY, at DATETIME);
+    CREATE TABLE notes (id INTEGER PRIMARY KEY, at DECIMAL(10, 2));
     INSERT INTO customers VALUES (1, 'Ana'), (2, 'Bia');
     -- SQLite keeps the text in the REAL column.
     INSERT INTO orders (id, customer, total) VALUES (1, 1, 5.0), (2, 2, 20.0), (3, 1, 'lots');
@@ -99,7 +99,7 @@ fn what_is_refused_is_reported_and_the_rest_is_copied() {
         .refused
         .as_deref()
         .unwrap()
-        .contains("DATETIME"));
+        .contains("DECIMAL"));
     assert!(item("notes").rows.is_none());
     assert!(item("orders_customer").refused.is_none());
     assert!(item("names").refused.is_none());

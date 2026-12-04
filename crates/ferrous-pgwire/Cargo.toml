@@ -1,0 +1,11 @@
+[package]
+name = "ferrous_pgwire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "PostgreSQL wire protocol v3 server for FerrousDB."
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ferrous_db.workspace = true

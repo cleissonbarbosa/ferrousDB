@@ -226,3 +226,172 @@ fn mcp_branch_and_diff_tools_work() {
     assert!(mcp.wait().unwrap().success());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_and_mcp_three_way_branch_merge_conflicts_and_preview() {
+    let (dir, db) = temp_db("merge_3way");
+
+    // 1. Clean 3-way merge with schema + non-overlapping row edits via CLI.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
+        .arg("--json")
+        .arg(&db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);"
+        )
+        .unwrap();
+        writeln!(stdin, "INSERT INTO items VALUES (1, 'one'), (2, 'two');").unwrap();
+        writeln!(stdin, ".branch create feat").unwrap();
+        writeln!(stdin, ".branch switch feat").unwrap();
+        writeln!(stdin, "ALTER TABLE items ADD COLUMN tag TEXT;").unwrap();
+        writeln!(
+            stdin,
+            "UPDATE items SET name = 'two-feat', tag = 'v2' WHERE id = 2;"
+        )
+        .unwrap();
+        writeln!(stdin, "INSERT INTO items VALUES (3, 'three', 'new');").unwrap();
+        writeln!(stdin, ".branch switch main").unwrap();
+        // Non-overlapping edit on row 1 in main
+        writeln!(stdin, "UPDATE items SET name = 'one-main' WHERE id = 1;").unwrap();
+        // Preview merge first
+        writeln!(stdin, ".branch merge feat --preview").unwrap();
+        // Apply merge
+        writeln!(stdin, ".branch merge feat").unwrap();
+        writeln!(stdin, "SELECT id, name, tag FROM items ORDER BY id;").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let preview_line = &lines[9];
+    assert_eq!(preview_line["action"], "merge");
+    assert_eq!(preview_line["merge"]["preview"], true);
+    assert_eq!(preview_line["merge"]["applied"], false);
+    assert_eq!(
+        preview_line["merge"]["conflicts"].as_array().unwrap().len(),
+        0
+    );
+
+    let merge_line = &lines[10];
+    assert_eq!(merge_line["ok"], true);
+    assert_eq!(merge_line["merge"]["applied"], true);
+    assert_eq!(
+        lines[11]["rows"],
+        json!([
+            [1, "one-main", null],
+            [2, "two-feat", "v2"],
+            [3, "three", "new"]
+        ])
+    );
+
+    // 2. Conflict detection (fail), ours, and theirs via MCP merge_branch.
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
+        .arg("--mcp")
+        .arg(&db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut stdout = BufReader::new(mcp.stdout.take().unwrap());
+
+    let call = |stdin: &mut _, stdout: &mut _, id: i32, name: &str, args: Value| -> Value {
+        let resp = send_recv(
+            stdin,
+            stdout,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }),
+        );
+        assert_eq!(resp["result"]["isError"], false, "resp={resp}");
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    call(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "branch",
+        json!({ "action": "create", "name": "conflict_b" }),
+    );
+    call(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "branch",
+        json!({ "action": "switch", "name": "conflict_b" }),
+    );
+    call(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "execute",
+        json!({ "sql": "UPDATE items SET name = 'theirs-val' WHERE id = 1" }),
+    );
+    call(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "branch",
+        json!({ "action": "switch", "name": "main" }),
+    );
+    call(
+        &mut stdin,
+        &mut stdout,
+        5,
+        "execute",
+        json!({ "sql": "UPDATE items SET name = 'ours-val' WHERE id = 1" }),
+    );
+
+    // Default strategy 'fail' detects conflict and does not apply
+    let fail_rep = call(
+        &mut stdin,
+        &mut stdout,
+        6,
+        "merge_branch",
+        json!({ "source": "conflict_b", "strategy": "fail" }),
+    );
+    assert_eq!(fail_rep["applied"], false);
+    assert_eq!(fail_rep["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(fail_rep["conflicts"][0]["row_id"], 1);
+
+    // Strategy 'theirs' resolves conflict in favor of source branch
+    let theirs_rep = call(
+        &mut stdin,
+        &mut stdout,
+        7,
+        "merge_branch",
+        json!({ "source": "conflict_b", "strategy": "theirs" }),
+    );
+    assert_eq!(theirs_rep["applied"], true);
+    let q = call(
+        &mut stdin,
+        &mut stdout,
+        8,
+        "query",
+        json!({ "sql": "SELECT name FROM items WHERE id = 1" }),
+    );
+    assert_eq!(q["rows"], json!([["theirs-val"]]));
+
+    drop(stdin);
+    assert!(mcp.wait().unwrap().success());
+    let _ = fs::remove_dir_all(&dir);
+}

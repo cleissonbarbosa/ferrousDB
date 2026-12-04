@@ -53,3 +53,40 @@ export class FerrousDatabase {
   exportBytes(): Uint8Array;
   close(): void;
 }
+
+export class BetterStatement {
+  readonly source: string;
+  raw(toggle?: boolean): this;
+  run(...params: unknown[]): { changes: number; lastInsertRowid: number };
+  get(...params: unknown[]): Record<string, unknown> | unknown[] | undefined;
+  all(...params: unknown[]): Array<Record<string, unknown> | unknown[]>;
+  iterate(...params: unknown[]): Generator<Record<string, unknown> | unknown[]>;
+}
+
+export class BetterFerrousDatabase {
+  readonly name: string;
+  readonly readonly: boolean;
+  readonly memory: boolean;
+  readonly open: boolean;
+  readonly inTransaction: boolean;
+  prepare(sql: string): BetterStatement;
+  exec(sql: string): this;
+  transaction<T extends (...args: any[]) => any>(fn: T): T;
+  pragma(str: string, options?: { simple?: boolean }): unknown;
+  setLimits(limits?: ExecutionLimits): this;
+  preview(sql: string, ...params: unknown[]): PreviewResult;
+  flush(): void;
+  exportBytes(): Uint8Array;
+  close(): void;
+}
+
+export function bindSql(sql: string, params?: unknown[]): string;
+export function openDatabase(
+  filename?: string,
+  options?: {
+    readonly?: boolean;
+    limits?: ExecutionLimits | null;
+    wasmSource?: Uint8Array | ArrayBuffer | string | URL;
+  },
+): Promise<BetterFerrousDatabase>;
+export { createDrizzleProxy, createFerrousDrizzleDriver } from "./drizzle.js";

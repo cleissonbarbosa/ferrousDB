@@ -226,14 +226,6 @@ fn those_that_make_no_sense_are_refused() {
             "several columns",
         ),
         (
-            "a INT, CONSTRAINT k PRIMARY KEY (a)",
-            "A PRIMARY KEY with a name (CONSTRAINT k)",
-        ),
-        (
-            "a INT, b INT, PRIMARY KEY (a, b)",
-            "PRIMARY KEY (a, b) over several columns",
-        ),
-        (
             "a INT CONSTRAINT k NOT NULL",
             "A named constraint (CONSTRAINT k) that is not after the columns",
         ),

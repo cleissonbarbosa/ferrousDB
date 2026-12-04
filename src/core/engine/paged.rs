@@ -652,7 +652,9 @@ impl TableSchema {
                     .iter()
                     .any(|rule| matches!(rule, Constraint::PrimaryKey | Constraint::Unique))
         }) || self.constraints.iter().any(|tc| match &tc.rule {
-            TableRule::Unique(cols) => cols.len() == 1 && cols[0] == column,
+            TableRule::Unique(cols) | TableRule::PrimaryKey(cols) => {
+                cols.len() == 1 && cols[0] == column
+            }
             _ => false,
         })
     }
@@ -1569,7 +1571,7 @@ pub(crate) fn create_key_indexes_for_table(
         }
     }
     for tc in &table.constraints {
-        if let TableRule::Unique(names) = &tc.rule {
+        if let TableRule::Unique(names) | TableRule::PrimaryKey(names) = &tc.rule {
             if let Some(cols) = names
                 .iter()
                 .map(|n| table.position(n))
@@ -1730,6 +1732,7 @@ fn encode_table_meta(meta: &TableMeta) -> CatalogEntry {
                     out.push(9);
                     put_str(&mut out, expr);
                 }
+                Constraint::AutoIncrement => out.push(10),
             }
         }
     }
@@ -1752,6 +1755,13 @@ fn encode_table_meta(meta: &TableMeta) -> CatalogEntry {
                 out.push(3);
                 put_str(&mut out, col);
                 put_reference(&mut out, r);
+            }
+            TableRule::PrimaryKey(cols) => {
+                out.push(4);
+                put_uvarint(&mut out, cols.len() as u64);
+                for c in cols {
+                    put_str(&mut out, c);
+                }
             }
         }
     }
@@ -1802,6 +1812,7 @@ fn decode_table_meta(entry: CatalogEntry) -> Result<TableMeta, FerrousDBError> {
                 7 => Constraint::DefaultExpression(get_str(b, &mut cur)?),
                 8 => Constraint::Generated(get_str(b, &mut cur)?),
                 9 => Constraint::Virtual(get_str(b, &mut cur)?),
+                10 => Constraint::AutoIncrement,
                 other => {
                     return Err(StorageError::Corrupt(format!(
                         "unknown column constraint tag {other}"
@@ -1837,6 +1848,14 @@ fn decode_table_meta(entry: CatalogEntry) -> Result<TableMeta, FerrousDBError> {
                 let col = get_str(b, &mut cur)?;
                 let r = get_reference(b, &mut cur)?;
                 TableRule::ForeignKey(col, r)
+            }
+            4 => {
+                let n = get_uvarint(b, &mut cur)? as usize;
+                let mut cols = Vec::with_capacity(n);
+                for _ in 0..n {
+                    cols.push(get_str(b, &mut cur)?);
+                }
+                TableRule::PrimaryKey(cols)
             }
             other => {
                 return Err(

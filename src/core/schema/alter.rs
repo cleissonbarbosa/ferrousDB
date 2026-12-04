@@ -546,7 +546,9 @@ impl Plan {
         }
         for rule in &mut self.rules {
             let renamed = match &mut rule.constraint.rule {
-                TableRule::Unique(columns) => columns.iter_mut().find(|column| *column == from),
+                TableRule::Unique(columns) | TableRule::PrimaryKey(columns) => {
+                    columns.iter_mut().find(|column| *column == from)
+                }
                 TableRule::ForeignKey(column, _) => Some(column).filter(|column| *column == from),
                 TableRule::Check(text) => {
                     // One that cannot be read is found in the end.
@@ -637,7 +639,7 @@ impl Plan {
         let mut rules = Vec::with_capacity(self.rules.len());
         for mut rule in std::mem::take(&mut self.rules) {
             let (names_it, names_others) = match &rule.constraint.rule {
-                TableRule::Unique(columns) => {
+                TableRule::Unique(columns) | TableRule::PrimaryKey(columns) => {
                     let names_it = columns.iter().any(|column| column == name);
                     (names_it, columns.len() > 1)
                 }
@@ -814,7 +816,9 @@ impl Plan {
         for rule in &self.rules {
             let is_other = |column: &str| others.contains(&column);
             let is_about_others = match &rule.constraint.rule {
-                TableRule::Unique(columns) => columns.iter().any(|column| is_other(column)),
+                TableRule::Unique(columns) | TableRule::PrimaryKey(columns) => {
+                    columns.iter().any(|column| is_other(column))
+                }
                 TableRule::ForeignKey(column, _) => is_other(column),
                 TableRule::Check(text) => others.iter().any(|column| is_named_in(text, column)),
             };

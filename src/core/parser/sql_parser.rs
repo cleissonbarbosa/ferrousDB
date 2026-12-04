@@ -136,8 +136,11 @@ pub(crate) fn check_written(sql: &str, has_parameters: bool) -> Result<(), Ferro
                 }
             }
             Statement::Update { table, from, .. } => {
-                statements::refuse("UPDATE", &[(from.is_some(), "FROM")])?;
-                statements::plain_table("UPDATE", table, &words, 1).map(|_| ())
+                if from.is_none() {
+                    statements::plain_table("UPDATE", table, &words, 1).map(|_| ())
+                } else {
+                    Ok(())
+                }
             }
             Statement::Delete(delete) => statements::delete_target(delete, &words).map(|_| ()),
             Statement::Insert(insert) => statements::check_insert_options(insert, &words),
@@ -327,13 +330,39 @@ fn read_command(
     match statement {
         Statement::CreateTable(create_table) => {
             let table_name = names::plain(&create_table.name, "a table")?;
-            let (columns, constraints) = table_from_sql(create_table, sql)?;
-            Ok(SQLCommand::CreateTable {
-                name: table_name,
-                columns,
-                constraints,
-                if_not_exists: create_table.if_not_exists,
-            })
+            if let Some(query) = &create_table.query {
+                if !create_table.columns.is_empty() || !create_table.constraints.is_empty() {
+                    return Err(FerrousDBError::ParseError(
+                        "CREATE TABLE ... AS SELECT with explicit column definitions is not supported"
+                            .to_string(),
+                    ));
+                }
+                if create_table.or_replace
+                    || create_table.like.is_some()
+                    || create_table.clone.is_some()
+                {
+                    return Err(FerrousDBError::ParseError(
+                        "Unsupported option in CREATE TABLE ... AS SELECT".to_string(),
+                    ));
+                }
+                let mut normalized = (**query).clone();
+                crate::core::advanced_sql::normalize_bound_values_in_query(&mut normalized);
+                Ok(SQLCommand::CreateTableAs {
+                    name: table_name,
+                    if_not_exists: create_table.if_not_exists,
+                    temporary: create_table.temporary,
+                    query_sql: normalized.to_string(),
+                })
+            } else {
+                let (columns, constraints) = table_from_sql(create_table, sql)?;
+                Ok(SQLCommand::CreateTable {
+                    name: table_name,
+                    columns,
+                    constraints,
+                    if_not_exists: create_table.if_not_exists,
+                    temporary: create_table.temporary,
+                })
+            }
         }
         Statement::Insert(insert) => statements::insert(insert, &words, or_conflict),
         Statement::Query(query) => {
@@ -353,7 +382,62 @@ fn read_command(
             selection,
             returning,
         } => {
-            statements::refuse("UPDATE", &[(from.is_some(), "FROM")])?;
+            if let Some(from_tables) = from {
+                let (table_name, alias) = match &table.relation {
+                    sqlparser::ast::TableFactor::Table { name, alias, .. } => {
+                        let tname = names::plain(name, "a table")?;
+                        let aname = alias.as_ref().map(|a| a.name.value.clone());
+                        (tname, aname)
+                    }
+                    other => {
+                        return Err(FerrousDBError::ParseError(format!(
+                            "Unsupported UPDATE target: {other}"
+                        )));
+                    }
+                };
+                if !table.joins.is_empty() {
+                    return Err(FerrousDBError::ParseError(
+                        "JOIN on the target table of UPDATE is not supported; place joins in FROM"
+                            .to_string(),
+                    ));
+                }
+                let mut assigns = Vec::with_capacity(assignments.len());
+                for a in assignments {
+                    let col = match &a.target {
+                        sqlparser::ast::AssignmentTarget::ColumnName(
+                            sqlparser::ast::ObjectName(parts),
+                        ) => match parts.as_slice() {
+                            [c] => c.value.clone(),
+                            _ => {
+                                return Err(FerrousDBError::ParseError(format!(
+                                    "{} as a column to SET is not supported",
+                                    a.target
+                                )))
+                            }
+                        },
+                        other => {
+                            return Err(FerrousDBError::ParseError(format!(
+                                "{other} as a column to SET is not supported"
+                            )))
+                        }
+                    };
+                    assigns.push((col, a.value.to_string()));
+                }
+                let from_sql = from_tables.to_string();
+                let cond = selection.as_ref().map(ToString::to_string);
+                let ret = returning
+                    .as_deref()
+                    .map(statements::parse_returning_items)
+                    .transpose()?;
+                return Ok(SQLCommand::UpdateFrom {
+                    table: table_name,
+                    alias,
+                    assignments: assigns,
+                    from_sql,
+                    condition: cond,
+                    returning: ret,
+                });
+            }
             let table_name = statements::plain_table("UPDATE", table, &words, 1)?;
             let assigns = statements::assignments(assignments)?;
             let cond = where_text(selection.as_ref())?;
@@ -811,10 +895,6 @@ mod tests {
     #[test]
     fn update_and_delete_refuse_the_clauses_they_would_otherwise_ignore() {
         for (sql, expected) in [
-            (
-                "UPDATE t SET a = 1 FROM u WHERE t.a = u.a",
-                "FROM in UPDATE",
-            ),
             ("UPDATE t JOIN u ON true SET a = 1", "JOIN in UPDATE"),
             ("UPDATE t AS x SET a = 1", "An alias in UPDATE"),
             ("UPDATE t x SET a = 1 WHERE a = 2", "An alias in UPDATE"),

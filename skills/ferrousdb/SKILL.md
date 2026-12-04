@@ -25,12 +25,16 @@ FerrousDB is an embedded SQL database with PostgreSQL-strict typing and a Format
      - `--max-rows N` — rolls back any statement touching more than `N` rows (including FK cascades and triggers)
      - `--no-schema` / `--no-write` — restrict statement classes
    - These limits live in the engine and apply identically to the shell, MCP, C API, and WASM.
-5. **Experiment on a branch and diff before applying.**
-   - CLI: `.branch create exp` -> `.branch switch exp` -> test changes -> `.diff main exp` -> `.branch switch main` -> `.branch delete exp`.
-   - MCP: use `branch` (`create`/`list`/`switch`/`delete`) and `diff` (`from`, `to`).
-6. **Undo if something went wrong.**
-   - Writable MCP sessions automatically save a `session_start` restore point; call `undo` to roll back the whole session atomically.
-   - CLI: `.restore save before_migration`, `.restore undo before_migration`.
+5. **Experiment on a branch, diff, and 3-way merge when ready.**
+   - CLI: `.branch create exp` -> `.branch switch exp` -> test changes -> `.diff main exp` -> `.branch switch main` -> `.branch merge exp --preview` -> `.branch merge exp` -> `.branch delete exp`.
+   - MCP: use `branch` (`create`/`list`/`switch`/`delete`), `diff` (`from`, `to`), and `merge_branch` (`source`, `strategy`: `fail|ours|theirs`, `preview`).
+6. **Inspect history and undo surgically if something went wrong.**
+   - Writable CLI and MCP sessions automatically record step-level audit history (`PRAGMA audit_log`).
+   - MCP: call `history` to inspect steps, and `undo` with `{"steps": 1}`, `{"step_id": N}`, or `{}` (rolls back to `session_start`).
+   - CLI: `.history [N]`, `.undo [N|--to ID]`, or named restore points `.restore save NAME` / `.restore undo NAME`.
+7. **Import existing SQLite 3 databases or connect Postgres clients.**
+   - One-command import: `ferrousdb --from-sqlite app.sqlite app.ferrous` (or `.import-sqlite app.sqlite`).
+   - PostgreSQL wire protocol v3 server: `ferrousdb --pgwire 127.0.0.1:5432 app.ferrous` (enforces the same engine limits).
 
 ## Key Differences from SQLite
 
@@ -41,13 +45,13 @@ FerrousDB is an embedded SQL database with PostgreSQL-strict typing and a Format
 | Booleans | `TRUE` is `1`, `0` is false in `WHERE` | Distinct `BOOLEAN` type (`true`/`false`); conditions must be boolean (`col != 0`) |
 | Quotes | `"text"` sometimes treated as string, `[name]` allowed | Single quotes `'text'` for strings; double quotes `"name"` or backticks `` `name` `` for identifiers |
 | Case sensitivity | Table/column names case-insensitive | Names are case-sensitive |
-| Primary keys | `INTEGER PRIMARY KEY AUTOINCREMENT`, NULL auto-id | Provide explicit unique non-NULL primary key values; no `AUTOINCREMENT` |
+| Primary keys | `INTEGER PRIMARY KEY AUTOINCREMENT`, NULL auto-id | Explicit `INTEGER PRIMARY KEY AUTOINCREMENT` auto-generates monotonic IDs; plain `PRIMARY KEY` (single or composite `PRIMARY KEY (a, b)`) requires explicit non-NULL values |
 | Foreign keys | Off by default (`PRAGMA foreign_keys = OFF`) | Always enforced; cannot be disabled |
 | Generated columns | `AS (expr)` defaults to `VIRTUAL` | Must specify `STORED` or `VIRTUAL` explicitly |
 | Triggers & views | `BEFORE` / `INSTEAD OF` triggers | Only `AFTER` triggers; views are read-only |
 | Division by zero | Returns `NULL` | Returns `Evaluation` error; guard with `NULLIF(d, 0)` |
-| Dates & time zones | Supports `'localtime'` | Strictly UTC only |
-| Unsupported clauses | `TEMP TABLE`, `WITHOUT ROWID`, `ATTACH`, `NATURAL JOIN`, `JOIN ... USING`, `UPDATE ... FROM` | Refused with an actionable `hint` suggesting the FerrousDB equivalent |
+| Dates & time zones | Supports `'localtime'` | Strictly UTC only (`DATE`/`DATETIME`/`TIMESTAMP` accepted as strict `TEXT`) |
+| Unsupported clauses | `WITHOUT ROWID`, `ATTACH`, `NATURAL JOIN`, `JOIN ... USING`, `DECIMAL`/`NUMERIC` | Refused with an actionable `hint` suggesting the FerrousDB equivalent |
 
 ## Quick CLI & MCP Reference
 

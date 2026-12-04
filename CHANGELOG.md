@@ -101,8 +101,12 @@ commit `d1c4d81`.
   - `Diagnostic`, `ErrorCode`, and `ErrorLocation` alongside `FerrousDBError` (`Connection::diagnose`), with stable `FERROUS_ERR_*` codes, source line/column, Levenshtein closest-name suggestions, and 100% hint coverage for *Not supported* refusals tracked in `docs/compat.md`.
   - CLI `--json` (NDJSON per statement/command/error), `--read-only`, `--mcp` (`crates/ferrous-mcp`, dual MCP `2026-07-28` stateless + legacy handshake), `--mcp-config <claude|codex|cursor|gemini|all>`, and documented exit statuses (`0`, `1`, `2`).
   - Engine-enforced `ExecutionLimits` (`--no-write`, `--no-schema`, `--require-where`, `--no-drop`, `--max-rows`), savepoint `Connection::preview` (with volatile-function detection and pre-commit row/schema diff), and Format v2 restore points (`Connection::create_restore_point` / `restore_to`, automatic `session_start` + `undo` in MCP), exposed across CLI, MCP, C API, and WASM.
-  - Database branching and diffing (`.branch create|list|switch|delete`, `.diff A B`, `Connection::branch_*`, and MCP `branch`/`diff` tools) stored in `<db>.branches/` with git commit metadata.
-  - Discovery & ecosystem packaging: auto-checked `llms.txt`, Agent Skill (`skills/ferrousdb/SKILL.md`), npm package (`packaging/npm/`), Python `ctypes` package (`packaging/python/`), and gated publish jobs in `.github/workflows/release.yml`.
+  - Database branching, diffing, and three-way merging (`.branch create|list|switch|merge|delete`, `.diff A B`, `Connection::branch_*`, and MCP `branch`/`diff`/`merge_branch` tools) stored in `<db>.branches/` with git commit metadata, plus page-level Copy-on-Write `CowOverlayVfs` (`Database::open_cow_branch`) for $O(\text{dirty pages})$ branch isolation.
+  - Step-level audit trail and surgical undo (`AuditEntry`, `Connection::enable_audit`/`audit_history`/`undo_steps`/`undo_to`, `PRAGMA audit_log`, CLI `.history`/`.undo`, MCP `history`/`undo` with `steps`/`step_id`).
+  - Zero-dependency pure-Rust SQLite 3 B-tree importer (`Connection::import_sqlite_file`/`import_sqlite_bytes`, CLI `--from-sqlite` and `.import-sqlite`).
+  - Zero-dependency PostgreSQL Wire Protocol v3 server crate (`crates/ferrous-pgwire`, CLI `--pgwire <ADDR>`) with Simple & Extended Query (`$1` placeholder translation), SQLSTATE + `Hint` error mapping, and engine-enforced `ExecutionLimits`.
+  - Modern SQLite/ORM SQL additions: `INTEGER PRIMARY KEY AUTOINCREMENT`, composite `PRIMARY KEY (a, b)`, `CREATE TABLE ... AS SELECT`, `CREATE TEMP TABLE`, `UPDATE ... FROM`, aggregate `FILTER (WHERE ...)`, and strict aliases (`DATE`, `DATETIME`, `TIMESTAMP`, `TINYINT`, `INT8`, `MEDIUMINT`, `CHARACTER`, `NVARCHAR`, `NCHAR`, `CLOB`).
+  - Discovery & ecosystem packaging: auto-checked `llms.txt`, Agent Skill (`skills/ferrousdb/SKILL.md`), npm package (`packaging/npm/` with `better-sqlite3`-compatible disk persistence & Drizzle ORM proxy adapter), Python PEP 249 DB-API 2.0 + LangGraph `FerrousSaver` package (`packaging/python/`), Homebrew formula (`packaging/homebrew/ferrousdb.rb`), `packaging/install.sh`, `cargo-binstall` metadata, reproducible `ferrous-compat agent-eval` benchmark vs SQLite, and gated publish jobs in `.github/workflows/release.yml`.
   - Hybrid full-text (BM25) + vector (HNSW) Reciprocal Rank Fusion recipe (`docs/sql.md`, `examples/hybrid_search.rs`, `examples/hybrid_search.sql`) and `Connection::hybrid_search`.
 - **Paged B+Tree + WAL storage engine (`crates/ferrous-storage`):**
   - Pluggable `Vfs` abstraction with `OsVfs`, `MemoryVfs`, and `FaultInjectVfs` (simulating
@@ -401,6 +405,12 @@ commit `d1c4d81`.
 ### Fixed
 
 - Multi-process `Database::open` safety: `Wal` now holds a shared OS lock while open and `Pager` serializes `open`, `checkpoint`, `copy_to`, and `apply_wal_frames` with `db_file` exclusive locks, preventing a closing second process from truncating WAL frames under an active reader or wiping concurrent commits, and allowing read-only processes to pick up WAL files created after open.
+  Not on Windows, whose locks also stop reads and writes: there a shared lock on the WAL
+  made every write to a database in a file fail with
+  `The process cannot access the file because another process has locked a portion of the file. (os error 33)`.
+  The WAL takes no lock where `VfsFile::locks_are_mandatory` says so, which `OsFile` does on
+  Windows, so a checkpoint there does not see the readers of other processes.
+  `MemoryVfs::with_mandatory_locks` follows Windows' rules on any system, for tests.
 - Bound text parameters in advanced SQL queries (`WITH`, `UNION`, subqueries, window functions, and prepared `Statement`s) are normalized to standard single-quoted SQL literals instead of unescaped triple quotes, preventing parameter values from being misread or parsed as SQL.
 - Window frames (`ROWS BETWEEN ...` and `RANGE BETWEEN ...`) in `advanced_sql.rs` are now evaluated for `SUM`, `COUNT`, `AVG`, `MIN`, `MAX`, `FIRST_VALUE`, and `LAST_VALUE`, and unsupported frame clauses (`GROUPS`, numeric `RANGE` offsets, named windows) are explicitly refused.
 - Schema-qualified names such as `other.x` and `main.t` were taken as single names. FerrousDB

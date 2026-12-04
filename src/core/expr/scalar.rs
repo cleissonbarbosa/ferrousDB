@@ -2404,6 +2404,9 @@ impl Scalar {
                 if let Some(on) = aggregate.on() {
                     on.visit(visit);
                 }
+                if let Some(filter) = aggregate.filter() {
+                    filter.visit(visit);
+                }
             }
         }
     }
@@ -2437,10 +2440,15 @@ impl Scalar {
                 parts.try_for_each(|scalar| scalar.change(change))
             }
             Scalar::Condition(condition) => condition.change(change),
-            Scalar::Aggregate(aggregate) => match aggregate.on_mut() {
-                Some(on) => on.change(change),
-                None => Ok(()),
-            },
+            Scalar::Aggregate(aggregate) => {
+                if let Some(on) = aggregate.on_mut() {
+                    on.change(change)?;
+                }
+                if let Some(filter) = aggregate.filter_mut() {
+                    filter.change(change)?;
+                }
+                Ok(())
+            }
         }
     }
 

@@ -34,7 +34,7 @@ Rules for any change that touches these:
 
 Cargo commands at the root cover all 5 root workspace crates. After changing the public API in `src/lib.rs`, build and test `gui/`, `compat/`, and `fuzz/`.
 
-The `version` in `Cargo.toml` (`[workspace.package]`) and `gui/Cargo.toml` must stay identical.
+The `version` in `Cargo.toml` (`[workspace.package]`) and `gui/Cargo.toml` must stay identical. Change it only with `make bump VERSION=0.1.0-rc.4`, which also sets the four lock files and the npm and Python packages; `make version-check` verifies them.
 
 ## Commands
 

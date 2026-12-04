@@ -54,6 +54,14 @@ pub enum SQLCommand {
         /// Those that are kept in none of the columns.
         constraints: Vec<TableConstraint>,
         if_not_exists: bool,
+        temporary: bool,
+    },
+    /// `CREATE [TEMP] TABLE [IF NOT EXISTS] name AS SELECT ...`
+    CreateTableAs {
+        name: String,
+        if_not_exists: bool,
+        temporary: bool,
+        query_sql: String,
     },
     DropTable {
         name: String,
@@ -130,6 +138,15 @@ pub enum SQLCommand {
         /// What each column is set to.
         assignments: HashMap<String, Assignment>,
         condition: Option<String>,
+    },
+    /// `UPDATE target [AS alias] SET ... FROM <from_sql> [WHERE <condition>] [RETURNING ...]`
+    UpdateFrom {
+        table: String,
+        alias: Option<String>,
+        assignments: Vec<(String, String)>,
+        from_sql: String,
+        condition: Option<String>,
+        returning: Option<Vec<SelectItem>>,
     },
     /// What `PRAGMA foreign_keys` asks for, which is always so. Without `set`
     /// it asks whether it is.

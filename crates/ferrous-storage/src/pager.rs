@@ -1254,6 +1254,46 @@ mod tests {
         assert_eq!(view.header().total_pages, 5);
     }
 
+    /// On Windows a lock also stops reads and writes, and every write to a database
+    /// in a file failed with os error 33. `MemoryVfs::with_mandatory_locks` has the
+    /// same rules, so this fails here as it did there.
+    #[test]
+    fn a_database_is_written_where_locks_are_mandatory() {
+        let vfs = Arc::new(MemoryVfs::with_mandatory_locks());
+        let path = "windows.ferrous";
+        let pager = Pager::open(Arc::clone(&vfs), path, OpenOptions::default()).unwrap();
+        for cell in [&b"first"[..], b"second"] {
+            let mut tx = pager.begin_write().unwrap();
+            let page = tx.allocate_page().unwrap();
+            let mut sp = SlottedPageMut::init(tx.page_mut(page).unwrap(), PageKind::TableLeaf);
+            sp.insert_cell(0, cell).unwrap();
+            tx.commit().unwrap();
+        }
+        let read = |pager: &Arc<Pager<MemoryVfs>>, page| {
+            let bytes = pager.begin_read().unwrap().read_page(page).unwrap();
+            SlottedPageRef::new(&bytes)
+                .unwrap()
+                .cell(0)
+                .unwrap()
+                .to_vec()
+        };
+        assert_eq!(read(&pager, 3), b"second");
+
+        // The frames go back into the file, and the WAL is emptied.
+        let stats = pager.checkpoint(CheckpointMode::Truncate).unwrap();
+        assert!(stats.truncated, "{stats:?}");
+        assert_eq!(read(&pager, 2), b"first");
+        drop(pager);
+
+        // What was committed is there when the file is opened again.
+        let reopened = Pager::open(Arc::clone(&vfs), path, OpenOptions::default()).unwrap();
+        assert_eq!(read(&reopened, 2), b"first");
+        assert_eq!(read(&reopened, 3), b"second");
+        let mut tx = reopened.begin_write().unwrap();
+        tx.allocate_page().unwrap();
+        tx.commit().unwrap();
+    }
+
     #[test]
     fn buffer_pool_respects_cache_budget_with_clock_eviction() {
         let vfs = Arc::new(MemoryVfs::new());

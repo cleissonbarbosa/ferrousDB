@@ -296,7 +296,7 @@ mod tests {
             "SELECT b, a FROM t",
             "SELECT 10/4, 10/4.0",
             "SELECT nope FROM t",
-            "CREATE TEMP TABLE tmp (x INT)",
+            "CREATE TABLE wr (k TEXT PRIMARY KEY) WITHOUT ROWID",
             // An INTEGER PRIMARY KEY takes only integers in SQLite too.
             "INSERT INTO t VALUES ('abc', 'z')",
             // NULL in SQLite.

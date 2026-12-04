@@ -65,10 +65,65 @@ const STMT_SAVEPOINT: &str = "__ferrous_stmt";
 const PREVIEW_SAVEPOINT: &str = "__ferrous_preview";
 const MAX_TRIGGER_DEPTH: usize = 16;
 
+pub(crate) fn infer_columns_from_result_set(rs: &ResultSet) -> Vec<ColumnSchema> {
+    rs.columns
+        .iter()
+        .enumerate()
+        .map(|(idx, col_name)| {
+            let mut inferred: Option<&'static str> = None;
+            for row in &rs.rows {
+                if let Some(Some(val)) = row.get(idx) {
+                    let ty = val.get_type();
+                    inferred = match (inferred, ty) {
+                        (None, t) => Some(t),
+                        (Some("INTEGER"), "REAL") | (Some("REAL"), "INTEGER") => Some("REAL"),
+                        (Some(prev), t) if prev == t => Some(prev),
+                        _ => Some("TEXT"),
+                    };
+                }
+            }
+            ColumnSchema::new(col_name.clone(), inferred.unwrap_or("TEXT").to_string())
+        })
+        .collect()
+}
+
 fn restore_dir_for(db_path: &Path) -> std::path::PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(".restore");
     std::path::PathBuf::from(os)
+}
+
+fn audit_log_path_for(db_path: &Path) -> std::path::PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(".audit.jsonl");
+    std::path::PathBuf::from(os)
+}
+
+fn is_mutating_command(command: &SQLCommand) -> bool {
+    matches!(
+        command,
+        SQLCommand::CreateTable { .. }
+            | SQLCommand::CreateTableAs { .. }
+            | SQLCommand::AlterTable { .. }
+            | SQLCommand::DropTable { .. }
+            | SQLCommand::InsertInto { .. }
+            | SQLCommand::InsertSelect { .. }
+            | SQLCommand::InsertUpsert { .. }
+            | SQLCommand::Update { .. }
+            | SQLCommand::UpdateFrom { .. }
+            | SQLCommand::UpdateReturning { .. }
+            | SQLCommand::DeleteFrom { .. }
+            | SQLCommand::DeleteReturning { .. }
+            | SQLCommand::CreateIndex { .. }
+            | SQLCommand::CreateUniqueIndex { .. }
+            | SQLCommand::CreateFullTextIndex { .. }
+            | SQLCommand::CreateVectorIndex { .. }
+            | SQLCommand::DropIndex { .. }
+            | SQLCommand::CreateView { .. }
+            | SQLCommand::DropView { .. }
+            | SQLCommand::CreateTrigger { .. }
+            | SQLCommand::DropTrigger { .. }
+    )
 }
 
 // ===========================================================================
@@ -87,6 +142,8 @@ struct DatabaseInner {
     cdc: CdcHub,
     /// In-memory restore points (used when the database has no OS file path).
     memory_restore_points: RwLock<HashMap<String, (u64, Vec<u8>)>>,
+    /// In-memory audit log (used when the database has no OS file path).
+    memory_audit_log: RwLock<Vec<crate::AuditEntry>>,
 }
 
 impl Drop for DatabaseInner {
@@ -205,6 +262,23 @@ impl Database {
         Self::from_backend(backend)
     }
 
+    /// Opens a page-level Copy-on-Write (CoW) branch backed by an immutable base
+    /// database file (`base_path`) and a sparse per-branch delta file (`delta_path`).
+    ///
+    /// Creation and mutations scale in $O(\text{dirty pages})$ regardless of the
+    /// base database size, leaving `base_path` completely untouched.
+    pub fn open_cow_branch(
+        base_path: impl AsRef<Path>,
+        delta_path: impl AsRef<Path>,
+        options: OpenOptions,
+    ) -> Result<(Self, Arc<ferrous_storage::CowOverlayVfs>), FerrousDBError> {
+        let delta = delta_path.as_ref();
+        let logical = delta.with_extension("cow.ferrous");
+        let overlay = ferrous_storage::CowOverlayVfs::open(&logical, base_path, delta)?;
+        let db = Self::open_with_vfs(overlay.clone(), &logical, options)?;
+        Ok((db, overlay))
+    }
+
     /// Opens an in-memory database seeded from raw v2 database file bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FerrousDBError> {
         let backend = PagedBackend::open_memory_bytes(bytes.to_vec(), OpenOptions::default())?;
@@ -235,6 +309,7 @@ impl Database {
             schema_version: AtomicU64::new(0),
             cdc: CdcHub::default(),
             memory_restore_points: RwLock::new(HashMap::new()),
+            memory_audit_log: RwLock::new(Vec::new()),
         });
         // Eagerly read Page 0 + Page 1 catalog to validate the database on open (O(schema), 0 rows).
         let view = inner.backend.begin_read()?;
@@ -250,6 +325,9 @@ impl Database {
             firing_triggers: Vec::new(),
             limits: crate::ExecutionLimits::default(),
             capture_events: false,
+            audit_actor: None,
+            audit_max_steps: 0,
+            temp_tables: Vec::new(),
         }
     }
 
@@ -261,6 +339,9 @@ impl Database {
             firing_triggers: Vec::new(),
             limits,
             capture_events: false,
+            audit_actor: None,
+            audit_max_steps: 0,
+            temp_tables: Vec::new(),
         }
     }
 
@@ -439,6 +520,19 @@ pub struct Connection {
     firing_triggers: Vec<String>,
     limits: crate::ExecutionLimits,
     capture_events: bool,
+    audit_actor: Option<String>,
+    audit_max_steps: usize,
+    temp_tables: Vec<String>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.active_tx = None;
+        let temps = std::mem::take(&mut self.temp_tables);
+        for name in temps {
+            let _ = self.exec_drop_table(name, true);
+        }
+    }
 }
 
 impl Connection {
@@ -465,6 +559,248 @@ impl Connection {
         self
     }
 
+    /// Enables step-level audit logging and automatic pre-step restore points
+    /// (up to `max_steps` retained snapshots; 0 keeps audit entries without snapshots).
+    pub fn enable_audit(&mut self, actor: impl Into<String>, max_steps: usize) {
+        self.audit_actor = Some(actor.into());
+        self.audit_max_steps = max_steps;
+    }
+
+    /// Disables step-level audit logging on this connection.
+    pub fn disable_audit(&mut self) {
+        self.audit_actor = None;
+        self.audit_max_steps = 0;
+    }
+
+    /// Returns recorded audit log entries in chronological order (optionally capped to the last `limit`).
+    pub fn audit_history(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<Vec<crate::AuditEntry>, FerrousDBError> {
+        let mut entries = self.read_audit_entries()?;
+        if let Some(n) = limit {
+            if entries.len() > n {
+                entries = entries.split_off(entries.len() - n);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Undoes the last `steps` successful audited mutations (minimum 1) by restoring
+    /// the pre-step snapshot recorded before the target step.
+    pub fn undo_steps(&mut self, steps: usize) -> Result<crate::AuditEntry, FerrousDBError> {
+        if steps == 0 {
+            return Err(FerrousDBError::ParseError(
+                "undo_steps requires steps >= 1".to_string(),
+            ));
+        }
+        let entries = self.read_audit_entries()?;
+        let undoable: Vec<&crate::AuditEntry> = entries
+            .iter()
+            .filter(|e| e.status == "ok" && e.restore_point.is_some())
+            .collect();
+        if undoable.len() < steps {
+            return Err(FerrousDBError::ParseError(format!(
+                "Cannot undo {steps} step(s): only {} undoable step(s) in audit history",
+                undoable.len()
+            )));
+        }
+        let target = undoable[undoable.len() - steps].clone();
+        self.undo_to(target.id)
+    }
+
+    /// Restores the database to the state immediately before audited step `step_id`,
+    /// marking `step_id` and any subsequent steps as `"undone"`.
+    pub fn undo_to(&mut self, step_id: u64) -> Result<crate::AuditEntry, FerrousDBError> {
+        let mut entries = self.read_audit_entries()?;
+        let Some(pos) = entries.iter().position(|e| e.id == step_id) else {
+            return Err(FerrousDBError::ParseError(format!(
+                "Audit step #{step_id} not found"
+            )));
+        };
+        let target = entries[pos].clone();
+        let Some(rp_name) = target.restore_point.clone() else {
+            return Err(FerrousDBError::ParseError(format!(
+                "Audit step #{step_id} has no restore point snapshot"
+            )));
+        };
+        self.restore_to(&rp_name)?;
+        // Mark this step and any later ok steps as undone and remove their obsolete snapshots.
+        for entry in entries.iter_mut().skip(pos) {
+            if entry.status == "ok" {
+                entry.status = "undone".to_string();
+                if let Some(rp) = entry.restore_point.take() {
+                    let _ = self.drop_restore_point(&rp);
+                }
+            }
+        }
+        self.write_audit_entries(&entries)?;
+        Ok(target)
+    }
+
+    fn read_audit_entries(&self) -> Result<Vec<crate::AuditEntry>, FerrousDBError> {
+        if let Some(db_path) = self.path() {
+            let log_path = audit_log_path_for(db_path);
+            if !log_path.exists() {
+                return Ok(Vec::new());
+            }
+            let text = std::fs::read_to_string(&log_path)?;
+            let mut out = Vec::new();
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(entry) = serde_json::from_str::<crate::AuditEntry>(line) {
+                    out.push(entry);
+                }
+            }
+            Ok(out)
+        } else {
+            Ok(self.db.memory_audit_log.read().unwrap().clone())
+        }
+    }
+
+    fn write_audit_entries(&self, entries: &[crate::AuditEntry]) -> Result<(), FerrousDBError> {
+        if let Some(db_path) = self.path() {
+            let log_path = audit_log_path_for(db_path);
+            let mut buf = String::new();
+            for entry in entries {
+                if let Ok(line) = serde_json::to_string(entry) {
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+            }
+            std::fs::write(&log_path, buf)?;
+        } else {
+            *self.db.memory_audit_log.write().unwrap() = entries.to_vec();
+        }
+        Ok(())
+    }
+
+    fn append_audit_entry(&self, entry: crate::AuditEntry) {
+        if let Some(db_path) = self.path() {
+            let log_path = audit_log_path_for(db_path);
+            if let Ok(line) = serde_json::to_string(&entry) {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log_path)
+                {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        } else {
+            self.db.memory_audit_log.write().unwrap().push(entry);
+        }
+    }
+
+    fn prune_step_snapshots(&self) {
+        if self.audit_max_steps == 0 {
+            return;
+        }
+        let Ok(mut entries) = self.read_audit_entries() else {
+            return;
+        };
+        let with_rp: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.status == "ok" && e.restore_point.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        if with_rp.len() <= self.audit_max_steps {
+            return;
+        }
+        let excess = with_rp.len() - self.audit_max_steps;
+        for &idx in with_rp.iter().take(excess) {
+            if let Some(rp) = entries[idx].restore_point.take() {
+                let _ = self.drop_restore_point(&rp);
+            }
+        }
+        let _ = self.write_audit_entries(&entries);
+    }
+
+    fn run_audited(&mut self, sql: &str, command: SQLCommand) -> Result<Output, FerrousDBError> {
+        let Some(actor) = self.audit_actor.clone() else {
+            return self.run_command(command);
+        };
+        if self.capture_events || self.active_tx.is_some() || !is_mutating_command(&command) {
+            return self.run_command(command);
+        }
+
+        // Check connection limits up front so refused statements never take a snapshot.
+        if let Err(err) = self.limits.check_command(&command) {
+            let next_id = self
+                .read_audit_entries()
+                .ok()
+                .and_then(|v| v.last().map(|e| e.id + 1))
+                .unwrap_or(1);
+            self.append_audit_entry(crate::AuditEntry {
+                id: next_id,
+                timestamp_ms: crate::core::engine::safety::now_epoch_ms(),
+                actor,
+                sql: sql.to_string(),
+                rows_affected: 0,
+                status: "error".to_string(),
+                restore_point: None,
+            });
+            return Err(err);
+        }
+
+        let next_id = self
+            .read_audit_entries()
+            .ok()
+            .and_then(|v| v.last().map(|e| e.id + 1))
+            .unwrap_or(1);
+        let rp_name = if self.audit_max_steps > 0 {
+            let name = format!("_step_{next_id}");
+            if self.create_restore_point(&name).is_ok() {
+                Some(name)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let result = self.run_command(command);
+        match &result {
+            Ok(out) => {
+                let rows_affected = match out {
+                    Output::Affected { rows, .. } => *rows,
+                    Output::Rows(rs) => rs.rows.len(),
+                    Output::Done(_) => 0,
+                };
+                self.append_audit_entry(crate::AuditEntry {
+                    id: next_id,
+                    timestamp_ms: crate::core::engine::safety::now_epoch_ms(),
+                    actor,
+                    sql: sql.to_string(),
+                    rows_affected,
+                    status: "ok".to_string(),
+                    restore_point: rp_name,
+                });
+                self.prune_step_snapshots();
+            }
+            Err(_) => {
+                if let Some(rp) = rp_name {
+                    let _ = self.drop_restore_point(&rp);
+                }
+                self.append_audit_entry(crate::AuditEntry {
+                    id: next_id,
+                    timestamp_ms: crate::core::engine::safety::now_epoch_ms(),
+                    actor,
+                    sql: sql.to_string(),
+                    rows_affected: 0,
+                    status: "error".to_string(),
+                    restore_point: None,
+                });
+            }
+        }
+        result
+    }
+
     fn should_record_events(&self) -> bool {
         self.db.cdc.has_subscribers()
             || self.capture_events
@@ -483,7 +819,7 @@ impl Connection {
     /// Parses and runs one SQL statement.
     pub fn execute(&mut self, sql: &str) -> Result<Output, FerrousDBError> {
         let command = parse_sql(sql)?;
-        self.run_command(command)
+        self.run_audited(sql, command)
     }
 
     /// Parses and runs one SQL statement with bound parameters (`?` / `?1`).
@@ -494,7 +830,7 @@ impl Connection {
     ) -> Result<Output, FerrousDBError> {
         let values = params::values_of(values)?;
         let command = parse_sql_with(sql, &values)?;
-        self.run_command(command)
+        self.run_audited(sql, command)
     }
 
     /// Runs a SQL statement and returns its formatted text output.
@@ -1072,6 +1408,9 @@ impl Connection {
                     let path = entry.path();
                     if path.extension().and_then(|e| e.to_str()) == Some("ferrous") {
                         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            if stem.starts_with("_step_") {
+                                continue;
+                            }
                             let meta = entry.metadata()?;
                             let created_at_ms = meta
                                 .modified()
@@ -1091,6 +1430,9 @@ impl Connection {
         } else {
             let guard = self.db.memory_restore_points.read().unwrap();
             for (name, (ts, data)) in guard.iter() {
+                if name.starts_with("_step_") {
+                    continue;
+                }
                 out.push(crate::RestorePointInfo {
                     name: name.clone(),
                     created_at_ms: *ts,
@@ -1164,6 +1506,32 @@ impl Connection {
     /// Compares two branches (`from` -> `to`), returning schema SQL and row-level changes.
     pub fn branch_diff(&self, from: &str, to: &str) -> Result<crate::BranchDiff, FerrousDBError> {
         crate::core::engine::branch::diff_branches(self, from, to)
+    }
+
+    /// Merges `source` branch into the active branch using three-way conflict detection.
+    pub fn branch_merge(
+        &mut self,
+        source: &str,
+        strategy: crate::MergeStrategy,
+        preview: bool,
+    ) -> Result<crate::MergeReport, FerrousDBError> {
+        crate::core::engine::branch::merge_branch(self, source, strategy, preview)
+    }
+
+    /// Imports tables, rows, indexes, views, and triggers from a SQLite 3 database file.
+    pub fn import_sqlite_file(
+        &mut self,
+        path: &Path,
+    ) -> Result<crate::SqliteImportReport, FerrousDBError> {
+        crate::core::engine::sqlite_import::import_sqlite_file(self, path)
+    }
+
+    /// Imports tables, rows, indexes, views, and triggers from raw SQLite 3 database bytes.
+    pub fn import_sqlite_bytes(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<crate::SqliteImportReport, FerrousDBError> {
+        crate::core::engine::sqlite_import::import_sqlite_bytes(self, bytes)
     }
 
     pub fn table_schema(&self, name: &str) -> Result<Option<TableSchema>, FerrousDBError> {
@@ -1585,7 +1953,35 @@ impl Connection {
                 columns,
                 constraints,
                 if_not_exists,
-            } => self.exec_create_table(name, columns, constraints, if_not_exists),
+                temporary,
+            } => {
+                let res =
+                    self.exec_create_table(name.clone(), columns, constraints, if_not_exists)?;
+                if temporary && !self.temp_tables.contains(&name) {
+                    self.temp_tables.push(name);
+                }
+                Ok(res)
+            }
+            SQLCommand::CreateTableAs {
+                name,
+                if_not_exists,
+                temporary,
+                query_sql,
+            } => {
+                let res = self.exec_create_table_as(name.clone(), if_not_exists, &query_sql)?;
+                if temporary && !self.temp_tables.contains(&name) {
+                    self.temp_tables.push(name);
+                }
+                Ok(res)
+            }
+            SQLCommand::UpdateFrom {
+                table,
+                alias,
+                assignments,
+                from_sql,
+                condition,
+                returning,
+            } => self.exec_update_from(table, alias, assignments, from_sql, condition, returning),
             SQLCommand::DropTable { name, if_exists } => self.exec_drop_table(name, if_exists),
             SQLCommand::AlterTable { table, changes } => self.exec_alter_table(table, changes),
             SQLCommand::CreateIndex {
@@ -2201,6 +2597,182 @@ impl Connection {
             format!("Table '{name}' created successfully")
         };
         Ok(Output::Done(msg))
+    }
+
+    fn exec_create_table_as(
+        &mut self,
+        name: String,
+        if_not_exists: bool,
+        query_sql: &str,
+    ) -> Result<Output, FerrousDBError> {
+        if if_not_exists && self.table_schema(&name)?.is_some() {
+            return Ok(Output::Done(format!("Table '{}' already exists", name)));
+        }
+        let rs = self.query(query_sql)?;
+        let columns = infer_columns_from_result_set(&rs);
+        let col_names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+        let inserted_rows: Vec<Vec<Inserted>> = rs
+            .rows
+            .into_iter()
+            .map(|r| r.into_iter().map(Inserted::Value).collect())
+            .collect();
+
+        let was_in_tx = self.active_tx.is_some();
+        if !was_in_tx {
+            self.begin()?;
+        }
+        let res: Result<Output, FerrousDBError> = (|| {
+            self.exec_create_table(name.clone(), columns, Vec::new(), if_not_exists)?;
+            let count = inserted_rows.len();
+            if !inserted_rows.is_empty() {
+                self.exec_insert_values(&name, Some(col_names), inserted_rows)?;
+            }
+            Ok(Output::Affected {
+                rows: count,
+                message: format!("Table '{}' created with {} row(s)", name, count),
+            })
+        })();
+        if !was_in_tx {
+            match res {
+                Ok(out) => {
+                    self.commit()?;
+                    Ok(out)
+                }
+                Err(err) => {
+                    let _ = self.rollback();
+                    Err(err)
+                }
+            }
+        } else {
+            res
+        }
+    }
+
+    fn exec_update_from(
+        &mut self,
+        table: String,
+        alias: Option<String>,
+        assignments: Vec<(String, String)>,
+        from_sql: String,
+        condition: Option<String>,
+        returning: Option<Vec<SelectItem>>,
+    ) -> Result<Output, FerrousDBError> {
+        use crate::core::expr::names::sql_name;
+        if assignments.is_empty() {
+            return Err(FerrousDBError::ParseError(
+                "UPDATE requires at least one assignment".to_string(),
+            ));
+        }
+        let target_ref = alias.as_deref().unwrap_or(&table);
+        let target_from = format!(
+            "(SELECT rowid AS __ferrous_target_rowid, * FROM {}) AS {}",
+            sql_name(&table),
+            sql_name(target_ref)
+        );
+        let mut select_items = vec![format!("{}.__ferrous_target_rowid", sql_name(target_ref))];
+        for (_, expr_sql) in &assignments {
+            select_items.push(expr_sql.clone());
+        }
+        let mut query_sql = format!(
+            "SELECT {} FROM {} CROSS JOIN {}",
+            select_items.join(", "),
+            target_from,
+            from_sql
+        );
+        if let Some(cond) = &condition {
+            query_sql.push_str(" WHERE ");
+            query_sql.push_str(cond);
+        }
+        let rs = self.query(&query_sql)?;
+
+        let mut updates: Vec<(i64, Vec<Option<DataType>>)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in rs.rows {
+            if let Some(Some(DataType::Integer(rid))) = row.first() {
+                if seen.insert(*rid) {
+                    updates.push((*rid, row[1..].to_vec()));
+                }
+            }
+        }
+        if let Some(max_rows) = self.limits.max_rows_affected {
+            if updates.len() > max_rows {
+                return Err(FerrousDBError::LimitExceeded(format!(
+                    "UPDATE ... FROM would modify {} rows, exceeding max_rows_affected ({max_rows})",
+                    updates.len()
+                )));
+            }
+        }
+
+        let sets = assignments
+            .iter()
+            .map(|(col, _)| format!("{} = ?", sql_name(col)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let update_sql = format!("UPDATE {} SET {sets} WHERE rowid = ?", sql_name(&table));
+
+        let was_in_tx = self.active_tx.is_some();
+        if !was_in_tx {
+            self.begin()?;
+        }
+        let updated_ids: Vec<i64> = updates.iter().map(|(id, _)| *id).collect();
+        let apply_res: Result<usize, FerrousDBError> = (|| {
+            let mut total = 0usize;
+            for (rid, vals) in updates {
+                let mut params: Vec<Param> = vals.into_iter().map(Param::from).collect();
+                params.push(Param::from(rid));
+                let cmd = parse_sql_with(&update_sql, &params::values_of(params)?)?;
+                if let Output::Affected { rows, .. } = self.run_command(cmd)? {
+                    total += rows;
+                }
+            }
+            Ok(total)
+        })();
+
+        match apply_res {
+            Ok(count) => {
+                if let Some(ret_items) = returning {
+                    let mut out_rs = ResultSet {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                    };
+                    if !updated_ids.is_empty() {
+                        let id_list = updated_ids
+                            .iter()
+                            .map(i64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let ret_sql = ret_items
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let q = format!(
+                            "SELECT {ret_sql} FROM {} WHERE rowid IN ({id_list})",
+                            sql_name(&table)
+                        );
+                        out_rs = self.query(&q)?;
+                    }
+                    if !was_in_tx {
+                        self.commit()?;
+                    }
+                    Ok(Output::Rows(out_rs))
+                } else {
+                    if !was_in_tx {
+                        self.commit()?;
+                    }
+                    Ok(Output::Affected {
+                        rows: count,
+                        message: format!("{} row(s) updated in table '{}'", count, table),
+                    })
+                }
+            }
+            Err(err) => {
+                if !was_in_tx {
+                    let _ = self.rollback();
+                }
+                Err(err)
+            }
+        }
     }
 
     fn exec_drop_table(&mut self, name: String, if_exists: bool) -> Result<Output, FerrousDBError> {
@@ -3146,6 +3718,36 @@ impl Connection {
                         "rowid".into(),
                         "parent".into(),
                         "fkid".into(),
+                    ],
+                    rows,
+                }))
+            }
+            "audit_log" => {
+                let limit = arg.and_then(|a| a.parse::<usize>().ok());
+                let entries = self.audit_history(limit)?;
+                let rows = entries
+                    .into_iter()
+                    .map(|e| {
+                        vec![
+                            Some(DataType::Integer(e.id as i64)),
+                            Some(DataType::Integer(e.timestamp_ms as i64)),
+                            Some(DataType::Text(e.actor)),
+                            Some(DataType::Text(e.sql)),
+                            Some(DataType::Integer(e.rows_affected as i64)),
+                            Some(DataType::Text(e.status)),
+                            e.restore_point.map(DataType::Text),
+                        ]
+                    })
+                    .collect();
+                Ok(Output::Rows(ResultSet {
+                    columns: vec![
+                        "id".into(),
+                        "timestamp_ms".into(),
+                        "actor".into(),
+                        "sql".into(),
+                        "rows_affected".into(),
+                        "status".into(),
+                        "restore_point".into(),
                     ],
                     rows,
                 }))

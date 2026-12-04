@@ -9,6 +9,7 @@
 //! - [`random`]: random statements run in both, cut down to the fewest that
 //!   differ when they do.
 
+pub mod agent_eval;
 pub mod bench;
 pub mod cases;
 pub mod compare;

@@ -732,6 +732,10 @@ impl<F: VfsFile> VfsFile for EncryptedFile<F> {
     fn unlock(&self) -> io::Result<()> {
         self.inner.unlock()
     }
+
+    fn locks_are_mandatory(&self) -> bool {
+        self.inner.locks_are_mandatory()
+    }
 }
 
 impl<V: Vfs> Vfs for EncryptedVfs<V> {

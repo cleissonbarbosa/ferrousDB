@@ -3,12 +3,14 @@
 CARGO ?= cargo
 DB ?=
 DST_ROUNDS ?= 5
+VERSION ?=
 BENCH_DIR ?= /tmp
 
 .PHONY: help build build-release build-wasm build-ffi build-gui \
 	repl gui \
 	test test-all test-storage test-dst test-gui test-compat test-fuzz compat-snapshots \
 	fmt fmt-check clippy check audit \
+	bump version-check \
 	bench bench-engine clean
 
 help: ## Mostra esta ajuda com todos os comandos disponíveis
@@ -18,7 +20,7 @@ help: ## Mostra esta ajuda com todos os comandos disponíveis
 		/^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) } \
 		/^[a-zA-Z0-9_-]+:.*## / { printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 	@echo ""
-	@echo "Variáveis opcionais: DB=caminho.ferrous  DST_ROUNDS=5  BENCH_DIR=/tmp"
+	@echo "Variáveis opcionais: DB=caminho.ferrous  DST_ROUNDS=5  BENCH_DIR=/tmp  VERSION=0.1.0-rc.4"
 
 ##@ Build
 
@@ -96,6 +98,15 @@ audit: ## Executa cargo audit nos 4 Cargo.lock do repositório
 	$(CARGO) audit --file gui/Cargo.lock
 	$(CARGO) audit --file compat/Cargo.lock
 	$(CARGO) audit --file fuzz/Cargo.lock
+
+##@ Release
+
+bump: ## Define a versão em todos os manifestos e nos 4 Cargo.lock (use VERSION=0.1.0-rc.4)
+	@test -n "$(VERSION)" || { echo "Informe a versão: make bump VERSION=0.1.0-rc.4"; exit 1; }
+	packaging/bump-version.sh "$(VERSION)"
+
+version-check: ## Verifica que manifestos e Cargo.lock estão todos na versão do Cargo.toml
+	packaging/bump-version.sh --check
 
 ##@ Benchmarks & Limpeza
 

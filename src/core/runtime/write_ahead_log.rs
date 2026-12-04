@@ -70,6 +70,12 @@ impl WriteAheadLog {
                 table.constraints.clone_from(constraints);
                 LogEntry::Command(table.to_sql())
             }
+            SQLCommand::CreateTableAs {
+                name, query_sql, ..
+            } => LogEntry::Command(format!("CREATE TABLE {} AS {}", name, query_sql)),
+            SQLCommand::UpdateFrom {
+                table, from_sql, ..
+            } => LogEntry::Command(format!("UPDATE {} FROM {}", table, from_sql)),
             SQLCommand::DropTable { name, .. } => LogEntry::Command(format!("DROP TABLE {}", name)),
             SQLCommand::CreateIndex {
                 name,

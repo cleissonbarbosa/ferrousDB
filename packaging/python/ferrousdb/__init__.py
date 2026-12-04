@@ -314,3 +314,50 @@ class Database:
 
     def __exit__(self, *args: Any) -> None:
         self.close()
+
+
+# PEP 249 (DB-API 2.0) and LangGraph exports.
+from .dbapi import (  # noqa: E402
+    DBAPIConnection,
+    DBAPICursor,
+    DatabaseError,
+    DataError,
+    Error,
+    IntegrityError,
+    InterfaceError,
+    InternalError,
+    NotSupportedError,
+    OperationalError,
+    ProgrammingError,
+    Warning,
+    apilevel,
+    connect,
+    paramstyle,
+    threadsafety,
+)
+from .langgraph import CheckpointTuple, FerrousSaver  # noqa: E402
+
+__all__ = [
+    "Connection",
+    "Database",
+    "ExecutionLimits",
+    "FerrousError",
+    "apilevel",
+    "threadsafety",
+    "paramstyle",
+    "connect",
+    "DBAPIConnection",
+    "DBAPICursor",
+    "Warning",
+    "Error",
+    "InterfaceError",
+    "DatabaseError",
+    "DataError",
+    "OperationalError",
+    "IntegrityError",
+    "InternalError",
+    "ProgrammingError",
+    "NotSupportedError",
+    "FerrousSaver",
+    "CheckpointTuple",
+]

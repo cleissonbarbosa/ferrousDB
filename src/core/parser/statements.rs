@@ -957,6 +957,7 @@ pub(super) fn pragma(parser: &mut Parser) -> Result<SQLCommand, FerrousDBError> 
             | "journal_mode"
             | "integrity_check"
             | "foreign_key_check"
+            | "audit_log"
     );
     if !supported {
         return Err(unsupported(format!("PRAGMA {name}")));

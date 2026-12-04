@@ -71,7 +71,7 @@ impl Keys {
             }
         }
         for constraint in &table.constraints {
-            if let TableRule::Unique(names) = &constraint.rule {
+            if let TableRule::Unique(names) | TableRule::PrimaryKey(names) = &constraint.rule {
                 let columns = names.iter().map(|name| table.position(name));
                 // One on a column that is not there is told by the checks.
                 if let Some(columns) = columns.collect::<Option<Vec<usize>>>() {

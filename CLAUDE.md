@@ -25,7 +25,7 @@ When a change touches one of these, it goes this way:
 
 Cargo commands run at the root never build or test `gui/`, `compat/` or `fuzz/`. They use the library's public API (the re-exports in `src/lib.rs`), so after changing a public signature, also build them.
 
-The `version` in `Cargo.toml` and `gui/Cargo.toml` must be the same.
+The `version` in `Cargo.toml` and `gui/Cargo.toml` must be the same, and the four lock files, the npm package and the Python package follow it. `make bump VERSION=0.1.0-rc.4` sets it in all of them (`packaging/bump-version.sh`), and `make version-check` says what was left behind.
 
 ## Commands
 

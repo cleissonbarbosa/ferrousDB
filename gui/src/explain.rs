@@ -142,7 +142,10 @@ pub fn problem(problem: &Problem) -> String {
             format!("{rows} com outro valor que o calculado por {expression}")
         }
         // Every one that is wrong is one that cannot be used.
-        Fault::Broken(constraint @ (Constraint::Default(_) | Constraint::DefaultExpression(_)))
+        Fault::Broken(
+            constraint
+            @ (Constraint::Default(_) | Constraint::DefaultExpression(_) | Constraint::AutoIncrement),
+        )
         | Fault::Unusable(constraint, _) => {
             format!("{} não pode ser verificada", constraint.to_sql())
         }
@@ -1069,7 +1072,11 @@ mod tests {
                 "não é do tipo da coluna a",
                 "a",
             ),
-            ("CREATE TABLE u (a DATE)", "O tipo DATE não existe", "DATE"),
+            (
+                "CREATE TABLE u (a NUMERIC)",
+                "O tipo NUMERIC não existe",
+                "NUMERIC",
+            ),
             (
                 "CREATE TABLE t (a INTEGER)",
                 "Já existe uma tabela chamada t",
@@ -1153,14 +1160,6 @@ mod tests {
             (
                 "CREATE TABLE u (n INT CONSTRAINT positivo CHECK (n > 0))",
                 "O motor não aceita nome em restrição (CONSTRAINT positivo) que não venha depois das colunas.",
-            ),
-            (
-                "CREATE TABLE u (n INT, CONSTRAINT k PRIMARY KEY (n))",
-                "O motor não aceita nome em PRIMARY KEY (CONSTRAINT k).",
-            ),
-            (
-                "CREATE TABLE u (n INT, m INT, PRIMARY KEY (n, m))",
-                "O motor não aceita PRIMARY KEY (n, m) com mais de uma coluna.",
             ),
             (
                 "CREATE TABLE u (n INT REFERENCES t (a) ON DELETE SET DEFAULT)",

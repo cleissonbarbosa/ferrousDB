@@ -24,9 +24,13 @@ Options:
       --json           Emit one JSON object per statement or command on stdout
       --read-only      Open the database read-only (mutations fail with ReadOnly)
       --mcp            Run an MCP (Model Context Protocol) server over stdio
+      --pgwire <ADDR>  Serve PostgreSQL wire protocol v3 on ADDR (e.g. 127.0.0.1:5432)
       --mcp-config <CLIENT>
                        Print MCP setup snippet for claude, codex, cursor, gemini,
                        or all (never edits external files) and exit
+      --from-sqlite <FILE>
+                       Import tables, rows, indexes, views, and triggers from a
+                       SQLite 3 file into DATABASE before running (or exit)
       --no-write       Refuse INSERT, UPDATE, and DELETE statements
       --no-schema      Refuse CREATE, ALTER, and DROP statements
       --require-where  Refuse UPDATE and DELETE without a WHERE clause
@@ -57,6 +61,8 @@ pub enum Invocation {
         json: bool,
         read_only: bool,
         mcp: bool,
+        pgwire: Option<String>,
+        from_sqlite: Option<PathBuf>,
         limits: ExecutionLimits,
     },
 }
@@ -70,7 +76,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Str
     let mut json = false;
     let mut read_only = false;
     let mut mcp = false;
+    let mut pgwire: Option<String> = None;
     let mut mcp_config: Option<String> = None;
+    let mut from_sqlite: Option<PathBuf> = None;
     let mut limits = ExecutionLimits::default();
     let mut options_ended = false;
 
@@ -99,6 +107,21 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Str
             "--json" => json = true,
             "--read-only" => read_only = true,
             "--mcp" => mcp = true,
+            "--pgwire" => {
+                let raw = args.next().ok_or_else(|| {
+                    "'--pgwire' needs a listen address (e.g. 127.0.0.1:5432)".to_string()
+                })?;
+                let addr = raw
+                    .into_string()
+                    .map_err(|_| "'--pgwire' address must be valid UTF-8".to_string())?;
+                pgwire = Some(addr);
+            }
+            "--from-sqlite" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "'--from-sqlite' needs a SQLite file path".to_string())?;
+                from_sqlite = Some(PathBuf::from(raw));
+            }
             "--mcp-config" => {
                 let raw = args.next().ok_or_else(|| {
                     "'--mcp-config' needs a client name: claude, codex, cursor, gemini, or all"
@@ -133,7 +156,19 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Str
                 commands.push(command_text(sql)?);
             }
             _ => {
-                if let Some(rest) = text.strip_prefix("--mcp-config=") {
+                if let Some(rest) = text.strip_prefix("--pgwire=") {
+                    if rest.is_empty() {
+                        return Err(
+                            "'--pgwire' needs a listen address (e.g. 127.0.0.1:5432)".to_string()
+                        );
+                    }
+                    pgwire = Some(rest.to_string());
+                } else if let Some(rest) = text.strip_prefix("--from-sqlite=") {
+                    if rest.is_empty() {
+                        return Err("'--from-sqlite' needs a SQLite file path".to_string());
+                    }
+                    from_sqlite = Some(PathBuf::from(rest));
+                } else if let Some(rest) = text.strip_prefix("--mcp-config=") {
                     let client = rest.to_ascii_lowercase();
                     validate_mcp_client(&client)?;
                     mcp_config = Some(client);
@@ -171,6 +206,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Str
         json,
         read_only,
         mcp,
+        pgwire,
+        from_sqlite,
         limits,
     })
 }

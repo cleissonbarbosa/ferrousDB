@@ -335,11 +335,27 @@ pub(crate) fn paged_add_rows(
             .tables
             .get_mut(table_name)
             .ok_or_else(|| not_found(table_name))?;
-        for values in rows {
+        let auto_col = table.schema.iter().position(|col| {
+            col.constraints
+                .iter()
+                .any(|c| matches!(c, Constraint::AutoIncrement))
+        });
+        for mut values in rows {
             let row_id = table.next_id;
             table.next_id = row_id
                 .checked_add(1)
                 .ok_or_else(|| FerrousDBError::Evaluation("Row id limit reached".into()))?;
+            if let Some(ai) = auto_col {
+                if ai < values.len() {
+                    match values[ai] {
+                        None => values[ai] = Some(DataType::Integer(row_id)),
+                        Some(DataType::Integer(explicit)) if explicit >= table.next_id => {
+                            table.next_id = explicit.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             for (c, v) in values.iter().enumerate() {
                 if v.is_some() && c < col_has_value.len() {
                     col_has_value[c] = true;
@@ -1109,7 +1125,8 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
                     Constraint::Default(_)
                     | Constraint::DefaultExpression(_)
                     | Constraint::Generated(_)
-                    | Constraint::Virtual(_) => {}
+                    | Constraint::Virtual(_)
+                    | Constraint::AutoIncrement => {}
                 }
             }
         }
@@ -1130,6 +1147,26 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
                         && !check_unique_paged(reader, catalog, table, &cols, &rows)?
                     {
                         return Err(violation("UNIQUE", tc.told()));
+                    }
+                }
+                TableRule::PrimaryKey(col_names) => {
+                    let cols: Vec<usize> = col_names
+                        .iter()
+                        .map(|n| {
+                            table
+                                .position(n)
+                                .ok_or_else(|| FerrousDBError::ColumnNotFound(n.clone()))
+                        })
+                        .collect::<Result<_, _>>()?;
+                    for row in &rows {
+                        if cols.iter().any(|&c| row.get(c).is_none()) {
+                            return Err(violation("PRIMARY KEY", tc.told()));
+                        }
+                    }
+                    if cols.iter().any(|c| written_cols.contains(c))
+                        && !check_unique_paged(reader, catalog, table, &cols, &rows)?
+                    {
+                        return Err(violation("PRIMARY KEY", tc.told()));
                     }
                 }
                 TableRule::Check(text) => {

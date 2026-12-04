@@ -669,6 +669,7 @@ impl FerrousDB {
                 columns,
                 constraints,
                 if_not_exists,
+                temporary: _,
             } => {
                 if if_not_exists && self.tables.contains_key(&name) {
                     return Ok(Output::Done(format!("Table '{}' already exists", name)));
@@ -678,6 +679,86 @@ impl FerrousDB {
                     "Table '{}' created successfully",
                     name
                 )))
+            }
+            SQLCommand::CreateTableAs {
+                name,
+                if_not_exists,
+                temporary: _,
+                query_sql,
+            } => {
+                if if_not_exists && self.tables.contains_key(&name) {
+                    return Ok(Output::Done(format!("Table '{}' already exists", name)));
+                }
+                let rs = self.query(&query_sql)?;
+                let columns = crate::core::engine::database::infer_columns_from_result_set(&rs);
+                let col_names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+                let inserted_rows: Vec<Vec<Inserted>> = rs
+                    .rows
+                    .into_iter()
+                    .map(|r| r.into_iter().map(Inserted::Value).collect())
+                    .collect();
+                self.create_constrained_table(&name, columns, Vec::new())?;
+                let count = inserted_rows.len();
+                if !inserted_rows.is_empty() {
+                    self.insert(&name, Some(col_names), InsertSource::Values(inserted_rows))?;
+                }
+                Ok(Output::Affected {
+                    rows: count,
+                    message: format!("Table '{}' created with {} row(s)", name, count),
+                })
+            }
+            SQLCommand::UpdateFrom {
+                table,
+                alias,
+                assignments,
+                from_sql,
+                condition,
+                returning: _,
+            } => {
+                use crate::core::expr::names::sql_name;
+                let target_ref = alias.as_deref().unwrap_or(&table);
+                let target_from = format!(
+                    "(SELECT rowid AS __ferrous_target_rowid, * FROM {}) AS {}",
+                    sql_name(&table),
+                    sql_name(target_ref)
+                );
+                let mut select_items =
+                    vec![format!("{}.__ferrous_target_rowid", sql_name(target_ref))];
+                for (_, expr_sql) in &assignments {
+                    select_items.push(expr_sql.clone());
+                }
+                let mut query_sql = format!(
+                    "SELECT {} FROM {} CROSS JOIN {}",
+                    select_items.join(", "),
+                    target_from,
+                    from_sql
+                );
+                if let Some(cond) = &condition {
+                    query_sql.push_str(" WHERE ");
+                    query_sql.push_str(cond);
+                }
+                let rs = self.query(&query_sql)?;
+                let mut updates: Vec<(i64, Vec<Option<DataType>>)> = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for row in rs.rows {
+                    if let Some(Some(DataType::Integer(rid))) = row.first() {
+                        if seen.insert(*rid) {
+                            updates.push((*rid, row[1..].to_vec()));
+                        }
+                    }
+                }
+                let mut total = 0usize;
+                for (rid, vals) in updates {
+                    let mut assign_map = HashMap::new();
+                    for ((col, _), val) in assignments.iter().zip(vals) {
+                        assign_map.insert(col.clone(), Assignment::Value(val));
+                    }
+                    total += self.assign(&table, assign_map, Some(format!("rowid = {rid}")))?;
+                }
+                Ok(Output::Affected {
+                    rows: total,
+                    message: format!("{} row(s) updated in table '{}'", total, table),
+                })
             }
             SQLCommand::InsertInto {
                 table,
@@ -1450,10 +1531,10 @@ mod tests {
         ]);
         db.insert_into("t", row).unwrap();
 
-        let unsupported = vec![ColumnSchema::new("a".to_string(), "DATE".to_string())];
+        let unsupported = vec![ColumnSchema::new("a".to_string(), "NUMERIC".to_string())];
         assert!(matches!(
             db.create_table("u", unsupported),
-            Err(FerrousDBError::UnsupportedType(name)) if name == "DATE"
+            Err(FerrousDBError::UnsupportedType(name)) if name == "NUMERIC"
         ));
         assert!(!db.tables.contains_key("u"));
     }
@@ -1606,7 +1687,7 @@ mod tests {
             "",
             "SELEC * FROM users",
             "CREATE TABLE users (name TEXT)",
-            "CREATE TABLE other (a DATE)",
+            "CREATE TABLE other (a NUMERIC)",
             "INSERT INTO users (name, age) VALUES (30, 'Alice')",
             "INSERT INTO users (name, height) VALUES ('Carol', 170)",
             "INSERT INTO missing (a) VALUES (1)",

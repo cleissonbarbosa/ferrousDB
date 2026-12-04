@@ -8,28 +8,28 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Kind | Statements | What it means |
 |---|---:|---|
-| Same | 551 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
+| Same | 573 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
 | Other names | 12 | The same values, under other column names. SQLite promises names only for columns with `AS`. |
-| Not supported | 52 | SQLite runs it; FerrousDB refuses it as something it does not support. |
-| Stricter | 64 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
-| Different | 38 | Both run it, and the rows, the count or the tables after it differ. |
+| Not supported | 38 | SQLite runs it; FerrousDB refuses it as something it does not support. |
+| Stricter | 57 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
+| Different | 37 | Both run it, and the rows, the count or the tables after it differ. |
 | Looser | 7 | FerrousDB runs what SQLite refuses. |
 | Crashed | 0 | FerrousDB panicked. |
 | **All** | **724** | |
 
 | Refusals (SQLite ran) | Total | With hint | Coverage |
 |---|---:|---:|---:|
-| Not supported | 52 | 52 | 100% |
-| Stricter | 64 | 61 | 95% |
-| **All refusals** | **116** | **113** | **97%** |
+| Not supported | 38 | 38 | 100% |
+| Stricter | 57 | 54 | 94% |
+| **All refusals** | **95** | **92** | **96%** |
 
 | Case | Statements | Same | Not the same |
 |---|---:|---:|---:|
-| [Tables and columns](#tables-and-columns) | 69 | 34 | 35 |
+| [Tables and columns](#tables-and-columns) | 69 | 50 | 19 |
 | [Values and types](#values-and-types) | 30 | 12 | 18 |
-| [Constraints](#constraints) | 69 | 57 | 12 |
-| [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 41 | 37 | 4 |
-| [SELECT](#select) | 53 | 46 | 7 |
+| [Constraints](#constraints) | 69 | 60 | 9 |
+| [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 41 | 39 | 2 |
+| [SELECT](#select) | 53 | 47 | 6 |
 | [Joins](#joins) | 25 | 21 | 4 |
 | [Subqueries, WITH and compound SELECT](#subqueries-with-and-compound-select) | 19 | 17 | 2 |
 | [Expressions](#expressions) | 63 | 46 | 17 |
@@ -50,19 +50,19 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 |---|---|---:|---:|
 | CREATE TABLE | Same | 3 | 0 |
 | CREATE TABLE IF NOT EXISTS | Same | 3 | 0 |
-| VARCHAR and CHAR, with a size | Partial | 3 | 3 |
-| Other names of integer types | Partial | 3 | 2 |
+| VARCHAR and CHAR, with a size | Same | 6 | 0 |
+| Other names of integer types | Same | 5 | 0 |
 | Other names of real types | Same | 5 | 0 |
 | NUMERIC and DECIMAL | Not supported | 0 | 4 |
-| DATE and DATETIME | Not supported | 0 | 4 |
+| DATE and DATETIME | Same | 4 | 0 |
 | BOOLEAN | Same | 3 | 0 |
 | Columns without a type | Not supported | 0 | 3 |
 | INTEGER PRIMARY KEY is the rowid | Stricter | 1 | 4 |
-| AUTOINCREMENT | Not supported | 0 | 3 |
+| AUTOINCREMENT | Same | 3 | 0 |
 | STRICT | Same | 3 | 0 |
 | WITHOUT ROWID | Not supported | 0 | 3 |
-| TEMP tables | Not supported | 0 | 2 |
-| CREATE TABLE AS SELECT | Not supported | 0 | 2 |
+| TEMP tables | Same | 2 | 0 |
+| CREATE TABLE AS SELECT | Same | 2 | 0 |
 | DROP TABLE | Same | 4 | 0 |
 | Names in quotes | Same | 3 | 0 |
 | Names in brackets | Not supported | 0 | 3 |
@@ -70,19 +70,10 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
-| [25](../compat/cases/01-tables.sql#L25) | `CREATE TABLE chars (a CHARACTER(20));` | `ran` | **Not supported** `Unsupported column type 'CHARACTER(20)'` |
-| [26](../compat/cases/01-tables.sql#L26) | `CREATE TABLE nchars (a NVARCHAR(5));` | `ran` | **Not supported**, after one above `Unsupported column type 'NVARCHAR(5)'` |
-| [27](../compat/cases/01-tables.sql#L27) | `CREATE TABLE clobs (a CLOB);` | `ran` | **Not supported**, after one above `Unsupported column type 'CLOB'` |
-| [34](../compat/cases/01-tables.sql#L34) | `CREATE TABLE tinyints (a TINYINT);` | `ran` | **Not supported** `Unsupported column type 'TINYINT'` |
-| [35](../compat/cases/01-tables.sql#L35) | `CREATE TABLE int8s (a INT8);` | `ran` | **Not supported**, after one above `Unsupported column type 'INT8'` |
 | [47](../compat/cases/01-tables.sql#L47) | `CREATE TABLE numerics (a NUMERIC);` | `ran` | **Not supported** `Unsupported column type 'NUMERIC'` |
 | [48](../compat/cases/01-tables.sql#L48) | `CREATE TABLE decimals (a DECIMAL(10, 2));` | `ran` | **Not supported**, after one above `Unsupported column type 'DECIMAL(10,2)'` |
 | [49](../compat/cases/01-tables.sql#L49) | `INSERT INTO decimals VALUES (2.25);` | `ran, 1 row changed` | **Stricter**, after one above `Table 'decimals' not found` |
 | [50](../compat/cases/01-tables.sql#L50) | `SELECT a FROM decimals;` | `[a] (2.25)` | **Stricter**, after one above `Table 'decimals' not found` |
-| [54](../compat/cases/01-tables.sql#L54) | `CREATE TABLE dates (a DATE);` | `ran` | **Not supported** `Unsupported column type 'DATE'` |
-| [55](../compat/cases/01-tables.sql#L55) | `CREATE TABLE times (a DATETIME);` | `ran` | **Not supported**, after one above `Unsupported column type 'DATETIME'` |
-| [56](../compat/cases/01-tables.sql#L56) | `INSERT INTO dates VALUES ('2024-03-15');` | `ran, 1 row changed` | **Stricter**, after one above `Table 'dates' not found` |
-| [57](../compat/cases/01-tables.sql#L57) | `SELECT a FROM dates;` | `[a] ('2024-03-15')` | **Stricter**, after one above `Table 'dates' not found` |
 | [67](../compat/cases/01-tables.sql#L67) | `CREATE TABLE anything (a, b);` | `ran` | **Not supported** `Parse error: sql parser error: Expected: a data type name, found: , at Line: 1, Column: 25` |
 | [68](../compat/cases/01-tables.sql#L68) | `INSERT INTO anything VALUES (1, 'x');` | `ran, 1 row changed` | **Stricter**, after one above `Table 'anything' not found` |
 | [69](../compat/cases/01-tables.sql#L69) | `SELECT * FROM anything;` | `[a, b] (1, 'x')` | **Stricter**, after one above `Table 'anything' not found` |
@@ -90,16 +81,9 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | [76](../compat/cases/01-tables.sql#L76) | `INSERT INTO items (id, name) VALUES (NULL, 'second');` | `ran, 1 row changed` | **Stricter**, after one above `Constraint violation: PRIMARY KEY constraint failed: id` |
 | [77](../compat/cases/01-tables.sql#L77) | `SELECT id, name FROM items;` | `[id, name] (1, 'first'), (2, 'second')` | **Different**, after one above `[id, name] no rows` |
 | [78](../compat/cases/01-tables.sql#L78) | `SELECT rowid, name FROM items;` | `[id, name] (1, 'first'), (2, 'second')` | **Different**, after one above `[rowid, name] no rows` |
-| [82](../compat/cases/01-tables.sql#L82) | `CREATE TABLE counted (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);` | `ran` | **Not supported** `Parse error: AUTOINCREMENT on column id is not supported` |
-| [83](../compat/cases/01-tables.sql#L83) | `INSERT INTO counted (name) VALUES ('a');` | `ran, 1 row changed` | **Stricter**, after one above `Table 'counted' not found` |
-| [84](../compat/cases/01-tables.sql#L84) | `SELECT id FROM counted;` | `[id] (1)` | **Stricter**, after one above `Table 'counted' not found` |
 | [95](../compat/cases/01-tables.sql#L95) | `CREATE TABLE wr (k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;` | `ran` | **Not supported** `Parse error: Anything before the name or after the columns of a CREATE TABLE is not supported` |
 | [96](../compat/cases/01-tables.sql#L96) | `INSERT INTO wr VALUES ('a', 1);` | `ran, 1 row changed` | **Stricter**, after one above `Table 'wr' not found` |
 | [97](../compat/cases/01-tables.sql#L97) | `SELECT * FROM wr;` | `[k, v] ('a', 1)` | **Stricter**, after one above `Table 'wr' not found` |
-| [101](../compat/cases/01-tables.sql#L101) | `CREATE TEMP TABLE scratch (a INTEGER);` | `ran` | **Not supported** `Parse error: TEMPORARY in CREATE TABLE is not supported` |
-| [102](../compat/cases/01-tables.sql#L102) | `INSERT INTO scratch VALUES (1);` | `ran, 1 row changed` | **Stricter**, after one above `Table 'scratch' not found` |
-| [106](../compat/cases/01-tables.sql#L106) | `CREATE TABLE copied AS SELECT * FROM src;` | `ran` | **Not supported** `Parse error: AS SELECT in CREATE TABLE is not supported` |
-| [107](../compat/cases/01-tables.sql#L107) | `SELECT * FROM copied;` | `[a, b] (1, 'x'), (2, 'y')` | **Stricter**, after one above `Table 'copied' not found` |
 | [125](../compat/cases/01-tables.sql#L125) | `CREATE TABLE [Old Style] ([qty] INTEGER);` | `ran` | **Not supported** `Parse error: sql parser error: Expected: identifier, found: [ at Line: 1, Column: 14` |
 | [126](../compat/cases/01-tables.sql#L126) | `INSERT INTO [Old Style] VALUES (2);` | `ran, 1 row changed` | **Not supported**, after one above `Parse error: sql parser error: Expected: identifier, found: [ at Line: 1, Column: 13` |
 | [127](../compat/cases/01-tables.sql#L127) | `SELECT [qty] FROM [Old Style];` | `[qty] (2)` | **Not supported**, after one above `Parse error: sql parser error: Expected: identifier, found: [ at Line: 1, Column: 19` |
@@ -156,7 +140,7 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | NOT NULL | Same | 3 | 0 |
 | UNIQUE | Same | 4 | 0 |
 | PRIMARY KEY | Stricter | 3 | 1 |
-| PRIMARY KEY of several columns | Not supported | 1 | 2 |
+| PRIMARY KEY of several columns | Same | 3 | 0 |
 | UNIQUE of several columns | Same | 3 | 0 |
 | CHECK | Same | 5 | 0 |
 | DEFAULT | Same | 4 | 0 |
@@ -165,20 +149,17 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | ON DELETE CASCADE | Same | 6 | 0 |
 | ON DELETE SET NULL | Same | 6 | 0 |
 | ON UPDATE CASCADE | Same | 6 | 0 |
-| FOREIGN KEY of several columns | Not supported | 0 | 2 |
+| FOREIGN KEY of several columns | Partial | 1 | 1 |
 | Foreign keys as SQLite has them unless asked | Not supported | 2 | 2 |
 | Generated columns | Partial | 6 | 2 |
 
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
 | [28](../compat/cases/03-constraints.sql#L28) | `INSERT INTO t VALUES (NULL, 3);` | `ran, 1 row changed` | **Stricter** `Constraint violation: PRIMARY KEY constraint failed: k`<br>*SQLite lets a key that is not an INTEGER PRIMARY KEY be NULL.* |
-| [32](../compat/cases/03-constraints.sql#L32) | `CREATE TABLE pairs (a INTEGER, b INTEGER, PRIMARY KEY (a, b));` | `ran` | **Not supported** `Parse error: PRIMARY KEY (a, b) over several columns is not supported` |
-| [33](../compat/cases/03-constraints.sql#L33) | `INSERT INTO pairs VALUES (1, 1), (1, 2);` | `ran, 2 rows changed` | **Stricter**, after one above `Table 'pairs' not found` |
 | [64](../compat/cases/03-constraints.sql#L64) | `CREATE TABLE t (a INTEGER UNIQUE ON CONFLICT IGNORE);` | `ran` | **Not supported** `Parse error: sql parser error: Expected: ',' or ')' after column definition, found: ON at Line: 1, Column: 34` |
 | [65](../compat/cases/03-constraints.sql#L65) | `INSERT INTO t VALUES (1);` | `ran, 1 row changed` | **Stricter**, after one above `Table 't' not found` |
 | [66](../compat/cases/03-constraints.sql#L66) | `INSERT INTO t VALUES (1);` | `ran, 0 rows changed` | **Stricter**, after one above `Table 't' not found` |
-| [109](../compat/cases/03-constraints.sql#L109) | `CREATE TABLE parent (a INTEGER, b INTEGER, PRIMARY KEY (a, b));` | `ran` | **Not supported** `Parse error: PRIMARY KEY (a, b) over several columns is not supported` |
-| [110](../compat/cases/03-constraints.sql#L110) | `CREATE TABLE child (a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES parent (a, b));` | `ran` | **Not supported**, after one above `Parse error: FOREIGN KEY (a, b) over several columns is not supported` |
+| [110](../compat/cases/03-constraints.sql#L110) | `CREATE TABLE child (a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES parent (a, b));` | `ran` | **Not supported** `Parse error: FOREIGN KEY (a, b) over several columns is not supported` |
 | [114](../compat/cases/03-constraints.sql#L114) | `PRAGMA foreign_keys = OFF;` | `ran` | **Not supported** `Parse error: PRAGMA foreign_keys = OFF, as foreign keys are always enforced, is not supported` |
 | [118](../compat/cases/03-constraints.sql#L118) | `INSERT INTO child VALUES (9);` | `ran, 1 row changed` | **Stricter**, after one above `Constraint violation: FOREIGN KEY constraint failed: parent references parent.id`<br>*SQLite checks foreign keys only after PRAGMA foreign_keys = ON.* |
 | [130](../compat/cases/03-constraints.sql#L130) | `CREATE TABLE doubled (a INTEGER, b INTEGER AS (a * 2));` | `ran` | **Not supported** `Parse error: AS (a * 2) on column b is not supported: write STORED or VIRTUAL after the expression`<br>*SQLite makes it VIRTUAL.* |
@@ -198,14 +179,12 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | INSERT ... ON CONFLICT | Same | 4 | 0 |
 | RETURNING | Same | 3 | 0 |
 | UPDATE | Same | 4 | 0 |
-| UPDATE ... FROM | Not supported | 0 | 2 |
+| UPDATE ... FROM | Same | 2 | 0 |
 | UPDATE with a subquery | Not supported | 0 | 2 |
 | DELETE | Same | 5 | 0 |
 
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
-| [62](../compat/cases/04-changes.sql#L62) | `UPDATE t SET n = changes.n FROM changes WHERE changes.id = t.id;` | `ran, 1 row changed` | **Not supported** `Parse error: FROM in UPDATE is not supported` |
-| [63](../compat/cases/04-changes.sql#L63) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 100), (2, 'b', 20), (3, 'c', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
 | [67](../compat/cases/04-changes.sql#L67) | `UPDATE t SET n = (SELECT max(n) FROM t) WHERE id = 1;` | `ran, 1 row changed` | **Not supported** `Parse error: Subqueries are not supported, as in (SELECT max(n) FROM t)` |
 | [68](../compat/cases/04-changes.sql#L68) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 30), (2, 'b', 20), (3, 'c', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
 
@@ -229,7 +208,7 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | HAVING | Same | 2 | 0 |
 | A column that is not grouped | Stricter | 0 | 2 |
 | group_concat and string_agg | Same | 5 | 0 |
-| FILTER | Not supported | 0 | 1 |
+| FILTER | Same | 1 | 0 |
 | Window functions | Same | 4 | 0 |
 | VALUES as a query | Not supported | 0 | 1 |
 | rowid | Partial | 0 | 2 |
@@ -239,7 +218,6 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | [53](../compat/cases/05-select.sql#L53) | `SELECT id FROM sales ORDER BY id LIMIT -1 OFFSET 4;` | `[id] (5), (6)` | **Stricter** `Parse error: LIMIT needs a number of rows, not -1`<br>*A negative LIMIT is no limit in SQLite.* |
 | [89](../compat/cases/05-select.sql#L89) | `SELECT region, product FROM sales WHERE product = 'apple' GROUP BY region;` | `[region, product] ('east', 'apple'), ('north', 'apple'), ('south', 'apple')` | **Stricter** `Parse error: Column 'product' has to be in GROUP BY or in an aggregate such as MIN(product)`<br>*SQLite takes it from one of the rows of the group.* |
 | [91](../compat/cases/05-select.sql#L91) | `SELECT region, product, max(amount) FROM sales GROUP BY region;` | `[region, product, max(amount)] ('east', 'pear', 8), ('north', 'apple', 10), ('south', 'apple', 7)` | **Stricter** `Parse error: Column 'product' has to be in GROUP BY or in an aggregate such as MIN(product)`<br>*With max, from the row that has the max.* |
-| [103](../compat/cases/05-select.sql#L103) | `SELECT count(*) FILTER (WHERE amount > 5) FROM sales;` | `[count(*) FILTER (WHERE amount > 5)] (3)` | **Not supported** `Parse error: sql parser error: Expected: end of statement, found: ( at Line: 1, Column: 24` |
 | [114](../compat/cases/05-select.sql#L114) | `VALUES (1, 'a'), (2, 'b');` | `[column1, column2] (1, 'a'), (2, 'b')` | **Not supported** `Parse error: Unsupported query type` |
 | [118](../compat/cases/05-select.sql#L118) | `SELECT rowid, id FROM sales WHERE id < 3;` | `[id, id] (1, 1), (2, 2)` | **Other names** `[rowid, id] (1, 1), (2, 2)` |
 | [119](../compat/cases/05-select.sql#L119) | `SELECT oid, _rowid_ FROM sales WHERE id = 1;` | `[id, id] (1, 1)` | **Stricter** `Column 'oid' not found` |

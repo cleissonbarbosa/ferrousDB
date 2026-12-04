@@ -5,8 +5,11 @@ install. The scripts in this folder are what it runs.
 
 ## Steps
 
-1. Set the same `version` in `Cargo.toml` and `gui/Cargo.toml`, and build both, so
-   that `Cargo.lock` and `gui/Cargo.lock` have it too.
+1. Set the version with `make bump VERSION=0.1.0-rc.1`
+   ([bump-version.sh](bump-version.sh)). It writes it in `Cargo.toml`, `gui/Cargo.toml`,
+   the npm and Python packages and the four lock files, and then checks them as CI
+   reads them. `make version-check` only checks. Do not edit the version by hand: a
+   lock file that is left behind fails every job that runs `cargo` with `--locked`.
 2. In `CHANGELOG.md`, rename `Unreleased` to the version. A pre-release, such as
    `0.1.0-rc.1`, may leave it as it is.
 3. Rehearse it: run **Release** by hand from the Actions tab of GitHub. Everything is

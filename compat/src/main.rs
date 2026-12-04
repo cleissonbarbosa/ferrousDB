@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, env, fs, path::PathBuf, process::ExitCode, time::Duration};
 
 use ferrous_compat::{
-    bench,
+    agent_eval, bench,
     compare::{Kind, Pair},
     import, random, split,
 };
@@ -23,6 +23,9 @@ Usage:
       Times the same work in both, on files in DIRECTORY (the temporary
       directory if none is given). Build with --release. --full adds 100,000
       orders to 1,000 and 10,000.
+  ferrous-compat agent-eval
+      Runs 12 reproducible AI-agent safety, self-correction, and branching
+      scenarios side-by-side against SQLite and prints a Markdown scorecard.
   ferrous-compat random [SEED] [EPISODES] [--length N] [--show]
       Runs random statements in both, EPISODES runs of N statements from
       empty databases (100 of 150 unless told), and prints each kind of
@@ -42,6 +45,11 @@ fn main() -> ExitCode {
         ["import", source] => import(source, None),
         ["import", source, target] => import(source, Some(target)),
         ["bench", rest @ ..] => bench(rest),
+        ["agent-eval"] => {
+            let summary = agent_eval::run_eval();
+            print!("{}", summary.to_markdown());
+            Ok(true)
+        }
         ["random", rest @ ..] => random(rest),
         ["help" | "-h" | "--help"] => {
             println!("{USAGE}");
