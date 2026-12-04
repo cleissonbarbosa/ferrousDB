@@ -103,8 +103,11 @@ fn llms_txt_matches_docs_sql_and_compat() {
         fs::write(&llms_path, &expected).expect("write llms.txt");
     }
 
+    // Git on Windows checks the file out with CRLF line ends (`core.autocrlf`). What is
+    // generated has LF, and `lines()` already reads the two documents either way.
     let actual = fs::read_to_string(&llms_path)
-        .expect("llms.txt missing; run UPDATE_SNAPSHOTS=1 cargo test --locked --test llms_txt");
+        .expect("llms.txt missing; run UPDATE_SNAPSHOTS=1 cargo test --locked --test llms_txt")
+        .replace("\r\n", "\n");
     assert_eq!(
         actual, expected,
         "llms.txt is out of date with docs/sql.md and docs/compat.md; run UPDATE_SNAPSHOTS=1 cargo test --locked --test llms_txt"
