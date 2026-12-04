@@ -469,10 +469,11 @@ jobs:
         run: gh release edit "$TAG" --draft=false
 
   # Last, as a version on crates.io cannot be taken back. Off until the variable
-  # PUBLISH_CRATE of the repository is `true`.
+  # PUBLISH_CRATE of the repository is `true`. A pre-release is sent as well: cargo
+  # gives one only to who asks for it by its version.
   publish-crate:
     name: Publish the crate
-    if: vars.PUBLISH_CRATE == 'true' && needs.info.outputs.prerelease == 'false'
+    if: vars.PUBLISH_CRATE == 'true'
     needs: [info, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -494,10 +495,11 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
-  # Off until the repository variable PUBLISH_NPM is `true`.
+  # Off until the repository variable PUBLISH_NPM is `true`. A pre-release is sent
+  # as `next`, so that `npm install` without a version goes on giving a release.
   publish-npm:
     name: Publish npm package (@ferrousdb/wasm)
-    if: vars.PUBLISH_NPM == 'true' && needs.info.outputs.prerelease == 'false'
+    if: vars.PUBLISH_NPM == 'true'
     needs: [info, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -515,15 +517,24 @@ jobs:
           rustup default stable
       - run: bash packaging/npm/build.sh
       - run: node packaging/npm/test.mjs
-      - run: npm publish --access public --provenance
+      - name: Publish
         working-directory: packaging/npm
         env:
+          PRERELEASE: ${{ needs.info.outputs.prerelease }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          # npm takes a token from a file of its own, never from the environment
+          # alone. The file names the variable, and is not part of the package.
+          echo '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > .npmrc
+          tag=latest
+          [[ $PRERELEASE == false ]] || tag=next
+          npm publish --access public --provenance --tag "$tag"
 
-  # Off until the repository variable PUBLISH_PYPI is `true`.
+  # Off until the repository variable PUBLISH_PYPI is `true`. A pre-release is sent
+  # as well: pip gives one only with `--pre` or to who asks for it by its version.
   publish-pypi:
     name: Publish Python package (ferrousdb)
-    if: vars.PUBLISH_PYPI == 'true' && needs.info.outputs.prerelease == 'false'
+    if: vars.PUBLISH_PYPI == 'true'
     needs: [info, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -551,7 +562,7 @@ jobs:
   # Off until the repository variable PUBLISH_MCP_REGISTRY is `true`.
   publish-mcp-registry:
     name: Publish MCP server manifest
-    if: vars.PUBLISH_MCP_REGISTRY == 'true' && needs.info.outputs.prerelease == 'false'
+    if: vars.PUBLISH_MCP_REGISTRY == 'true'
     needs: [info, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 10

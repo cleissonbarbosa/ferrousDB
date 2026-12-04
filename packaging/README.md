@@ -23,7 +23,9 @@ install. The scripts in this folder are what it runs.
 
 The tag runs the tests, builds, and publishes only if all of it worked. The release
 stays a draft until every file is in it. A version with a `-` is marked as a
-pre-release, does not become `latest`, and is not sent to crates.io.
+pre-release and does not become `latest`: the container image has only its version,
+and the npm package is published as `next`. It is sent to crates.io and PyPI as any
+other, where `cargo` and `pip` give a pre-release only to who asks for it.
 
 If a run fails before the release is published, run it again from the Actions tab.
 To change the code, delete the tag and push it again, or use a new version.

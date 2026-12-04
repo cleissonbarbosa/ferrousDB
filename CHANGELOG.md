@@ -401,6 +401,11 @@ commit `d1c4d81`.
 
 - Releases: a tag builds the shell and the GUI (`ferrousdb-gui`) for Linux, macOS and
   Windows, on x86-64 and ARM64, the `.deb` and `.rpm` packages and a container image.
+- The crates are on crates.io since `0.1.0-rc.3`: `ferrous_db`, `ferrous_storage`,
+  `ferrous_cli` (the shell: `cargo install ferrous_cli --version 0.1.0-rc.3`),
+  `ferrous_ffi`, `ferrous_wasm`, `ferrous_mcp` and `ferrous_pgwire`. A release sends a
+  pre-release to crates.io, npm and PyPI as it does any other version, where publishing
+  there is turned on; on npm a pre-release is `next`, not `latest`.
 
 ### Fixed
 
