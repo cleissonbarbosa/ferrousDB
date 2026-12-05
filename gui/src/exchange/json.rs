@@ -26,7 +26,10 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn bad(&self, message: &str) -> BadFile {
         let message = match self.rest().is_empty() {
-            true => "o arquivo termina antes da hora.",
+            true => tr!(
+                "o arquivo termina antes da hora.",
+                "the file ends too early."
+            ),
             false => message,
         };
         BadFile::at(self.line, message)
@@ -63,13 +66,19 @@ impl<'a> Reader<'a> {
     fn expect(&mut self, sign: char) -> Result<(), BadFile> {
         match self.eat(sign) {
             true => Ok(()),
-            false => Err(self.bad(&format!("isto não é JSON: falta {sign}"))),
+            false => Err(self.bad(&tr!(
+                format!("isto não é JSON: falta {sign}"),
+                format!("this is not JSON: missing {sign}")
+            ))),
         }
     }
 
     fn object(&mut self) -> Result<Vec<Field>, BadFile> {
         if !self.rest().starts_with('{') {
-            return Err(self.bad("cada item precisa ser um objeto, como {\"nome\": \"Ana\"}."));
+            return Err(self.bad(tr!(
+                "cada item precisa ser um objeto, como {\"nome\": \"Ana\"}.",
+                "each item has to be an object, like {\"name\": \"Ana\"}."
+            )));
         }
         self.take(1);
         let mut fields = Vec::new();
@@ -79,7 +88,10 @@ impl<'a> Reader<'a> {
         loop {
             self.skip_space();
             if !self.rest().starts_with('"') {
-                return Err(self.bad("isto não é JSON: falta um nome entre aspas."));
+                return Err(self.bad(tr!(
+                    "isto não é JSON: falta um nome entre aspas.",
+                    "this is not JSON: missing a key in quotes."
+                )));
             }
             let key = self.string()?;
             self.expect(':')?;
@@ -101,8 +113,13 @@ impl<'a> Reader<'a> {
         };
         let line = self.line;
         let raw = self.take(length);
-        serde_json::from_str(raw)
-            .map_err(|_| BadFile::at(line, "há um texto que não é válido em JSON."))
+        serde_json::from_str(raw).map_err(|_| {
+            let message = tr!(
+                "há um texto que não é válido em JSON.",
+                "there is a string that is not valid JSON."
+            );
+            BadFile::at(line, message)
+        })
     }
 
     /// A value, as text. What is not one value is kept as it was written.
@@ -119,7 +136,13 @@ impl<'a> Reader<'a> {
                 };
                 match serde_json::from_str::<IgnoredAny>(raw) {
                     Ok(_) => Ok(Some(raw.to_string())),
-                    Err(_) => Err(BadFile::at(line, "há um valor que não é válido em JSON.")),
+                    Err(_) => Err(BadFile::at(
+                        line,
+                        tr!(
+                            "há um valor que não é válido em JSON.",
+                            "there is a value that is not valid JSON."
+                        ),
+                    )),
                 }
             }
             _ => {
@@ -127,7 +150,10 @@ impl<'a> Reader<'a> {
                 let raw = &rest[..end.unwrap_or(rest.len())];
                 let is_valid = serde_json::from_str::<IgnoredAny>(raw).is_ok();
                 if !is_valid {
-                    return Err(self.bad("isto não é JSON: falta um valor."));
+                    return Err(self.bad(tr!(
+                        "isto não é JSON: falta um valor.",
+                        "this is not JSON: missing a value."
+                    )));
                 }
                 self.take(raw.len());
                 Ok((raw != "null").then(|| raw.to_string()))
@@ -184,7 +210,7 @@ pub fn read(text: &str) -> Result<Sheet, BadFile> {
     if reader.rest().is_empty() {
         return Err(BadFile {
             line: None,
-            message: "O arquivo está vazio.".to_string(),
+            message: tr!("O arquivo está vazio.", "The file is empty.").to_string(),
         });
     }
     let mut objects: Vec<(usize, Vec<Field>)> = Vec::new();
@@ -201,7 +227,10 @@ pub fn read(text: &str) -> Result<Sheet, BadFile> {
         }
         reader.skip_space();
         if !reader.rest().is_empty() {
-            return Err(reader.bad("há mais alguma coisa depois da lista."));
+            return Err(reader.bad(tr!(
+                "há mais alguma coisa depois da lista.",
+                "there is something more after the list."
+            )));
         }
     } else {
         while !reader.rest().is_empty() {
@@ -370,6 +399,47 @@ mod tests {
             assert!(err.message.contains(words), "{text}: {err}");
             assert_eq!(err.line, line, "{text}");
         }
+    }
+
+    #[test]
+    fn what_makes_no_sense_is_told_in_english() {
+        use crate::i18n::{with, Language};
+        with(Language::English, || {
+            for (text, said) in [
+                (
+                    "[{\"a\": 1},\n{\"a\": }]",
+                    "Line 2: this is not JSON: missing a value.",
+                ),
+                (
+                    "[1, 2]",
+                    "Line 1: each item has to be an object, like {\"name\": \"Ana\"}.",
+                ),
+                ("[{\"a\": 1}", "Line 1: the file ends too early."),
+                ("  \n", "The file is empty."),
+                (
+                    "[{\"a\": 1}\n{\"a\": 2}]",
+                    "Line 2: this is not JSON: missing ,",
+                ),
+                (
+                    "[{\"a\": 1}]\n[]",
+                    "Line 2: there is something more after the list.",
+                ),
+                (
+                    "{a: 1}",
+                    "Line 1: this is not JSON: missing a key in quotes.",
+                ),
+                (
+                    "{\"a\": \"\\x\"}",
+                    "Line 1: there is a string that is not valid JSON.",
+                ),
+                (
+                    "{\"a\": [1,]}",
+                    "Line 1: there is a value that is not valid JSON.",
+                ),
+            ] {
+                assert_eq!(read(text).unwrap_err().to_string(), said, "{text}");
+            }
+        });
     }
 
     #[test]

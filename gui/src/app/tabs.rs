@@ -99,12 +99,18 @@ pub fn show(ui: &mut Ui, state: &mut TabsState, session: &Session) -> Option<Act
             continue;
         }
         let tab = ui.interact(seen, id.with(shape.id), Sense::CLICK);
+        let name = &shape.name;
         let label = match shape.changes {
-            0 => format!("Aba {}", shape.name),
-            n => format!(
-                "Aba {}, {} não gravadas",
-                shape.name,
-                count(n, "alteração", "alterações")
+            0 => tr!(format!("Aba {name}"), format!("Tab {name}")),
+            n => tr!(
+                format!(
+                    "Aba {name}, {} não gravadas",
+                    count(n, "alteração", "alterações")
+                ),
+                format!(
+                    "Tab {name}, {}",
+                    count(n, "unsaved change", "unsaved changes")
+                )
             ),
         };
         tab.widget_info(|| WidgetInfo::selected(Role::Tab, true, on, &label));
@@ -181,7 +187,8 @@ pub fn show(ui: &mut Ui, state: &mut TabsState, session: &Session) -> Option<Act
 
     response.widget_info(|| {
         let name = session.tabs[active].name();
-        WidgetInfo::labeled(Role::TabList, true, format!("Abas, {name}"))
+        let label = tr!(format!("Abas, {name}"), format!("Tabs, {name}"));
+        WidgetInfo::labeled(Role::TabList, true, label)
     });
     match list_key(ui, &response, false) {
         Some(ListKey::Remove) => action = Some(Action::Close(session.tabs[active].id)),
@@ -228,7 +235,13 @@ fn shape(ui: &Ui, t: &Tokens, tab: &super::session::Tab, on: bool) -> Shape {
 fn add_tab_button(ui: &mut Ui, t: &Tokens, rect: Rect, id: Id) -> bool {
     let hit = Rect::from_center_size(rect.center(), vec2(24.0, 24.0));
     let response = ui.interact(hit, id, Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Abrir nova consulta"));
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            Role::Button,
+            true,
+            tr!("Abrir nova consulta", "Open a new query"),
+        )
+    });
     if response.hovered() {
         ui.painter().rect_filled(hit, 5.0, t.hover);
     }
@@ -240,7 +253,7 @@ fn add_tab_button(ui: &mut Ui, t: &Tokens, rect: Rect, id: Id) -> bool {
     ui.painter()
         .line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], stroke);
     focus_ring(ui, t, &response, hit);
-    let response = response.on_hover_text("Nova consulta (Ctrl+T)");
+    let response = response.on_hover_text(tr!("Nova consulta (Ctrl+T)", "New query (Ctrl+T)"));
     response.clicked()
 }
 
@@ -249,7 +262,10 @@ fn close_button(ui: &Ui, t: &Tokens, rect: Rect, id: Id, visible: bool, name: &s
         return false;
     }
     let response = ui.interact(rect, id, Sense::CLICK);
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Fechar aba {name}")));
+    response.widget_info(|| {
+        let label = tr!(format!("Fechar aba {name}"), format!("Close tab {name}"));
+        WidgetInfo::labeled(Role::Button, true, label)
+    });
     if response.hovered() {
         ui.painter().rect_filled(rect, 3.0, t.selection);
     }
@@ -274,7 +290,7 @@ fn more_tabs(
     active: usize,
 ) -> Option<Action> {
     let response = ui.interact(rect, id.with("more"), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Mais abas"));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr!("Mais abas", "More tabs")));
     if response.hovered()
         || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response))
     {
@@ -287,7 +303,7 @@ fn more_tabs(
     ui.painter()
         .vline(x, rect.y_range(), Stroke::new(1.0, t.line));
     focus_ring(ui, t, &response, rect);
-    let response = response.on_hover_text("Mais abas");
+    let response = response.on_hover_text(tr!("Mais abas", "More tabs"));
     let mut action = None;
     egui::Popup::menu(&response).show(|ui| {
         egui::ScrollArea::vertical()

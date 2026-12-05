@@ -53,7 +53,11 @@ impl Pending {
                 let all: Vec<String> = (0..columns.len()).map(|c| is(row, c)).collect();
                 // Others may have the same values and are left alone.
                 let number = stored.position(row).map_or(0, |at| at + 1);
-                format!("{}; -- só a linha {number}", all.join(" AND "))
+                let all = all.join(" AND ");
+                tr!(
+                    format!("{all}; -- só a linha {number}"),
+                    format!("{all}; -- only row {number}")
+                )
             }
             _ => format!("rowid = {row};"),
         };

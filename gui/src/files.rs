@@ -38,13 +38,14 @@ pub fn system_picker() -> Picker {
         let mut dialog = rfd::FileDialog::new();
         dialog = match pick {
             Pick::Open | Pick::Create | Pick::Copy => {
-                dialog.add_filter("Bancos do FerrousDB", &[EXTENSION])
+                let name = tr!("Bancos do FerrousDB", "FerrousDB databases");
+                dialog.add_filter(name, &[EXTENSION])
             }
-            Pick::Import => dialog.add_filter("Dados", &DATA),
+            Pick::Import => dialog.add_filter(tr!("Dados", "Data"), &DATA),
             Pick::Export(format) => dialog.add_filter(format.name(), &[format.extension()]),
             Pick::Load | Pick::Save => dialog,
         };
-        dialog = dialog.add_filter("Todos os arquivos", &["*"]);
+        dialog = dialog.add_filter(tr!("Todos os arquivos", "All files"), &["*"]);
         match pick {
             Pick::Open | Pick::Import | Pick::Load => {
                 if let Some(folder) = start {
@@ -61,13 +62,22 @@ pub fn system_picker() -> Picker {
             }
         }
         match pick {
-            Pick::Open => dialog.set_title("Abrir banco").pick_file(),
-            Pick::Create => dialog.set_title("Novo banco").save_file(),
-            Pick::Import => dialog.set_title("Importar").pick_file(),
-            Pick::Export(_) => dialog.set_title("Exportar").save_file(),
-            Pick::Copy => dialog.set_title("Salvar cópia do banco").save_file(),
-            Pick::Load => dialog.set_title("Carregar na célula").pick_file(),
-            Pick::Save => dialog.set_title("Salvar os bytes da célula").save_file(),
+            Pick::Open => (dialog.set_title(tr!("Abrir banco", "Open database"))).pick_file(),
+            Pick::Create => (dialog.set_title(tr!("Novo banco", "New database"))).save_file(),
+            Pick::Import => dialog.set_title(tr!("Importar", "Import")).pick_file(),
+            Pick::Export(_) => dialog.set_title(tr!("Exportar", "Export")).save_file(),
+            Pick::Copy => {
+                let title = tr!("Salvar cópia do banco", "Save a copy of the database");
+                dialog.set_title(title).save_file()
+            }
+            Pick::Load => {
+                let title = tr!("Carregar na célula", "Load into the cell");
+                dialog.set_title(title).pick_file()
+            }
+            Pick::Save => {
+                let title = tr!("Salvar os bytes da célula", "Save the bytes of the cell");
+                dialog.set_title(title).save_file()
+            }
         }
     })
 }
@@ -100,14 +110,18 @@ pub fn read(path: &Path, most: u64) -> Result<Vec<u8>, String> {
     let metadata = fs::metadata(path).map_err(|err| io_message(&err))?;
     if !metadata.is_file() {
         // Reading a pipe or a device could wait forever.
-        return Err("Isto não é um arquivo comum.".to_string());
+        return Err(tr!(
+            "Isto não é um arquivo comum.",
+            "This is not a regular file."
+        )
+        .to_string());
     }
     if metadata.len() > most {
         let megabytes = |bytes: u64| thousands((bytes >> 20) as usize);
-        return Err(format!(
-            "O arquivo tem {} MB, e dá para ler até {} MB.",
-            megabytes(metadata.len()),
-            megabytes(most)
+        let (size, most) = (megabytes(metadata.len()), megabytes(most));
+        return Err(tr!(
+            format!("O arquivo tem {size} MB, e dá para ler até {most} MB."),
+            format!("The file has {size} MB, and at most {most} MB can be read.")
         ));
     }
     fs::read(path).map_err(|err| io_message(&err))
@@ -185,6 +199,22 @@ mod tests {
         assert!(read(&folder, 9).unwrap_err().contains("comum"));
         fs::remove_file(&path).unwrap();
         assert!(read(&path, 9).unwrap_err().contains("não existe"));
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_told_in_english() {
+        use crate::i18n::{with, Language};
+        let folder = std::env::temp_dir();
+        let path = folder.join(format!("ferrous-gui-read-en-{}", std::process::id()));
+        fs::write(&path, vec![b'x'; 3 << 20]).unwrap();
+        with(Language::English, || {
+            assert_eq!(
+                read(&path, 2 << 20).unwrap_err(),
+                "The file has 3 MB, and at most 2 MB can be read."
+            );
+            assert_eq!(read(&folder, 9).unwrap_err(), "This is not a regular file.");
+        });
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

@@ -91,17 +91,17 @@ pub fn show(
     let computed = (tab.draft.columns.iter()).any(|column| column.generated.is_some());
     let mut titles = vec![
         ("", NUMBER, false),
-        ("Coluna", NAME, false),
-        ("Tipo", KIND, false),
-        ("Chave", PRIMARY, true),
-        ("Obrigatória", NOT_NULL, true),
-        ("Única", UNIQUE, true),
-        ("Aponta para", REFERENCE, false),
+        (tr!("Coluna", "Column"), NAME, false),
+        (tr!("Tipo", "Type"), KIND, false),
+        (tr!("Chave", "Key"), PRIMARY, true),
+        (tr!("Obrigatória", "Required"), NOT_NULL, true),
+        (tr!("Única", "Unique"), UNIQUE, true),
+        (tr!("Aponta para", "Points to"), REFERENCE, false),
     ];
     if computed {
-        titles.push(("Calculada de", GENERATED, false));
+        titles.push((tr!("Calculada de", "Computed from"), GENERATED, false));
     }
-    titles.push(("Condição", CONDITION, false));
+    titles.push((tr!("Condição", "Condition"), CONDITION, false));
     let head = header(ui, t, PADDING, &titles);
     let id = ui.scope_id().with("columns");
     let selected = tab.selected;
@@ -232,7 +232,11 @@ impl Row<'_> {
         };
         let select = ui.interact(number, self.id.with("number"), sense);
         focus_ring(ui, self.t, &select, number);
-        let label = format!("Coluna {}, {}", self.number, column.name);
+        let (at, named) = (self.number, &column.name);
+        let label = tr!(
+            format!("Coluna {at}, {named}"),
+            format!("Column {at}, {named}")
+        );
         select.widget_info(|| WidgetInfo::selected(Role::RowHeader, true, self.selected, &label));
         if select.clicked() {
             self.events.push(Event::Select(column.id));
@@ -260,12 +264,13 @@ impl Row<'_> {
             }
             return select.id;
         }
-        let of = format!("coluna {}", self.number);
+        let at = self.number;
+        let of = tr!(format!("coluna {at}"), format!("column {at}"));
         let response = Field {
             rect: name,
             id: field,
-            label: format!("Nome, {of}"),
-            hint: "nome",
+            label: tr!(format!("Nome, {of}"), format!("Name, {of}")),
+            hint: tr!("nome", "name"),
             mono: false,
             enabled: self.editable,
             padding: PADDING,
@@ -282,7 +287,7 @@ impl Row<'_> {
             t,
             self.id.with("kind"),
             kind,
-            &format!("Tipo, {of}"),
+            &tr!(format!("Tipo, {of}"), format!("Type, {of}")),
             names[chosen.unwrap_or(1)],
             &options,
             chosen,
@@ -302,7 +307,7 @@ impl Row<'_> {
             ui,
             primary,
             "primary",
-            &format!("Chave, {of}"),
+            &tr!(format!("Chave, {of}"), format!("Key, {of}")),
             is_primary,
             true,
             id,
@@ -311,7 +316,8 @@ impl Row<'_> {
         }
         // A key has a value and does not repeat, whatever else is said.
         let value = column.not_null;
-        let (label, on) = (format!("Obrigatória, {of}"), value || is_primary);
+        let label = tr!(format!("Obrigatória, {of}"), format!("Required, {of}"));
+        let on = value || is_primary;
         if self.check(ui, not_null, "not_null", &label, on, !is_primary, id) {
             self.step(move |draft| {
                 if let Some(column) = draft.column_mut(id) {
@@ -320,7 +326,8 @@ impl Row<'_> {
             });
         }
         let value = column.unique;
-        let (label, on) = (format!("Única, {of}"), value || is_primary);
+        let label = tr!(format!("Única, {of}"), format!("Unique, {of}"));
+        let on = value || is_primary;
         if self.check(ui, unique, "unique", &label, on, !is_primary, id) {
             self.step(move |draft| {
                 if let Some(column) = draft.column_mut(id) {
@@ -335,21 +342,29 @@ impl Row<'_> {
             let response = Field {
                 rect: cell,
                 id: self.id.with("generated"),
-                label: format!("Calculada de, {of}"),
+                label: tr!(
+                    format!("Calculada de, {of}"),
+                    format!("Computed from, {of}")
+                ),
                 hint: "",
                 mono: true,
                 enabled: false,
                 padding: PADDING,
             }
             .show(ui, t, &mut expression.clone());
-            response.on_hover_text(format!(
-                "O banco calcula esta coluna: {expression}. Para mudar a expressão, use ALTER TABLE em uma consulta."
+            response.on_hover_text(tr!(
+                format!(
+                    "O banco calcula esta coluna: {expression}. Para mudar a expressão, use ALTER TABLE em uma consulta."
+                ),
+                format!(
+                    "The database computes this column: {expression}. To change the expression, use ALTER TABLE in a query."
+                )
             ));
         }
         let response = Field {
             rect: condition,
             id: self.id.with("check"),
-            label: format!("Condição, {of}"),
+            label: tr!(format!("Condição, {of}"), format!("Condition, {of}")),
             hint: "",
             mono: true,
             enabled: self.editable,
@@ -468,9 +483,10 @@ impl Row<'_> {
                 on: column.references.contains(&key.reference),
             })
             .collect();
-        let none = format!(
-            "Nenhuma coluna chave ou única do tipo {}",
-            column.kind.name()
+        let kind = column.kind.name();
+        let none = tr!(
+            format!("Nenhuma coluna chave ou única do tipo {kind}"),
+            format!("No key or unique column of type {kind}")
         );
         let empty = [Choice {
             label: none,
@@ -481,7 +497,7 @@ impl Row<'_> {
             t,
             self.id.with("reference"),
             cell,
-            &format!("Aponta para, {of}"),
+            &tr!(format!("Aponta para, {of}"), format!("Points to, {of}")),
             self.references,
             if choices.is_empty() { &empty } else { &choices },
             None,

@@ -28,7 +28,7 @@ use crate::{
     library,
     pending::ValueKind,
     schema::uses_of,
-    settings::ThemeChoice,
+    settings::{LanguageChoice, ThemeChoice},
     theme::Tokens,
 };
 
@@ -38,7 +38,9 @@ const SLOW: Duration = Duration::from_millis(700);
 /// Cells summed at most, to be told in the status.
 const SUMMED: usize = 20_000;
 
-const DROP_VIEW: &str = "Excluir view…";
+fn drop_view() -> &'static str {
+    tr!("Excluir view…", "Delete view…")
+}
 
 /// The cell the cursor is on, or what is selected.
 fn where_it_is(table: &TableTab, db: &FerrousDB) -> String {
@@ -49,9 +51,13 @@ fn where_it_is(table: &TableTab, db: &FerrousDB) -> String {
     }
     if area.cells() == 1 {
         let row = thousands(overlay.row_number(area.top) + 1);
-        return format!("linha {row}, coluna {}", overlay.columns()[area.left].name);
+        let column = &overlay.columns()[area.left].name;
+        return tr!(
+            format!("linha {row}, coluna {column}"),
+            format!("row {row}, column {column}")
+        );
     }
-    let cells = count(area.cells(), "célula", "células");
+    let cells = count(area.cells(), tr!("célula", "cell"), tr!("células", "cells"));
     if area.cells() > SUMMED {
         return cells;
     }
@@ -76,7 +82,10 @@ fn where_it_is(table: &TableTab, db: &FerrousDB) -> String {
         true => signed(sum),
         false => fraction(sum as f64 + reals.iter().sum::<f64>()),
     };
-    format!("{cells}, soma {sum}")
+    tr!(
+        format!("{cells}, soma {sum}"),
+        format!("{cells}, sum {sum}")
+    )
 }
 
 impl App {
@@ -107,6 +116,9 @@ impl App {
                 Command::ThemeSystem => self.settings.theme == ThemeChoice::System,
                 Command::ThemeLight => self.settings.theme == ThemeChoice::Light,
                 Command::ThemeDark => self.settings.theme == ThemeChoice::Dark,
+                Command::LanguageSystem => self.settings.language == LanguageChoice::System,
+                Command::LanguagePortuguese => self.settings.language == LanguageChoice::Portuguese,
+                Command::LanguageEnglish => self.settings.language == LanguageChoice::English,
                 _ => false,
             },
         }
@@ -149,15 +161,17 @@ impl App {
         if let Some(structure) = structure {
             let is_new = structure.base.is_none();
             match command {
-                Command::InsertRow => return "Nova coluna".to_string(),
+                Command::InsertRow => return tr!("Nova coluna", "New column").to_string(),
                 Command::DeleteRow => {
                     let dropped = structure.selected_is_dropped();
                     return structure::delete_label(dropped).to_string();
                 }
-                Command::Save if is_new => return "Criar tabela".to_string(),
-                Command::Save => return "Aplicar mudanças".to_string(),
-                Command::Discard => return "Descartar mudanças".to_string(),
-                Command::Structure => return "Linhas da tabela".to_string(),
+                Command::Save if is_new => return tr!("Criar tabela", "Create table").to_string(),
+                Command::Save => return tr!("Aplicar mudanças", "Apply changes").to_string(),
+                Command::Discard => {
+                    return tr!("Descartar mudanças", "Discard changes").to_string();
+                }
+                Command::Structure => return tr!("Linhas da tabela", "Table rows").to_string(),
                 _ => {}
             }
         }
@@ -175,9 +189,11 @@ impl App {
                 };
                 table::delete_label(deleted).to_string()
             }
-            Command::OpenText if is_blob => "Abrir os bytes da célula…".to_string(),
-            Command::Structure if is_view => table::VIEW_SQL.to_string(),
-            Command::DropTable if is_view => DROP_VIEW.to_string(),
+            Command::OpenText if is_blob => {
+                tr!("Abrir os bytes da célula…", "Open cell bytes…").to_string()
+            }
+            Command::Structure if is_view => table::view_sql().to_string(),
+            Command::DropTable if is_view => drop_view().to_string(),
             Command::Save if is_query => Command::SaveQuery.name().to_string(),
             command => command.name().to_string(),
         }
@@ -211,8 +227,13 @@ impl App {
             )
             .show(ui, |ui| {
                 let rect = ui.max_rect();
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
+                // The stripe is the left edge of the band, outside the margin
+                // the text keeps: inside it, it covered the first letter.
+                let band = rect.expand2(vec2(14.0, 7.0));
+                let mut painter = ui.painter().clone();
+                painter.set_clip_rect(band);
+                painter.rect_filled(
+                    egui::Rect::from_min_size(band.min, vec2(3.0, band.height())),
                     0.0,
                     stripe,
                 );
@@ -221,8 +242,8 @@ impl App {
                         ui,
                         t,
                         widgets::Icon::Close,
-                        "Dispensar",
-                        "Dispensar",
+                        tr!("Dispensar", "Dismiss"),
+                        tr!("Dispensar", "Dismiss"),
                         true,
                         vec2(24.0, 24.0),
                     )
@@ -252,39 +273,58 @@ impl App {
             ui.spacing_mut().item_spacing.x = 22.0;
             let working = match &self.work {
                 Some(Work::Open { path, job }) => {
-                    Some((format!("Abrindo {}", files::name(path)), job.elapsed()))
+                    let name = files::name(path);
+                    let what = tr!(format!("Abrindo {name}"), format!("Opening {name}"));
+                    Some((what, job.elapsed()))
                 }
                 Some(Work::Save { tabs, job, .. }) => {
                     let changes = tabs.iter().map(|(_, count)| count).sum();
-                    let what = count(changes, "alteração", "alterações");
-                    Some((format!("Gravando {what}"), job.elapsed()))
+                    let what = tr!(
+                        format!("Gravando {}", count(changes, "alteração", "alterações")),
+                        format!("Saving {}", count(changes, "change", "changes"))
+                    );
+                    Some((what, job.elapsed()))
                 }
-                Some(Work::Run { job, .. }) => Some(("Executando".to_string(), job.elapsed())),
+                Some(Work::Run { job, .. }) => {
+                    Some((tr!("Executando", "Running").to_string(), job.elapsed()))
+                }
                 Some(Work::Define { job, .. }) => {
-                    Some(("Mudando a estrutura".to_string(), job.elapsed()))
+                    let what = tr!("Mudando a estrutura", "Changing the structure");
+                    Some((what.to_string(), job.elapsed()))
                 }
                 // These are told only when they take long.
                 Some(Work::Arrange { job, .. }) if job.elapsed() > SLOW => {
-                    Some(("Organizando as linhas".to_string(), job.elapsed()))
+                    let what = tr!("Organizando as linhas", "Arranging the rows");
+                    Some((what.to_string(), job.elapsed()))
                 }
                 Some(Work::Find { job, .. }) if job.elapsed() > SLOW => {
-                    Some(("Buscando".to_string(), job.elapsed()))
+                    Some((tr!("Buscando", "Searching").to_string(), job.elapsed()))
                 }
                 Some(Work::Transfer { what, job }) if job.elapsed() > SLOW => {
                     Some((what.clone(), job.elapsed()))
                 }
-                Some(Work::Import { job, .. }) => Some(("Importando".to_string(), job.elapsed())),
+                Some(Work::Import { job, .. }) => {
+                    Some((tr!("Importando", "Importing").to_string(), job.elapsed()))
+                }
                 Some(Work::RunFile { state, job }) => {
                     let name = files::name(&state.path);
-                    Some((format!("Executando {name}"), job.elapsed()))
+                    let what = tr!(format!("Executando {name}"), format!("Running {name}"));
+                    Some((what, job.elapsed()))
                 }
                 Some(Work::Arrange { .. } | Work::Find { .. } | Work::Transfer { .. }) => None,
                 None => None,
             };
             if let Some((what, time)) = working {
-                let mut text = format!("{what} há {} s", time.as_secs());
+                let seconds = time.as_secs();
+                let mut text = tr!(
+                    format!("{what} há {seconds} s"),
+                    format!("{what} for {seconds} s")
+                );
                 if self.quit_when_done {
-                    text += ". A janela fecha quando terminar.";
+                    text += tr!(
+                        ". A janela fecha quando terminar.",
+                        ". The window closes when it is done."
+                    );
                 }
                 ui.label(text);
                 // The time shown goes on counting.
@@ -302,9 +342,12 @@ impl App {
                                 let db = table.rows_db(db);
                                 db.tables.get(&table.name).map_or(0, |one| one.rows.len())
                             });
-                            let rows = count(rows, "linha", "linhas");
+                            let rows = count(rows, tr!("linha", "row"), tr!("linhas", "rows"));
                             ui.weak(match table.filtered() {
-                                Some(shown) => format!("{} de {rows}", thousands(shown)),
+                                Some(shown) => {
+                                    let shown = thousands(shown);
+                                    tr!(format!("{shown} de {rows}"), format!("{shown} of {rows}"))
+                                }
                                 None => rows,
                             });
                             if let Some(db) = &session.db {
@@ -314,25 +357,33 @@ impl App {
                     }
                     Some(Content::Query(query)) => {
                         if let Some(place) = query.place {
-                            ui.weak(format!("linha {}, coluna {}", place.line, place.column));
+                            let (line, column) = (place.line, place.column);
+                            ui.weak(tr!(
+                                format!("linha {line}, coluna {column}"),
+                                format!("line {line}, column {column}")
+                            ));
                         }
                     }
                     Some(Content::Structure(structure)) => {
                         let draft = &structure.draft;
-                        ui.weak(count(draft.kept().count(), "coluna", "colunas"));
+                        let (one, many) = tr!(("coluna", "colunas"), ("column", "columns"));
+                        ui.weak(count(draft.kept().count(), one, many));
                         let is_kept = |index: &&crate::schema::IndexDraft| {
                             !index.dropped && draft.has_column(index)
                         };
                         let indexes = draft.indexes.iter().filter(is_kept).count();
                         if indexes > 0 {
-                            ui.weak(count(indexes, "índice", "índices"));
+                            let (one, many) = tr!(("índice", "índices"), ("index", "indexes"));
+                            ui.weak(count(indexes, one, many));
                         }
                         if structure.base.is_some() {
-                            ui.weak(count(structure.rows, "linha", "linhas"));
+                            let (one, many) = tr!(("linha", "linhas"), ("row", "rows"));
+                            ui.weak(count(structure.rows, one, many));
                         }
                     }
                     Some(Content::Diagram(diagram)) => {
-                        ui.weak(count(diagram.table_count(), "tabela", "tabelas"));
+                        let (one, many) = tr!(("tabela", "tabelas"), ("table", "tables"));
+                        ui.weak(count(diagram.table_count(), one, many));
                     }
                     None => {}
                 }
@@ -342,15 +393,17 @@ impl App {
                 // Quick one-click Sun/Moon theme toggle icon button.
                 let is_dark = ui.visuals().dark_mode;
                 let (icon, tip) = if is_dark {
-                    (widgets::Icon::Moon, "Alternar para tema claro")
+                    let tip = tr!("Alternar para tema claro", "Switch to light theme");
+                    (widgets::Icon::Moon, tip)
                 } else {
-                    (widgets::Icon::Sun, "Alternar para tema escuro")
+                    let tip = tr!("Alternar para tema escuro", "Switch to dark theme");
+                    (widgets::Icon::Sun, tip)
                 };
                 if widgets::icon_button_borderless(
                     ui,
                     t,
                     icon,
-                    "Alternar tema",
+                    tr!("Alternar tema", "Switch theme"),
                     tip,
                     true,
                     vec2(24.0, 22.0),
@@ -416,7 +469,11 @@ impl App {
                     Some(crate::explain::message(&error))
                 });
                 if let Some(reason) = reason {
-                    self.tell(&format!("A view {name} não pode ser lida. {reason}"), true);
+                    let told = tr!(
+                        format!("A view {name} não pode ser lida. {reason}"),
+                        format!("The view {name} cannot be read. {reason}")
+                    );
+                    self.tell(&told, true);
                 }
             }
             Object::Saved(name) => {
@@ -490,7 +547,10 @@ impl App {
         let copied = &mut self.copied;
         let command = match session.active_parts() {
             None if has_tables => {
-                let text = "Escolha uma tabela na lista, ou abra uma consulta com Ctrl+T.";
+                let text = tr!(
+                    "Escolha uma tabela na lista, ou abra uma consulta com Ctrl+T.",
+                    "Choose a table in the list, or open a query with Ctrl+T."
+                );
                 widgets::message(ui, t, text);
                 None
             }
@@ -498,7 +558,10 @@ impl App {
                 let room = ui.available_height() / 2.0 - 50.0;
                 ui.vertical_centered(|ui| {
                     ui.add_space(room.max(0.0));
-                    let text = "Este banco ainda não tem tabelas.";
+                    let text = tr!(
+                        "Este banco ainda não tem tabelas.",
+                        "This database has no tables yet."
+                    );
                     ui.label(RichText::new(text).color(t.muted));
                     ui.add_space(14.0);
                     let new = widgets::primary(ui, t, Command::NewTable.name(), editable);
@@ -520,7 +583,13 @@ impl App {
                         view.command
                     }
                     (Content::Structure(_), None) => {
-                        table::busy(ui, "A estrutura volta quando o banco terminar de gravar.");
+                        table::busy(
+                            ui,
+                            tr!(
+                                "A estrutura volta quando o banco terminar de gravar.",
+                                "The structure comes back when the database is done saving."
+                            ),
+                        );
                         None
                     }
                     (Content::Diagram(diagram), _) => {
@@ -546,7 +615,13 @@ impl App {
                         view.command
                     }
                     (Content::Table(_), None) => {
-                        table::busy(ui, "As linhas voltam quando o banco terminar de gravar.");
+                        table::busy(
+                            ui,
+                            tr!(
+                                "As linhas voltam quando o banco terminar de gravar.",
+                                "The rows come back when the database is done saving."
+                            ),
+                        );
                         None
                     }
                     (Content::Query(query), _) => {
@@ -589,7 +664,8 @@ impl App {
         let groups: Vec<Vec<Entry>> = (CELL_MENU.iter())
             .map(|group| group.iter().map(|&command| self.entry(command)).collect())
             .collect();
-        let action = menu::context(ui, &mut state, "Menu da célula", &groups);
+        let name = tr!("Menu da célula", "Cell menu");
+        let action = menu::context(ui, &mut state, name, &groups);
         self.context = state;
         let ctx = ui.ctx().clone();
         if let Some(menu::Action::Command(command)) = action {
@@ -607,15 +683,15 @@ impl App {
         let is_view = (self.session.as_ref()).is_some_and(|session| session.is_view(of));
         let mut groups = vec![vec![Entry {
             action: menu::Action::Rows,
-            label: "Abrir linhas".to_string(),
+            label: tr!("Abrir linhas", "Open rows").to_string(),
             shortcut: String::new(),
             enabled: has_db,
             on: false,
         }]];
         let commands = if is_view { VIEW_MENU } else { TABLE_MENU };
         let name = |command: Command| match command {
-            Command::Structure if is_view => table::VIEW_SQL,
-            Command::DropTable if is_view => DROP_VIEW,
+            Command::Structure if is_view => table::view_sql(),
+            Command::DropTable if is_view => drop_view(),
             command => command.name(),
         };
         groups.extend(commands.iter().map(|group| {
@@ -629,9 +705,9 @@ impl App {
             entries.collect()
         }));
         let label = if is_view {
-            "Menu da view"
+            tr!("Menu da view", "View menu")
         } else {
-            "Menu da tabela"
+            tr!("Menu da tabela", "Table menu")
         };
         let action = menu::context(ui, &mut state, label, &groups);
         self.table_menu = state;
@@ -702,8 +778,11 @@ impl App {
                 }
             }
             Dialog::UnsavedQuery { tab, name } => {
-                let what = format!("A consulta {name} mudou desde que foi salva.");
-                match dialogs::unsaved(ui, &what, "Salvar", fresh) {
+                let what = tr!(
+                    format!("A consulta {name} mudou desde que foi salva."),
+                    format!("The query {name} changed since it was saved.")
+                );
+                match dialogs::unsaved(ui, &what, tr!("Salvar", "Save"), fresh) {
                     None => self.dialog = Some(Dialog::UnsavedQuery { tab, name }),
                     Some(choice) => {
                         self.close_dialog(&ctx);
@@ -723,11 +802,12 @@ impl App {
                 mut error,
             } => {
                 let title = match &renaming {
-                    Some(_) => "Novo nome da consulta",
-                    None => "Nome da consulta",
+                    Some(_) => tr!("Novo nome da consulta", "New query name"),
+                    None => tr!("Nome da consulta", "Query name"),
                 };
                 let before = name.clone();
-                let answer = dialogs::name(ui, title, "Salvar", &mut name, error.as_deref(), fresh);
+                let save = tr!("Salvar", "Save");
+                let answer = dialogs::name(ui, title, save, &mut name, error.as_deref(), fresh);
                 if name != before {
                     error = None;
                 }
@@ -755,10 +835,17 @@ impl App {
                 }
             }
             Dialog::DeleteQuery { name } => {
-                let what = format!(
-                    "A consulta {name} sai da lista. Uma aba aberta com ela fica como está."
+                let what = tr!(
+                    format!(
+                        "A consulta {name} sai da lista. Uma aba aberta com ela fica como está."
+                    ),
+                    format!("The query {name} leaves the list. A tab open with it stays as it is.")
                 );
-                match dialogs::confirm(ui, "Excluir a consulta salva?", &what, "Excluir", fresh) {
+                let (title, yes) = tr!(
+                    ("Excluir a consulta salva?", "Excluir"),
+                    ("Delete the saved query?", "Delete")
+                );
+                match dialogs::confirm(ui, title, &what, yes, fresh) {
                     None => self.dialog = Some(Dialog::DeleteQuery { name }),
                     Some(yes) => {
                         self.close_dialog(&ctx);
@@ -774,9 +861,9 @@ impl App {
                 mut error,
             } => {
                 let before = name.clone();
-                let title = "Nome da view";
-                let answer =
-                    dialogs::name(ui, title, "Criar view", &mut name, error.as_deref(), fresh);
+                let (title, yes) =
+                    tr!(("Nome da view", "Criar view"), ("View name", "Create view"));
+                let answer = dialogs::name(ui, title, yes, &mut name, error.as_deref(), fresh);
                 if name != before {
                     error = None;
                 }
@@ -805,8 +892,14 @@ impl App {
                                 tab: None,
                                 statements: vec![table.sql],
                                 told: match table.is_view {
-                                    true => format!("View {name} excluída."),
-                                    false => format!("Tabela {name} excluída."),
+                                    true => tr!(
+                                        format!("View {name} excluída."),
+                                        format!("View {name} deleted.")
+                                    ),
+                                    false => tr!(
+                                        format!("Tabela {name} excluída."),
+                                        format!("Table {name} deleted.")
+                                    ),
                                 },
                                 before: Some(name),
                                 after: None,
@@ -858,12 +951,20 @@ impl App {
                     Transfer::Export(_, path) | Transfer::Copy(path) => path.clone(),
                     Transfer::Check => return self.close_dialog(&ctx),
                 };
-                let title = format!("Substituir {}?", files::name(&path));
-                let what = format!(
-                    "Já existe um arquivo com este nome em {}.",
-                    files::folder(&path, self.home.as_deref())
+                let name = files::name(&path);
+                let folder = files::folder(&path, self.home.as_deref());
+                let (title, what) = tr!(
+                    (
+                        format!("Substituir {name}?"),
+                        format!("Já existe um arquivo com este nome em {folder}.")
+                    ),
+                    (
+                        format!("Replace {name}?"),
+                        format!("A file with this name already exists in {folder}.")
+                    )
                 );
-                match dialogs::confirm(ui, &title, &what, "Substituir", fresh) {
+                let yes = tr!("Substituir", "Replace");
+                match dialogs::confirm(ui, &title, &what, yes, fresh) {
                     None => self.dialog = Some(Dialog::Replace(transfer)),
                     Some(yes) => {
                         self.close_dialog(&ctx);
@@ -910,11 +1011,21 @@ impl App {
                     return self.close_dialog(&ctx);
                 };
                 let runs = self.library.runs(&path).len();
-                let what = format!(
-                    "O histórico deste banco tem {}. As consultas salvas não mudam.",
-                    count(runs, "execução", "execuções")
+                let what = tr!(
+                    format!(
+                        "O histórico deste banco tem {}. As consultas salvas não mudam.",
+                        count(runs, "execução", "execuções")
+                    ),
+                    format!(
+                        "The history of this database has {}. Saved queries do not change.",
+                        count(runs, "run", "runs")
+                    )
                 );
-                match dialogs::confirm(ui, "Limpar o histórico?", &what, "Limpar", fresh) {
+                let (title, yes) = tr!(
+                    ("Limpar o histórico?", "Limpar"),
+                    ("Clear the history?", "Clear")
+                );
+                match dialogs::confirm(ui, title, &what, yes, fresh) {
                     None => self.dialog = Some(Dialog::ClearHistory(state)),
                     Some(yes) => {
                         if yes {
@@ -928,7 +1039,7 @@ impl App {
             }
             Dialog::Unsaved { tabs, then } => {
                 let what = self.describe_unsaved(&tabs);
-                match dialogs::unsaved(ui, &what, "Gravar", fresh) {
+                match dialogs::unsaved(ui, &what, tr!("Gravar", "Save"), fresh) {
                     None => self.dialog = Some(Dialog::Unsaved { tabs, then }),
                     Some(choice) => {
                         self.close_dialog(&ctx);
@@ -958,23 +1069,41 @@ impl App {
         for tab in session.tabs.iter().filter(|tab| tabs.contains(&tab.id)) {
             match &tab.content {
                 Content::Table(table) => {
-                    let changes = count(table.change_count(), "alteração", "alterações");
+                    let (one, many) = tr!(("alteração", "alterações"), ("change", "changes"));
+                    let changes = count(table.change_count(), one, many);
                     tables.push(format!("{} ({changes})", table.name));
                 }
                 Content::Structure(structure) => others.push(match structure.table() {
                     Some(table) => {
-                        let changes = count(structure.change_count(), "mudança", "mudanças");
-                        format!("na estrutura de {table} ({changes})")
+                        let (one, many) = tr!(("mudança", "mudanças"), ("change", "changes"));
+                        let changes = count(structure.change_count(), one, many);
+                        tr!(
+                            format!("na estrutura de {table} ({changes})"),
+                            format!("in the structure of {table} ({changes})")
+                        )
                     }
-                    None => "em uma tabela que não foi criada".to_string(),
+                    None => tr!(
+                        "em uma tabela que não foi criada",
+                        "in a table that was not created yet"
+                    )
+                    .to_string(),
                 }),
                 Content::Query(_) | Content::Diagram(_) => {}
             }
         }
         let tables = match tables.as_slice() {
             [] => None,
-            [one] => Some(format!("na tabela {one}")),
-            many => Some(format!("nas tabelas {}", many.join(", "))),
+            [one] => Some(tr!(
+                format!("na tabela {one}"),
+                format!("in the table {one}")
+            )),
+            many => {
+                let many = many.join(", ");
+                Some(tr!(
+                    format!("nas tabelas {many}"),
+                    format!("in the tables {many}")
+                ))
+            }
         };
         let parts: Vec<String> = tables.into_iter().chain(others).collect();
         let text = parts.join(", ");
@@ -994,19 +1123,33 @@ impl App {
             .collect();
         let views = match made_of_it.as_slice() {
             [] => None,
-            [one] => Some(format!(
-                "Não dá para excluir: a view {one} é feita dela. Exclua antes essa view."
+            [one] => Some(tr!(
+                format!("Não dá para excluir: a view {one} é feita dela. Exclua antes essa view."),
+                format!(
+                    "It cannot be deleted: the view {one} is made from it. Delete that view first."
+                )
             )),
-            many => Some(format!(
-                "Não dá para excluir: as views {} são feitas dela. Exclua antes essas views.",
-                many.join(", ")
-            )),
+            many => {
+                let many = many.join(", ");
+                Some(tr!(
+                    format!(
+                        "Não dá para excluir: as views {many} são feitas dela. Exclua antes essas views."
+                    ),
+                    format!(
+                        "It cannot be deleted: the views {many} are made from it. Delete those views first."
+                    )
+                ))
+            }
         };
         if session.is_view(name) {
             return Some(dialogs::Drop {
                 name: name.to_string(),
                 is_view: true,
-                what: "As linhas que ela mostra são de outra tabela e continuam lá.".to_string(),
+                what: tr!(
+                    "As linhas que ela mostra são de outra tabela e continuam lá.",
+                    "The rows it shows are from another table and stay there."
+                )
+                .to_string(),
                 blocked: views,
                 sql: format!("DROP VIEW {};", sql_name(name)),
             });
@@ -1014,34 +1157,55 @@ impl App {
         let info = session.tables.iter().find(|table| table.name == name)?;
         let indexes = session.indexes.iter().filter(|index| index.table == name);
         let rows = match info.rows {
-            0 => "não tem linhas".to_string(),
-            rows => format!("tem {}", count(rows, "linha", "linhas")),
+            0 => tr!("não tem linhas", "has no rows").to_string(),
+            rows => tr!(
+                format!("tem {}", count(rows, "linha", "linhas")),
+                format!("has {}", count(rows, "row", "rows"))
+            ),
         };
         let indexes = match indexes.count() {
             0 => String::new(),
-            n => format!(" e {}", count(n, "índice", "índices")),
+            n => tr!(
+                format!(" e {}", count(n, "índice", "índices")),
+                format!(" and {}", count(n, "index", "indexes"))
+            ),
         };
         let uses = (session.db.as_ref()).map_or_else(Vec::new, |db| uses_of(db, name));
         let blocked = match uses.as_slice() {
             [] => views,
-            [one] => Some(format!(
-                "Não dá para excluir: {}.{} aponta para ela. Tire antes essa referência.",
-                one.table, one.column
-            )),
+            [one] => {
+                let (table, column) = (&one.table, &one.column);
+                Some(tr!(
+                    format!(
+                        "Não dá para excluir: {table}.{column} aponta para ela. Tire antes essa referência."
+                    ),
+                    format!(
+                        "It cannot be deleted: {table}.{column} points to it. Remove that reference first."
+                    )
+                ))
+            }
             many => {
                 let names: Vec<String> = (many.iter())
                     .map(|one| format!("{}.{}", one.table, one.column))
                     .collect();
-                Some(format!(
-                    "Não dá para excluir: {} apontam para ela. Tire antes essas referências.",
-                    names.join(", ")
+                let names = names.join(", ");
+                Some(tr!(
+                    format!(
+                        "Não dá para excluir: {names} apontam para ela. Tire antes essas referências."
+                    ),
+                    format!(
+                        "It cannot be deleted: {names} point to it. Remove those references first."
+                    )
                 ))
             }
         };
         Some(dialogs::Drop {
             name: name.to_string(),
             is_view: false,
-            what: format!("Ela {rows}{indexes}. Depois de excluída, não dá para desfazer."),
+            what: tr!(
+                format!("Ela {rows}{indexes}. Depois de excluída, não dá para desfazer."),
+                format!("It {rows}{indexes}. Once it is deleted, this cannot be undone.")
+            ),
             blocked,
             sql: format!("DROP TABLE {};", sql_name(name)),
         })
@@ -1056,5 +1220,80 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Language};
+
+    fn app() -> App {
+        let mut db = FerrousDB::in_memory();
+        for statement in [
+            "CREATE TABLE a (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, a INTEGER REFERENCES a (id))",
+            "CREATE INDEX b_a ON b (a)",
+            "CREATE VIEW v AS SELECT id FROM b",
+            "INSERT INTO a VALUES (1), (2)",
+            "INSERT INTO b VALUES (1, 1)",
+        ] {
+            db.execute(statement).unwrap();
+        }
+        let mut app = App::new(None);
+        app.show_database(Path::new("/dados/teste.ferrous"), db);
+        app
+    }
+
+    #[test]
+    fn what_a_drop_takes_is_told_in_each_language() {
+        let app = app();
+        let told = |name| {
+            let drop = app.to_drop(name).unwrap();
+            (drop.what, drop.blocked.unwrap_or_default())
+        };
+        let all = || [told("a"), told("b"), told("v")];
+        let english = with(Language::English, all);
+        let portuguese = all();
+        assert_eq!(
+            portuguese[0],
+            (
+                "Ela tem 2 linhas. Depois de excluída, não dá para desfazer.".to_string(),
+                "Não dá para excluir: b.a aponta para ela. Tire antes essa referência.".to_string()
+            )
+        );
+        assert_eq!(
+            english[0],
+            (
+                "It has 2 rows. Once it is deleted, this cannot be undone.".to_string(),
+                "It cannot be deleted: b.a points to it. Remove that reference first.".to_string()
+            )
+        );
+        assert_eq!(
+            english[1],
+            (
+                "It has 1 row and 1 index. Once it is deleted, this cannot be undone.".to_string(),
+                "It cannot be deleted: the view v is made from it. Delete that view first."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            english[2].0,
+            "The rows it shows are from another table and stay there."
+        );
+    }
+
+    #[test]
+    fn what_was_not_written_is_told_in_each_language() {
+        let mut app = app();
+        let session = app.session.as_mut().unwrap();
+        session.open_table("b");
+        let (table, db) = session.active_table().unwrap();
+        table.toggle_delete(&db, 0, 0);
+        table.changes(&db);
+        let tabs = session.changed_tabs();
+        assert_eq!(app.describe_unsaved(&tabs), "Na tabela b (1 alteração).");
+        let english = with(Language::English, || app.describe_unsaved(&tabs));
+        assert_eq!(english, "In the table b (1 change).");
     }
 }

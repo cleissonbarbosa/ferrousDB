@@ -67,6 +67,9 @@ pub enum Command {
     ThemeSystem,
     ThemeLight,
     ThemeDark,
+    LanguageSystem,
+    LanguagePortuguese,
+    LanguageEnglish,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -80,8 +83,15 @@ use Command as C;
 
 /// A menu: its name and its groups of commands.
 pub struct Menu {
-    pub name: &'static str,
+    /// Its name in Portuguese and in English.
+    names: (&'static str, &'static str),
     pub groups: &'static [&'static [Command]],
+}
+
+impl Menu {
+    pub fn name(&self) -> &'static str {
+        tr!(self.names.0, self.names.1)
+    }
 }
 
 /// Where the recent databases go in the first menu: after this group.
@@ -89,7 +99,7 @@ pub const RECENT_AFTER_GROUP: usize = 0;
 
 pub const MENUS: [Menu; 7] = [
     Menu {
-        name: "Arquivo",
+        names: ("Arquivo", "File"),
         groups: &[
             &[C::NewDatabase, C::OpenDatabase],
             &[C::Import, C::Export, C::ExportDatabase],
@@ -99,7 +109,7 @@ pub const MENUS: [Menu; 7] = [
         ],
     },
     Menu {
-        name: "Editar",
+        names: ("Editar", "Edit"),
         groups: &[
             &[C::Undo, C::Redo],
             &[C::Save, C::Discard],
@@ -109,14 +119,14 @@ pub const MENUS: [Menu; 7] = [
         ],
     },
     Menu {
-        name: "Dados",
+        names: ("Dados", "Data"),
         groups: &[
             &[C::SortAscending, C::SortDescending, C::ClearSort],
             &[C::Filter, C::FilterByValue, C::ClearFilter],
         ],
     },
     Menu {
-        name: "Esquema",
+        names: ("Esquema", "Schema"),
         groups: &[
             &[C::NewTable, C::Diagram],
             &[C::Structure, C::RenameTable, C::CopyDefinition],
@@ -125,7 +135,7 @@ pub const MENUS: [Menu; 7] = [
         ],
     },
     Menu {
-        name: "Consulta",
+        names: ("Consulta", "Query"),
         groups: &[
             &[C::NewQuery],
             &[C::SaveQuery, C::SaveQueryAs, C::RenameQuery, C::DeleteQuery],
@@ -136,16 +146,17 @@ pub const MENUS: [Menu; 7] = [
         ],
     },
     Menu {
-        name: "Exibir",
+        names: ("Exibir", "View"),
         groups: &[
             &[C::Sidebar],
             &[C::NextTab, C::PreviousTab, C::CloseTab, C::ReopenTab],
             &[C::ThemeSystem, C::ThemeLight, C::ThemeDark],
+            &[C::LanguageSystem, C::LanguagePortuguese, C::LanguageEnglish],
             &[C::ZoomIn, C::ZoomOut, C::ZoomReset],
         ],
     },
     Menu {
-        name: "Ajuda",
+        names: ("Ajuda", "Help"),
         groups: &[&[C::Shortcuts]],
     },
 ];
@@ -188,73 +199,80 @@ const CTRL_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
 impl Command {
     pub fn name(self) -> &'static str {
         match self {
-            C::NewDatabase => "Novo banco…",
-            C::OpenDatabase => "Abrir banco…",
-            C::CloseDatabase => "Fechar banco",
-            C::Import => "Importar…",
-            C::Export => "Exportar…",
-            C::ExportDatabase => "Exportar banco em SQL…",
-            C::SaveCopy => "Salvar cópia do banco…",
-            C::Check => "Verificar integridade",
-            C::Quit => "Sair",
-            C::Undo => "Desfazer",
-            C::Redo => "Refazer",
-            C::Save => "Gravar alterações",
-            C::Discard => "Descartar alterações",
-            C::Copy => "Copiar",
-            C::Paste => "Colar",
-            C::SetNull => "Deixar sem valor (NULL)",
-            C::OpenText => "Abrir o texto da célula…",
-            C::SelectAll => "Selecionar tudo",
-            C::Find => "Buscar",
-            C::Replace => "Buscar e trocar",
-            C::FindNext => "Próxima ocorrência",
-            C::FindPrevious => "Ocorrência anterior",
-            C::SortAscending => "Ordem crescente",
-            C::SortDescending => "Ordem decrescente",
-            C::ClearSort => "Sem ordenação",
-            C::Filter => "Filtrar",
-            C::FilterByValue => "Só as linhas com este valor",
-            C::ClearFilter => "Sem filtro",
-            C::ContextMenu => "Menu da célula",
-            C::InsertRow => "Nova linha",
-            C::DeleteRow => "Excluir ou manter linha",
-            C::NewTable => "Nova tabela",
-            C::Diagram => "Diagrama",
-            C::Structure => "Estrutura da tabela",
-            C::RenameTable => "Renomear tabela",
-            C::CopyDefinition => "Copiar definição em SQL",
-            C::NewIndex => "Novo índice",
-            C::MoveUp => "Subir coluna",
-            C::MoveDown => "Descer coluna",
-            C::DropTable => "Excluir tabela…",
-            C::NewQuery => "Nova consulta",
-            C::SaveQuery => "Salvar consulta",
-            C::SaveQueryAs => "Salvar consulta como…",
-            C::CreateView => "Criar view da consulta…",
-            C::RenameQuery => "Renomear consulta…",
-            C::DeleteQuery => "Excluir consulta salva…",
-            C::Run => "Executar",
-            C::RunAll => "Executar tudo",
-            C::GoToError => "Ir para o erro",
-            C::Complete => "Completar",
-            C::ToggleComment => "Comentar ou descomentar",
-            C::History => "Histórico",
-            C::CloseTab => "Fechar aba",
-            C::ReopenTab => "Reabrir aba fechada",
-            C::NextTab => "Próxima aba",
-            C::PreviousTab => "Aba anterior",
-            C::Sidebar => "Barra lateral",
-            C::ThemeSystem => "Tema do sistema",
-            C::ThemeLight => "Tema claro",
-            C::ThemeDark => "Tema escuro",
-            C::ZoomIn => "Aumentar",
-            C::ZoomOut => "Diminuir",
-            C::ZoomReset => "Tamanho normal",
-            C::NextRegion => "Ir para a próxima área da janela",
-            C::PreviousRegion => "Ir para a área anterior",
-            C::Menu => "Ir para o menu",
-            C::Shortcuts => "Atalhos de teclado",
+            C::NewDatabase => tr!("Novo banco…", "New database…"),
+            C::OpenDatabase => tr!("Abrir banco…", "Open database…"),
+            C::CloseDatabase => tr!("Fechar banco", "Close database"),
+            C::Import => tr!("Importar…", "Import…"),
+            C::Export => tr!("Exportar…", "Export…"),
+            C::ExportDatabase => tr!("Exportar banco em SQL…", "Export database as SQL…"),
+            C::SaveCopy => tr!("Salvar cópia do banco…", "Save a copy of the database…"),
+            C::Check => tr!("Verificar integridade", "Check integrity"),
+            C::Quit => tr!("Sair", "Quit"),
+            C::Undo => tr!("Desfazer", "Undo"),
+            C::Redo => tr!("Refazer", "Redo"),
+            C::Save => tr!("Gravar alterações", "Save changes"),
+            C::Discard => tr!("Descartar alterações", "Discard changes"),
+            C::Copy => tr!("Copiar", "Copy"),
+            C::Paste => tr!("Colar", "Paste"),
+            C::SetNull => tr!("Deixar sem valor (NULL)", "Clear value (NULL)"),
+            C::OpenText => tr!("Abrir o texto da célula…", "Open cell text…"),
+            C::SelectAll => tr!("Selecionar tudo", "Select all"),
+            C::Find => tr!("Buscar", "Find"),
+            C::Replace => tr!("Buscar e trocar", "Find and replace"),
+            C::FindNext => tr!("Próxima ocorrência", "Next match"),
+            C::FindPrevious => tr!("Ocorrência anterior", "Previous match"),
+            C::SortAscending => tr!("Ordem crescente", "Sort ascending"),
+            C::SortDescending => tr!("Ordem decrescente", "Sort descending"),
+            C::ClearSort => tr!("Sem ordenação", "Clear sort"),
+            C::Filter => tr!("Filtrar", "Filter"),
+            C::FilterByValue => tr!("Só as linhas com este valor", "Only rows with this value"),
+            C::ClearFilter => tr!("Sem filtro", "Clear filter"),
+            C::ContextMenu => tr!("Menu da célula", "Cell menu"),
+            C::InsertRow => tr!("Nova linha", "New row"),
+            C::DeleteRow => tr!("Excluir ou manter linha", "Delete or keep row"),
+            C::NewTable => tr!("Nova tabela", "New table"),
+            C::Diagram => tr!("Diagrama", "Diagram"),
+            C::Structure => tr!("Estrutura da tabela", "Table structure"),
+            C::RenameTable => tr!("Renomear tabela", "Rename table"),
+            C::CopyDefinition => tr!("Copiar definição em SQL", "Copy SQL definition"),
+            C::NewIndex => tr!("Novo índice", "New index"),
+            C::MoveUp => tr!("Subir coluna", "Move column up"),
+            C::MoveDown => tr!("Descer coluna", "Move column down"),
+            C::DropTable => tr!("Excluir tabela…", "Delete table…"),
+            C::NewQuery => tr!("Nova consulta", "New query"),
+            C::SaveQuery => tr!("Salvar consulta", "Save query"),
+            C::SaveQueryAs => tr!("Salvar consulta como…", "Save query as…"),
+            C::CreateView => tr!("Criar view da consulta…", "Create view from query…"),
+            C::RenameQuery => tr!("Renomear consulta…", "Rename query…"),
+            C::DeleteQuery => tr!("Excluir consulta salva…", "Delete saved query…"),
+            C::Run => tr!("Executar", "Run"),
+            C::RunAll => tr!("Executar tudo", "Run all"),
+            C::GoToError => tr!("Ir para o erro", "Go to error"),
+            C::Complete => tr!("Completar", "Complete"),
+            C::ToggleComment => tr!("Comentar ou descomentar", "Comment or uncomment"),
+            C::History => tr!("Histórico", "History"),
+            C::CloseTab => tr!("Fechar aba", "Close tab"),
+            C::ReopenTab => tr!("Reabrir aba fechada", "Reopen closed tab"),
+            C::NextTab => tr!("Próxima aba", "Next tab"),
+            C::PreviousTab => tr!("Aba anterior", "Previous tab"),
+            C::Sidebar => tr!("Barra lateral", "Sidebar"),
+            C::ThemeSystem => tr!("Tema do sistema", "System theme"),
+            C::ThemeLight => tr!("Tema claro", "Light theme"),
+            C::ThemeDark => tr!("Tema escuro", "Dark theme"),
+            C::LanguageSystem => tr!("Idioma do sistema", "System language"),
+            // Each language in its own words, so that it is found in the other.
+            C::LanguagePortuguese => "Português",
+            C::LanguageEnglish => "English",
+            C::ZoomIn => tr!("Aumentar", "Zoom in"),
+            C::ZoomOut => tr!("Diminuir", "Zoom out"),
+            C::ZoomReset => tr!("Tamanho normal", "Actual size"),
+            C::NextRegion => tr!(
+                "Ir para a próxima área da janela",
+                "Go to the next area of the window"
+            ),
+            C::PreviousRegion => tr!("Ir para a área anterior", "Go to the previous area"),
+            C::Menu => tr!("Ir para o menu", "Go to the menu"),
+            C::Shortcuts => tr!("Atalhos de teclado", "Keyboard shortcuts"),
         }
     }
 
@@ -327,7 +345,10 @@ impl Command {
             | C::ClearFilter
             | C::ThemeSystem
             | C::ThemeLight
-            | C::ThemeDark => &[],
+            | C::ThemeDark
+            | C::LanguageSystem
+            | C::LanguagePortuguese
+            | C::LanguageEnglish => &[],
         }
     }
 
@@ -426,10 +447,10 @@ fn written(shortcut: &KeyboardShortcut) -> String {
         Key::Minus => "-",
         Key::PageDown => "Page Down",
         Key::PageUp => "Page Up",
-        Key::Space => "Espaço",
+        Key::Space => tr!("Espaço", "Space"),
         Key::Slash => "/",
-        Key::ArrowUp => "Seta para cima",
-        Key::ArrowDown => "Seta para baixo",
+        Key::ArrowUp => tr!("Seta para cima", "Up Arrow"),
+        Key::ArrowDown => tr!("Seta para baixo", "Down Arrow"),
         key => key.name(),
     };
     text
@@ -457,7 +478,7 @@ mod tests {
         for (i, command) in all.iter().enumerate() {
             assert!(!all[i + 1..].contains(command), "{command:?}");
         }
-        assert_eq!(all.len(), 67);
+        assert_eq!(all.len(), 70);
     }
 
     #[test]
@@ -474,5 +495,28 @@ mod tests {
         assert_eq!(Command::Discard.shortcut_text(), "");
         assert_eq!(Command::Copy.shortcut_text(), on_keys("Ctrl+C"));
         assert_eq!(Command::SortAscending.shortcut_text(), "Alt+Seta para cima");
+        crate::i18n::with(crate::i18n::Language::English, || {
+            assert_eq!(Command::SortAscending.shortcut_text(), "Alt+Up Arrow");
+        });
+    }
+
+    #[test]
+    fn every_command_has_a_name_in_each_language() {
+        use crate::i18n::{with, Language};
+        for command in Command::all() {
+            let pt = with(Language::Portuguese, || command.name());
+            let en = with(Language::English, || command.name());
+            assert!(!pt.is_empty() && !en.is_empty(), "{command:?}");
+            let same = [C::LanguagePortuguese, C::LanguageEnglish];
+            assert!(pt != en || same.contains(&command), "{command:?}: {pt}");
+        }
+        let names: Vec<_> = MENUS
+            .iter()
+            .map(|menu| with(Language::English, || menu.name()))
+            .collect();
+        assert_eq!(
+            names,
+            ["File", "Edit", "Data", "Schema", "Query", "View", "Help"]
+        );
     }
 }

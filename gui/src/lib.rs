@@ -1,5 +1,9 @@
 //! Desktop client for FerrousDB.
 
+// First, so that `tr!` is known in every module after it.
+#[macro_use]
+pub mod i18n;
+
 pub mod app;
 pub mod editor;
 pub mod engine;

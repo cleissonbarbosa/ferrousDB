@@ -35,12 +35,21 @@ impl CheckState {
     }
 
     fn told(&self) -> String {
-        format!(
-            "{}, {} e {} em {}",
-            count(self.found.tables, "tabela", "tabelas"),
-            count(self.found.rows, "linha", "linhas"),
-            count(self.found.indexes, "índice", "índices"),
-            duration(self.took)
+        let tables = count(
+            self.found.tables,
+            tr!("tabela", "table"),
+            tr!("tabelas", "tables"),
+        );
+        let rows = count(self.found.rows, tr!("linha", "row"), tr!("linhas", "rows"));
+        let indexes = count(
+            self.found.indexes,
+            tr!("índice", "index"),
+            tr!("índices", "indexes"),
+        );
+        let took = duration(self.took);
+        tr!(
+            format!("{tables}, {rows} e {indexes} em {took}"),
+            format!("{tables}, {rows} and {indexes} in {took}")
         )
     }
 
@@ -55,7 +64,7 @@ impl CheckState {
 
 /// Where a problem is.
 fn place(problem: &Problem) -> String {
-    let table = problem.table.as_deref().unwrap_or("banco");
+    let table = problem.table.as_deref().unwrap_or(tr!("banco", "database"));
     match &problem.column {
         Some(column) => format!("{table}.{column}"),
         None => table.to_string(),
@@ -73,8 +82,12 @@ pub fn show(ui: &Ui, state: &mut CheckState, fresh: bool) -> Option<Answer> {
         ui.spacing_mut().item_spacing = vec2(8.0, 12.0);
         let problems = state.found.problems.len();
         let title = match problems {
-            0 => "Nenhum problema encontrado".to_string(),
-            n => count(n, "problema encontrado", "problemas encontrados"),
+            0 => tr!("Nenhum problema encontrado", "No problems found").to_string(),
+            n => count(
+                n,
+                tr!("problema encontrado", "problem found"),
+                tr!("problemas encontrados", "problems found"),
+            ),
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new(title).font(theme::strong()));
@@ -87,15 +100,15 @@ pub fn show(ui: &Ui, state: &mut CheckState, fresh: bool) -> Option<Answer> {
         }
         ui.horizontal(|ui| {
             if problems > 0 {
-                let go = primary(ui, t, "Ver no banco", true);
+                let go = primary(ui, t, tr!("Ver no banco", "Show in database"), true);
                 if go.clicked() {
                     answer = Some(Answer::Go(state.at));
                 }
-                if ui.button("Copiar relatório").clicked() {
+                if ui.button(tr!("Copiar relatório", "Copy report")).clicked() {
                     ui.ctx().copy_text(state.report());
                 }
             }
-            let close = ui.button("Fechar");
+            let close = ui.button(tr!("Fechar", "Close"));
             if fresh && problems == 0 {
                 close.request_focus();
             }
@@ -193,12 +206,34 @@ fn list(
         }
     });
     response.widget_info(|| {
-        let told = state
-            .found
-            .problems
-            .get(state.at)
-            .map(|one| format!("Problemas, {}: {}", place(one), explain::problem(one)));
+        let told = state.found.problems.get(state.at).map(|one| {
+            let (place, told) = (place(one), explain::problem(one));
+            tr!(
+                format!("Problemas, {place}: {told}"),
+                format!("Problems, {place}: {told}")
+            )
+        });
         WidgetInfo::labeled(Role::ListBox, true, told.unwrap_or_default())
     });
     answer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Language};
+
+    #[test]
+    fn what_was_looked_at_is_told_in_each_language() {
+        let found = Integrity {
+            tables: 2,
+            rows: 1_500,
+            indexes: 1,
+            ..Default::default()
+        };
+        let state = CheckState::new(found, Duration::from_millis(12));
+        assert_eq!(state.told(), "2 tabelas, 1.500 linhas e 1 índice em 12 ms");
+        let english = with(Language::English, || state.told());
+        assert_eq!(english, "2 tables, 1,500 rows and 1 index in 12 ms");
+    }
 }

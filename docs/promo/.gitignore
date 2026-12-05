@@ -1,0 +1,4 @@
+# What make.sh makes again: the frames of the app and of the icon, the fonts.
+public/
+node_modules/
+out/

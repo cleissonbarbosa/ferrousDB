@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use ferrous_gui::{
     app::App,
+    i18n,
     settings::{self, Settings, WindowSize},
     theme,
 };
@@ -77,7 +78,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
             Ok(Box::new(Window {
-                app: App::new(settings_path),
+                app: App::new(settings_path).with_system_language(i18n::system()),
                 size: None,
                 open,
             }))

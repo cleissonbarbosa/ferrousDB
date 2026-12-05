@@ -230,7 +230,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, catalog: &Catalog) -> Option<C
                     // Tab leaves the editor: the keyboard is never trapped.
                     tab: false,
                 })
-                .hint_text("Digite um comando SQL")
+                .hint_text(tr!("Digite um comando SQL", "Type an SQL statement"))
                 .layouter(&mut layouter)
                 .show(ui);
             let accessible = output.response.response.clone();
@@ -238,7 +238,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, catalog: &Catalog) -> Option<C
                 egui::WidgetInfo::labeled(
                     egui::accesskit::Role::MultilineTextInput,
                     true,
-                    "Comando SQL",
+                    tr!("Comando SQL", "SQL statement"),
                 )
             });
             if gone.is_some() {

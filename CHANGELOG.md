@@ -125,6 +125,13 @@ commit `d1c4d81`.
 
 ### Added
 
+- **The desktop app in English.** `ferrousdb-gui` is in Portuguese and in English, and takes the
+  language the system asks for (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG` on Linux, the
+  preferred languages on macOS and Windows): Portuguese where the first it knows is `pt`, English
+  otherwise. So on a system in English the window that was in Portuguese is now in English;
+  **View › Português** chooses it again, and **Exibir › Idioma do sistema** goes back to the
+  system's. The choice is kept in `gui.json`, as `"language": "pt"`, `"en"` or `"system"`. Numbers
+  follow the language too: `1,012.75` in English, `1.012,75` in Portuguese.
 - **`WITH` before `INSERT`, and any query as the rows of an `INSERT`.**
   `WITH ... INSERT INTO t SELECT ...` is read as SQLite reads it, with recursive tables too.
   After `INSERT INTO t`, a compound query (`UNION`, `VALUES ... UNION VALUES ...`), a `WITH`,
@@ -536,6 +543,8 @@ commit `d1c4d81`.
 
 ### Fixed
 
+- In `ferrousdb-gui`, the colored edge of a notice, such as `3 changes saved.`, covered its first
+  letter. It is now the edge of the band.
 - A recursive `WITH` stopped after 10,000 steps and gave the rows it had by then, without a
   word, so a sequence to 500,000 had only its first numbers. It now goes to its end, and one
   that has none fails after 1,000,000 steps with

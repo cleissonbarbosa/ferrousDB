@@ -93,11 +93,17 @@ pub fn table(
     positions: Option<&[usize]>,
     options: Options,
 ) -> io::Result<usize> {
-    let gone = || io::Error::new(io::ErrorKind::NotFound, "a tabela não existe mais");
+    let gone = || {
+        let message = tr!("a tabela não existe mais", "the table no longer exists");
+        io::Error::new(io::ErrorKind::NotFound, message)
+    };
     let table = db.tables.get(name).ok_or_else(gone)?;
     let count = positions.map_or(table.rows.len(), <[usize]>::len);
     if positions.is_some_and(|all| all.iter().any(|at| *at >= table.rows.len())) {
-        return Err(io::Error::other("as linhas mudaram"));
+        return Err(io::Error::other(tr!(
+            "as linhas mudaram",
+            "the rows changed"
+        )));
     }
     let rows = (0..count).map(|at| match positions {
         Some(positions) => &table.rows[positions[at]],

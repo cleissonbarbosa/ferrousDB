@@ -74,8 +74,11 @@ pub fn show(
             // The box is not a scroll bar.
             ui.visuals_mut().widgets.inactive.bg_fill = t.surface;
             let mut together = can.together;
-            let box_ = ui.checkbox(&mut together, "Tudo ou nada");
-            let help = "Com um erro, nada do que veio antes fica gravado.";
+            let box_ = ui.checkbox(&mut together, tr!("Tudo ou nada", "All or nothing"));
+            let help = tr!(
+                "Com um erro, nada do que veio antes fica gravado.",
+                "On an error, nothing that came before is kept."
+            );
             if box_.on_hover_text(help).changed() {
                 view.together = Some(together);
             }
@@ -91,8 +94,8 @@ pub fn show(
                 ui,
                 t,
                 Icon::History,
-                "Histórico",
-                "Histórico de consultas (Ctrl+H)",
+                tr!("Histórico", "History"),
+                tr!("Histórico de consultas (Ctrl+H)", "Query history (Ctrl+H)"),
                 true,
             )
             .clicked()
@@ -105,7 +108,7 @@ pub fn show(
                 t,
                 Icon::Save,
                 Command::SaveQuery.name(),
-                "Salvar consulta (Ctrl+S)",
+                tr!("Salvar consulta (Ctrl+S)", "Save query (Ctrl+S)"),
                 some,
             )
             .clicked()
@@ -154,7 +157,11 @@ fn results(
     if let Some(time) = running {
         // The time shown goes on counting.
         ui.ctx().request_repaint_after(Duration::from_millis(100));
-        return message(ui, t, &format!("Executando há {}", duration(time)));
+        let told = tr!(
+            format!("Executando há {}", duration(time)),
+            format!("Running for {}", duration(time))
+        );
+        return message(ui, t, &told);
     }
     if tab.script.steps.is_empty() && tab.script.note.is_none() {
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
@@ -162,16 +169,17 @@ fn results(
         ui.painter().text(
             pos2(rect.center().x, cy - 10.0),
             egui::Align2::CENTER_CENTER,
-            "O resultado aparece aqui.",
+            tr!("O resultado aparece aqui.", "The result shows up here."),
             theme::body(),
             t.muted,
         );
+        let keys = Command::Run.shortcut_text();
         ui.painter().text(
             pos2(rect.center().x, cy + 12.0),
             egui::Align2::CENTER_CENTER,
-            format!(
-                "Pressione {} para executar o comando atual",
-                Command::Run.shortcut_text()
+            tr!(
+                format!("Pressione {keys} para executar o comando atual"),
+                format!("Press {keys} to run the current statement")
             ),
             theme::small(),
             t.muted,
@@ -215,14 +223,13 @@ fn results(
                 });
         }
         Ok(Answer::Message(text)) => {
-            let undone = if step.undone { " Foi desfeito." } else { "" };
+            let told = done(text, step.took, step.undone);
             Frame::NONE.inner_margin(Margin::same(14)).show(ui, |ui| {
-                ui.label(format!("{text} Levou {}.{undone}", duration(step.took)));
+                ui.label(told);
             });
         }
         Ok(Answer::Rows(rows)) => {
-            let told = count(rows.row_count(), "linha", "linhas");
-            let told = format!("{told} em {}", duration(step.took));
+            let told = rows_in(rows.row_count(), step.took);
             Panel::top("result_head")
                 .exact_size(32.0)
                 .frame(
@@ -234,8 +241,8 @@ fn results(
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.label(RichText::new(told).font(theme::body()).color(t.muted));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if labeled_icon_button(ui, t, Icon::Export, "Exportar…", true).clicked()
-                            {
+                            let export = tr!("Exportar…", "Export…");
+                            if labeled_icon_button(ui, t, Icon::Export, export, true).clicked() {
                                 view.command = Some(Command::Export);
                             }
                         });
@@ -245,9 +252,10 @@ fn results(
                 return;
             };
             let name = if tab.script.steps.len() > 1 {
-                format!("Resultado {}", tab.shown + 1)
+                let number = tab.shown + 1;
+                tr!(format!("Resultado {number}"), format!("Result {number}"))
             } else {
-                "Resultado".to_string()
+                tr!("Resultado", "Result").to_string()
             };
             for event in grid::show(ui, &name, state, rows) {
                 match event {
@@ -344,8 +352,50 @@ fn strip(ui: &mut Ui, t: &Tokens, tab: &mut QueryTab) -> Id {
     }
     tab.shown = clicked.unwrap_or(shown);
     response.widget_info(|| {
-        let label = format!("Resultados, {}", tab.titles[tab.shown]);
+        let title = &tab.titles[tab.shown];
+        let label = tr!(format!("Resultados, {title}"), format!("Results, {title}"));
         WidgetInfo::labeled(Role::TabList, true, label)
     });
     id
+}
+
+/// What a statement that gives no rows did, and how long it took.
+fn done(text: &str, took: Duration, undone: bool) -> String {
+    let took = duration(took);
+    match (crate::i18n::current(), undone) {
+        (crate::i18n::Language::Portuguese, false) => format!("{text} Levou {took}."),
+        (crate::i18n::Language::Portuguese, true) => format!("{text} Levou {took}. Foi desfeito."),
+        (crate::i18n::Language::English, false) => format!("{text} Took {took}."),
+        (crate::i18n::Language::English, true) => format!("{text} Took {took}. It was undone."),
+    }
+}
+
+/// How many rows a statement gave, and how long it took.
+fn rows_in(rows: usize, took: Duration) -> String {
+    let took = duration(took);
+    tr!(
+        format!("{} em {took}", count(rows, "linha", "linhas")),
+        format!("{} in {took}", count(rows, "row", "rows"))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Language::English};
+
+    #[test]
+    fn what_a_run_gave_is_told_in_each_language() {
+        let took = Duration::from_millis(3);
+        assert_eq!(
+            done("Tabela criada.", took, true),
+            "Tabela criada. Levou 3 ms. Foi desfeito."
+        );
+        assert_eq!(rows_in(1, took), "1 linha em 3 ms");
+        with(English, || {
+            assert_eq!(done("Done.", took, false), "Done. Took 3 ms.");
+            assert_eq!(done("Done.", took, true), "Done. Took 3 ms. It was undone.");
+            assert_eq!(rows_in(1_500, took), "1,500 rows in 3 ms");
+        });
+    }
 }

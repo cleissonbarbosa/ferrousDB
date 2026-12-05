@@ -42,7 +42,11 @@ pub fn decode(bytes: Vec<u8>) -> Result<(String, Encoding), BadFile> {
     if bytes.contains(&0) {
         return Err(BadFile {
             line: None,
-            message: "Isto não é um arquivo de texto.".to_string(),
+            message: tr!(
+                "Isto não é um arquivo de texto.",
+                "This is not a text file."
+            )
+            .to_string(),
         });
     }
     let (mut letters, mut invalid, mut first) = (0, 0, None);
@@ -61,7 +65,10 @@ pub fn decode(bytes: Vec<u8>) -> Result<(String, Encoding), BadFile> {
         let line = 1 + before.iter().filter(|byte| **byte == b'\n').count();
         return Err(BadFile::at(
             line,
-            "o arquivo é UTF-8, mas tem aqui um byte que não é letra nenhuma.",
+            tr!(
+                "o arquivo é UTF-8, mas tem aqui um byte que não é letra nenhuma.",
+                "the file is UTF-8, but it has a byte here that is not a letter."
+            ),
         ));
     }
     let text = bytes.into_iter().map(windows).collect();

@@ -87,11 +87,21 @@ impl ScriptState {
         };
         match job.poll() {
             Poll::Running => self.job = Some(job),
-            Poll::Died => self.error = Some("O arquivo não pôde ser lido.".to_string()),
+            Poll::Died => {
+                let told = tr!(
+                    "O arquivo não pôde ser lido.",
+                    "The file could not be read."
+                );
+                self.error = Some(told.to_string());
+            }
             Poll::Done(Err(error)) => self.error = Some(error),
             Poll::Done(Ok(loaded)) => {
                 if loaded.statements.is_empty() {
-                    self.error = Some("Não há comando para executar neste arquivo.".to_string());
+                    let told = tr!(
+                        "Não há comando para executar neste arquivo.",
+                        "There is no statement to run in this file."
+                    );
+                    self.error = Some(told.to_string());
                 }
                 self.loaded = Some(Arc::new(loaded));
             }
@@ -127,22 +137,12 @@ pub fn show(ui: &Ui, state: &mut ScriptState, can_run: bool, fresh: bool) -> Opt
         ui.set_width(width);
         ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
         let name = files::name(&state.path);
-        ui.label(RichText::new(format!("Executar {name}")).font(theme::strong()));
+        let title = tr!(format!("Executar {name}"), format!("Run {name}"));
+        ui.label(RichText::new(title).font(theme::strong()));
         let loaded = state.loaded.clone();
         if let Some(loaded) = &loaded {
             // What it does, before it does it.
-            let verbs: Vec<String> = (loaded.verbs.iter())
-                .map(|(verb, times)| format!("{verb} {}", thousands(*times)))
-                .collect();
-            let all = count(loaded.statements.len(), "comando", "comandos");
-            let mut told = if verbs.is_empty() {
-                all
-            } else {
-                format!("{all}: {}.", verbs.join(", "))
-            };
-            if loaded.encoding != Encoding::Utf8 {
-                told += &format!(" O texto foi lido como {}.", loaded.encoding.name());
-            }
+            let told = summary(loaded);
             ui.add(egui::Label::new(RichText::new(told).color(t.muted)).wrap());
         }
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
@@ -152,7 +152,10 @@ pub fn show(ui: &Ui, state: &mut ScriptState, can_run: bool, fresh: bool) -> Opt
         let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(area));
         inside.set_clip_rect(area.intersect(ui.clip_rect()));
         match &loaded {
-            None if state.error.is_none() => message(&mut inside, t, &format!("Lendo {name}")),
+            None if state.error.is_none() => {
+                let told = tr!(format!("Lendo {name}"), format!("Reading {name}"));
+                message(&mut inside, t, &told);
+            }
             None => {}
             Some(loaded) => {
                 egui::ScrollArea::both()
@@ -172,7 +175,10 @@ pub fn show(ui: &Ui, state: &mut ScriptState, can_run: bool, fresh: bool) -> Opt
             }
         }
         if loaded.as_ref().is_some_and(|loaded| !loaded.whole) {
-            let told = "Este arquivo abre e fecha as próprias transações: com um erro, o que veio antes pode ficar gravado.";
+            let told = tr!(
+                "Este arquivo abre e fecha as próprias transações: com um erro, o que veio antes pode ficar gravado.",
+                "This file opens and closes its own transactions: on an error, what came before may be kept."
+            );
             ui.add(egui::Label::new(RichText::new(told).color(t.edited)).wrap());
         }
         if let Some(error) = &state.error {
@@ -184,12 +190,13 @@ pub fn show(ui: &Ui, state: &mut ScriptState, can_run: bool, fresh: bool) -> Opt
             let some = loaded
                 .as_ref()
                 .is_some_and(|loaded| !loaded.statements.is_empty());
-            let run = primary(ui, t, "Executar tudo", some && can_run);
+            let run = primary(ui, t, tr!("Executar tudo", "Run all"), some && can_run);
             let short = loaded
                 .as_ref()
                 .is_some_and(|loaded| loaded.text.len() <= EDITED);
-            let edit = ui.add_enabled(some && short, egui::Button::new("Abrir em uma consulta"));
-            let cancel = ui.button("Cancelar");
+            let open = tr!("Abrir em uma consulta", "Open in a query");
+            let edit = ui.add_enabled(some && short, egui::Button::new(open));
+            let cancel = ui.button(tr!("Cancelar", "Cancel"));
             if fresh {
                 cancel.request_focus();
             }
@@ -203,7 +210,10 @@ pub fn show(ui: &Ui, state: &mut ScriptState, can_run: bool, fresh: bool) -> Opt
                 }
             }
             if loaded.as_ref().is_none_or(|loaded| loaded.whole) {
-                let note = "Tudo ou nada: com um erro, nada fica gravado.";
+                let note = tr!(
+                    "Tudo ou nada: com um erro, nada fica gravado.",
+                    "All or nothing: on an error, nothing is kept."
+                );
                 ui.label(RichText::new(note).color(t.muted));
             }
         });
@@ -212,6 +222,30 @@ pub fn show(ui: &Ui, state: &mut ScriptState, can_run: bool, fresh: bool) -> Opt
         answer = Some(Answer::Close);
     }
     answer
+}
+
+/// How many statements there are, of each kind, and how the text was read.
+fn summary(loaded: &Loaded) -> String {
+    let verbs: Vec<String> = (loaded.verbs.iter())
+        .map(|(verb, times)| format!("{verb} {}", thousands(*times)))
+        .collect();
+    let all = tr!(
+        count(loaded.statements.len(), "comando", "comandos"),
+        count(loaded.statements.len(), "statement", "statements")
+    );
+    let mut told = if verbs.is_empty() {
+        all
+    } else {
+        format!("{all}: {}.", verbs.join(", "))
+    };
+    if loaded.encoding != Encoding::Utf8 {
+        let encoding = loaded.encoding.name();
+        told += &tr!(
+            format!(" O texto foi lido como {encoding}."),
+            format!(" The text was read as {encoding}.")
+        );
+    }
+    told
 }
 
 #[cfg(test)]
@@ -243,5 +277,26 @@ mod tests {
         ] {
             assert!(!whole(text), "{text}");
         }
+    }
+
+    #[test]
+    fn what_is_in_a_file_is_told_in_each_language() {
+        let loaded = Loaded {
+            text: Arc::new(String::new()),
+            statements: vec![0..1, 1..2, 2..3],
+            verbs: vec![("INSERT".to_string(), 2), ("SELECT".to_string(), 1)],
+            encoding: Encoding::Windows,
+            whole: true,
+        };
+        assert_eq!(
+            summary(&loaded),
+            "3 comandos: INSERT 2, SELECT 1. O texto foi lido como Windows-1252."
+        );
+        crate::i18n::with(crate::i18n::Language::English, || {
+            assert_eq!(
+                summary(&loaded),
+                "3 statements: INSERT 2, SELECT 1. The text was read as Windows-1252."
+            );
+        });
     }
 }

@@ -73,7 +73,7 @@ pub fn show(
     let id = ui.scope_id().with("menubar");
     let widths: Vec<f32> = (MENUS.iter())
         .map(|menu| {
-            let galley = layout(ui, menu.name, t.ink);
+            let galley = layout(ui, menu.name(), t.ink);
             galley.size().x + 22.0
         })
         .collect();
@@ -94,12 +94,12 @@ pub fn show(
         let rect = Rect::from_min_size(pos2(left, bar.top()), vec2(widths[index], height));
         left += widths[index];
         let name = ui.interact(rect, id.with(index), Sense::CLICK);
-        name.widget_info(|| WidgetInfo::labeled(Role::MenuItem, true, menu.name));
+        name.widget_info(|| WidgetInfo::labeled(Role::MenuItem, true, menu.name()));
         let open = state.open == Some(index);
         if open || name.hovered() || response.has_focus() && state.at == index {
             ui.painter().rect_filled(rect, 3.0, t.selection);
         }
-        let galley = layout(ui, menu.name, t.ink);
+        let galley = layout(ui, menu.name(), t.ink);
         let at = rect.center() - galley.size() / 2.0;
         ui.painter().galley(at, galley, t.ink);
         if response.has_focus() && state.at == index && !open {
@@ -156,10 +156,13 @@ pub fn show(
             let lines = entries(index).into_iter().flatten();
             lines.map(|line| line.label).nth(state.chosen?)
         });
-        let name = MENUS[state.at].name;
+        let name = MENUS[state.at].name();
         let label = match marked {
-            Some(line) => format!("Menu {name}, {line}"),
-            None => format!("Menu {name}"),
+            Some(line) => tr!(
+                format!("Menu {name}, {line}"),
+                format!("{name} menu, {line}")
+            ),
+            None => tr!(format!("Menu {name}"), format!("{name} menu")),
         };
         WidgetInfo::labeled(Role::MenuBar, true, label)
     });

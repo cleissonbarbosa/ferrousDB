@@ -52,7 +52,13 @@ pub(super) enum Done {
     Checked(Integrity, Duration),
 }
 
-const WAITING: &str = "Há alterações não gravadas na grade. Grave ou descarte antes de continuar.";
+/// Why rows or statements are not taken now.
+fn waiting() -> &'static str {
+    tr!(
+        "Há alterações não gravadas na grade. Grave ou descarte antes de continuar.",
+        "There are unsaved changes in the grid. Save or discard them before going on."
+    )
+}
 
 impl App {
     /// Asks for a file to take rows or statements from.
@@ -63,7 +69,11 @@ impl App {
     /// Shows what is in a file, to be taken.
     pub(super) fn begin_import(&mut self, ctx: &Context, path: &Path) {
         let Some(session) = &self.session else {
-            return self.tell("Abra um banco antes de importar.", true);
+            let told = tr!(
+                "Abra um banco antes de importar.",
+                "Open a database before importing."
+            );
+            return self.tell(told, true);
         };
         let offered = session.current_table().map(String::from);
         let dialog = match files::extension(path).as_str() {
@@ -86,7 +96,7 @@ impl App {
             return;
         };
         if !session.changed_tables().is_empty() {
-            state.error = Some(WAITING.to_string());
+            state.error = Some(waiting().to_string());
             return self.ask(ctx, Dialog::Import(state));
         }
         let Some(mut db) = session.take_db() else {
@@ -119,11 +129,13 @@ impl App {
                 });
                 let table = table.unwrap_or_default();
                 session.open_table(&table);
-                let rows = count(rows, "linha importada", "linhas importadas");
-                self.tell(&format!("{rows} em {table}."), false);
+                self.tell(&imported(rows, &table), false);
             }
             Err(error) => {
-                state.error = Some(format!("Nada foi importado. {error}"));
+                state.error = Some(tr!(
+                    format!("Nada foi importado. {error}"),
+                    format!("Nothing was imported. {error}")
+                ));
                 self.quit_when_done = false;
                 self.later(ctx, Dialog::Import(state));
             }
@@ -143,7 +155,7 @@ impl App {
             return;
         };
         if !session.changed_tables().is_empty() {
-            state.error = Some(WAITING.to_string());
+            state.error = Some(waiting().to_string());
             return self.ask(ctx, Dialog::Script(state));
         }
         let Some(mut db) = session.take_db() else {
@@ -177,14 +189,8 @@ impl App {
         };
         session.give_back(db, true);
         if script.is_fine() {
-            let steps = count(
-                script.steps.len(),
-                "comando executado",
-                "comandos executados",
-            );
-            let took = crate::format::duration(took);
             let name = files::name(&state.path);
-            return self.tell(&format!("{name}: {steps} em {took}."), false);
+            return self.tell(&ran(&name, script.steps.len(), took), false);
         }
         let failed = script.steps.iter().find_map(|step| {
             let failure = step.result.as_ref().err()?;
@@ -197,7 +203,11 @@ impl App {
                 .as_ref()
                 .map_or(step.statement.start, |at| at.start);
             let line = line_of(&text, at);
-            Some(format!("Linha {line}: {}", failure.message))
+            let message = &failure.message;
+            Some(tr!(
+                format!("Linha {line}: {message}"),
+                format!("Line {line}: {message}")
+            ))
         });
         let told: Vec<String> = failed.into_iter().chain(script.note.clone()).collect();
         state.error = Some(told.join(" "));
@@ -376,7 +386,10 @@ impl App {
         };
         if let Transfer::Export(_, path) | Transfer::Copy(path) = &transfer {
             if is_of_database(path, &session.path) {
-                let told = "Este é um arquivo do banco que está aberto. Escolha outro nome.";
+                let told = tr!(
+                    "Este é um arquivo do banco que está aberto. Escolha outro nome.",
+                    "This is a file of the open database. Choose another name."
+                );
                 return self.tell(told, true);
             }
         }
@@ -393,17 +406,31 @@ impl App {
                 if request.only_view && !Weak::ptr_eq(of, &now) {
                     let name = files::name(path);
                     self.quit_when_done = false;
-                    let told = format!(
-                        "{name} não foi escrito. As linhas mudaram depois do pedido: exporte de novo."
+                    let told = tr!(
+                        format!(
+                            "{name} não foi escrito. As linhas mudaram depois do pedido: exporte de novo."
+                        ),
+                        format!(
+                            "{name} was not written. The rows changed after the request: export again."
+                        )
                     );
                     return self.tell(&told, true);
                 }
             }
         }
         let what = match &transfer {
-            Transfer::Export(_, path) => format!("Exportando {}", files::name(path)),
-            Transfer::Copy(path) => format!("Copiando para {}", files::name(path)),
-            Transfer::Check => "Verificando o banco".to_string(),
+            Transfer::Export(_, path) => {
+                let name = files::name(path);
+                tr!(format!("Exportando {name}"), format!("Exporting {name}"))
+            }
+            Transfer::Copy(path) => {
+                let name = files::name(path);
+                tr!(
+                    format!("Copiando para {name}"),
+                    format!("Copying to {name}")
+                )
+            }
+            Transfer::Check => tr!("Verificando o banco", "Checking the database").to_string(),
         };
         let job = Job::start(ctx, move || match transfer {
             Transfer::Export(request, path) => {
@@ -440,18 +467,32 @@ impl App {
             Done::Exported { path, rows } => {
                 let name = files::name(&path);
                 match rows {
-                    Ok(rows) => {
-                        let rows = count(rows, "linha exportada", "linhas exportadas");
-                        self.tell_too(&format!("{rows} para {name}."), false);
-                    }
+                    Ok(rows) => self.tell_too(&exported(rows, &name), false),
                     Err(error) => {
-                        self.tell_too(&format!("{name} não foi escrito. {error}"), true);
+                        let told = tr!(
+                            format!("{name} não foi escrito. {error}"),
+                            format!("{name} was not written. {error}")
+                        );
+                        self.tell_too(&told, true);
                     }
                 }
             }
             Done::Copied { path, result } => match result {
-                Ok(()) => self.tell_too(&format!("Cópia salva em {}.", path.display()), false),
-                Err(error) => self.tell_too(&format!("A cópia não foi feita. {error}"), true),
+                Ok(()) => {
+                    let path = path.display();
+                    let told = tr!(
+                        format!("Cópia salva em {path}."),
+                        format!("Copy saved to {path}.")
+                    );
+                    self.tell_too(&told, false);
+                }
+                Err(error) => {
+                    let told = tr!(
+                        format!("A cópia não foi feita. {error}"),
+                        format!("The copy was not made. {error}")
+                    );
+                    self.tell_too(&told, true);
+                }
             },
             Done::Checked(found, took) => {
                 let state = CheckState::new(found, took);
@@ -528,6 +569,49 @@ impl App {
     }
 }
 
+/// Tells how many rows were taken, and into which table.
+fn imported(rows: usize, table: &str) -> String {
+    tr!(
+        format!(
+            "{} em {table}.",
+            count(rows, "linha importada", "linhas importadas")
+        ),
+        format!(
+            "{} into {table}.",
+            count(rows, "row imported", "rows imported")
+        )
+    )
+}
+
+/// Tells how many statements of a file were run, and how long it took.
+fn ran(name: &str, statements: usize, took: Duration) -> String {
+    let took = crate::format::duration(took);
+    tr!(
+        format!(
+            "{name}: {} em {took}.",
+            count(statements, "comando executado", "comandos executados")
+        ),
+        format!(
+            "{name}: {} in {took}.",
+            count(statements, "statement run", "statements run")
+        )
+    )
+}
+
+/// Tells how many rows were written, and to which file.
+fn exported(rows: usize, name: &str) -> String {
+    tr!(
+        format!(
+            "{} para {name}.",
+            count(rows, "linha exportada", "linhas exportadas")
+        ),
+        format!(
+            "{} to {name}.",
+            count(rows, "row exported", "rows exported")
+        )
+    )
+}
+
 /// Whether a file is the one of the open database, or one of those beside it
 /// that it needs.
 pub(super) fn is_of_database(path: &Path, database: &Path) -> bool {
@@ -580,4 +664,24 @@ fn write(db: &FerrousDB, request: &Request, path: &Path) -> std::io::Result<usiz
             export::database(out, db, options)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Language::English};
+
+    #[test]
+    fn what_was_moved_is_told_in_each_language() {
+        let took = Duration::from_millis(3);
+        assert_eq!(imported(2, "clientes"), "2 linhas importadas em clientes.");
+        assert_eq!(ran("a.sql", 1, took), "a.sql: 1 comando executado em 3 ms.");
+        assert_eq!(exported(1, "a.csv"), "1 linha exportada para a.csv.");
+        with(English, || {
+            assert_eq!(imported(1, "clientes"), "1 row imported into clientes.");
+            assert_eq!(ran("a.sql", 2, took), "a.sql: 2 statements run in 3 ms.");
+            assert_eq!(exported(1_000, "a.csv"), "1,000 rows exported to a.csv.");
+            assert!(waiting().starts_with("There are unsaved changes"));
+        });
+    }
 }

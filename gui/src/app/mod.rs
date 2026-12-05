@@ -63,11 +63,12 @@ use crate::{
     engine,
     files::{self, Pick, Picker},
     grid::{CellPos, RowSource as _},
+    i18n::{self, Language},
     job::Job,
     library::{self, Library},
     pending::RowId,
     schema::{sql, Definition},
-    settings::{self, Settings, ThemeChoice, WindowSize},
+    settings::{self, LanguageChoice, Settings, ThemeChoice, WindowSize},
     theme::Tokens,
 };
 
@@ -157,6 +158,14 @@ struct Notice {
 /// What is told and is not a problem goes away after this long.
 const NOTICE: Duration = Duration::from_secs(7);
 
+/// Why something that needs the database cannot be done while it is away.
+fn busy_now() -> &'static str {
+    tr!(
+        "O banco está ocupado. Tente de novo em instantes.",
+        "The database is busy. Try again in a moment."
+    )
+}
+
 pub struct App {
     session: Option<Session>,
     settings: Settings,
@@ -201,6 +210,9 @@ pub struct App {
     /// What the keyboard can go to below the grid.
     below: Vec<Id>,
     ready: bool,
+    /// The language the system asks for, which the window is in unless
+    /// another one is chosen.
+    system_language: Language,
     kept: Instant,
     /// Whether something may have changed in the tabs since then.
     unkept: bool,
@@ -251,12 +263,31 @@ impl App {
             start: StartState::default(),
             below: Vec::new(),
             ready: false,
+            system_language: Language::Portuguese,
             kept: Instant::now(),
             unkept: true,
             quit_when_done: false,
             leaving: false,
             title: String::new(),
         }
+        .with_language()
+    }
+
+    /// Tells the language the system asks for. Without it, the window takes
+    /// it to be Portuguese, so that tests do not depend on the machine.
+    pub fn with_system_language(mut self, language: Language) -> Self {
+        self.system_language = language;
+        self.with_language()
+    }
+
+    fn with_language(self) -> Self {
+        i18n::set(self.language());
+        self
+    }
+
+    /// The language the window is in.
+    pub fn language(&self) -> Language {
+        self.settings.language.language(self.system_language)
     }
 
     /// Asks for files in another way than the system's dialog.
@@ -528,6 +559,9 @@ impl App {
             | Command::ThemeSystem
             | Command::ThemeLight
             | Command::ThemeDark
+            | Command::LanguageSystem
+            | Command::LanguagePortuguese
+            | Command::LanguageEnglish
             | Command::ZoomIn
             | Command::ZoomOut
             | Command::ZoomReset
@@ -741,6 +775,9 @@ impl App {
             Command::ThemeSystem => self.set_theme(ctx, ThemeChoice::System),
             Command::ThemeLight => self.set_theme(ctx, ThemeChoice::Light),
             Command::ThemeDark => self.set_theme(ctx, ThemeChoice::Dark),
+            Command::LanguageSystem => self.set_language(ctx, LanguageChoice::System),
+            Command::LanguagePortuguese => self.set_language(ctx, LanguageChoice::Portuguese),
+            Command::LanguageEnglish => self.set_language(ctx, LanguageChoice::English),
             Command::ZoomIn => self.set_zoom(ctx, self.settings.zoom + 0.1),
             Command::ZoomOut => self.set_zoom(ctx, self.settings.zoom - 0.1),
             Command::ZoomReset => self.set_zoom(ctx, 1.0),
@@ -772,7 +809,11 @@ impl App {
                 Command::CopyDefinition => {
                     if let Some(view) = db.views.get(table) {
                         ctx.copy_text(format!("{};", view.to_sql()));
-                        self.tell(&format!("A definição de {table} foi copiada."), false);
+                        let told = tr!(
+                            format!("A definição de {table} foi copiada."),
+                            format!("The definition of {table} was copied.")
+                        );
+                        self.tell(&told, false);
                     }
                     return;
                 }
@@ -801,7 +842,11 @@ impl App {
                 let definition = (session.db.as_ref()).and_then(|db| Definition::of(db, table));
                 if let Some(definition) = definition {
                     ctx.copy_text(sql::definition(&definition).join("\n\n"));
-                    self.tell(&format!("A definição de {table} foi copiada."), false);
+                    let told = tr!(
+                        format!("A definição de {table} foi copiada."),
+                        format!("The definition of {table} was copied.")
+                    );
+                    self.tell(&told, false);
                 }
             }
             Command::DropTable => {
@@ -884,8 +929,10 @@ impl App {
         let sql = match statements.as_slice() {
             [one] if one.sql.trim_start().to_uppercase().starts_with("SELECT") => one.sql.clone(),
             _ => {
-                let told =
-                    "Uma view é feita de um SELECT. Ponha o cursor nele, ou selecione só ele.";
+                let told = tr!(
+                    "Uma view é feita de um SELECT. Ponha o cursor nele, ou selecione só ele.",
+                    "A view is made of a SELECT. Put the cursor in it, or select only it."
+                );
                 return self.tell(told, true);
             }
         };
@@ -898,7 +945,7 @@ impl App {
     fn create_view(&mut self, ctx: &Context, sql: &str, name: &str) -> Result<(), String> {
         let db = self.session.as_ref().and_then(|session| session.db.clone());
         let Some(db) = db else {
-            return Err("O banco está ocupado. Tente de novo em instantes.".to_string());
+            return Err(busy_now().to_string());
         };
         let statement = format!("CREATE VIEW {} AS {}", sql_name(name), sql.trim());
         crate::schema::trial::check(
@@ -909,7 +956,10 @@ impl App {
         let change = Change {
             tab: None,
             statements: vec![statement],
-            told: format!("View {name} criada."),
+            told: tr!(
+                format!("View {name} criada."),
+                format!("View {name} created.")
+            ),
             before: None,
             after: Some(name.to_string()),
             then: None,
@@ -924,11 +974,19 @@ impl App {
             return Ok(());
         };
         if name.chars().count() > 80 {
-            return Err("Use um nome de até 80 caracteres.".to_string());
+            let told = tr!(
+                "Use um nome de até 80 caracteres.",
+                "Use a name of up to 80 characters."
+            );
+            return Err(told.to_string());
         }
         let taken = self.library.find(&session.path, name).is_some();
         if taken && renaming != Some(name) {
-            return Err("Já há uma consulta salva com este nome.".to_string());
+            let told = tr!(
+                "Já há uma consulta salva com este nome.",
+                "There is already a saved query with this name."
+            );
+            return Err(told.to_string());
         }
         match renaming {
             Some(old) => {
@@ -957,7 +1015,11 @@ impl App {
             query.name = name.to_string();
             let sql = query.editor.text.clone();
             self.library.keep(&path, name, &sql);
-            self.tell(&format!("Consulta {name} salva."), false);
+            let told = tr!(
+                format!("Consulta {name} salva."),
+                format!("Query {name} saved.")
+            );
+            self.tell(&told, false);
         }
     }
 
@@ -1054,9 +1116,14 @@ impl App {
         let text = CellText {
             editable: text.editable && editable && !long,
             error: (long.then(|| {
-                format!(
-                    "Só dá para ver: textos com mais de {} caracteres são mudados com UPDATE em uma consulta.",
-                    crate::format::thousands(table_tab::LONGEST_TEXT)
+                let longest = crate::format::thousands(table_tab::LONGEST_TEXT);
+                tr!(
+                    format!(
+                        "Só dá para ver: textos com mais de {longest} caracteres são mudados com UPDATE em uma consulta."
+                    ),
+                    format!(
+                        "Read only: texts longer than {longest} characters are changed with UPDATE in a query."
+                    )
                 )
             }))
             .or(text.error.clone()),
@@ -1111,13 +1178,16 @@ impl App {
             return true;
         };
         let Some(db) = session.db.clone() else {
-            text.error = Some("O banco está ocupado. Tente de novo em instantes.".to_string());
+            text.error = Some(busy_now().to_string());
             return false;
         };
         if session.generation(tab) != generation {
             text.error = Some(
-                "As linhas mudaram enquanto esta janela estava aberta. Copie o texto, feche e abra a célula de novo."
-                    .to_string(),
+                tr!(
+                    "As linhas mudaram enquanto esta janela estava aberta. Copie o texto, feche e abra a célula de novo.",
+                    "The rows changed while this window was open. Copy the text, close it and open the cell again."
+                )
+                .to_string(),
             );
             return false;
         }
@@ -1143,13 +1213,22 @@ impl App {
         let name = files::name(path);
         let bytes = match files::read(path, MOST) {
             Ok(bytes) => bytes,
-            Err(error) => return self.tell(&format!("{name} não foi carregado. {error}"), true),
+            Err(error) => {
+                let told = tr!(
+                    format!("{name} não foi carregado. {error}"),
+                    format!("{name} was not loaded. {error}")
+                );
+                return self.tell(&told, true);
+            }
         };
         let same = session.generation(place.tab) == place.generation;
         let db = session.db.clone().filter(|_| same);
         let tab = session.tab_mut(place.tab).map(|tab| &mut tab.content);
         let (Some(db), Some(Content::Table(table))) = (db, tab) else {
-            let told = "As linhas mudaram enquanto o arquivo era escolhido. Abra a célula de novo.";
+            let told = tr!(
+                "As linhas mudaram enquanto o arquivo era escolhido. Abra a célula de novo.",
+                "The rows changed while the file was being chosen. Open the cell again."
+            );
             return self.tell(told, true);
         };
         let value = ferrous_db::DataType::Blob(bytes.into()).get_value();
@@ -1164,18 +1243,29 @@ impl App {
             return;
         };
         if transfer::is_of_database(path, &session.path) {
-            let told = "Este é um arquivo do banco que está aberto. Escolha outro nome.";
+            let told = tr!(
+                "Este é um arquivo do banco que está aberto. Escolha outro nome.",
+                "This file belongs to the open database. Choose another name."
+            );
             return self.tell(told, true);
         }
         let name = files::name(path);
         match crate::exchange::export::write_file(path, |out| out.write_all(&bytes)) {
             Ok(()) => {
                 let size = crate::format::count(bytes.len(), "byte", "bytes");
-                self.tell(&format!("{size} para {name}."), false);
+                let told = tr!(
+                    format!("{size} para {name}."),
+                    format!("{size} written to {name}.")
+                );
+                self.tell(&told, false);
             }
             Err(err) => {
                 let error = crate::explain::io_message(&err);
-                self.tell(&format!("{name} não foi escrito. {error}"), true);
+                let told = tr!(
+                    format!("{name} não foi escrito. {error}"),
+                    format!("{name} was not written. {error}")
+                );
+                self.tell(&told, true);
             }
         }
     }
@@ -1183,6 +1273,12 @@ impl App {
     fn set_theme(&mut self, ctx: &Context, theme: ThemeChoice) {
         self.settings.theme = theme;
         ctx.set_theme(theme.preference());
+    }
+
+    fn set_language(&mut self, ctx: &Context, language: LanguageChoice) {
+        self.settings.language = language;
+        i18n::set(self.language());
+        ctx.request_repaint();
     }
 
     fn set_zoom(&mut self, ctx: &Context, zoom: f32) {
@@ -1263,7 +1359,11 @@ impl App {
         }
         if let Then::Open(path, _) = &then {
             if session::same_file(path, &session.path) {
-                return self.tell("Este banco já está aberto nesta janela.", false);
+                let told = tr!(
+                    "Este banco já está aberto nesta janela.",
+                    "This database is already open in this window."
+                );
+                return self.tell(told, false);
             }
         }
         if !session.finish_edit() {
@@ -1418,7 +1518,10 @@ impl App {
         if let Some(Dialog::Text { text, .. }) = &mut self.dialog {
             if text.is_changed() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                let error = "Aplique ou cancele este texto antes de fechar a janela.";
+                let error = tr!(
+                    "Aplique ou cancele este texto antes de fechar a janela.",
+                    "Apply or cancel this text before closing the window."
+                );
                 text.error = Some(error.to_string());
                 return;
             }
@@ -1455,9 +1558,10 @@ impl App {
             return;
         };
         if let Err(err) = self.library.save(&path) {
-            let text = format!(
-                "As consultas não foram guardadas em {}: {err}",
-                path.display()
+            let path = path.display();
+            let text = tr!(
+                format!("As consultas não foram guardadas em {path}: {err}"),
+                format!("The queries were not saved in {path}: {err}")
             );
             self.tell(&text, true);
         }
@@ -1477,9 +1581,10 @@ impl App {
         match written {
             Ok(()) => self.base = self.settings.clone(),
             Err(err) => {
-                let text = format!(
-                    "As preferências não foram guardadas em {}: {err}",
-                    path.display()
+                let path = path.display();
+                let text = tr!(
+                    format!("As preferências não foram guardadas em {path}: {err}"),
+                    format!("The settings were not saved in {path}: {err}")
                 );
                 self.tell(&text, true);
             }

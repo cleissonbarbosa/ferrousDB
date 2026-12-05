@@ -9,7 +9,7 @@ use super::{
 use crate::{
     engine::SharedRows,
     exchange::{
-        csv::SEPARATORS,
+        csv::{separator_name, SEPARATORS},
         export::{Format, Options},
     },
     format::{count, thousands},
@@ -126,21 +126,25 @@ pub fn show(ui: &Ui, state: &mut ExportState, fresh: bool) -> Option<Answer> {
     let modal = modal.show(ui.ctx(), |ui| {
         ui.set_width(460.0_f32.min(ui.ctx().content_rect().width() - 80.0));
         ui.spacing_mut().item_spacing = vec2(8.0, 12.0);
+        let rows_of = |n| tr!(count(n, "linha", "linhas"), count(n, "row", "rows"));
         let (title, told) = match &state.source {
             Source::Table { name, rows, .. } => (
-                format!("Exportar {name}"),
-                rows.map_or_else(String::new, |rows| count(rows, "linha", "linhas")),
+                tr!(format!("Exportar {name}"), format!("Export {name}")),
+                rows.map_or_else(String::new, rows_of),
             ),
             Source::Result { rows, .. } => (
-                "Exportar resultado".to_string(),
-                count(rows.len(), "linha", "linhas"),
+                tr!("Exportar resultado", "Export result").to_string(),
+                rows_of(rows.len()),
             ),
             Source::Database { tables, rows, .. } => (
-                "Exportar o banco em SQL".to_string(),
+                tr!("Exportar o banco em SQL", "Export the database as SQL").to_string(),
                 format!(
                     "{}, {}",
-                    count(*tables, "tabela", "tabelas"),
-                    count(*rows, "linha", "linhas")
+                    tr!(
+                        count(*tables, "tabela", "tabelas"),
+                        count(*tables, "table", "tables")
+                    ),
+                    rows_of(*rows)
                 ),
             ),
         };
@@ -151,10 +155,11 @@ pub fn show(ui: &Ui, state: &mut ExportState, fresh: bool) -> Option<Answer> {
         let formats = state.source.formats();
         if formats.len() > 1 {
             ui.horizontal(|ui| {
-                caption(ui, t, "Formato");
+                let format = tr!("Formato", "Format");
+                caption(ui, t, format);
                 let chosen = formats.iter().position(|one| *one == state.options.format);
                 let names: Vec<&str> = formats.iter().map(|one| one.name()).collect();
-                if let Some(at) = segments(ui, t, "Formato", &names, chosen.unwrap_or(0)) {
+                if let Some(at) = segments(ui, t, format, &names, chosen.unwrap_or(0)) {
                     state.options.format = formats[at];
                 }
             });
@@ -166,12 +171,17 @@ pub fn show(ui: &Ui, state: &mut ExportState, fresh: bool) -> Option<Answer> {
         } = &state.source
         {
             ui.horizontal(|ui| {
-                caption(ui, t, "Linhas");
-                let shown = format!("As que aparecem ({})", thousands(view.len()));
-                let all = format!("Todas ({})", thousands(rows.unwrap_or(0)));
+                let label = tr!("Linhas", "Rows");
+                caption(ui, t, label);
+                let (shown, all) = (thousands(view.len()), thousands(rows.unwrap_or(0)));
+                let shown = tr!(
+                    format!("As que aparecem ({shown})"),
+                    format!("The ones shown ({shown})")
+                );
+                let all = tr!(format!("Todas ({all})"), format!("All ({all})"));
                 let names = [shown.as_str(), all.as_str()];
                 let chosen = usize::from(!state.only_view);
-                if let Some(at) = segments(ui, t, "Linhas", &names, chosen) {
+                if let Some(at) = segments(ui, t, label, &names, chosen) {
                     state.only_view = at == 0;
                 }
             });
@@ -181,54 +191,58 @@ pub fn show(ui: &Ui, state: &mut ExportState, fresh: bool) -> Option<Answer> {
         match options.format {
             Format::Csv => {
                 ui.horizontal(|ui| {
-                    caption(ui, t, "Separador");
+                    let label = tr!("Separador", "Separator");
+                    caption(ui, t, label);
                     let chosen = SEPARATORS.iter().position(|one| one.0 == options.separator);
-                    let choices: Vec<Choice> =
-                        SEPARATORS.iter().map(|one| Choice::plain(one.1)).collect();
-                    let text = chosen.map_or("", |at| SEPARATORS[at].1);
+                    let choices: Vec<Choice> = (SEPARATORS.iter())
+                        .map(|one| Choice::plain(separator_name(one.0)))
+                        .collect();
+                    let text = chosen.map_or("", |at| separator_name(SEPARATORS[at].0));
                     let id = "export_separator";
-                    let picked =
-                        boxed_choice(ui, t, id, "Separador", 170.0, text, &choices, chosen);
+                    let picked = boxed_choice(ui, t, id, label, 170.0, text, &choices, chosen);
                     if let Some(at) = picked {
                         options.separator = SEPARATORS[at].0;
                     }
                 });
-                check_box(ui, t, &mut options.header, "Nomes na primeira linha");
-                let mark = check_box(ui, t, &mut options.mark, "Marca de UTF-8 para o Excel");
-                mark.on_hover_text("Sem ela, o Excel troca os acentos ao abrir o arquivo.");
+                let header = tr!("Nomes na primeira linha", "Names in the first row");
+                check_box(ui, t, &mut options.header, header);
+                let mark = tr!("Marca de UTF-8 para o Excel", "UTF-8 mark for Excel");
+                let mark = check_box(ui, t, &mut options.mark, mark);
+                mark.on_hover_text(tr!(
+                    "Sem ela, o Excel troca os acentos ao abrir o arquivo.",
+                    "Without it, Excel garbles accented letters when it opens the file."
+                ));
             }
             Format::Json => {}
             Format::Sql if is_database => {
-                check_box(ui, t, &mut options.create, "Tabelas, índices e views");
-                check_box(ui, t, &mut options.rows, "Linhas");
+                let create = tr!("Tabelas, índices e views", "Tables, indexes and views");
+                check_box(ui, t, &mut options.create, create);
+                check_box(ui, t, &mut options.rows, tr!("Linhas", "Rows"));
             }
             Format::Sql => {
-                check_box(ui, t, &mut options.create, "CREATE TABLE antes das linhas");
+                let create = tr!(
+                    "CREATE TABLE antes das linhas",
+                    "CREATE TABLE before the rows"
+                );
+                check_box(ui, t, &mut options.create, create);
             }
         }
         if let Source::Table { pending, .. } = &state.source {
             if *pending > 0 {
-                let told = match pending {
-                    1 => "1 alteração não gravada fica de fora do arquivo.".to_string(),
-                    n => format!(
-                        "{} alterações não gravadas ficam de fora do arquivo.",
-                        thousands(*n)
-                    ),
-                };
-                ui.label(RichText::new(told).color(t.edited));
+                ui.label(RichText::new(left_out(*pending)).color(t.edited));
             }
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let some = !is_database || state.options.create || state.options.rows;
-            let choose = primary(ui, t, "Escolher arquivo…", some);
+            let choose = primary(ui, t, tr!("Escolher arquivo…", "Choose file…"), some);
             if fresh {
                 choose.request_focus();
             }
             if choose.clicked() {
                 answer = Some(Answer::Choose);
             }
-            if ui.button("Cancelar").clicked() {
+            if ui.button(tr!("Cancelar", "Cancel")).clicked() {
                 answer = Some(Answer::Close);
             }
         });
@@ -237,4 +251,48 @@ pub fn show(ui: &Ui, state: &mut ExportState, fresh: bool) -> Option<Answer> {
         answer = Some(Answer::Close);
     }
     answer
+}
+
+/// Tells that the changes not written are not in the file.
+fn left_out(pending: usize) -> String {
+    match (crate::i18n::current(), pending) {
+        (crate::i18n::Language::Portuguese, 1) => {
+            "1 alteração não gravada fica de fora do arquivo.".to_string()
+        }
+        (crate::i18n::Language::Portuguese, n) => format!(
+            "{} alterações não gravadas ficam de fora do arquivo.",
+            thousands(n)
+        ),
+        (crate::i18n::Language::English, 1) => {
+            "1 unsaved change is left out of the file.".to_string()
+        }
+        (crate::i18n::Language::English, n) => {
+            format!("{} unsaved changes are left out of the file.", thousands(n))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Language::English};
+
+    #[test]
+    fn what_is_left_out_is_told_in_each_language() {
+        assert_eq!(
+            left_out(1),
+            "1 alteração não gravada fica de fora do arquivo."
+        );
+        assert_eq!(
+            left_out(2),
+            "2 alterações não gravadas ficam de fora do arquivo."
+        );
+        with(English, || {
+            assert_eq!(left_out(1), "1 unsaved change is left out of the file.");
+            assert_eq!(
+                left_out(2_000),
+                "2,000 unsaved changes are left out of the file."
+            );
+        });
+    }
 }

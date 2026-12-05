@@ -110,7 +110,8 @@ fn take(tab: &mut StructureTab, before: &Draft, events: Vec<Event>) {
 
 fn tools(ui: &mut Ui, t: &Tokens, tab: &StructureTab, editable: bool, view: &mut View) {
     toolbar(ui, t, |ui| {
-        if labeled_icon_button(ui, t, Icon::Plus, "Nova coluna", editable).clicked() {
+        let add = tr!("Nova coluna", "New column");
+        if labeled_icon_button(ui, t, Icon::Plus, add, editable).clicked() {
             view.command = Some(Command::InsertRow);
         }
         let dropped = tab.selected_is_dropped();
@@ -125,8 +126,8 @@ fn tools(ui: &mut Ui, t: &Tokens, tab: &StructureTab, editable: bool, view: &mut
             ui,
             t,
             Icon::ArrowUp,
-            "Subir",
-            "Mover coluna para cima (Alt+↑)",
+            tr!("Subir", "Up"),
+            tr!("Mover coluna para cima (Alt+↑)", "Move column up (Alt+↑)"),
             editable && up,
         )
         .clicked()
@@ -137,8 +138,11 @@ fn tools(ui: &mut Ui, t: &Tokens, tab: &StructureTab, editable: bool, view: &mut
             ui,
             t,
             Icon::ArrowDown,
-            "Descer",
-            "Mover coluna para baixo (Alt+↓)",
+            tr!("Descer", "Down"),
+            tr!(
+                "Mover coluna para baixo (Alt+↓)",
+                "Move column down (Alt+↓)"
+            ),
             editable && down,
         )
         .clicked()
@@ -147,7 +151,8 @@ fn tools(ui: &mut Ui, t: &Tokens, tab: &StructureTab, editable: bool, view: &mut
         }
         if tab.base.is_some() && ui.available_width() > 120.0 {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if labeled_icon_button(ui, t, Icon::Table, "Ver linhas", true).clicked() {
+                let rows = tr!("Ver linhas", "Show rows");
+                if labeled_icon_button(ui, t, Icon::Table, rows, true).clicked() {
                     view.command = Some(Command::Structure);
                 }
             });
@@ -157,9 +162,9 @@ fn tools(ui: &mut Ui, t: &Tokens, tab: &StructureTab, editable: bool, view: &mut
 
 pub fn delete_label(dropped: bool) -> &'static str {
     if dropped {
-        "Manter coluna"
+        tr!("Manter coluna", "Keep column")
     } else {
-        "Excluir coluna"
+        tr!("Excluir coluna", "Delete column")
     }
 }
 
@@ -172,19 +177,12 @@ fn script(ui: &mut Ui, t: &Tokens, tab: &StructureTab, busy: bool, view: &mut Vi
     let is_new = tab.base.is_none();
     let (title, text) = match &tab.base {
         Some(base) if !changed => (
-            "Definição em SQL".to_string(),
+            tr!("Definição em SQL", "SQL definition").to_string(),
             sql::definition(base).join("\n\n"),
         ),
-        Some(_) => {
-            let title = if known.count == 1 {
-                "1 mudança ainda não aplicada".to_string()
-            } else {
-                format!("{} mudanças ainda não aplicadas", known.count)
-            };
-            (title, known.statements.join("\n\n"))
-        }
+        Some(_) => (not_applied(known.count), known.statements.join("\n\n")),
         None => (
-            "SQL da tabela nova".to_string(),
+            tr!("SQL da tabela nova", "SQL of the new table").to_string(),
             known.statements.join("\n\n"),
         ),
     };
@@ -193,7 +191,10 @@ fn script(ui: &mut Ui, t: &Tokens, tab: &StructureTab, busy: bool, view: &mut Vi
     let undone = undone.filter(|_| tab.stale.is_none()).cloned();
     let alert = match (&tab.stale, &tab.failed, &known.problem) {
         (Some(stale), ..) => Some(stale.clone()),
-        (None, Some(failed), _) => Some(format!("Nada foi aplicado. {failed}")),
+        (None, Some(failed), _) => Some(tr!(
+            format!("Nada foi aplicado. {failed}"),
+            format!("Nothing was applied. {failed}")
+        )),
         (None, None, Some(problem)) if changed && undone.is_none() => Some(problem.clone()),
         _ => None,
     };
@@ -221,23 +222,22 @@ fn script(ui: &mut Ui, t: &Tokens, tab: &StructureTab, busy: bool, view: &mut Vi
                     ui.add_space(SIDE);
                     if changed || is_new {
                         let label = if is_new {
-                            "Criar tabela".to_string()
+                            tr!("Criar tabela", "Create table").to_string()
                         } else {
-                            format!("Aplicar {}", count(known.count, "mudança", "mudanças"))
+                            apply_label(known.count)
                         };
                         let apply = primary(ui, t, &label, can_apply);
                         view.regions.push(apply.id);
                         if apply.clicked() {
                             view.command = Some(Command::Save);
                         }
-                        let discard = Button::new("Descartar");
+                        let discard = Button::new(tr!("Descartar", "Discard"));
                         if ui.add_enabled(!busy && changed, discard).clicked() {
                             view.command = Some(Command::Discard);
                         }
                     }
-                    if labeled_icon_button(ui, t, Icon::Copy, "Copiar SQL", !text.is_empty())
-                        .clicked()
-                    {
+                    let copy = tr!("Copiar SQL", "Copy SQL");
+                    if labeled_icon_button(ui, t, Icon::Copy, copy, !text.is_empty()).clicked() {
                         ui.ctx().copy_text(text.clone());
                     }
                 });
@@ -293,7 +293,7 @@ fn name(
     ui.painter().text(
         line.left_center() + vec2(SIDE, 0.0),
         Align2::LEFT_CENTER,
-        "Nome da tabela",
+        tr!("Nome da tabela", "Table name"),
         theme::body(),
         t.muted,
     );
@@ -315,8 +315,8 @@ fn name(
     let field = Field {
         rect: field,
         id,
-        label: "Nome da tabela".to_string(),
-        hint: "como clientes",
+        label: tr!("Nome da tabela", "Table name").to_string(),
+        hint: tr!("como clientes", "like customers"),
         mono: false,
         enabled: editable,
         padding: PADDING,
@@ -368,7 +368,11 @@ fn in_sql(ui: &mut Ui, t: &Tokens, tab: &StructureTab) {
     if lines.is_empty() {
         return;
     }
-    section(ui, "Definido em SQL", "Para mudar, use uma consulta.", t);
+    let (title, note) = tr!(
+        ("Definido em SQL", "Para mudar, use uma consulta."),
+        ("Defined in SQL", "To change it, use a query.")
+    );
+    section(ui, title, note, t);
     for line in lines {
         ui.horizontal(|ui| {
             ui.set_min_height(26.0);
@@ -384,11 +388,15 @@ fn uses(ui: &mut Ui, t: &Tokens, tab: &StructureTab, view: &mut View) {
     if tab.uses.is_empty() {
         return;
     }
-    section(ui, "Quem aponta para ela", "", t);
+    section(ui, tr!("Quem aponta para ela", "What points to it"), "", t);
     for (at, one) in tab.uses.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.add_space(SIDE);
-            let text = format!("{}.{} aponta para {}", one.table, one.column, one.to);
+            let (table, column, to) = (&one.table, &one.column, &one.to);
+            let text = tr!(
+                format!("{table}.{column} aponta para {to}"),
+                format!("{table}.{column} points to {to}")
+            );
             let id = ui.scope_id().with(("use", at));
             let galley = ui
                 .painter()
@@ -408,6 +416,43 @@ fn uses(ui: &mut Ui, t: &Tokens, tab: &StructureTab, view: &mut View) {
             if response.clicked() {
                 view.open = Some(one.table.clone());
             }
+        });
+    }
+}
+
+/// What heads the SQL of the changes not made yet.
+fn not_applied(changes: usize) -> String {
+    match (crate::i18n::current(), changes) {
+        (crate::i18n::Language::Portuguese, 1) => "1 mudança ainda não aplicada".to_string(),
+        (crate::i18n::Language::Portuguese, n) => format!("{n} mudanças ainda não aplicadas"),
+        (crate::i18n::Language::English, 1) => "1 change not applied yet".to_string(),
+        (crate::i18n::Language::English, n) => format!("{n} changes not applied yet"),
+    }
+}
+
+/// What the button that makes the changes says.
+fn apply_label(changes: usize) -> String {
+    tr!(
+        format!("Aplicar {}", count(changes, "mudança", "mudanças")),
+        format!("Apply {}", count(changes, "change", "changes"))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Language::English};
+
+    #[test]
+    fn the_changes_are_counted_in_each_language() {
+        assert_eq!(not_applied(1), "1 mudança ainda não aplicada");
+        assert_eq!(not_applied(3), "3 mudanças ainda não aplicadas");
+        assert_eq!(apply_label(1), "Aplicar 1 mudança");
+        with(English, || {
+            assert_eq!(not_applied(1), "1 change not applied yet");
+            assert_eq!(not_applied(3), "3 changes not applied yet");
+            assert_eq!(apply_label(2), "Apply 2 changes");
+            assert_eq!(delete_label(false), "Delete column");
         });
     }
 }

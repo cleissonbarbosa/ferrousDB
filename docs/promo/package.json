@@ -1,0 +1,20 @@
+{
+  "name": "ferrousdb-promo",
+  "private": true,
+  "description": "The promotional video of the FerrousDB desktop app. make.sh films the app and renders the icon first.",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "render": "remotion render src/index.ts Promo out/ferrousdb-gui.mp4"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.548",
+    "@remotion/fonts": "4.0.548",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "remotion": "4.0.548"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.2",
+    "typescript": "5.9.3"
+  }
+}

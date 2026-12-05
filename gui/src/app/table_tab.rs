@@ -300,7 +300,11 @@ impl TableTab {
                 true
             }
             None => {
-                self.tell("Esta linha está fora do filtro atual.".to_string(), false);
+                let told = tr!(
+                    "Esta linha está fora do filtro atual.",
+                    "This row is outside the current filter."
+                );
+                self.tell(told.to_string(), false);
                 false
             }
         }
@@ -317,7 +321,10 @@ impl TableTab {
                 true
             }
             Err(reason) => {
-                self.error = Some(format!("{reason} Corrija ou pressione Esc para desistir."));
+                self.error = Some(tr!(
+                    format!("{reason} Corrija ou pressione Esc para desistir."),
+                    format!("{reason} Fix it or press Esc to give up.")
+                ));
                 self.grid.refuse_edit(at, text);
                 false
             }
@@ -358,7 +365,7 @@ impl TableTab {
     }
 
     pub fn set_null(&mut self, db: &FerrousDB, area: Area) {
-        if self.is_too_much(area, "mudar") {
+        if self.is_too_much(area, Act::Change) {
             return;
         }
         // What the database computes is left as it is.
@@ -393,10 +400,10 @@ impl TableTab {
 
     pub fn toggle_delete(&mut self, db: &FerrousDB, first: usize, last: usize) {
         if last - first >= MOST_CELLS {
-            let text = format!(
-                "São {} linhas, e dá para excluir até {} por vez.",
-                thousands(last - first + 1),
-                thousands(MOST_CELLS)
+            let (rows, most) = (thousands(last - first + 1), thousands(MOST_CELLS));
+            let text = tr!(
+                format!("São {rows} linhas, e dá para excluir até {most} por vez."),
+                format!("That is {rows} rows, and up to {most} can be deleted at a time.")
             );
             return self.tell(text, false);
         }
@@ -414,7 +421,7 @@ impl TableTab {
 
     /// The cells of an area, to be copied. `None` when they are too many.
     pub fn copy(&mut self, db: &FerrousDB, area: Area) -> Option<Copied> {
-        if self.is_too_much(area, "copiar") {
+        if self.is_too_much(area, Act::Copy) {
             return None;
         }
         let block = clipboard::block(&self.overlay(db), area);
@@ -460,7 +467,7 @@ impl TableTab {
             bottom: area.top + rows - 1,
             right: area.left + columns.min(room) - 1,
         };
-        if self.is_too_much(target, "colar") {
+        if self.is_too_much(target, Act::Paste) {
             return;
         }
         // What the database computes is left as it is, so that whole rows
@@ -505,13 +512,25 @@ impl TableTab {
                     }
                     pending
                         .set(&stored, row, column, cell.value(kind))
-                        .map_err(|reason| format!("Linha {}: {reason}", numbers[r] + 1))?;
+                        .map_err(|reason| {
+                            let number = numbers[r] + 1;
+                            tr!(
+                                format!("Linha {number}: {reason}"),
+                                format!("Row {number}: {reason}")
+                            )
+                        })?;
                 }
             }
             Ok(())
         });
         match result {
-            Err(reason) => self.tell(format!("{reason} Nada foi colado."), true),
+            Err(reason) => {
+                let told = tr!(
+                    format!("{reason} Nada foi colado."),
+                    format!("{reason} Nothing was pasted.")
+                );
+                self.tell(told, true);
+            }
             Ok(()) => {
                 let corner = |row, column| CellPos { row, column };
                 self.grid.select(
@@ -519,23 +538,17 @@ impl TableTab {
                     corner(target.bottom, target.right),
                 );
                 if columns > room {
-                    let lost = count(columns - room, "coluna", "colunas");
-                    self.tell(format!("{lost} a mais não couberam na tabela."), false);
+                    self.tell(too_wide(columns - room), false);
                 }
             }
         }
     }
 
     /// Whether an area has too many cells, which is told.
-    fn is_too_much(&mut self, area: Area, what: &str) -> bool {
+    fn is_too_much(&mut self, area: Area, act: Act) -> bool {
         let too_much = area.cells() > MOST_CELLS;
         if too_much {
-            let text = format!(
-                "São {} células, e dá para {what} até {} por vez.",
-                thousands(area.cells()),
-                thousands(MOST_CELLS)
-            );
-            self.tell(text, false);
+            self.tell(too_many(area.cells(), act), false);
         }
         too_much
     }
@@ -725,6 +738,51 @@ impl TableTab {
     }
 }
 
+/// What is done to many cells at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Change,
+    Copy,
+    Paste,
+}
+
+/// Tells that an area has more cells than can be taken at once.
+fn too_many(cells: usize, act: Act) -> String {
+    let (cells, most) = (thousands(cells), thousands(MOST_CELLS));
+    match crate::i18n::current() {
+        crate::i18n::Language::Portuguese => {
+            let what = match act {
+                Act::Change => "mudar",
+                Act::Copy => "copiar",
+                Act::Paste => "colar",
+            };
+            format!("São {cells} células, e dá para {what} até {most} por vez.")
+        }
+        crate::i18n::Language::English => {
+            let what = match act {
+                Act::Change => "changed",
+                Act::Copy => "copied",
+                Act::Paste => "pasted",
+            };
+            format!("That is {cells} cells, and up to {most} can be {what} at a time.")
+        }
+    }
+}
+
+/// Tells that a pasted block had columns past the last one of the table.
+fn too_wide(lost: usize) -> String {
+    tr!(
+        format!(
+            "{} a mais não couberam na tabela.",
+            count(lost, "coluna", "colunas")
+        ),
+        match lost {
+            1 => "1 more column did not fit in the table.".to_string(),
+            n => format!("{} more columns did not fit in the table.", thousands(n)),
+        }
+    )
+}
+
 /// A cell to be pasted.
 enum Pasted {
     /// Copied here.
@@ -760,5 +818,36 @@ fn stored_rows<'a>(name: &str, columns: &'a [Column], db: &'a FerrousDB) -> Stor
     StoredRows {
         columns,
         rows: db.tables.get(name).map_or(&[], |table| &table.rows),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Language::English};
+
+    #[test]
+    fn too_much_is_told_in_each_language() {
+        let most = thousands(MOST_CELLS);
+        assert_eq!(
+            too_many(MOST_CELLS + 1, Act::Copy),
+            format!(
+                "São {} células, e dá para copiar até {most} por vez.",
+                thousands(MOST_CELLS + 1)
+            )
+        );
+        assert_eq!(too_wide(2), "2 colunas a mais não couberam na tabela.");
+        with(English, || {
+            let most = thousands(MOST_CELLS);
+            assert_eq!(
+                too_many(MOST_CELLS + 1, Act::Paste),
+                format!(
+                    "That is {} cells, and up to {most} can be pasted at a time.",
+                    thousands(MOST_CELLS + 1)
+                )
+            );
+            assert_eq!(too_wide(1), "1 more column did not fit in the table.");
+            assert_eq!(too_wide(3), "3 more columns did not fit in the table.");
+        });
     }
 }

@@ -55,7 +55,10 @@ pub struct ImportError {
 impl std::fmt::Display for ImportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.line {
-            Some(line) => write!(f, "Linha {line}: {}", self.message),
+            Some(line) => tr!(
+                write!(f, "Linha {line}: {}", self.message),
+                write!(f, "Line {line}: {}", self.message)
+            ),
             None => f.write_str(&self.message),
         }
     }
@@ -228,37 +231,62 @@ impl Plan {
             .map(|name| self.place(name))
             .collect();
         if mapped.is_empty() {
-            return Some("Escolha pelo menos uma coluna para importar.".to_string());
+            return Some(
+                tr!(
+                    "Escolha pelo menos uma coluna para importar.",
+                    "Choose at least one column to import."
+                )
+                .to_string(),
+            );
         }
         if mapped.iter().any(|name| name.is_empty()) {
-            return Some("Há uma coluna sem nome.".to_string());
+            return Some(tr!("Há uma coluna sem nome.", "A column has no name.").to_string());
         }
         let mut seen = HashSet::new();
         if let Some(name) = mapped.iter().find(|name| !seen.insert(**name)) {
-            return Some(format!("Duas colunas do arquivo vão para {name}."));
+            return Some(tr!(
+                format!("Duas colunas do arquivo vão para {name}."),
+                format!("Two columns of the file go to {name}.")
+            ));
         }
         match &self.target {
             Target::New(name) if name.trim().is_empty() => {
-                Some("Dê um nome à tabela nova.".to_string())
+                Some(tr!("Dê um nome à tabela nova.", "Give the new table a name.").to_string())
             }
             Target::New(name) if db.tables.contains_key(name.trim()) => {
-                Some(format!("Já existe uma tabela chamada {}.", name.trim()))
+                let name = name.trim();
+                Some(tr!(
+                    format!("Já existe uma tabela chamada {name}."),
+                    format!("A table named {name} already exists.")
+                ))
             }
             Target::New(name) if db.views.contains_key(name.trim()) => {
-                Some(format!("Já existe uma view chamada {}.", name.trim()))
+                let name = name.trim();
+                Some(tr!(
+                    format!("Já existe uma view chamada {name}."),
+                    format!("A view named {name} already exists.")
+                ))
             }
             Target::New(_) => None,
             Target::Table(name) => {
                 let Some(table) = db.tables.get(name) else {
-                    return Some(format!("A tabela {name} não existe mais."));
+                    return Some(tr!(
+                        format!("A tabela {name} não existe mais."),
+                        format!("Table {name} no longer exists.")
+                    ));
                 };
                 let is_computed = |column: &&ColumnSchema| {
                     column.generated().is_some() && seen.contains(&column.name.as_str())
                 };
                 if let Some(column) = table.schema.iter().find(is_computed) {
-                    return Some(format!(
-                        "A coluna {} é calculada pelo banco e não recebe valores do arquivo.",
-                        column.name
+                    let name = &column.name;
+                    return Some(tr!(
+                        format!(
+                            "A coluna {name} é calculada pelo banco e não recebe valores do arquivo."
+                        ),
+                        format!(
+                            "Column {name} is computed by the database and takes no values from the file."
+                        )
                     ));
                 }
                 let is_needed = |column: &&ColumnSchema| {
@@ -270,7 +298,11 @@ impl Plan {
                 let missing = (table.schema.iter().filter(is_needed))
                     .find(|column| !seen.contains(&column.name.as_str()));
                 missing.map(|column| {
-                    format!("A coluna {} é obrigatória e não recebe nada.", column.name)
+                    let name = &column.name;
+                    tr!(
+                        format!("A coluna {name} é obrigatória e não recebe nada."),
+                        format!("Column {name} is required, and nothing goes to it.")
+                    )
                 })
             }
         }
@@ -306,14 +338,14 @@ impl Plan {
                         data.insert(self.place(to).to_string(), value);
                     }
                     Err(Misfit) => {
+                        let (text, kind) = (short(text), mapping.kind.name());
                         return Err(ImportError {
                             line: Some(row.line),
-                            message: format!(
-                                "{} não é um valor do tipo {}, o de {to}.",
-                                short(text),
-                                mapping.kind.name()
+                            message: tr!(
+                                format!("{text} não é um valor do tipo {kind}, o de {to}."),
+                                format!("{text} is not a value of type {kind}, the type of {to}.")
                             ),
-                        })
+                        });
                     }
                 }
             }
@@ -333,7 +365,7 @@ pub fn short(text: &str) -> String {
     if text.chars().nth(40).is_some() {
         format!("{seen}…")
     } else if seen.is_empty() {
-        "um espaço".to_string()
+        tr!("um espaço", "a space").to_string()
     } else {
         seen
     }
@@ -416,13 +448,18 @@ fn repeated(
                 continue;
             };
             let place = match before {
-                Some(before) => format!("na linha {before} do arquivo"),
-                None => "na tabela".to_string(),
+                Some(before) => tr!(
+                    format!("na linha {before} do arquivo"),
+                    format!("on line {before} of the file")
+                ),
+                None => tr!("na tabela", "in the table").to_string(),
             };
-            let value = short(&value.get_value());
-            let message = format!(
-                "{value} já está {place}, e a coluna {} não aceita repetição.",
-                column.name
+            let (value, name) = (short(&value.get_value()), &column.name);
+            let message = tr!(
+                format!("{value} já está {place}, e a coluna {name} não aceita repetição."),
+                format!(
+                    "{value} is already {place}, and column {name} does not take repeated values."
+                )
             );
             if first.as_ref().is_none_or(|(other, _)| at < *other) {
                 first = Some((at, message));
@@ -741,6 +778,55 @@ mod tests {
         assert_eq!((cell.line, cell.text.as_str(), count), (3, "x", 1));
         assert!(run(&mut db, &file, &plan).is_err());
         assert!(db == before && !db.in_transaction());
+    }
+
+    #[test]
+    fn what_cannot_be_imported_is_told_in_english() {
+        use crate::i18n::{with, Language};
+        with(Language::English, || {
+            let mut db = FerrousDB::in_memory();
+            db.execute("CREATE TABLE p (id INT PRIMARY KEY, n INT NOT NULL)")
+                .unwrap();
+            db.execute("INSERT INTO p VALUES (9, 9)").unwrap();
+            for (text, said) in [
+                (
+                    "id,n\n1,2\n\n3,x\n",
+                    "Line 4: x is not a value of type INTEGER, the type of n.",
+                ),
+                (
+                    "id,n\n1,2\n1,3\n",
+                    "Line 3: 1 is already on line 2 of the file, and column id does not take repeated values.",
+                ),
+                (
+                    "id,n\n5,2\n9,3\n",
+                    "Line 3: 9 is already in the table, and column id does not take repeated values.",
+                ),
+            ] {
+                let file = sheet(text);
+                let schema = db.tables["p"].schema.clone();
+                let plan = Plan::into_table(&file, "p", &schema);
+                let err = run(&mut db, &file, &plan).unwrap_err();
+                assert_eq!(err.to_string(), said, "{text}");
+            }
+            let file = sheet("id\n1\n");
+            let schema = db.tables["p"].schema.clone();
+            let mut plan = Plan::into_table(&file, "p", &schema);
+            assert_eq!(
+                plan.problem(&db).as_deref(),
+                Some("Column n is required, and nothing goes to it.")
+            );
+            plan.columns[0].to = None;
+            assert_eq!(
+                plan.problem(&db).as_deref(),
+                Some("Choose at least one column to import.")
+            );
+            let plan = Plan::new_table(&file, "p");
+            assert_eq!(
+                plan.problem(&db).as_deref(),
+                Some("A table named p already exists.")
+            );
+            assert_eq!(short(" "), "a space");
+        });
     }
 
     #[test]

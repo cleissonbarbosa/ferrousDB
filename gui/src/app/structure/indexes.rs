@@ -30,17 +30,20 @@ pub fn show(
     events: &mut Vec<Event>,
     view: &mut View,
 ) {
-    let note = "Mantidos automaticamente e usados pelo planejador de consultas.";
-    section(ui, "Índices", note, t);
+    let note = tr!(
+        "Mantidos automaticamente e usados pelo planejador de consultas.",
+        "Kept up to date on their own and used by the query planner."
+    );
+    section(ui, tr!("Índices", "Indexes"), note, t);
     if !tab.draft.indexes.is_empty() {
         header(
             ui,
             t,
             SIDE,
             &[
-                ("Índice", NAME, false),
-                ("Coluna", COLUMN, false),
-                ("Tipo", KIND, false),
+                (tr!("Índice", "Index"), NAME, false),
+                (tr!("Coluna", "Column"), COLUMN, false),
+                (tr!("Tipo", "Type"), KIND, false),
                 ("", ACTION, false),
             ],
         );
@@ -140,7 +143,10 @@ impl IndexLine<'_> {
             let response = Field {
                 rect: name,
                 id: self.id.with("name"),
-                label: format!("Nome do índice em {}", self.column),
+                label: tr!(
+                    format!("Nome do índice em {}", self.column),
+                    format!("Name of the index on {}", self.column)
+                ),
                 hint: &default,
                 mono: false,
                 enabled: self.editable,
@@ -157,7 +163,7 @@ impl IndexLine<'_> {
                 t,
                 self.id.with("column"),
                 column,
-                "Coluna do índice",
+                tr!("Coluna do índice", "Index column"),
                 self.column,
                 &options,
                 Some(0),
@@ -178,7 +184,7 @@ impl IndexLine<'_> {
                 t,
                 self.id.with("kind"),
                 kind,
-                "Tipo do índice",
+                tr!("Tipo do índice", "Index type"),
                 method,
                 &options,
                 chosen,
@@ -215,7 +221,11 @@ impl IndexLine<'_> {
         if self.gone {
             return;
         }
-        let label = if index.dropped { "Manter" } else { "Excluir" };
+        let label = if index.dropped {
+            tr!("Manter", "Keep")
+        } else {
+            tr!("Excluir", "Delete")
+        };
         let sense = if self.editable {
             Sense::click()
         } else {
@@ -226,7 +236,11 @@ impl IndexLine<'_> {
             "" => &default,
             name => name,
         };
-        let told = format!("{label} o índice {name}");
+        let told = match (crate::i18n::current(), index.dropped) {
+            (crate::i18n::Language::Portuguese, _) => format!("{label} o índice {name}"),
+            (crate::i18n::Language::English, true) => format!("Keep index {name}"),
+            (crate::i18n::Language::English, false) => format!("Delete index {name}"),
+        };
         response.widget_info(|| WidgetInfo::labeled(Role::Button, self.editable, &told));
         let color = if response.hovered() { t.accent } else { t.ink };
         ui.painter_at(action).text(

@@ -8,7 +8,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{exchange::export, store};
+use crate::{exchange::export, i18n::Language, store};
 
 const FILE: &str = "gui.json";
 const MAX_RECENT: usize = 40;
@@ -28,6 +28,31 @@ impl ThemeChoice {
             ThemeChoice::System => egui::ThemePreference::System,
             ThemeChoice::Light => egui::ThemePreference::Light,
             ThemeChoice::Dark => egui::ThemePreference::Dark,
+        }
+    }
+}
+
+/// The language of the window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LanguageChoice {
+    #[serde(rename = "pt")]
+    Portuguese,
+    #[serde(rename = "en")]
+    English,
+    /// The one the system asks for. Also what a language this version does
+    /// not know is read as, which serde wants last.
+    #[default]
+    #[serde(rename = "system", other)]
+    System,
+}
+
+impl LanguageChoice {
+    /// The language the window is in, when the system asks for `system`.
+    pub fn language(self, system: Language) -> Language {
+        match self {
+            LanguageChoice::System => system,
+            LanguageChoice::Portuguese => Language::Portuguese,
+            LanguageChoice::English => Language::English,
         }
     }
 }
@@ -73,6 +98,7 @@ pub struct Recent {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
+    pub language: LanguageChoice,
     pub zoom: f32,
     pub sidebar: bool,
     /// Whether statements run together are kept all or not at all.
@@ -87,6 +113,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: ThemeChoice::System,
+            language: LanguageChoice::System,
             zoom: 1.0,
             sidebar: true,
             together: true,
@@ -141,6 +168,7 @@ impl Settings {
         }
         Settings {
             theme: newest(&self.theme, &base.theme, &file.theme),
+            language: newest(&self.language, &base.language, &file.language),
             zoom: newest(&self.zoom, &base.zoom, &file.zoom),
             sidebar: newest(&self.sidebar, &base.sidebar, &file.sidebar),
             together: newest(&self.together, &base.together, &file.together),
@@ -267,6 +295,7 @@ mod tests {
 
         let mut settings = Settings {
             theme: ThemeChoice::Dark,
+            language: LanguageChoice::English,
             zoom: 1.2,
             sidebar: false,
             together: false,
@@ -319,6 +348,35 @@ mod tests {
         let tab: SavedTab =
             serde_json::from_str(r#"{"query":{"name":"Consulta 1","text":"x"}}"#).unwrap();
         assert!(matches!(tab, SavedTab::Query { saved: None, .. }));
+    }
+
+    #[test]
+    fn the_language_follows_the_system_unless_chosen() {
+        // A file written before there was a choice.
+        let settings: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(settings.language, LanguageChoice::System);
+        for (text, choice) in [
+            ("system", LanguageChoice::System),
+            ("pt", LanguageChoice::Portuguese),
+            ("en", LanguageChoice::English),
+            // One this version does not know does not lose the rest.
+            ("fr", LanguageChoice::System),
+        ] {
+            let json = format!(r#"{{"theme":"dark","language":"{text}"}}"#);
+            let settings: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                (settings.theme, settings.language),
+                (ThemeChoice::Dark, choice)
+            );
+        }
+        let written = serde_json::to_string(&LanguageChoice::English).unwrap();
+        assert_eq!(written, r#""en""#);
+
+        let (pt, en) = (Language::Portuguese, Language::English);
+        assert_eq!(LanguageChoice::System.language(en), en);
+        assert_eq!(LanguageChoice::System.language(pt), pt);
+        assert_eq!(LanguageChoice::Portuguese.language(en), pt);
+        assert_eq!(LanguageChoice::English.language(pt), en);
     }
 
     #[test]
@@ -409,9 +467,13 @@ mod tests {
         a.settings.theme = ThemeChoice::Dark;
         a.save();
         b.settings.zoom = 1.5;
+        b.settings.language = LanguageChoice::English;
         b.save();
         let both = Settings::load(&path);
-        assert_eq!((both.theme, both.zoom), (ThemeChoice::Dark, 1.5));
+        assert_eq!(
+            (both.theme, both.zoom, both.language),
+            (ThemeChoice::Dark, 1.5, LanguageChoice::English)
+        );
 
         // What one forgets is gone, unless the other has changed it since.
         a.settings.forget(Path::new("/b"));

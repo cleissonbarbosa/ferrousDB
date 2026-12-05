@@ -75,7 +75,10 @@ fn lock(path: &Path) -> io::Result<File> {
             Err(TryLockError::Error(_)) => return Ok(file),
         }
     }
-    let busy = "outra janela do FerrousDB está usando o arquivo";
+    let busy = tr!(
+        "outra janela do FerrousDB está usando o arquivo",
+        "another FerrousDB window is using the file"
+    );
     Err(io::Error::new(io::ErrorKind::WouldBlock, busy))
 }
 

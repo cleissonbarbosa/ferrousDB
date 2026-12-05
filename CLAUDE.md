@@ -149,7 +149,9 @@ The rule: a statement that fails changes nothing, in memory or in the file.
 
 ## GUI (`gui/src/`)
 
-- What the person reads is in Portuguese, and so are the names of the snapshots. Code and comments are in English.
+- What the person reads is in Portuguese and in English. Each text is written in both where it is used, `tr!(portuguese, english)` (`i18n.rs`), and only the chosen one is computed. The language is one for the whole program (`i18n::set`); `i18n::with` changes it for one thread, for unit tests in English.
+- The window takes the language the system asks for (`i18n::system()`, read in `main.rs` only) unless `gui.json` has another. An `App` not told the system's language (`with_system_language`) is in Portuguese, so the window tests find widgets by their Portuguese labels on any machine. `tests/english.rs` is the window in English, in a program of its own, and checks that no Portuguese is left on the main screens.
+- The names of the snapshots are in Portuguese. Code and comments are in English.
 - `engine.rs` is the bridge to `ferrous_db`: it wraps engine calls in `guard` (a panic becomes an error) and `explain.rs` words the errors.
 - The window never waits for the engine. `Session.db` is an `Option<Arc<FerrousDB>>`: work that changes the database takes it to another thread (`job::Job`) and gives it back with the answer. `app/work.rs` has the one piece of `Work` in progress and what is `Queued` behind it.
 - Edits in the grid are not written as they are made. `pending/` keeps them as an overlay on the stored rows, turns them into SQL for review (`app/review.rs`), and they are written with `FerrousDB::edit_rows`.
@@ -164,6 +166,7 @@ The rule: a statement that fails changes nothing, in memory or in the file.
 - `CHANGELOG.md`: add to `Unreleased`, under `Breaking changes`, `Added` or `Fixed`.
 - `README.md` has the list of what is not supported.
 - `llms.txt` is checked against `docs/sql.md` and `docs/compat.md` by `tests/llms_txt.rs` (`UPDATE_SNAPSHOTS=1 cargo test --locked --test llms_txt`).
+- `docs/images/gui-promo.gif`, the video of the desktop app in the README, is made by `docs/promo/make.sh`: it films the real window with `gui/examples/promo.rs`, renders the icon in 3D with Blender (`docs/promo/blender/icon.py`), and composes both with Remotion (`docs/promo/src/`). After a visible change to the GUI, make it again; `docs/promo/STORYBOARD.md` has the scenes.
 
 ## Releases
 

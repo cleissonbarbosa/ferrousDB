@@ -45,7 +45,7 @@ pub fn show(
     let modal = modal.show(ui.ctx(), |ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
-        ui.label(RichText::new("Histórico").font(theme::strong()));
+        ui.label(RichText::new(tr!("Histórico", "History")).font(theme::strong()));
 
         // The arrows go through the list without leaving the field.
         let field_id = ui.scope_id().with("wanted");
@@ -55,12 +55,15 @@ pub fn show(
             .flatten();
         let field = egui::TextEdit::singleline(&mut state.wanted)
             .id(field_id)
-            .hint_text(RichText::new("Buscar no histórico").color(t.muted))
+            .hint_text(RichText::new(tr!("Buscar no histórico", "Find in history")).color(t.muted))
             .align(Align2::LEFT_CENTER)
             .desired_width(f32::INFINITY)
             .show(ui)
             .response;
-        field.widget_info(|| WidgetInfo::labeled(Role::SearchInput, true, "Buscar no histórico"));
+        field.widget_info(|| {
+            let label = tr!("Buscar no histórico", "Find in history");
+            WidgetInfo::labeled(Role::SearchInput, true, label)
+        });
         let field = field.response;
         if fresh {
             field.request_focus();
@@ -84,17 +87,17 @@ pub fn show(
         }
         ui.horizontal(|ui| {
             let marked = found.get(state.at);
-            let using = primary(ui, t, "Usar", marked.is_some()).clicked();
+            let using = primary(ui, t, tr!("Usar", "Use"), marked.is_some()).clicked();
             if let Some(run) = marked.filter(|_| using || entered) {
                 answer = Some(Answer::Use(run.sql.clone()));
             } else if entered {
                 field.request_focus();
             }
-            let clear = egui::Button::new("Limpar histórico");
+            let clear = egui::Button::new(tr!("Limpar histórico", "Clear history"));
             if ui.add_enabled(!runs.is_empty(), clear).clicked() {
                 answer = Some(Answer::Clear);
             }
-            if ui.button("Fechar").clicked() {
+            if ui.button(tr!("Fechar", "Close")).clicked() {
                 answer = Some(Answer::Close);
             }
         });
@@ -134,9 +137,15 @@ fn list(
         .rect_stroke(area, 0.0, border, egui::StrokeKind::Inside);
     if found.is_empty() {
         let text = if state.wanted.is_empty() {
-            "Nada foi executado neste banco ainda."
+            tr!(
+                "Nada foi executado neste banco ainda.",
+                "Nothing has been run in this database yet."
+            )
         } else {
-            "Nada no histórico tem este texto."
+            tr!(
+                "Nada no histórico tem este texto.",
+                "Nothing in the history has this text."
+            )
         };
         let color = t.muted;
         ui.painter().text(
@@ -217,7 +226,11 @@ fn line(ui: &mut Ui, t: &Tokens, run: &Run, on: bool, now: u64) -> egui::Respons
     let when = ago(now.saturating_sub(run.when));
     let took = duration(std::time::Duration::from_millis(run.milliseconds));
     let color = if run.failed { t.danger } else { t.muted };
-    let told = format!("{when}, em {took}: {}", one_line(&run.outcome));
+    let outcome = one_line(&run.outcome);
+    let told = tr!(
+        format!("{when}, em {took}: {outcome}"),
+        format!("{when}, in {took}: {outcome}")
+    );
     text(pos2(left, rect.top() + 26.0), told, theme::small(), color);
     response
 }

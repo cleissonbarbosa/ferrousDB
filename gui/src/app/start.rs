@@ -110,9 +110,12 @@ pub fn show(
                         );
                     });
                     ui.label(
-                        RichText::new("Banco de dados SQL embutido com armazenamento paginado")
-                            .font(theme::small())
-                            .color(t.muted),
+                        RichText::new(tr!(
+                            "Banco de dados SQL embutido com armazenamento paginado",
+                            "Embedded SQL database with paged storage"
+                        ))
+                        .font(theme::small())
+                        .color(t.muted),
                     );
                 });
             });
@@ -137,9 +140,12 @@ pub fn show(
                 if ui.available_width() > 210.0 {
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("ou solte um arquivo nesta janela")
-                            .font(theme::small())
-                            .color(t.muted),
+                        RichText::new(tr!(
+                            "ou solte um arquivo nesta janela",
+                            "or drop a file in this window"
+                        ))
+                        .font(theme::small())
+                        .color(t.muted),
                     );
                 }
             });
@@ -149,7 +155,11 @@ pub fn show(
             if !recent.is_empty() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(RichText::new("RECENTES").font(theme::tiny()).color(t.muted));
+                    ui.label(
+                        RichText::new(tr!("RECENTES", "RECENT"))
+                            .font(theme::tiny())
+                            .color(t.muted),
+                    );
                     let count_text = recent.len().to_string();
                     let galley =
                         ui.painter()
@@ -184,14 +194,18 @@ fn empty_drop_card(ui: &mut Ui, t: &Tokens) {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.label(
-                RichText::new("Nenhum banco aberto recentemente")
+                RichText::new(tr!(
+                    "Nenhum banco aberto recentemente",
+                    "No database opened recently"
+                ))
                     .font(theme::strong())
                     .color(t.ink),
             );
             ui.label(
-                RichText::new(
+                RichText::new(tr!(
                     "Abra um arquivo .ferrous existente, crie um banco novo ou arraste o arquivo diretamente para esta janela.",
-                )
+                    "Open an existing .ferrous file, create a new database or drag the file straight into this window.",
+                ))
                 .font(theme::body())
                 .color(t.muted),
             );
@@ -199,10 +213,10 @@ fn empty_drop_card(ui: &mut Ui, t: &Tokens) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 keycap(ui, t, &Command::OpenDatabase.shortcut_text());
-                ui.label(RichText::new("Abrir").font(theme::small()).color(t.muted));
+                ui.label(RichText::new(tr!("Abrir", "Open")).font(theme::small()).color(t.muted));
                 ui.add_space(12.0);
                 keycap(ui, t, &Command::NewDatabase.shortcut_text());
-                ui.label(RichText::new("Novo banco").font(theme::small()).color(t.muted));
+                ui.label(RichText::new(tr!("Novo banco", "New database")).font(theme::small()).color(t.muted));
             });
         });
 }
@@ -267,7 +281,8 @@ fn list(
     }
     response.widget_info(|| {
         let name = files::name(&recent[state.at].path);
-        WidgetInfo::labeled(Role::ListBox, true, format!("Recentes, {name}"))
+        let label = tr!(format!("Recentes, {name}"), format!("Recent, {name}"));
+        WidgetInfo::labeled(Role::ListBox, true, label)
     });
 
     let focused = response.has_focus();
@@ -330,7 +345,10 @@ fn list(
                         let left = rect.left() + 44.0;
                         let folder = files::folder(&recent.path, home);
                         let note = if gone {
-                            format!("{folder}  ·  não encontrado")
+                            tr!(
+                                format!("{folder}  ·  não encontrado"),
+                                format!("{folder}  ·  not found")
+                            )
                         } else {
                             folder
                         };
@@ -366,7 +384,10 @@ fn list(
 fn forget_button(ui: &Ui, t: &Tokens, row: Rect, id: Id, name: &str) -> bool {
     let rect = Rect::from_center_size(pos2(row.right() - 22.0, row.center().y), vec2(26.0, 26.0));
     let response = ui.interact(rect, id, Sense::CLICK);
-    let label = format!("Remover {name} da lista");
+    let label = tr!(
+        format!("Remover {name} da lista"),
+        format!("Remove {name} from the list")
+    );
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
     if response.hovered() {
         ui.painter().rect_filled(rect, 5.0, t.danger_fill);
@@ -377,6 +398,6 @@ fn forget_button(ui: &Ui, t: &Tokens, row: Rect, id: Id, name: &str) -> bool {
         t.muted
     };
     paint_icon(ui.painter(), rect.center(), Icon::Close, color);
-    let response = response.on_hover_text("Remover da lista");
+    let response = response.on_hover_text(tr!("Remover da lista", "Remove from the list"));
     response.clicked()
 }

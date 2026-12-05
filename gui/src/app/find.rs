@@ -216,7 +216,7 @@ pub fn bar(
             // The boxes are not scroll bars.
             ui.visuals_mut().widgets.inactive.bg_fill = t.surface;
             line(ui, |ui| {
-                let field = field(ui, "Buscar", &mut find.wanted.text, wide);
+                let field = field(ui, tr!("Buscar", "Find"), &mut find.wanted.text, wide);
                 if std::mem::take(&mut find.focus) {
                     field.request_focus();
                     select_all(ui, &field, &find.wanted.text);
@@ -246,16 +246,16 @@ pub fn bar(
                     ui,
                     t,
                     Icon::ArrowUp,
-                    "Anterior",
-                    "Anterior (Shift+Enter)",
+                    tr!("Anterior", "Previous"),
+                    tr!("Anterior (Shift+Enter)", "Previous (Shift+Enter)"),
                     some,
                 )
                 .clicked()
                 {
                     action = Some(Action::Previous);
                 }
-                if icon_button(ui, t, Icon::ArrowDown, "Próxima", "Próxima (Enter)", some).clicked()
-                {
+                let (name, tip) = tr!(("Próxima", "Próxima (Enter)"), ("Next", "Next (Enter)"));
+                if icon_button(ui, t, Icon::ArrowDown, name, tip, some).clicked() {
                     action = Some(Action::Next);
                 }
                 if wide {
@@ -266,8 +266,8 @@ pub fn bar(
                         ui,
                         t,
                         Icon::Close,
-                        "Fechar",
-                        "Fechar (Esc)",
+                        tr!("Fechar", "Close"),
+                        tr!("Fechar (Esc)", "Close (Esc)"),
                         true,
                         egui::vec2(26.0, 26.0),
                     )
@@ -289,7 +289,7 @@ pub fn bar(
             }
             if find.replacing {
                 line(ui, |ui| {
-                    let field = field(ui, "Trocar por", &mut find.with, wide);
+                    let field = field(ui, tr!("Trocar por", "Replace with"), &mut find.with, wide);
                     let (enter, escape) =
                         ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
                     if field.lost_focus() && enter {
@@ -299,11 +299,11 @@ pub fn bar(
                         action = Some(Action::Close);
                     }
                     let some = matches.is_some_and(|cells| !cells.is_empty());
-                    let one = egui::Button::new("Trocar");
+                    let one = egui::Button::new(tr!("Trocar", "Replace"));
                     if ui.add_enabled(some, one).clicked() {
                         action = Some(Action::Replace);
                     }
-                    let all = egui::Button::new("Trocar todas");
+                    let all = egui::Button::new(tr!("Trocar todas", "Replace all"));
                     if ui.add_enabled(some, all).clicked() {
                         action = Some(Action::ReplaceAll);
                     }
@@ -317,9 +317,10 @@ pub fn bar(
 }
 
 fn options(ui: &mut Ui, find: &mut Find, cursor: CellPos, column: &str) {
-    ui.checkbox(&mut find.wanted.exact, "Maiúsculas e acentos iguais");
+    let exact = tr!("Maiúsculas e acentos iguais", "Match case and accents");
+    ui.checkbox(&mut find.wanted.exact, exact);
     let mut only = find.wanted.column.is_some();
-    let label = format!("Só em {column}");
+    let label = tr!(format!("Só em {column}"), format!("Only in {column}"));
     if ui.checkbox(&mut only, label).changed() {
         find.wanted.column = only.then_some(cursor.column);
     }
@@ -357,11 +358,16 @@ fn count(find: &Find, matches: Option<&[CellPos]>, cursor: CellPos) -> String {
         return String::new();
     }
     match matches {
-        None => "buscando".to_string(),
-        Some([]) => "nada encontrado".to_string(),
+        None => tr!("buscando", "searching").to_string(),
+        Some([]) => tr!("nada encontrado", "nothing found").to_string(),
         Some(cells) => match cells.binary_search_by_key(&place(cursor), |at| place(*at)) {
-            Ok(at) => format!("{} de {}", thousands(at + 1), thousands(cells.len())),
-            Err(_) => crate::format::count(cells.len(), "célula", "células"),
+            Ok(at) => {
+                let (at, all) = (thousands(at + 1), thousands(cells.len()));
+                tr!(format!("{at} de {all}"), format!("{at} of {all}"))
+            }
+            Err(_) => {
+                crate::format::count(cells.len(), tr!("célula", "cell"), tr!("células", "cells"))
+            }
         },
     }
 }
@@ -444,6 +450,31 @@ mod tests {
         let found = search(&table, &column);
         assert!(found.iter().all(|at| at.column == 0));
         assert_eq!(found.len(), 119, "from 1 to 200, the numbers with a 1");
+    }
+
+    #[test]
+    fn what_was_found_is_told_in_each_language() {
+        let at = |row, column| CellPos { row, column };
+        let find = Find {
+            wanted: wanted("x", false),
+            ..Default::default()
+        };
+        let matches = [at(1, 2), at(1, 4), at(5, 0)];
+        let told = |matches: Option<&[CellPos]>, cursor| count(&find, matches, cursor);
+        let all = || {
+            [
+                told(None, at(0, 0)),
+                told(Some(&[]), at(0, 0)),
+                told(Some(&matches), at(1, 4)),
+                told(Some(&matches), at(0, 0)),
+            ]
+        };
+        assert_eq!(
+            all(),
+            ["buscando", "nada encontrado", "2 de 3", "3 células"]
+        );
+        let english = crate::i18n::with(crate::i18n::Language::English, all);
+        assert_eq!(english, ["searching", "nothing found", "2 of 3", "3 cells"]);
     }
 
     #[test]

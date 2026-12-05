@@ -155,10 +155,12 @@ impl QueryTab {
 /// What a step is called: its verb and what it gave.
 fn title(number: usize, step: &Step) -> String {
     let what = match &step.result {
-        Err(_) => "erro".to_string(),
-        Ok(Answer::Rows(rows)) => count(rows.row_count(), "linha", "linhas"),
-        Ok(Answer::Message(_)) if step.undone => "desfeito".to_string(),
-        Ok(Answer::Message(_)) => "feito".to_string(),
+        Err(_) => tr!("erro", "error").to_string(),
+        Ok(Answer::Rows(rows)) => {
+            count(rows.row_count(), tr!("linha", "row"), tr!("linhas", "rows"))
+        }
+        Ok(Answer::Message(_)) if step.undone => tr!("desfeito", "undone").to_string(),
+        Ok(Answer::Message(_)) => tr!("feito", "done").to_string(),
     };
     format!("{number}  {} {what}", statements::verb(&step.statement.sql))
 }
@@ -169,7 +171,7 @@ impl Tab {
             Content::Table(table) => Cow::Borrowed(&table.name),
             Content::Query(query) => Cow::Borrowed(&query.name),
             Content::Structure(structure) => Cow::Owned(structure.title()),
-            Content::Diagram(_) => Cow::Borrowed("Diagrama"),
+            Content::Diagram(_) => Cow::Borrowed(tr!("Diagrama", "Diagram")),
         }
     }
 
@@ -401,8 +403,13 @@ impl Session {
     /// changed.
     pub fn cell_text(&self, at: CellPos) -> Option<(Option<(RowId, usize)>, CellText)> {
         let CellPos { row, column } = at;
-        let title =
-            |column: &str, number: usize| format!("{column}, linha {}", thousands(number + 1));
+        let title = |column: &str, number: usize| {
+            let number = thousands(number + 1);
+            tr!(
+                format!("{column}, linha {number}"),
+                format!("{column}, row {number}")
+            )
+        };
         match &self.active_tab()?.content {
             Content::Table(table) => {
                 let db = table.rows_db(self.db.as_ref()?);
@@ -420,8 +427,13 @@ impl Session {
                     is_null: value.is_none(),
                     original: value.clone().unwrap_or_default(),
                     text: value.clone().unwrap_or_default(),
-                    error: computed
-                        .then(|| format!("Só dá para ver. {}", crate::pending::computed(&of.name))),
+                    error: computed.then(|| {
+                        let why = crate::pending::computed(&of.name);
+                        tr!(
+                            format!("Só dá para ver. {why}"),
+                            format!("Read only. {why}")
+                        )
+                    }),
                     editable,
                     bytes: bytes_of(table.columns.get(column)?, value.as_deref()),
                 };
@@ -525,7 +537,8 @@ impl Session {
     }
 
     pub fn open_query(&mut self, text: &str) {
-        let name = format!("Consulta {}", self.next_query);
+        let number = self.next_query;
+        let name = tr!(format!("Consulta {number}"), format!("Query {number}"));
         self.open_named_query(name, text, None);
     }
 
@@ -539,8 +552,9 @@ impl Session {
     }
 
     fn open_named_query(&mut self, name: String, text: &str, saved: Option<String>) {
-        // Names go on from the highest one in use.
+        // Names go on from the highest one in use, in either language.
         let number: Option<usize> = (name.strip_prefix("Consulta "))
+            .or_else(|| name.strip_prefix("Query "))
             .and_then(|n| n.parse().ok())
             .filter(|&n| n < HIGHEST_NUMBER);
         self.next_query = self.next_query.max(number.unwrap_or(0) + 1);

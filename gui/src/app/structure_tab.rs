@@ -107,8 +107,14 @@ impl StructureTab {
 
     pub fn title(&self) -> String {
         match &self.base {
-            Some(base) => format!("Estrutura de {}", base.name),
-            None => "Nova tabela".to_string(),
+            Some(base) => {
+                let name = &base.name;
+                tr!(
+                    format!("Estrutura de {name}"),
+                    format!("Structure of {name}")
+                )
+            }
+            None => tr!("Nova tabela", "New table").to_string(),
         }
     }
 
@@ -190,7 +196,10 @@ impl StructureTab {
         };
         let Some(now) = Definition::of(db, &base.name) else {
             if self.is_changed() {
-                let told = "Esta tabela não existe mais. Descarte as mudanças para fechar.";
+                let told = tr!(
+                    "Esta tabela não existe mais. Descarte as mudanças para fechar.",
+                    "This table no longer exists. Discard the changes to close it."
+                );
                 self.stale = Some(told.to_string());
                 return true;
             }
@@ -202,10 +211,11 @@ impl StructureTab {
             // It may be back as it was.
             self.stale = None;
         } else if self.is_changed() {
-            self.stale = Some(
-                "A tabela mudou depois que esta edição começou. Descarte as mudanças para ver como ela está."
-                    .to_string(),
+            let told = tr!(
+                "A tabela mudou depois que esta edição começou. Descarte as mudanças para ver como ela está.",
+                "The table changed after this edit began. Discard the changes to see it as it is now."
             );
+            self.stale = Some(told.to_string());
         } else {
             self.load(now);
         }
@@ -580,6 +590,17 @@ mod tests {
         assert!(!clean.refresh(&db));
         assert!(written.refresh(&db) && written.stale.is_some());
         assert!(!written.discard(&db));
+    }
+
+    #[test]
+    fn the_title_is_in_each_language() {
+        let tab = StructureTab::open(&db(), "t").unwrap();
+        assert_eq!(tab.title(), "Estrutura de t");
+        assert_eq!(StructureTab::new_table().title(), "Nova tabela");
+        crate::i18n::with(crate::i18n::Language::English, || {
+            assert_eq!(tab.title(), "Structure of t");
+            assert_eq!(StructureTab::new_table().title(), "New table");
+        });
     }
 
     #[test]

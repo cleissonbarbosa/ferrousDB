@@ -38,14 +38,20 @@ pub fn unsaved(ui: &Ui, what: &str, save: &str, fresh: bool) -> Option<Choice> {
     let modal = modal(ui, "unsaved").show(ui.ctx(), |ui| {
         ui.set_width(WIDTH);
         ui.spacing_mut().item_spacing.y = 8.0;
-        ui.label(RichText::new("Há alterações não gravadas").font(theme::strong()));
+        ui.label(
+            RichText::new(tr!(
+                "Há alterações não gravadas",
+                "There are unsaved changes"
+            ))
+            .font(theme::strong()),
+        );
         ui.label(what);
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let buttons = [
                 (primary(ui, t, save, true), Choice::Save),
-                (ui.button("Descartar"), Choice::Discard),
-                (ui.button("Cancelar"), Choice::Cancel),
+                (ui.button(tr!("Descartar", "Discard")), Choice::Discard),
+                (ui.button(tr!("Cancelar", "Cancel")), Choice::Cancel),
             ];
             if fresh {
                 buttons[0].0.request_focus();
@@ -151,7 +157,10 @@ pub fn cell_text(ui: &Ui, cell: &mut CellText, fresh: bool) -> Option<TextChoice
                 } else {
                     egui::TextEdit::multiline(&mut shown)
                 };
-                let hint = if cell.is_null { "sem valor (NULL)" } else { "" };
+                let hint = match cell.is_null {
+                    true => tr!("sem valor (NULL)", "no value (NULL)"),
+                    false => "",
+                };
                 let field = field
                     .id(id)
                     .hint_text(RichText::new(hint).color(t.muted))
@@ -176,12 +185,15 @@ pub fn cell_text(ui: &Ui, cell: &mut CellText, fresh: bool) -> Option<TextChoice
         ui.horizontal(|ui| {
             let mut buttons = Vec::new();
             if cell.editable {
-                buttons.push((primary(ui, t, "Aplicar", true), TextChoice::Apply));
-                buttons.push((ui.button("Deixar sem valor"), TextChoice::SetNull));
-                buttons.push((ui.button("Cancelar"), TextChoice::Cancel));
-                ui.label(RichText::new("Ctrl+Enter aplica").color(t.muted));
+                let apply = primary(ui, t, tr!("Aplicar", "Apply"), true);
+                buttons.push((apply, TextChoice::Apply));
+                let null = ui.button(tr!("Deixar sem valor", "Clear value"));
+                buttons.push((null, TextChoice::SetNull));
+                buttons.push((ui.button(tr!("Cancelar", "Cancel")), TextChoice::Cancel));
+                let told = tr!("Ctrl+Enter aplica", "Ctrl+Enter applies");
+                ui.label(RichText::new(told).color(t.muted));
             } else {
-                buttons.push((ui.button("Fechar"), TextChoice::Cancel));
+                buttons.push((ui.button(tr!("Fechar", "Close")), TextChoice::Cancel));
             }
             let responses: Vec<&Response> = buttons.iter().map(|(button, _)| button).collect();
             arrows(ui, &responses);
@@ -218,7 +230,7 @@ fn cell_bytes(ui: &Ui, cell: &mut CellText, fresh: bool) -> Option<TextChoice> {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 10.0;
         let size = match cell.is_null {
-            true => "sem valor (NULL)".to_string(),
+            true => tr!("sem valor (NULL)", "no value (NULL)").to_string(),
             false => count(bytes.len(), "byte", "bytes"),
         };
         ui.horizontal(|ui| {
@@ -235,7 +247,11 @@ fn cell_bytes(ui: &Ui, cell: &mut CellText, fresh: bool) -> Option<TextChoice> {
                     ui.add(egui::Label::new(text).selectable(true).extend());
                 });
             if bytes.len() > SHOWN {
-                let told = format!("Só os primeiros {} bytes aparecem aqui.", thousands(SHOWN));
+                let shown = thousands(SHOWN);
+                let told = tr!(
+                    format!("Só os primeiros {shown} bytes aparecem aqui."),
+                    format!("Only the first {shown} bytes are shown here.")
+                );
                 ui.label(RichText::new(told).color(t.muted));
             }
         }
@@ -245,15 +261,18 @@ fn cell_bytes(ui: &Ui, cell: &mut CellText, fresh: bool) -> Option<TextChoice> {
         ui.horizontal(|ui| {
             let mut buttons = Vec::new();
             if cell.editable {
-                buttons.push((ui.button("Carregar arquivo…"), TextChoice::Load));
+                let load = ui.button(tr!("Carregar arquivo…", "Load file…"));
+                buttons.push((load, TextChoice::Load));
             }
             if !cell.is_null {
-                buttons.push((ui.button("Salvar em arquivo…"), TextChoice::Save));
+                let save = ui.button(tr!("Salvar em arquivo…", "Save to file…"));
+                buttons.push((save, TextChoice::Save));
             }
             if cell.editable && !cell.is_null {
-                buttons.push((ui.button("Deixar sem valor"), TextChoice::SetNull));
+                let null = ui.button(tr!("Deixar sem valor", "Clear value"));
+                buttons.push((null, TextChoice::SetNull));
             }
-            buttons.push((ui.button("Fechar"), TextChoice::Cancel));
+            buttons.push((ui.button(tr!("Fechar", "Close")), TextChoice::Cancel));
             if fresh {
                 buttons[buttons.len() - 1].0.request_focus();
             }
@@ -315,7 +334,8 @@ pub fn name(
             .show(ui)
             .response;
         field.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Nome")
+            let label = tr!("Nome", "Name");
+            egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, label)
         });
         let field = field.response;
         if fresh {
@@ -336,7 +356,7 @@ pub fn name(
         ui.horizontal(|ui| {
             let some = !name.trim().is_empty();
             let save = primary(ui, t, yes, some);
-            let cancel = ui.button("Cancelar");
+            let cancel = ui.button(tr!("Cancelar", "Cancel"));
             arrows(ui, &[&save, &cancel]);
             if (save.clicked() || entered) && some {
                 answer = Some(Some(name.trim().to_string()));
@@ -366,7 +386,8 @@ pub fn confirm(ui: &Ui, title: &str, what: &str, yes: &str, fresh: bool) -> Opti
         ui.label(what);
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            let buttons = [(ui.button(yes), true), (ui.button("Cancelar"), false)];
+            let cancel = ui.button(tr!("Cancelar", "Cancel"));
+            let buttons = [(ui.button(yes), true), (cancel, false)];
             if fresh {
                 // The one that changes nothing.
                 buttons[1].0.request_focus();
@@ -403,8 +424,17 @@ pub fn drop_table(ui: &Ui, table: &Drop, fresh: bool) -> Option<bool> {
     let modal = modal(ui, "drop_table").show(ui.ctx(), |ui| {
         ui.set_width(WIDTH);
         ui.spacing_mut().item_spacing.y = 8.0;
-        let kind = if table.is_view { "view" } else { "tabela" };
-        let title = format!("Excluir a {kind} {}?", table.name);
+        let name = &table.name;
+        let (title, yes) = match table.is_view {
+            true => tr!(
+                (format!("Excluir a view {name}?"), "Excluir view"),
+                (format!("Delete the view {name}?"), "Delete view")
+            ),
+            false => tr!(
+                (format!("Excluir a tabela {name}?"), "Excluir tabela"),
+                (format!("Delete the table {name}?"), "Delete table")
+            ),
+        };
         ui.label(RichText::new(title).font(theme::strong()));
         ui.label(&table.what);
         match &table.blocked {
@@ -422,10 +452,10 @@ pub fn drop_table(ui: &Ui, table: &Drop, fresh: bool) -> Option<bool> {
         ui.horizontal(|ui| {
             let mut buttons = Vec::new();
             if table.blocked.is_none() {
-                buttons.push((ui.button(format!("Excluir {kind}")), true));
-                buttons.push((ui.button("Cancelar"), false));
+                buttons.push((ui.button(yes), true));
+                buttons.push((ui.button(tr!("Cancelar", "Cancel")), false));
             } else {
-                buttons.push((ui.button("Fechar"), false));
+                buttons.push((ui.button(tr!("Fechar", "Close")), false));
             }
             if fresh {
                 // The one that changes nothing.
@@ -446,37 +476,113 @@ pub fn drop_table(ui: &Ui, table: &Drop, fresh: bool) -> Option<bool> {
     answer
 }
 
-const LIST_KEYS: [(&str, &str); 4] = [
-    ("Setas, Home, End", "Andar pela lista ou pelas abas"),
-    ("Uma letra", "Ir ao próximo nome com ela"),
-    ("Enter", "Abrir, ou ir à alteração"),
-    ("Delete", "Fechar, excluir, desfazer a alteração"),
-];
+/// The keys of the lists and of the strip of tabs, and what they do.
+fn list_keys() -> [(&'static str, &'static str); 4] {
+    [
+        (
+            tr!("Setas, Home, End", "Arrows, Home, End"),
+            tr!(
+                "Andar pela lista ou pelas abas",
+                "Move through the list or the tabs"
+            ),
+        ),
+        (
+            tr!("Uma letra", "A letter"),
+            tr!(
+                "Ir ao próximo nome com ela",
+                "Go to the next name that starts with it"
+            ),
+        ),
+        (
+            "Enter",
+            tr!("Abrir, ou ir à alteração", "Open, or go to the change"),
+        ),
+        (
+            "Delete",
+            tr!(
+                "Fechar, excluir, desfazer a alteração",
+                "Close, delete, undo the change"
+            ),
+        ),
+    ]
+}
 
-const DIAGRAM_KEYS: [(&str, &str); 4] = [
-    ("Setas", "Ir de uma tabela a outra"),
-    ("Shift+setas", "Mover a tabela"),
-    ("+, - e 0", "Aumentar, diminuir e ajustar"),
-    ("Enter", "Abrir a estrutura"),
-];
+fn diagram_keys() -> [(&'static str, &'static str); 4] {
+    [
+        (
+            tr!("Setas", "Arrows"),
+            tr!("Ir de uma tabela a outra", "Go from one table to another"),
+        ),
+        (
+            tr!("Shift+setas", "Shift+arrows"),
+            tr!("Mover a tabela", "Move the table"),
+        ),
+        (
+            tr!("+, - e 0", "+, - and 0"),
+            tr!("Aumentar, diminuir e ajustar", "Zoom in, zoom out and fit"),
+        ),
+        ("Enter", tr!("Abrir a estrutura", "Open the structure")),
+    ]
+}
 
-const GRID_KEYS: [(&str, &str); 15] = [
-    ("Setas, Home, End", "Andar pelas células"),
-    ("Page Up, Page Down", "Andar uma tela de linhas"),
-    ("Ctrl+Home, Ctrl+End", "Primeira e última linha"),
-    ("Shift+setas", "Selecionar células"),
-    ("Ctrl+A", "Selecionar tudo"),
-    ("Shift+Espaço", "Selecionar as linhas"),
-    ("Ctrl+Espaço", "Selecionar as colunas"),
-    ("Enter ou F2", "Editar a célula"),
-    ("Esc", "Desistir da edição ou da seleção"),
-    ("Ctrl+X, Ctrl+C, Ctrl+V", "Recortar, copiar e colar"),
-    ("Delete", "Deixar sem valor (NULL)"),
-    ("Shift+Delete", "Excluir ou manter as linhas"),
-    ("Insert", "Nova linha"),
-    ("Shift+clique no título", "Ordenar por mais uma coluna"),
-    ("Tab", "Sair da grade"),
-];
+fn grid_keys_list() -> [(&'static str, &'static str); 15] {
+    [
+        (
+            tr!("Setas, Home, End", "Arrows, Home, End"),
+            tr!("Andar pelas células", "Move through the cells"),
+        ),
+        (
+            "Page Up, Page Down",
+            tr!("Andar uma tela de linhas", "Move a screen of rows"),
+        ),
+        (
+            "Ctrl+Home, Ctrl+End",
+            tr!("Primeira e última linha", "First and last row"),
+        ),
+        (
+            tr!("Shift+setas", "Shift+arrows"),
+            tr!("Selecionar células", "Select cells"),
+        ),
+        ("Ctrl+A", tr!("Selecionar tudo", "Select all")),
+        (
+            tr!("Shift+Espaço", "Shift+Space"),
+            tr!("Selecionar as linhas", "Select the rows"),
+        ),
+        (
+            tr!("Ctrl+Espaço", "Ctrl+Space"),
+            tr!("Selecionar as colunas", "Select the columns"),
+        ),
+        (
+            tr!("Enter ou F2", "Enter or F2"),
+            tr!("Editar a célula", "Edit the cell"),
+        ),
+        (
+            "Esc",
+            tr!(
+                "Desistir da edição ou da seleção",
+                "Cancel the edit or the selection"
+            ),
+        ),
+        (
+            "Ctrl+X, Ctrl+C, Ctrl+V",
+            tr!("Recortar, copiar e colar", "Cut, copy and paste"),
+        ),
+        (
+            "Delete",
+            tr!("Deixar sem valor (NULL)", "Clear value (NULL)"),
+        ),
+        (
+            "Shift+Delete",
+            tr!("Excluir ou manter as linhas", "Delete or keep the rows"),
+        ),
+        ("Insert", tr!("Nova linha", "New row")),
+        (
+            tr!("Shift+clique no título", "Shift+click on the header"),
+            tr!("Ordenar por mais uma coluna", "Sort by one more column"),
+        ),
+        ("Tab", tr!("Sair da grade", "Leave the grid")),
+    ]
+}
 
 /// The list of shortcuts. Returns whether it was closed.
 pub fn shortcuts(ui: &Ui, fresh: bool) -> bool {
@@ -488,7 +594,9 @@ pub fn shortcuts(ui: &Ui, fresh: bool) -> bool {
     let modal = modal(ui, "shortcuts").show(ui.ctx(), |ui| {
         ui.set_width(if wide { 2.0 * column + 24.0 } else { column });
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        ui.label(RichText::new("Atalhos de teclado").font(theme::strong()));
+        ui.label(
+            RichText::new(tr!("Atalhos de teclado", "Keyboard shortcuts")).font(theme::strong()),
+        );
         ui.add_space(12.0);
         let height = (window.y - 190.0).max(120.0);
         egui::ScrollArea::vertical()
@@ -515,7 +623,7 @@ pub fn shortcuts(ui: &Ui, fresh: bool) -> bool {
                 }
             });
         ui.add_space(16.0);
-        let button = ui.button("Fechar");
+        let button = ui.button(tr!("Fechar", "Close"));
         if fresh {
             button.request_focus();
         }
@@ -526,7 +634,7 @@ pub fn shortcuts(ui: &Ui, fresh: bool) -> bool {
 }
 
 fn window_keys(ui: &mut Ui, t: &Tokens) {
-    heading(ui, t, "Na janela");
+    heading(ui, t, tr!("Na janela", "In the window"));
     for command in Command::all() {
         // Those of the grid itself are listed with it.
         let keys = command.shortcut_text();
@@ -537,18 +645,18 @@ fn window_keys(ui: &mut Ui, t: &Tokens) {
 }
 
 fn grid_keys(ui: &mut Ui, t: &Tokens) {
-    heading(ui, t, "Na grade");
-    for (keys, what) in GRID_KEYS {
+    heading(ui, t, tr!("Na grade", "In the grid"));
+    for (keys, what) in grid_keys_list() {
         line(ui, t, keys, what);
     }
     ui.add_space(14.0);
-    heading(ui, t, "Nas listas e nas abas");
-    for (keys, what) in LIST_KEYS {
+    heading(ui, t, tr!("Nas listas e nas abas", "In lists and tabs"));
+    for (keys, what) in list_keys() {
         line(ui, t, keys, what);
     }
     ui.add_space(14.0);
-    heading(ui, t, "No diagrama");
-    for (keys, what) in DIAGRAM_KEYS {
+    heading(ui, t, tr!("No diagrama", "In the diagram"));
+    for (keys, what) in diagram_keys() {
         line(ui, t, keys, what);
     }
 }
@@ -568,4 +676,29 @@ fn line(ui: &mut Ui, t: &Tokens, keys: &str, what: &str) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Language};
+
+    #[test]
+    fn the_keys_are_listed_in_each_language() {
+        let lists = || {
+            [
+                list_keys().to_vec(),
+                diagram_keys().to_vec(),
+                grid_keys_list().to_vec(),
+            ]
+        };
+        let portuguese = lists();
+        let english = with(Language::English, lists);
+        assert_eq!(portuguese[2][5], ("Shift+Espaço", "Selecionar as linhas"));
+        assert_eq!(english[2][5], ("Shift+Space", "Select the rows"));
+        for (pt, en) in portuguese.iter().flatten().zip(english.iter().flatten()) {
+            // What a key does is always worded again.
+            assert_ne!(pt.1, en.1, "{pt:?}");
+        }
+    }
 }

@@ -275,9 +275,11 @@ pub fn open(path: &Path) -> Result<FerrousDB, String> {
     // The engine takes a missing file for a new database, and locks a file
     // before it looks inside.
     let explain = |err: io::Error| match err.kind() {
-        io::ErrorKind::NotFound => {
-            "O arquivo não existe. Ele pode ter sido movido, renomeado ou apagado.".to_string()
-        }
+        io::ErrorKind::NotFound => tr!(
+            "O arquivo não existe. Ele pode ter sido movido, renomeado ou apagado.",
+            "The file does not exist. It may have been moved, renamed or deleted."
+        )
+        .to_string(),
         _ => io_message(&err),
     };
     let kind = path.metadata().map_err(explain)?;
@@ -286,15 +288,20 @@ pub fn open(path: &Path) -> Result<FerrousDB, String> {
     }
     if !kind.is_file() {
         // Reading a pipe or a device could wait forever.
-        return Err("Isto não é um arquivo comum.".to_string());
+        return Err(tr!(
+            "Isto não é um arquivo comum.",
+            "This is not a regular file."
+        )
+        .to_string());
     }
     let mut file = File::open(path).map_err(explain)?;
     let mut start = [0; 16];
     if file.read_exact(&mut start).is_ok() && &start == b"SQLite format 3\0" {
-        return Err(
-            "Este arquivo é um banco SQLite. Aqui só abrem bancos criados pelo FerrousDB."
-                .to_string(),
-        );
+        return Err(tr!(
+            "Este arquivo é um banco SQLite. Aqui só abrem bancos criados pelo FerrousDB.",
+            "This file is a SQLite database. Only databases created by FerrousDB open here."
+        )
+        .to_string());
     }
     drop(file);
     open_with_engine(path)
@@ -303,10 +310,11 @@ pub fn open(path: &Path) -> Result<FerrousDB, String> {
 /// Starts a new database. Its file is written by the first change.
 pub fn create(path: &Path) -> Result<FerrousDB, String> {
     if path.exists() {
-        return Err(
-            "Já existe um arquivo com esse nome. Abra-o, ou escolha outro nome para o banco novo."
-                .to_string(),
-        );
+        return Err(tr!(
+            "Já existe um arquivo com esse nome. Abra-o, ou escolha outro nome para o banco novo.",
+            "A file with this name already exists. Open it, or choose another name for the new database."
+        )
+        .to_string());
     }
     open_with_engine(path)
 }
@@ -318,7 +326,11 @@ fn open_with_engine(path: &Path) -> Result<FerrousDB, String> {
 /// Runs engine code, turning a panic into an error.
 fn guard<T>(work: impl FnOnce() -> T) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(work)).map_err(|_| {
-        "O motor falhou de forma inesperada. Nada do que foi pedido foi gravado.".to_string()
+        tr!(
+            "O motor falhou de forma inesperada. Nada do que foi pedido foi gravado.",
+            "The engine failed unexpectedly. Nothing that was asked for was saved."
+        )
+        .to_string()
     })
 }
 
@@ -373,7 +385,11 @@ fn arranged(db: &FerrousDB, name: &str, arrangement: &Arrangement) -> Result<Vec
     // order, and equal rows in the order they were in.
     for key in arrangement.sort.iter().rev() {
         if key.column >= table.schema.len() {
-            return Err("A coluna da ordenação não existe mais.".to_string());
+            return Err(tr!(
+                "A coluna da ordenação não existe mais.",
+                "The sort column no longer exists."
+            )
+            .to_string());
         }
         // Each value is looked up once, and not in every comparison.
         let mut keyed: Vec<(Option<&DataType>, usize)> = (positions.into_iter())
@@ -644,7 +660,11 @@ pub fn run_script(db: &mut FerrousDB, statements: Vec<Statement>, together: bool
     let failed = script.failed();
     if together && !failed {
         if let Err(err) = db.commit() {
-            script.note = Some(format!("Nada foi gravado. {}", message(&err)));
+            let why = message(&err);
+            script.note = Some(tr!(
+                format!("Nada foi gravado. {why}"),
+                format!("Nothing was saved. {why}")
+            ));
             undo(&mut script, 0);
         }
     } else if failed {
@@ -656,20 +676,43 @@ pub fn run_script(db: &mut FerrousDB, statements: Vec<Statement>, together: bool
         let mut notes = Vec::new();
         match kept {
             0 => {}
-            1 => notes.push("Um comando antes do erro já foi gravado.".to_string()),
-            n => notes.push(format!("{n} comandos antes do erro já foram gravados.")),
+            1 => notes.push(
+                tr!(
+                    "Um comando antes do erro já foi gravado.",
+                    "One statement before the error was already saved."
+                )
+                .to_string(),
+            ),
+            n => notes.push(tr!(
+                format!("{n} comandos antes do erro já foram gravados."),
+                format!("{n} statements before the error were already saved.")
+            )),
         }
         if undone {
             notes.push(if together {
-                "Nada foi gravado: o que veio antes do erro foi desfeito.".to_string()
+                tr!(
+                    "Nada foi gravado: o que veio antes do erro foi desfeito.",
+                    "Nothing was saved: what came before the error was undone."
+                )
+                .to_string()
             } else {
-                "A transação foi desfeita por causa do erro.".to_string()
+                tr!(
+                    "A transação foi desfeita por causa do erro.",
+                    "The transaction was rolled back because of the error."
+                )
+                .to_string()
             });
         }
         script.note = (!notes.is_empty()).then(|| notes.join(" "));
     } else if let Some(first) = open_at {
         undo(&mut script, first);
-        script.note = Some("A transação não teve COMMIT, e por isso foi desfeita.".to_string());
+        script.note = Some(
+            tr!(
+                "A transação não teve COMMIT, e por isso foi desfeita.",
+                "The transaction had no COMMIT, so it was rolled back."
+            )
+            .to_string(),
+        );
     }
     if db.in_transaction() {
         // Nothing here could end it.
@@ -703,19 +746,28 @@ fn execute(db: &mut FerrousDB, statement: &Statement) -> Result<Answer, Failure>
 
 fn affected(verb: &str, rows: usize) -> String {
     let (one, many) = match verb {
-        "INSERT" => ("linha inserida", "linhas inseridas"),
-        "DELETE" => ("linha excluída", "linhas excluídas"),
-        _ => ("linha alterada", "linhas alteradas"),
+        "INSERT" => tr!(
+            ("linha inserida", "linhas inseridas"),
+            ("row inserted", "rows inserted")
+        ),
+        "DELETE" => tr!(
+            ("linha excluída", "linhas excluídas"),
+            ("row deleted", "rows deleted")
+        ),
+        _ => tr!(
+            ("linha alterada", "linhas alteradas"),
+            ("row changed", "rows changed")
+        ),
     };
     format!("{}.", count(rows, one, many))
 }
 
 fn done(verb: &str) -> String {
     match verb {
-        "BEGIN" | "START" => "Transação aberta.",
-        "COMMIT" | "END" => "Transação gravada.",
-        "ROLLBACK" => "Transação desfeita.",
-        _ => "Comando executado.",
+        "BEGIN" | "START" => tr!("Transação aberta.", "Transaction started."),
+        "COMMIT" | "END" => tr!("Transação gravada.", "Transaction committed."),
+        "ROLLBACK" => tr!("Transação desfeita.", "Transaction rolled back."),
+        _ => tr!("Comando executado.", "Statement executed."),
     }
     .to_string()
 }
@@ -1368,6 +1420,51 @@ mod tests {
             false,
         );
         assert_eq!(script.note, None, "the error took nothing back");
+    }
+
+    #[test]
+    fn what_statements_did_is_told_in_english() {
+        use crate::i18n::{with, Language};
+        with(Language::English, || {
+            let mut db = people();
+            let script = run(
+                &mut db,
+                "INSERT INTO pessoas (id) VALUES (8), (9); DELETE FROM pessoas WHERE id = 8; \
+                 UPDATE pessoas SET nome = 'x' WHERE id = 9; SELECT nada FROM pessoas",
+                false,
+            );
+            assert_eq!(
+                told(&script)[..3],
+                ["2 rows inserted.", "1 row deleted.", "1 row changed."]
+            );
+            assert_eq!(
+                script.note.as_deref(),
+                Some("3 statements before the error were already saved.")
+            );
+            let script = run(
+                &mut db,
+                "BEGIN; INSERT INTO pessoas (id) VALUES (10)",
+                false,
+            );
+            assert_eq!(told(&script)[0], "Transaction started.");
+            assert_eq!(
+                script.note.as_deref(),
+                Some("The transaction had no COMMIT, so it was rolled back.")
+            );
+            let script = run(&mut db, "BEGIN; ROLLBACK", false);
+            assert_eq!(
+                told(&script),
+                ["Transaction started.", "Transaction rolled back."]
+            );
+            let script = run(&mut db, "CREATE TABLE t (a INTEGER)", false);
+            assert_eq!(told(&script), ["Statement executed."]);
+
+            let missing = std::env::temp_dir().join("ferrous-gui-gone-in-english.ferrous");
+            assert_eq!(
+                open(&missing).err().unwrap(),
+                "The file does not exist. It may have been moved, renamed or deleted."
+            );
+        });
     }
 
     #[test]

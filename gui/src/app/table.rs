@@ -49,15 +49,19 @@ pub fn show(
         filter_error(ui, t, error);
     }
     if let Some(why) = tab.view_error() {
-        message(ui, t, &format!("A view não pode ser lida. {why}"));
+        let told = tr!(
+            format!("A view não pode ser lida. {why}"),
+            format!("The view cannot be read. {why}")
+        );
+        message(ui, t, &told);
         return view;
     }
     if tab.is_empty_view() {
-        message(ui, t, "Lendo a view.");
+        message(ui, t, tr!("Lendo a view.", "Reading the view."));
         return view;
     }
     if tab.is_stale() {
-        message(ui, t, "Organizando as linhas.");
+        message(ui, t, tr!("Organizando as linhas.", "Arranging the rows."));
         return view;
     }
 
@@ -99,9 +103,20 @@ pub fn show(
         if overlay.row_count() == 0 {
             let filtered = overlay.view.is_some();
             let text = match filtered {
-                true => "Nenhuma linha atende ao filtro.",
-                false if is_view => "Esta view não tem linhas agora.",
-                false => "Esta tabela ainda não tem linhas.",
+                true => tr!(
+                    "Nenhuma linha atende ao filtro.",
+                    "No row matches the filter."
+                ),
+                false if is_view => {
+                    tr!(
+                        "Esta view não tem linhas agora.",
+                        "This view has no rows now."
+                    )
+                }
+                false => tr!(
+                    "Esta tabela ainda não tem linhas.",
+                    "This table has no rows yet."
+                ),
             };
             let body =
                 Rect::from_min_max(area.min + egui::vec2(0.0, theme::HEADER_HEIGHT), area.max);
@@ -169,10 +184,10 @@ fn tools(
     let is_view = tab.is_view();
     toolbar(ui, t, |ui| {
         if is_view {
-            if ui.button(VIEW_SQL).clicked() {
+            if ui.button(view_sql()).clicked() {
                 view.command = Some(Command::Structure);
             }
-            ui.label(RichText::new("Só leitura").color(t.muted));
+            ui.label(RichText::new(tr!("Só leitura", "Read only")).color(t.muted));
         } else {
             if labeled_icon_button(ui, t, Icon::Plus, Command::InsertRow.name(), editable).clicked()
             {
@@ -186,8 +201,9 @@ fn tools(
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (clear, tooltip) = tr!(("Limpar", "Limpar filtro"), ("Clear", "Clear filter"));
             if !tab.applied().filter.is_empty()
-                && icon_button(ui, t, Icon::Close, "Limpar", "Limpar filtro", true).clicked()
+                && icon_button(ui, t, Icon::Close, clear, tooltip, true).clicked()
             {
                 view.command = Some(Command::ClearFilter);
             }
@@ -207,7 +223,8 @@ fn filter(ui: &mut Ui, t: &Tokens, tab: &mut TableTab) {
         field = field.text_color(t.danger);
     }
     let field = field.show(ui).response;
-    field.widget_info(|| WidgetInfo::labeled(Role::SearchInput, true, "Filtrar linhas"));
+    let label = tr!("Filtrar linhas", "Filter rows");
+    field.widget_info(|| WidgetInfo::labeled(Role::SearchInput, true, label));
     let field = field.response;
     if std::mem::take(&mut tab.focus_filter) {
         field.request_focus();
@@ -244,11 +261,20 @@ fn filter_hint(tab: &TableTab) -> String {
         .skip(1)
         .find(|(_, column)| ValueKind::of(&column.data_type).is_number())
         .map(|(at, _)| tab.sql.columns[at].as_str());
+    let greater = |name: &str| {
+        tr!(
+            format!("Filtrar, como em {name} > 30"),
+            format!("Filter, as in {name} > 30")
+        )
+    };
     match (number, of(ValueKind::Text), of(ValueKind::Integer)) {
-        (Some(name), _, _) => format!("Filtrar, como em {name} > 30"),
-        (None, Some(name), _) => format!("Filtrar, como em {name} = 'valor'"),
-        (None, None, Some(name)) => format!("Filtrar, como em {name} > 30"),
-        _ => "Filtrar".to_string(),
+        (Some(name), _, _) => greater(name),
+        (None, Some(name), _) => tr!(
+            format!("Filtrar, como em {name} = 'valor'"),
+            format!("Filter, as in {name} = 'value'")
+        ),
+        (None, None, Some(name)) => greater(name),
+        _ => tr!("Filtrar", "Filter").to_string(),
     }
 }
 
@@ -311,10 +337,14 @@ fn replace(tab: &mut TableTab, db: &FerrousDB, at: CellPos) -> Result<(), String
 /// to be deleted are left alone.
 fn replace_all(tab: &mut TableTab, db: &FerrousDB, matches: &[CellPos]) {
     if matches.len() > MOST_CELLS {
-        tab.find.note = Some(format!(
-            "São {} células, e dá para trocar até {} por vez. Filtre as linhas antes.",
-            thousands(matches.len()),
-            thousands(MOST_CELLS)
+        let (cells, most) = (thousands(matches.len()), thousands(MOST_CELLS));
+        tab.find.note = Some(tr!(
+            format!(
+                "São {cells} células, e dá para trocar até {most} por vez. Filtre as linhas antes."
+            ),
+            format!(
+                "That is {cells} cells, and up to {most} can be replaced at a time. Filter the rows first."
+            )
         ));
         return;
     }
@@ -338,25 +368,37 @@ fn replace_all(tab: &mut TableTab, db: &FerrousDB, matches: &[CellPos]) {
             }
         }
     });
-    let cells = |n| count(n, "célula trocada", "células trocadas");
-    tab.find.note = Some(match refused {
-        0 => format!("{}.", cells(changed)),
-        n => format!(
-            "{}; {} não aceitam o texto novo.",
-            cells(changed),
-            thousands(n)
+    tab.find.note = Some(replaced_note(changed, refused));
+}
+
+/// What is told after replacing in many cells.
+fn replaced_note(changed: usize, refused: usize) -> String {
+    let cells = tr!(
+        count(changed, "célula trocada", "células trocadas"),
+        count(changed, "cell replaced", "cells replaced")
+    );
+    match refused {
+        0 => format!("{cells}."),
+        n => tr!(
+            format!("{cells}; {} não aceitam o texto novo.", thousands(n)),
+            match n {
+                1 => format!("{cells}; 1 does not take the new text."),
+                n => format!("{cells}; {} do not take the new text.", thousands(n)),
+            }
         ),
-    });
+    }
 }
 
 /// What shows the definition of a view.
-pub const VIEW_SQL: &str = "SQL da view";
+pub fn view_sql() -> &'static str {
+    tr!("SQL da view", "View SQL")
+}
 
 pub fn delete_label(deleted: bool) -> &'static str {
     if deleted {
-        "Manter linha"
+        tr!("Manter linha", "Keep row")
     } else {
-        "Excluir linha"
+        tr!("Excluir linha", "Delete row")
     }
 }
 
@@ -364,4 +406,32 @@ pub fn delete_label(deleted: bool) -> &'static str {
 pub fn busy(ui: &mut Ui, what: &str) {
     let t = Tokens::of(ui);
     message(ui, t, what);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Language::English};
+
+    #[test]
+    fn what_was_replaced_is_told_in_each_language() {
+        assert_eq!(replaced_note(1, 0), "1 célula trocada.");
+        assert_eq!(
+            replaced_note(3, 2),
+            "3 células trocadas; 2 não aceitam o texto novo."
+        );
+        with(English, || {
+            assert_eq!(replaced_note(1, 0), "1 cell replaced.");
+            assert_eq!(
+                replaced_note(3, 1),
+                "3 cells replaced; 1 does not take the new text."
+            );
+            assert_eq!(
+                replaced_note(1_200, 2),
+                "1,200 cells replaced; 2 do not take the new text."
+            );
+            assert_eq!(delete_label(true), "Keep row");
+            assert_eq!(view_sql(), "View SQL");
+        });
+    }
 }

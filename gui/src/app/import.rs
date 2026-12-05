@@ -130,7 +130,13 @@ impl ImportState {
         };
         match job.poll() {
             Poll::Running => self.job = Some(job),
-            Poll::Died => self.error = Some("O arquivo não pôde ser lido.".to_string()),
+            Poll::Died => {
+                let told = tr!(
+                    "O arquivo não pôde ser lido.",
+                    "The file could not be read."
+                );
+                self.error = Some(told.to_string());
+            }
             Poll::Done(Err(error)) => self.error = Some(error),
             Poll::Done(Ok(loaded)) => {
                 self.separator = loaded.separator;
@@ -260,13 +266,18 @@ pub fn show(
         ui.set_width(width);
         ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
         ui.horizontal(|ui| {
-            let title = format!("Importar {}", state.name());
+            let name = state.name();
+            let title = tr!(format!("Importar {name}"), format!("Import {name}"));
             ui.label(RichText::new(title).font(theme::strong()));
             if let (Some(sheet), Some(loaded)) = (state.sheet(), &state.loaded) {
+                let (rows, columns) = (sheet.rows.len(), sheet.columns.len());
                 let told = format!(
                     "{}, {}, {}",
-                    count(sheet.rows.len(), "linha", "linhas"),
-                    count(sheet.columns.len(), "coluna", "colunas"),
+                    tr!(count(rows, "linha", "linhas"), count(rows, "row", "rows")),
+                    tr!(
+                        count(columns, "coluna", "colunas"),
+                        count(columns, "column", "columns")
+                    ),
                     loaded.encoding.name()
                 );
                 ui.label(RichText::new(told).color(t.muted));
@@ -278,7 +289,12 @@ pub fn show(
         let height = needed.min((window.y - 320.0).clamp(110.0, 420.0));
         if state.job.is_some() {
             ui.allocate_ui(vec2(width, height), |ui| {
-                message(ui, t, &format!("Lendo {}", state.name()));
+                let name = state.name();
+                message(
+                    ui,
+                    t,
+                    &tr!(format!("Lendo {name}"), format!("Reading {name}")),
+                );
             });
         } else {
             options(ui, t, state, db);
@@ -293,7 +309,11 @@ pub fn show(
         let rows = state.sheet().map_or(0, |sheet| sheet.rows.len());
         let told = state.error.clone().or_else(|| problem.clone()).or_else(|| {
             let some = misfits && state.job.is_none();
-            some.then(|| "Há valores que não são do tipo da coluna em que entram.".to_string())
+            let told = tr!(
+                "Há valores que não são do tipo da coluna em que entram.",
+                "Some values are not of the type of the column they go into."
+            );
+            some.then(|| told.to_string())
         });
         if let Some(told) = told.filter(|_| state.job.is_none()) {
             let label = ui.add(egui::Label::new(RichText::new(&told).color(t.danger)).wrap());
@@ -307,12 +327,9 @@ pub fn show(
                 && state.job.is_none()
                 && state.plan.is_some()
                 && db.is_some();
-            let label = match rows {
-                0 => "Importar".to_string(),
-                rows => format!("Importar {}", count(rows, "linha", "linhas")),
-            };
+            let label = import_label(rows);
             let import = primary(ui, t, &label, can);
-            let cancel = ui.button("Cancelar");
+            let cancel = ui.button(tr!("Cancelar", "Cancel"));
             if fresh {
                 cancel.request_focus();
             }
@@ -323,7 +340,10 @@ pub fn show(
                 answer = Some(Answer::Close);
             }
             if state.job.is_none() && rows > 0 {
-                let note = "Tudo ou nada: com um erro, nada fica gravado.";
+                let note = tr!(
+                    "Tudo ou nada: com um erro, nada fica gravado.",
+                    "All or nothing: on an error, nothing is kept."
+                );
                 ui.label(RichText::new(note).color(t.muted));
             }
         });
@@ -339,32 +359,25 @@ fn options(ui: &mut Ui, t: &Tokens, state: &mut ImportState, db: Option<&Ferrous
     let is_csv = state.loaded.as_ref().is_some_and(|loaded| !loaded.is_json);
     if is_csv {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Separador").color(t.muted));
+            let label = tr!("Separador", "Separator");
+            ui.label(RichText::new(label).color(t.muted));
             let chosen = csv::SEPARATORS
                 .iter()
                 .position(|one| one.0 == state.separator);
             let options: Vec<Choice> = csv::SEPARATORS
                 .iter()
-                .map(|one| Choice::plain(one.1))
+                .map(|one| Choice::plain(csv::separator_name(one.0)))
                 .collect();
-            let text = chosen.map_or("", |at| csv::SEPARATORS[at].1);
-            let picked = boxed_choice(
-                ui,
-                t,
-                "separator",
-                "Separador",
-                170.0,
-                text,
-                &options,
-                chosen,
-            );
+            let text = chosen.map_or("", |at| csv::separator_name(csv::SEPARATORS[at].0));
+            let picked = boxed_choice(ui, t, "separator", label, 170.0, text, &options, chosen);
             if let Some(at) = picked {
                 state.separator = csv::SEPARATORS[at].0;
                 state.read_again(ui.ctx());
             }
             ui.add_space(10.0);
             let mut header = state.header;
-            if check_box(ui, t, &mut header, "Nomes na primeira linha").changed() {
+            let names = tr!("Nomes na primeira linha", "Names in the first row");
+            if check_box(ui, t, &mut header, names).changed() {
                 state.header = header;
                 state.read_again(ui.ctx());
             }
@@ -374,7 +387,7 @@ fn options(ui: &mut Ui, t: &Tokens, state: &mut ImportState, db: Option<&Ferrous
         return;
     }
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Para").color(t.muted));
+        ui.label(RichText::new(tr!("Para", "To")).color(t.muted));
         let mut tables: Vec<&String> = db.map_or_else(Vec::new, |db| db.tables.keys().collect());
         tables.sort_by_key(|name| name.to_lowercase());
         let target = state.plan.as_ref().map(|plan| plan.target.clone());
@@ -384,22 +397,15 @@ fn options(ui: &mut Ui, t: &Tokens, state: &mut ImportState, db: Option<&Ferrous
             }
             _ => Some(0),
         };
-        let mut options = vec![Choice::plain("Nova tabela")];
+        let new_table = tr!("Nova tabela", "New table");
+        let mut options = vec![Choice::plain(new_table)];
         options.extend(tables.iter().map(|name| Choice::plain(name)));
         let text = match &target {
             Some(Target::Table(name)) => name.clone(),
-            _ => "Nova tabela".to_string(),
+            _ => new_table.to_string(),
         };
-        let picked = boxed_choice(
-            ui,
-            t,
-            "target",
-            "Para a tabela",
-            220.0,
-            &text,
-            &options,
-            chosen,
-        );
+        let label = tr!("Para a tabela", "To table");
+        let picked = boxed_choice(ui, t, "target", label, 220.0, &text, &options, chosen);
         if let Some(at) = picked {
             let table = at.checked_sub(1).map(|at| tables[at].clone());
             state.aim(db, table.as_deref());
@@ -410,8 +416,8 @@ fn options(ui: &mut Ui, t: &Tokens, state: &mut ImportState, db: Option<&Ferrous
             let field = Field {
                 rect,
                 id: ui.scope_id().with("new_table"),
-                label: "Nome da tabela nova".to_string(),
-                hint: "nome da tabela",
+                label: tr!("Nome da tabela nova", "Name of the new table").to_string(),
+                hint: tr!("nome da tabela", "table name"),
                 mono: false,
                 enabled: true,
                 padding: PADDING,
@@ -427,6 +433,34 @@ fn frame(ui: &Ui, t: &Tokens, rect: Rect) {
     let stroke = Stroke::new(1.0, t.line);
     let inside = egui::StrokeKind::Inside;
     ui.painter().rect(rect, 3.0, t.surface, stroke, inside);
+}
+
+/// What the button that takes the rows says.
+fn import_label(rows: usize) -> String {
+    match rows {
+        0 => tr!("Importar", "Import").to_string(),
+        rows => tr!(
+            format!("Importar {}", count(rows, "linha", "linhas")),
+            format!("Import {}", count(rows, "row", "rows"))
+        ),
+    }
+}
+
+/// A value that does not fit its column, where it is, and how many others
+/// do not.
+fn misfit(text: &str, line: usize, times: usize) -> String {
+    let line = thousands(line);
+    let more = match times {
+        1 => String::new(),
+        n => tr!(
+            format!(", e mais {}", thousands(n - 1)),
+            format!(", and {} more", thousands(n - 1))
+        ),
+    };
+    tr!(
+        format!("{text} na linha {line}{more}"),
+        format!("{text} on line {line}{more}")
+    )
 }
 
 /// A list to choose from, in a frame of its own.
@@ -484,14 +518,14 @@ fn columns(ui: &mut Ui, t: &Tokens, state: &mut ImportState, db: Option<&Ferrous
         .auto_shrink([false, false])
         .min_scrolled_height(0.0)
         .show(&mut inside, |ui| {
-            let mut cells = vec![("Coluna do arquivo", NAME, false)];
+            let mut cells = vec![(tr!("Coluna do arquivo", "File column"), NAME, false)];
             if is_new {
-                cells.push(("Usar", TAKE, true));
+                cells.push((tr!("Usar", "Use"), TAKE, true));
             }
             cells.extend([
-                ("Vai para", TO, false),
-                ("Tipo", KIND, false),
-                ("No arquivo", 220.0, false),
+                (tr!("Vai para", "Goes to"), TO, false),
+                (tr!("Tipo", "Type"), KIND, false),
+                (tr!("No arquivo", "In the file"), 220.0, false),
             ]);
             let head = header(ui, t, PADDING, &cells);
             for (at, name) in sheet.columns.iter().enumerate() {
@@ -574,7 +608,11 @@ impl Line<'_> {
                     .max_rect(take)
                     .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
             );
-            let label = format!("Usar a coluna {}", self.name);
+            let name = self.name;
+            let label = tr!(
+                format!("Usar a coluna {name}"),
+                format!("Use column {name}")
+            );
             if super::widgets::bare_check(
                 &mut inside,
                 t,
@@ -589,8 +627,11 @@ impl Line<'_> {
                 Field {
                     rect: to,
                     id: self.id.with("to"),
-                    label: format!("Nome na tabela de {}", self.name),
-                    hint: "nome",
+                    label: tr!(
+                        format!("Nome na tabela de {name}"),
+                        format!("Name in the table of {name}")
+                    ),
+                    hint: tr!("nome", "name"),
                     mono: false,
                     enabled: true,
                     padding: PADDING,
@@ -598,7 +639,7 @@ impl Line<'_> {
                 .show(ui, t, to_name);
                 let chosen = ValueKind::ALL.iter().position(|one| *one == mapping.kind);
                 let options = ValueKind::ALL.map(|one| Choice::plain(one.name()));
-                let label = format!("Tipo de {}", self.name);
+                let label = tr!(format!("Tipo de {name}"), format!("Type of {name}"));
                 let (_, picked) = choice(
                     ui,
                     t,
@@ -615,14 +656,19 @@ impl Line<'_> {
                 }
             }
         } else {
-            let mut options = vec![Choice::plain("Não importar")];
+            let skip = tr!("Não importar", "Do not import");
+            let mut options = vec![Choice::plain(skip)];
             options.extend(self.schema.iter().map(|(name, _)| Choice::plain(name)));
             let at = mapping.to.as_ref().and_then(|to| {
                 let position = self.schema.iter().position(|(name, _)| name == to);
                 position.map(|at| at + 1)
             });
-            let text = mapping.to.as_deref().unwrap_or("Não importar").to_string();
-            let label = format!("Para onde vai {}", self.name);
+            let text = mapping.to.as_deref().unwrap_or(skip).to_string();
+            let name = self.name;
+            let label = tr!(
+                format!("Para onde vai {name}"),
+                format!("Where {name} goes")
+            );
             let (_, picked) = choice(
                 ui,
                 t,
@@ -649,18 +695,29 @@ impl Line<'_> {
         }
         match self.misfit {
             Some((cell, times)) => {
-                let more = match times {
-                    1 => String::new(),
-                    n => format!(", e mais {}", thousands(n - 1)),
-                };
-                let text = format!(
-                    "{} na linha {}{more}",
-                    short(&cell.text),
-                    thousands(cell.line)
-                );
+                let text = misfit(&short(&cell.text), cell.line, *times);
                 write(ui, rest, &text, t.danger);
             }
             None => write(ui, rest, self.examples, t.muted),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Language::English};
+
+    #[test]
+    fn what_is_imported_is_told_in_each_language() {
+        assert_eq!(import_label(0), "Importar");
+        assert_eq!(import_label(2), "Importar 2 linhas");
+        assert_eq!(misfit("abc", 12, 3), "abc na linha 12, e mais 2");
+        with(English, || {
+            assert_eq!(import_label(0), "Import");
+            assert_eq!(import_label(1), "Import 1 row");
+            assert_eq!(misfit("abc", 1_200, 1), "abc on line 1,200");
+            assert_eq!(misfit("abc", 12, 3), "abc on line 12, and 2 more");
+        });
     }
 }

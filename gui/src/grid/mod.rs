@@ -72,9 +72,9 @@ impl RowState {
     fn word(self) -> Option<&'static str> {
         match self {
             RowState::Stored => None,
-            RowState::Edited => Some("editada"),
-            RowState::Deleted => Some("excluir"),
-            RowState::Inserted => Some("nova"),
+            RowState::Edited => Some(tr!("editada", "edited")),
+            RowState::Deleted => Some(tr!("excluir", "delete")),
+            RowState::Inserted => Some(tr!("nova", "new")),
         }
     }
 }
@@ -441,21 +441,27 @@ pub fn show(
 fn describe(label: &str, state: &GridState, source: &dyn RowSource) -> String {
     let (rows, columns) = (source.row_count(), source.columns());
     if rows == 0 || columns.is_empty() {
-        return format!("{label}, sem linhas");
+        return tr!(format!("{label}, sem linhas"), format!("{label}, no rows"));
     }
     let CellPos { row, column } = state.cursor;
     let value = source.glimpse(row, column);
     let value = value.as_deref().unwrap_or("NULL");
     let selected = match state.selection().cells() {
         1 => String::new(),
-        n => format!(", {} células selecionadas", thousands(n)),
+        n => {
+            let n = thousands(n);
+            tr!(
+                format!(", {n} células selecionadas"),
+                format!(", {n} cells selected")
+            )
+        }
     };
-    format!(
-        "{label}, linha {} de {}, coluna {}: {}{selected}",
-        thousands(row + 1),
-        thousands(rows),
-        columns[column].name,
-        value.chars().take(500).collect::<String>()
+    let (at, of) = (thousands(row + 1), thousands(rows));
+    let name = &columns[column].name;
+    let value: String = value.chars().take(500).collect();
+    tr!(
+        format!("{label}, linha {at} de {of}, coluna {name}: {value}{selected}"),
+        format!("{label}, row {at} of {of}, column {name}: {value}{selected}")
     )
 }
 
@@ -865,15 +871,17 @@ fn sort_headers(
         let response = ui.interact(rect, id.with(("header", c)), Sense::CLICK);
         response.widget_info(|| {
             let how = match source.sorted(c) {
-                Some(sorted) if sorted.descending => ", em ordem decrescente",
-                Some(_) => ", em ordem crescente",
+                Some(sorted) if sorted.descending => {
+                    tr!(", em ordem decrescente", ", sorted descending")
+                }
+                Some(_) => tr!(", em ordem crescente", ", sorted ascending"),
                 None => "",
             };
             let name = &column.name;
             WidgetInfo::labeled(
                 egui::accesskit::Role::ColumnHeader,
                 true,
-                format!("Coluna {name}{how}"),
+                tr!(format!("Coluna {name}{how}"), format!("Column {name}{how}")),
             )
         });
         if response.hovered() {
@@ -1168,10 +1176,11 @@ fn edit_cell(
             escape: false,
         })
         .show(&mut child);
-    let name = format!(
-        "Editar {}, linha {}",
-        source.columns()[editing.at.column].name,
-        thousands(editing.at.row + 1)
+    let column = &source.columns()[editing.at.column].name;
+    let number = thousands(editing.at.row + 1);
+    let name = tr!(
+        format!("Editar {column}, linha {number}"),
+        format!("Edit {column}, row {number}")
     );
     output
         .response
@@ -1547,5 +1556,65 @@ fn typed_ahead(
             _ => {}
         },
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two columns and some rows of text.
+    struct Rows {
+        columns: Vec<Column>,
+        rows: usize,
+    }
+
+    impl RowSource for Rows {
+        fn columns(&self) -> &[Column] {
+            &self.columns
+        }
+
+        fn row_count(&self) -> usize {
+            self.rows
+        }
+
+        fn cell(&self, row: usize, column: usize) -> Option<String> {
+            (column == 0).then(|| format!("v{row}"))
+        }
+    }
+
+    fn rows(rows: usize) -> Rows {
+        let columns = ["a", "b"].map(|name| Column::new(name, "TEXT", Align::Left));
+        Rows {
+            columns: columns.to_vec(),
+            rows,
+        }
+    }
+
+    #[test]
+    fn a_screen_reader_is_told_where_the_cursor_is() {
+        use crate::i18n::{with, Language};
+        let mut state = GridState::default();
+        let at = |row, column| CellPos { row, column };
+        state.move_to(at(1_233, 0));
+        let one = describe("t", &state, &rows(5_000));
+        assert_eq!(one, "t, linha 1.234 de 5.000, coluna a: v1233");
+        assert_eq!(describe("t", &state, &rows(0)), "t, sem linhas");
+        assert_eq!(RowState::Deleted.word(), Some("excluir"));
+        with(Language::English, || {
+            assert_eq!(
+                describe("t", &state, &rows(5_000)),
+                "t, row 1,234 of 5,000, column a: v1233"
+            );
+            state.select(at(0, 1), at(2, 0));
+            assert_eq!(
+                describe("t", &state, &rows(5_000)),
+                "t, row 1 of 5,000, column b: NULL, 6 cells selected"
+            );
+            assert_eq!(describe("t", &state, &rows(0)), "t, no rows");
+            let words =
+                [RowState::Edited, RowState::Deleted, RowState::Inserted].map(RowState::word);
+            assert_eq!(words, [Some("edited"), Some("delete"), Some("new")]);
+        });
     }
 }

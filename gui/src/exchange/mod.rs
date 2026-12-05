@@ -42,7 +42,10 @@ impl BadFile {
 impl std::fmt::Display for BadFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.line {
-            Some(line) => write!(f, "Linha {line}: {}", self.message),
+            Some(line) => tr!(
+                write!(f, "Linha {line}: {}", self.message),
+                write!(f, "Line {line}: {}", self.message)
+            ),
             None => f.write_str(&self.message),
         }
     }

@@ -15,5 +15,8 @@ packaging/npm/dist/
 packaging/python/dist/
 */tests/**/*.png
 gui/tests/snapshots/*.png
+# The pictures of the README.
+!gui/tests/snapshots/sql-ingles-claro.png
+!gui/tests/snapshots/sql-ingles-escuro.png
 /dist/
 /stage/

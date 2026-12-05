@@ -68,22 +68,17 @@ pub fn show(ui: &mut Ui, t: &Tokens, tab: &mut TableTab, db: &FerrousDB, busy: b
                 ui.set_min_size(head);
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.add_space(14.0);
-                let title = if changes.len() == 1 {
-                    "1 alteração ainda não gravada".to_string()
-                } else {
-                    format!("{} alterações ainda não gravadas", thousands(changes.len()))
-                };
-                ui.label(RichText::new(title).font(theme::strong()));
+                ui.label(RichText::new(title(changes.len())).font(theme::strong()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(14.0);
-                    let label =
-                        format!("Gravar {}", count(changes.len(), "alteração", "alterações"));
+                    let label = save_label(changes.len());
                     let save = primary(ui, t, &label, !busy);
                     view.regions[0] = save.id;
                     if save.clicked() {
                         view.command = Some(Command::Save);
                     }
-                    if ui.add_enabled(!busy, Button::new("Descartar")).clicked() {
+                    let discard = Button::new(tr!("Descartar", "Discard"));
+                    if ui.add_enabled(!busy, discard).clicked() {
                         view.command = Some(Command::Discard);
                     }
                 });
@@ -108,11 +103,11 @@ pub fn show(ui: &mut Ui, t: &Tokens, tab: &mut TableTab, db: &FerrousDB, busy: b
                 None => {}
             }
             response.widget_info(|| {
-                let label = format!(
-                    "Alterações, {} de {}, {}",
-                    thousands(marked + 1),
-                    thousands(changes.len()),
-                    one_line(&changes[marked].sql)
+                let (at, of) = (thousands(marked + 1), thousands(changes.len()));
+                let sql = one_line(&changes[marked].sql);
+                let label = tr!(
+                    format!("Alterações, {at} de {of}, {sql}"),
+                    format!("Changes, {at} of {of}, {sql}")
                 );
                 WidgetInfo::labeled(Role::ListBox, true, label)
             });
@@ -153,7 +148,10 @@ fn go_to(change: &Change) -> Action {
 }
 
 fn alert(ui: &mut Ui, t: &Tokens, message: &str) {
-    let text = format!("Nada foi gravado. {message}");
+    let text = tr!(
+        format!("Nada foi gravado. {message}"),
+        format!("Nothing was saved. {message}")
+    );
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
     let mut job = LayoutJob::simple_singleline(text.clone(), theme::body(), t.danger);
     job.wrap = TextWrapping::truncate_at_width(rect.width() - 28.0);
@@ -187,21 +185,22 @@ fn row(ui: &mut Ui, t: &Tokens, id: Id, change: &Change, look: RowLook) -> Optio
     let top = painter.round_to_pixel_center(rect.top());
     painter.hline(rect.x_range(), top, Stroke::new(1.0, t.line));
     let (word, color, bg) = match change.kind {
-        ChangeKind::Edit => ("Editar", t.edited, t.edited_fill),
-        ChangeKind::Delete => ("Excluir", t.danger, t.danger_fill),
-        ChangeKind::Insert => ("Inserir", t.inserted, t.inserted_fill),
+        ChangeKind::Edit => (tr!("Editar", "Edit"), t.edited, t.edited_fill),
+        ChangeKind::Delete => (tr!("Excluir", "Delete"), t.danger, t.danger_fill),
+        ChangeKind::Insert => (tr!("Inserir", "Insert"), t.inserted, t.inserted_fill),
     };
     let mut right = rect.right() - 14.0;
     let mut action = response.clicked().then(|| go_to(change));
     if hovered {
         let button = Rect::from_min_max(pos2(right - UNDO, rect.top()), rect.max);
         let undo = ui.interact(button, id.with("undo"), Sense::CLICK);
-        undo.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Desfazer esta alteração"));
+        let told = tr!("Desfazer esta alteração", "Undo this change");
+        undo.widget_info(|| WidgetInfo::labeled(Role::Button, true, told));
         let color = if undo.hovered() { t.accent } else { t.ink };
         painter.text(
             pos2(right, rect.center().y),
             Align2::RIGHT_CENTER,
-            "Desfazer",
+            tr!("Desfazer", "Undo"),
             theme::body(),
             color,
         );
@@ -211,7 +210,8 @@ fn row(ui: &mut Ui, t: &Tokens, id: Id, change: &Change, look: RowLook) -> Optio
         right -= UNDO;
     }
     if let Some(before) = &change.before {
-        let text = format!("antes: {}", one_line(before));
+        let before = one_line(before);
+        let text = tr!(format!("antes: {before}"), format!("before: {before}"));
         let mut job = LayoutJob::simple_singleline(text, theme::small(), t.muted);
         job.wrap = TextWrapping::truncate_at_width(rect.width() / 3.0);
         let galley = painter.layout_job(job);
@@ -240,8 +240,48 @@ fn row(ui: &mut Ui, t: &Tokens, id: Id, change: &Change, look: RowLook) -> Optio
     action
 }
 
+/// What heads the list of changes.
+fn title(changes: usize) -> String {
+    match (crate::i18n::current(), changes) {
+        (crate::i18n::Language::Portuguese, 1) => "1 alteração ainda não gravada".to_string(),
+        (crate::i18n::Language::Portuguese, n) => {
+            format!("{} alterações ainda não gravadas", thousands(n))
+        }
+        (crate::i18n::Language::English, 1) => "1 change not saved yet".to_string(),
+        (crate::i18n::Language::English, n) => {
+            format!("{} changes not saved yet", thousands(n))
+        }
+    }
+}
+
+/// What the button that writes the changes says.
+fn save_label(changes: usize) -> String {
+    tr!(
+        format!("Gravar {}", count(changes, "alteração", "alterações")),
+        format!("Save {}", count(changes, "change", "changes"))
+    )
+}
+
 /// The start of a text, on one line. Long values are not laid out whole.
 fn one_line(text: &str) -> String {
     let seen = text.chars().take(600);
     seen.map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Language::English};
+
+    #[test]
+    fn the_changes_are_counted_in_each_language() {
+        assert_eq!(title(1), "1 alteração ainda não gravada");
+        assert_eq!(title(2), "2 alterações ainda não gravadas");
+        assert_eq!(save_label(2), "Gravar 2 alterações");
+        with(English, || {
+            assert_eq!(title(1), "1 change not saved yet");
+            assert_eq!(title(1_000), "1,000 changes not saved yet");
+            assert_eq!(save_label(1), "Save 1 change");
+        });
+    }
 }

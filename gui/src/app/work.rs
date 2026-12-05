@@ -167,7 +167,10 @@ impl App {
                 Poll::Done(None) => {}
                 Poll::Died => {
                     self.tell(
-                        "O sistema não conseguiu mostrar a janela de arquivos.",
+                        tr!(
+                            "O sistema não conseguiu mostrar a janela de arquivos.",
+                            "The system could not show the file dialog."
+                        ),
                         true,
                     );
                 }
@@ -175,24 +178,38 @@ impl App {
         }
         match self.work.take() {
             None => {}
-            Some(Work::Open { path, mut job }) => {
-                match job.poll() {
-                    Poll::Running => self.work = Some(Work::Open { path, job }),
-                    Poll::Done(Ok(db)) => {
-                        let new = !path.exists();
-                        self.start_session(path, db);
-                        if new {
-                            self.tell("Banco novo. O arquivo é criado quando a primeira tabela for gravada.", false);
-                        }
+            Some(Work::Open { path, mut job }) => match job.poll() {
+                Poll::Running => self.work = Some(Work::Open { path, job }),
+                Poll::Done(Ok(db)) => {
+                    let new = !path.exists();
+                    self.start_session(path, db);
+                    if new {
+                        self.tell(
+                                tr!(
+                                    "Banco novo. O arquivo é criado quando a primeira tabela for gravada.",
+                                    "New database. The file is created when the first table is saved."
+                                ),
+                                false,
+                            );
                     }
-                    Poll::Done(Err(error)) => {
-                        let name = files::name(&path);
-                        self.start.look_again();
-                        self.tell(&format!("{name} não foi aberto. {error}"), true);
-                    }
-                    Poll::Died => self.tell("O banco não pôde ser aberto.", true),
                 }
-            }
+                Poll::Done(Err(error)) => {
+                    let name = files::name(&path);
+                    self.start.look_again();
+                    let told = tr!(
+                        format!("{name} não foi aberto. {error}"),
+                        format!("{name} was not opened. {error}")
+                    );
+                    self.tell(&told, true);
+                }
+                Poll::Died => self.tell(
+                    tr!(
+                        "O banco não pôde ser aberto.",
+                        "The database could not be opened."
+                    ),
+                    true,
+                ),
+            },
             Some(Work::Save {
                 tabs,
                 then,
@@ -207,7 +224,11 @@ impl App {
                 Poll::Done(done) => self.transferred(ctx, done),
                 Poll::Died => {
                     self.quit_when_done = false;
-                    self.tell(&format!("{what}: o motor parou."), true);
+                    let told = tr!(
+                        format!("{what}: o motor parou."),
+                        format!("{what}: the engine stopped.")
+                    );
+                    self.tell(&told, true);
                 }
             },
             Some(Work::Import { state, mut job }) => match job.poll() {
@@ -242,7 +263,11 @@ impl App {
                 }
                 Poll::Done(rows) => self.arranged(tab, arrangement, rows),
                 Poll::Died => {
-                    let error = "As linhas não puderam ser organizadas.".to_string();
+                    let error = tr!(
+                        "As linhas não puderam ser organizadas.",
+                        "The rows could not be arranged."
+                    )
+                    .to_string();
                     let rows = Arranged {
                         own: None,
                         rows: Err(error),
@@ -400,7 +425,10 @@ impl App {
             self.start.look_again();
         }
         self.tell(
-            "O motor parou de forma inesperada. Abra o banco de novo; o que já tinha sido gravado continua no arquivo.",
+            tr!(
+                "O motor parou de forma inesperada. Abra o banco de novo; o que já tinha sido gravado continua no arquivo.",
+                "The engine stopped unexpectedly. Open the database again; what had already been saved is still in the file."
+            ),
             true,
         );
     }
@@ -486,7 +514,11 @@ impl App {
                 let written: usize = tabs.iter().map(|(_, count)| count).sum();
                 let text = format!(
                     "{}.",
-                    count(written, "alteração gravada", "alterações gravadas")
+                    count(
+                        written,
+                        tr!("alteração gravada", "change saved"),
+                        tr!("alterações gravadas", "changes saved")
+                    )
                 );
                 self.tell(&text, false);
                 match then {
@@ -565,10 +597,17 @@ impl App {
         let before = structure.table().map(String::from);
         let after = structure.draft.name.clone();
         let told = match &before {
-            None => format!("Tabela {after} criada."),
+            None => tr!(
+                format!("Tabela {after} criada."),
+                format!("Table {after} created.")
+            ),
             Some(_) => format!(
                 "{}.",
-                plural(count, "mudança aplicada", "mudanças aplicadas")
+                plural(
+                    count,
+                    tr!("mudança aplicada", "change applied"),
+                    tr!("mudanças aplicadas", "changes applied")
+                )
             ),
         };
         self.define(
@@ -593,7 +632,10 @@ impl App {
         match session.structure_mut(tab) {
             Some(structure) if structure.draft == *draft => self.apply_structure(ctx, tab, then),
             Some(structure) if structure.is_changed() => {
-                let told = "A edição mudou depois do pedido. Confira e aplique de novo.";
+                let told = tr!(
+                    "A edição mudou depois do pedido. Confira e aplique de novo.",
+                    "The edit changed after it was asked for. Check it and apply it again."
+                );
                 self.not_defined(Some(tab), told);
             }
             // It was closed, or the changes were discarded.
@@ -616,8 +658,10 @@ impl App {
         };
         // The changes that wait are tied to the columns as they are now.
         if !session.changed_tables().is_empty() {
-            let told =
-                "Há alterações não gravadas na grade. Grave ou descarte antes de mudar a estrutura.";
+            let told = tr!(
+                "Há alterações não gravadas na grade. Grave ou descarte antes de mudar a estrutura.",
+                "There are unsaved changes in the grid. Save or discard them before changing the structure."
+            );
             return self.not_defined(change.tab, told);
         }
         let Some(mut db) = session.take_db() else {
@@ -712,7 +756,10 @@ impl App {
         };
         let (part, statements) = query.to_run(all);
         if statements.is_empty() {
-            return query.refuse("Não há comando para executar aqui.");
+            return query.refuse(tr!(
+                "Não há comando para executar aqui.",
+                "There is no statement to run here."
+            ));
         }
         let request = Request {
             statements,
@@ -753,7 +800,10 @@ impl App {
             // The changes that wait are tied to the rows as they are now.
             if !session.changed_tables().is_empty() {
                 if let Some(query) = session.query_mut(tab) {
-                    query.refuse("Há alterações não gravadas na grade. Grave ou descarte antes de executar um comando que muda o banco.");
+                    query.refuse(tr!(
+                        "Há alterações não gravadas na grade. Grave ou descarte antes de executar um comando que muda o banco.",
+                        "There are unsaved changes in the grid. Save or discard them before running a statement that changes the database."
+                    ));
                 }
                 return;
             }
@@ -811,10 +861,16 @@ fn outcome(script: &Script) -> String {
     }
     match script.steps.as_slice() {
         [step] => match &step.result {
-            Ok(Answer::Rows(rows)) => count(rows.row_count(), "linha", "linhas"),
+            Ok(Answer::Rows(rows)) => {
+                count(rows.row_count(), tr!("linha", "row"), tr!("linhas", "rows"))
+            }
             Ok(Answer::Message(text)) => text.trim_end_matches('.').to_string(),
             Err(failure) => failure.message.clone(),
         },
-        steps => count(steps.len(), "comando", "comandos"),
+        steps => count(
+            steps.len(),
+            tr!("comando", "statement"),
+            tr!("comandos", "statements"),
+        ),
     }
 }

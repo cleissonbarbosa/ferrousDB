@@ -7,13 +7,21 @@ use std::io::{self, Write};
 
 use super::{column_names, BadFile, Sheet, SheetRow};
 
-/// What can be between the fields, and what it is called.
-pub const SEPARATORS: [(char, &str); 4] = [
-    (',', "Vírgula"),
-    (';', "Ponto e vírgula"),
-    ('\t', "Tabulação"),
-    ('|', "Barra vertical"),
+/// What can be between the fields, and what it is called in Portuguese and
+/// in English. `separator_name` says it in the language of the window.
+pub const SEPARATORS: [(char, &str, &str); 4] = [
+    (',', "Vírgula", "Comma"),
+    (';', "Ponto e vírgula", "Semicolon"),
+    ('\t', "Tabulação", "Tab"),
+    ('|', "Barra vertical", "Vertical bar"),
 ];
+
+/// What a separator is called, in the language of the window. Empty for one
+/// that is not in `SEPARATORS`.
+pub fn separator_name(separator: char) -> &'static str {
+    let found = SEPARATORS.iter().find(|one| one.0 == separator);
+    found.map_or("", |&(_, portuguese, english)| tr!(portuguese, english))
+}
 
 /// Lines looked at to tell what separates the fields.
 const SEEN: usize = 30;
@@ -29,7 +37,7 @@ pub fn guess_separator(text: &str) -> char {
         (first > 1, alike * 100 / counts.len().max(1), first)
     };
     let mut best = SEPARATORS[0].0;
-    for (separator, _) in SEPARATORS {
+    for (separator, ..) in SEPARATORS {
         if score(separator) > score(best) {
             best = separator;
         }
@@ -106,13 +114,19 @@ fn records(text: &str, separator: char, most: usize) -> (Vec<Record>, Option<usi
 pub fn read(text: &str, separator: char, header: bool) -> Result<Sheet, BadFile> {
     let (mut records, open) = records(text, separator, usize::MAX);
     if let Some(line) = open {
-        return Err(BadFile::at(line, "as aspas que abrem aqui não fecham."));
+        return Err(BadFile::at(
+            line,
+            tr!(
+                "as aspas que abrem aqui não fecham.",
+                "the quotes that open here are never closed."
+            ),
+        ));
     }
     let widest = records.iter().map(|record| record.1.len()).max();
     let Some(widest) = widest else {
         return Err(BadFile {
             line: None,
-            message: "O arquivo está vazio.".to_string(),
+            message: tr!("O arquivo está vazio.", "The file is empty.").to_string(),
         });
     };
     if widest > 1 {
@@ -143,9 +157,10 @@ pub fn read(text: &str, separator: char, header: bool) -> Result<Sheet, BadFile>
             cells.pop();
         }
         if cells.len() > width {
-            let message = format!(
-                "a linha tem {} campos, e o arquivo tem {width} colunas.",
-                cells.len()
+            let fields = cells.len();
+            let message = tr!(
+                format!("a linha tem {fields} campos, e o arquivo tem {width} colunas."),
+                format!("the line has {fields} fields, and the file has {width} columns.")
             );
             return Err(BadFile::at(line, message));
         }
@@ -264,6 +279,27 @@ mod tests {
     }
 
     #[test]
+    fn what_makes_no_sense_is_told_in_english() {
+        use crate::i18n::{with, Language};
+        with(Language::English, || {
+            let say = |text: &str| read(text, ',', true).unwrap_err().to_string();
+            assert_eq!(
+                say("a,b\n1,2\n1,2,3\n"),
+                "Line 3: the line has 3 fields, and the file has 2 columns."
+            );
+            assert_eq!(
+                say("a,b\n1,\"x\n2,y\n"),
+                "Line 2: the quotes that open here are never closed."
+            );
+            assert_eq!(say(""), "The file is empty.");
+            let names: Vec<&str> = SEPARATORS.iter().map(|one| separator_name(one.0)).collect();
+            assert_eq!(names, ["Comma", "Semicolon", "Tab", "Vertical bar"]);
+        });
+        assert_eq!(separator_name(';'), "Ponto e vírgula");
+        assert_eq!(separator_name('x'), "");
+    }
+
+    #[test]
     fn the_separator_is_told_from_the_first_lines() {
         for (text, separator) in [
             ("a,b,c\n1,2,3\n", ','),
@@ -291,7 +327,7 @@ mod tests {
             Some("ção 😀"),
             Some("="),
         ];
-        for (separator, _) in SEPARATORS {
+        for (separator, ..) in SEPARATORS {
             for mark in [false, true] {
                 let style = Style {
                     separator,

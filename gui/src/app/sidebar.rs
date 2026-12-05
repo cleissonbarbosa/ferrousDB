@@ -81,6 +81,8 @@ struct Line {
 }
 
 struct Section {
+    /// Names it to the code: what its button is known by.
+    key: &'static str,
     name: &'static str,
     total: usize,
     lines: Vec<Line>,
@@ -142,8 +144,14 @@ pub fn show(
     }
     response.widget_info(|| {
         let label = match lines.get(state.at) {
-            Some(line) => format!("Objetos do banco, {}, {}", line.name, line.note),
-            None => "Objetos do banco, vazio".to_string(),
+            Some(line) => {
+                let (name, note) = (&line.name, &line.note);
+                tr!(
+                    format!("Objetos do banco, {name}, {note}"),
+                    format!("Database objects, {name}, {note}")
+                )
+            }
+            None => tr!("Objetos do banco, vazio", "Database objects, empty").to_string(),
         };
         WidgetInfo::labeled(Role::Tree, true, label)
     });
@@ -190,9 +198,9 @@ pub fn show(
                 }
                 if section.lines.is_empty() {
                     let text = if section.total == 0 {
-                        "nenhuma"
+                        tr!("nenhuma", "none")
                     } else {
-                        "nenhuma com esse nome"
+                        tr!("nenhuma com esse nome", "none with this name")
                     };
                     let (rect, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
@@ -217,9 +225,10 @@ fn sections(session: &Session, saved: &[SavedQuery], filter: &str) -> Vec<Sectio
     let in_diagram = matches!(active.map(|tab| &tab.content), Some(Content::Diagram(_)));
     let current = session.current_table().filter(|_| !in_diagram);
     let mut sections = vec![Section {
-        name: "Tabelas",
+        key: "tables",
+        name: tr!("Tabelas", "Tables"),
         total: session.tables.len(),
-        add: Some((Action::NewTable, "Nova tabela")),
+        add: Some((Action::NewTable, tr!("Nova tabela", "New table"))),
         lines: (session.tables.iter())
             .filter(|table| table.name.to_lowercase().contains(&wanted))
             .map(|table| Line {
@@ -237,13 +246,17 @@ fn sections(session: &Session, saved: &[SavedQuery], filter: &str) -> Vec<Sectio
             name: view.name.clone(),
             note: match view.of.as_slice() {
                 [] => String::new(),
-                of => format!("de {}", of.join(", ")),
+                of => {
+                    let of = of.join(", ");
+                    tr!(format!("de {of}"), format!("from {of}"))
+                }
             },
             on: session.current_view() == Some(view.name.as_str()),
         })
         .collect();
     if !views.is_empty() {
         sections.push(Section {
+            key: "views",
             name: "Views",
             total: session.views.len(),
             add: None,
@@ -252,7 +265,8 @@ fn sections(session: &Session, saved: &[SavedQuery], filter: &str) -> Vec<Sectio
     }
     if !session.indexes.is_empty() && wanted.is_empty() {
         sections.push(Section {
-            name: "Índices",
+            key: "indexes",
+            name: tr!("Índices", "Indexes"),
             total: session.indexes.len(),
             add: None,
             lines: (session.indexes.iter())
@@ -286,7 +300,12 @@ fn sections(session: &Session, saved: &[SavedQuery], filter: &str) -> Vec<Sectio
             Line {
                 object: Object::Saved(query.name.clone()),
                 name: query.name.clone(),
-                note: if changed { "alterada" } else { "" }.to_string(),
+                note: if changed {
+                    tr!("alterada", "changed")
+                } else {
+                    ""
+                }
+                .to_string(),
                 on: tab.is_some_and(|(id, _)| is_active(id)),
             }
         })
@@ -300,17 +319,18 @@ fn sections(session: &Session, saved: &[SavedQuery], filter: &str) -> Vec<Sectio
         Content::Query(query) if !is_saved(&query.saved) => Some(Line {
             object: Object::Query(tab.id),
             name: tab.name().to_string(),
-            note: "não salva".to_string(),
+            note: tr!("não salva", "unsaved").to_string(),
             on: is_active(tab.id),
         }),
         _ => None,
     }));
     if !queries.is_empty() && wanted.is_empty() {
         sections.push(Section {
-            name: "Consultas",
+            key: "queries",
+            name: tr!("Consultas", "Queries"),
             total: queries.len(),
             lines: queries,
-            add: Some((Action::NewQuery, "Nova consulta")),
+            add: Some((Action::NewQuery, tr!("Nova consulta", "New query"))),
         });
     }
     sections
@@ -327,11 +347,11 @@ fn find(ui: &mut Ui, t: &Tokens, state: &mut SidebarState) {
         .show(ui, |ui| {
             ui.visuals_mut().text_edit_bg_color = Some(t.surface);
             let field = egui::TextEdit::singleline(&mut state.filter)
-                .hint_text(RichText::new("Filtrar tabelas").color(t.muted))
+                .hint_text(RichText::new(tr!("Filtrar tabelas", "Filter tables")).color(t.muted))
                 .align(Align2::LEFT_CENTER)
                 .desired_width(f32::INFINITY)
                 .show(ui);
-            let label = "Filtrar tabelas";
+            let label = tr!("Filtrar tabelas", "Filter tables");
             field
                 .response
                 .widget_info(|| WidgetInfo::labeled(Role::SearchInput, true, label));
@@ -385,7 +405,11 @@ fn heading(ui: &mut Ui, t: &Tokens, section: &Section, add: Option<&str>) -> boo
     // A small "+" button, which says what it adds when pointed at.
     let button =
         Rect::from_center_size(pos2(rect.right() - 20.0, rect.center().y), vec2(22.0, 22.0));
-    let response = ui.interact(button, ui.scope_id().with(label), Sense::click());
+    let response = ui.interact(
+        button,
+        ui.scope_id().with(("add", section.key)),
+        Sense::click(),
+    );
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
     let hovered = response.hovered();
     if hovered {

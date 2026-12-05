@@ -276,21 +276,33 @@ pub fn show(ui: &mut Ui, tab: &mut DiagramTab, places: &mut Places) -> Option<Ac
     let t = Tokens::of(ui);
     if tab.diagram.tables.is_empty() {
         tab.id = None;
-        message(ui, t, "O diagrama aparece quando houver tabelas.");
+        message(
+            ui,
+            t,
+            tr!(
+                "O diagrama aparece quando houver tabelas.",
+                "The diagram appears when there are tables."
+            ),
+        );
         return None;
     }
     let mut action = None;
     let mut zoom = None;
     tab.settle(ui, t, places);
     toolbar(ui, t, |ui| {
-        if labeled_icon_button(ui, t, Icon::Fit, "Ajustar à janela", true)
-            .on_hover_text("Ajustar à janela (0)")
+        let fit = tr!("Ajustar à janela", "Fit to window");
+        if labeled_icon_button(ui, t, Icon::Fit, fit, true)
+            .on_hover_text(tr!("Ajustar à janela (0)", "Fit to window (0)"))
             .clicked()
         {
             tab.fit = true;
         }
-        if labeled_icon_button(ui, t, Icon::Layout, "Reorganizar", true)
-            .on_hover_text("Reorganizar tabelas automaticamente")
+        let arrange_label = tr!("Reorganizar", "Rearrange");
+        if labeled_icon_button(ui, t, Icon::Layout, arrange_label, true)
+            .on_hover_text(tr!(
+                "Reorganizar tabelas automaticamente",
+                "Rearrange tables automatically"
+            ))
             .clicked()
         {
             places.clear();
@@ -306,8 +318,8 @@ pub fn show(ui: &mut Ui, tab: &mut DiagramTab, places: &mut Places) -> Option<Ac
                 ui,
                 t,
                 Icon::Plus,
-                "Aumentar",
-                "Aumentar zoom (+)",
+                tr!("Aumentar", "Zoom in"),
+                tr!("Aumentar zoom (+)", "Zoom in (+)"),
                 tab.zoom < LARGEST,
             )
             .clicked()
@@ -328,8 +340,8 @@ pub fn show(ui: &mut Ui, tab: &mut DiagramTab, places: &mut Places) -> Option<Ac
                 ui,
                 t,
                 Icon::Minus,
-                "Diminuir",
-                "Diminuir zoom (-)",
+                tr!("Diminuir", "Zoom out"),
+                tr!("Diminuir zoom (-)", "Zoom out (-)"),
                 tab.zoom > SMALLEST,
             )
             .clicked()
@@ -432,10 +444,14 @@ pub fn show(ui: &mut Ui, tab: &mut DiagramTab, places: &mut Places) -> Option<Ac
     }
     canvas.widget_info(|| {
         let label = match selected {
-            Some(at) => format!("Diagrama, {}", told(&tab.diagram, at)),
+            Some(at) => {
+                let told = told(&tab.diagram, at);
+                tr!(format!("Diagrama, {told}"), format!("Diagram, {told}"))
+            }
             None => {
-                let tables = count(tab.diagram.tables.len(), "tabela", "tabelas");
-                format!("Diagrama, {tables}")
+                let (one, many) = tr!(("tabela", "tabelas"), ("table", "tables"));
+                let tables = count(tab.diagram.tables.len(), one, many);
+                tr!(format!("Diagrama, {tables}"), format!("Diagram, {tables}"))
             }
         };
         WidgetInfo::labeled(Role::ListBox, true, label)
@@ -446,7 +462,8 @@ pub fn show(ui: &mut Ui, tab: &mut DiagramTab, places: &mut Places) -> Option<Ac
 /// What is said of a table.
 fn told(diagram: &Diagram, at: usize) -> String {
     let table = &diagram.tables[at];
-    let columns = count(table.lines.len(), "coluna", "colunas");
+    let (one, many) = tr!(("coluna", "colunas"), ("column", "columns"));
+    let columns = count(table.lines.len(), one, many);
     let mut to: Vec<&str> = (diagram.links.iter())
         .filter(|link| link.from.0 == at)
         .map(|link| diagram.tables[link.to.0].name.as_str())
@@ -455,7 +472,10 @@ fn told(diagram: &Diagram, at: usize) -> String {
     to.dedup();
     let points = match to.as_slice() {
         [] => String::new(),
-        to => format!(", aponta para {}", to.join(", ")),
+        to => {
+            let to = to.join(", ");
+            tr!(format!(", aponta para {to}"), format!(", points to {to}"))
+        }
     };
     format!("{}, {columns}{points}", table.name)
 }
@@ -599,7 +619,10 @@ fn draw_table(painter: &Painter, t: &Tokens, table: &TableBox, rect: Rect, look:
         for index in 0..table.drawn() {
             let y = head + FOOT * zoom / 2.0 + LINE * zoom * (index as f32 + 0.5);
             if hidden > 0 && index + 1 == table.drawn() {
-                let text = format!("e mais {}", count(hidden, "coluna", "colunas"));
+                let text = tr!(
+                    format!("e mais {}", count(hidden, "coluna", "colunas")),
+                    format!("and {}", count(hidden, "more column", "more columns"))
+                );
                 inside.text(
                     pos2(left, y),
                     Align2::LEFT_CENTER,
@@ -845,6 +868,10 @@ mod tests {
         let tab = tab();
         assert_eq!(told(&tab.diagram, 1), "b, 2 colunas, aponta para a");
         assert_eq!(told(&tab.diagram, 2), "c, 1 coluna");
+        crate::i18n::with(crate::i18n::Language::English, || {
+            assert_eq!(told(&tab.diagram, 1), "b, 2 columns, points to a");
+            assert_eq!(told(&tab.diagram, 2), "c, 1 column");
+        });
         let mut places = Places::from([("gone".to_string(), (1, 1))]);
         tab.keep_place(&mut places);
         assert_eq!(places["b"], (300, 10));

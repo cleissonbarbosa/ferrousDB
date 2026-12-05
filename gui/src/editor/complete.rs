@@ -298,7 +298,11 @@ impl<'a> Context<'a> {
             Suggestion::name(&column.0, format!("{}, {}", table.name, column.1))
         };
         let table = |table: &TableNames| {
-            let kind = if table.is_view { "view" } else { "tabela" };
+            let kind = if table.is_view {
+                tr!("view", "view")
+            } else {
+                tr!("tabela", "table")
+            };
             Suggestion::name(&table.name, kind)
         };
         let only = |views: bool| (catalog.tables.iter()).filter(move |one| one.is_view == views);
@@ -318,7 +322,7 @@ impl<'a> Context<'a> {
             Wanted::Views => only(true).map(table).for_each(add),
             Wanted::Sources => catalog.tables.iter().map(table).for_each(add),
             Wanted::Indexes => (catalog.indexes.iter())
-                .map(|name| Suggestion::name(name, "índice"))
+                .map(|name| Suggestion::name(name, tr!("índice", "index")))
                 .for_each(add),
             Wanted::Columns(of) => (of.columns.iter()).map(|one| column(of, one)).for_each(add),
             Wanted::Anything => {
@@ -340,7 +344,7 @@ impl<'a> Context<'a> {
                 }
                 for name in FUNCTIONS {
                     let mut function = keyword(name.to_string(), Word::Function);
-                    function.note = "função".to_string();
+                    function.note = tr!("função", "function").to_string();
                     add(function);
                 }
                 CLAUSES.iter().map(phrase).for_each(&mut add);
@@ -891,6 +895,48 @@ mod tests {
         assert_eq!(written("clientes", Word::Name), "clientes");
         assert_eq!(written("PRIMARY", Word::Keyword), "PRIMARY");
         assert_eq!(written("COUNT", Word::Function), "COUNT(");
+    }
+
+    #[test]
+    fn what_each_word_is_follows_the_language() {
+        let mut catalog = catalog();
+        catalog.tables[1].is_view = true;
+        let notes = || {
+            let mut all = Vec::new();
+            for marked in ["SELECT * FROM |", "DROP INDEX |", "SELECT COU|"] {
+                let cursor = marked.chars().position(|c| c == '|').unwrap();
+                let found = completion(&marked.replace('|', ""), cursor, &catalog, true);
+                let items = found.map_or_else(Vec::new, |found| found.items);
+                all.extend(items.into_iter().map(|one| (one.text, one.note)));
+            }
+            all
+        };
+        let pairs = |all: &[(&str, &str)]| {
+            let pair = |(text, note): &(&str, &str)| (text.to_string(), note.to_string());
+            all.iter().map(pair).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            notes(),
+            pairs(&[
+                ("clientes", "tabela"),
+                ("pedidos", "view"),
+                ("minha tabela", "tabela"),
+                ("por_cidade", "índice"),
+                ("COUNT", "função"),
+            ])
+        );
+        crate::i18n::with(crate::i18n::Language::English, || {
+            assert_eq!(
+                notes(),
+                pairs(&[
+                    ("clientes", "table"),
+                    ("pedidos", "view"),
+                    ("minha tabela", "table"),
+                    ("por_cidade", "index"),
+                    ("COUNT", "function"),
+                ])
+            );
+        });
     }
 
     /// Everything that is offered is something the engine takes.

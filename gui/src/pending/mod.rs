@@ -81,7 +81,10 @@ pub enum RowId {
 /// positions.
 /// Why a cell of a column that the database computes is not changed.
 pub fn computed(column: &str) -> String {
-    format!("A coluna {column} é calculada pelo banco: ela não recebe valor.")
+    tr!(
+        format!("A coluna {column} é calculada pelo banco: ela não recebe valor."),
+        format!("Column {column} is computed by the database: it takes no value.")
+    )
 }
 
 pub trait StoredSource: RowSource {
@@ -391,35 +394,60 @@ impl Pending {
 /// `text` as a value of `column`, or why it is not one.
 pub fn accepted(column: &Column, text: String) -> Result<String, String> {
     let name = &column.name;
+    let given = || short(&text);
     match ValueKind::of(&column.data_type) {
         ValueKind::Text => Ok(text),
         ValueKind::Integer => match text.trim().parse::<i64>() {
             Ok(number) => Ok(number.to_string()),
-            Err(_) => Err(format!(
-                "A coluna {name} aceita só números inteiros, e não \"{}\".",
-                short(&text)
+            Err(_) => Err(tr!(
+                format!(
+                    "A coluna {name} aceita só números inteiros, e não \"{}\".",
+                    given()
+                ),
+                format!(
+                    "Column {name} takes only whole numbers, not \"{}\".",
+                    given()
+                )
             )),
         },
         ValueKind::Real => match real(&text) {
             Some(number) => Ok(number.to_string()),
-            None => Err(format!(
-                "A coluna {name} aceita só números, como 2.5, e não \"{}\".",
-                short(&text)
+            None => Err(tr!(
+                format!(
+                    "A coluna {name} aceita só números, como 2.5, e não \"{}\".",
+                    given()
+                ),
+                format!(
+                    "Column {name} takes only numbers, such as 2.5, not \"{}\".",
+                    given()
+                )
             )),
         },
         ValueKind::Blob => match bytes(&text) {
             Some(bytes) => Ok(DataType::Blob(bytes.into()).get_value()),
-            None => Err(format!(
-                "A coluna {name} aceita só bytes, como x'0AFF', e não \"{}\".",
-                short(&text)
+            None => Err(tr!(
+                format!(
+                    "A coluna {name} aceita só bytes, como x'0AFF', e não \"{}\".",
+                    given()
+                ),
+                format!(
+                    "Column {name} takes only bytes, such as x'0AFF', not \"{}\".",
+                    given()
+                )
             )),
         },
         ValueKind::Boolean => match text.trim().to_lowercase().as_str() {
             "true" => Ok("true".to_string()),
             "false" => Ok("false".to_string()),
-            _ => Err(format!(
-                "A coluna {name} aceita só true ou false, e não \"{}\".",
-                short(&text)
+            _ => Err(tr!(
+                format!(
+                    "A coluna {name} aceita só true ou false, e não \"{}\".",
+                    given()
+                ),
+                format!(
+                    "Column {name} takes only true or false, not \"{}\".",
+                    given()
+                )
             )),
         },
     }
@@ -601,6 +629,35 @@ mod tests {
         for kind in ValueKind::ALL {
             assert_eq!(ValueKind::of(kind.name()), kind);
         }
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_type_is_refused_in_english() {
+        use crate::i18n::{with, Language};
+        let column = |kind: ValueKind| Column::new("c", kind.name(), crate::grid::Align::Left);
+        let refused = |kind, text: &str| accepted(&column(kind), text.to_string()).unwrap_err();
+        with(Language::English, || {
+            assert_eq!(
+                refused(ValueKind::Integer, "1,5"),
+                "Column c takes only whole numbers, not \"1,5\"."
+            );
+            assert_eq!(
+                refused(ValueKind::Real, "dois"),
+                "Column c takes only numbers, such as 2.5, not \"dois\"."
+            );
+            assert_eq!(
+                refused(ValueKind::Blob, "0g"),
+                "Column c takes only bytes, such as x'0AFF', not \"0g\"."
+            );
+            assert_eq!(
+                refused(ValueKind::Boolean, "sim"),
+                "Column c takes only true or false, not \"sim\"."
+            );
+            assert_eq!(
+                computed("nivel"),
+                "Column nivel is computed by the database: it takes no value."
+            );
+        });
     }
 
     #[test]

@@ -46,22 +46,33 @@ pub fn is_nameless(draft: &Draft) -> bool {
 /// What the person has to know before the engine is asked.
 pub fn missing(draft: &Draft, rows: usize) -> Option<String> {
     if draft.name.trim().is_empty() {
-        return Some("Dê um nome à tabela.".to_string());
+        return Some(tr!("Dê um nome à tabela.", "Give the table a name.").to_string());
     }
     if draft.kept().next().is_none() {
-        return Some("A tabela precisa de pelo menos uma coluna.".to_string());
+        return Some(
+            tr!(
+                "A tabela precisa de pelo menos uma coluna.",
+                "The table needs at least one column."
+            )
+            .to_string(),
+        );
     }
     if draft.kept().any(|column| column.name.trim().is_empty()) {
-        return Some("Há uma coluna sem nome.".to_string());
+        return Some(tr!("Há uma coluna sem nome.", "A column has no name.").to_string());
     }
     let is_new = |column: &super::ColumnDraft| column.origin.is_none();
     let needs_value = (draft.kept())
         .find(|column| is_new(column) && (column.not_null || column.primary))
         .filter(|_| rows > 0);
     needs_value.map(|column| {
-        format!(
-            "A tabela já tem linhas, e nelas {} começa sem valor. Crie a coluna sem marcar Obrigatória nem Chave, preencha os valores e marque depois.",
-            column.name
+        let name = &column.name;
+        tr!(
+            format!(
+                "A tabela já tem linhas, e nelas {name} começa sem valor. Crie a coluna sem marcar Obrigatória nem Chave, preencha os valores e marque depois."
+            ),
+            format!(
+                "The table already has rows, and in them {name} starts with no value. Create the column without checking Required or Key, fill in the values, and check them afterwards."
+            )
         )
     })
 }
@@ -167,5 +178,35 @@ mod tests {
             draft.toggle_drop(id);
         }
         assert!(missing(&draft, 0).unwrap().contains("pelo menos uma"));
+    }
+
+    #[test]
+    fn what_is_missing_is_told_in_english() {
+        use crate::i18n::{with, Language};
+        let base = Definition::of(&shop(), "pessoas").unwrap();
+        let mut draft = Draft::of(&base);
+        with(Language::English, || {
+            let id = draft.add_column(None);
+            assert_eq!(missing(&draft, 1).as_deref(), Some("A column has no name."));
+            let column = draft.column_mut(id).unwrap();
+            column.name = "email".to_string();
+            column.not_null = true;
+            assert!(missing(&draft, 1)
+                .unwrap()
+                .starts_with("The table already has rows, and in them email starts"));
+            draft.name = " ".to_string();
+            assert_eq!(
+                missing(&draft, 0).as_deref(),
+                Some("Give the table a name.")
+            );
+            draft.name = "x".to_string();
+            for id in [1, 2, 3, 4, id] {
+                draft.toggle_drop(id);
+            }
+            assert_eq!(
+                missing(&draft, 0).as_deref(),
+                Some("The table needs at least one column.")
+            );
+        });
     }
 }
