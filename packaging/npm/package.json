@@ -19,6 +19,7 @@
   "files": [
     "index.mjs",
     "index.d.ts",
+    "runtime.mjs",
     "better_sqlite3.mjs",
     "drizzle.mjs",
     "drizzle.d.ts",
