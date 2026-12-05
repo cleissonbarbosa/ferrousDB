@@ -50,6 +50,15 @@ All for x86-64 and ARM64. Also `SHA256SUMS`, the container image
   repository to `true`. A version that was published cannot be removed, only yanked.
 - **Signatures**: no file is signed with a certificate, so macOS and Windows warn
   about the GUI when it is first opened.
+- **Homebrew**: [homebrew/ferrousdb.rb](homebrew/ferrousdb.rb) is meant for the tap
+  `cleissonbarbosa/tap`, whose repository `cleissonbarbosa/homebrew-tap` does not exist
+  yet: create it, with the formula as `Formula/ferrousdb.rb`. After each release, set the
+  formula's `version` and its four `sha256` from the release's `SHA256SUMS`.
+- **Installers**: [install.sh](install.sh) and the `cargo-binstall` metadata of
+  `crates/ferrous-cli/Cargo.toml` look for the archives by the names that `release.yml`
+  gives them, `ferrousdb-VERSION-TARGET.tar.gz` (`.zip` on Windows) under the tag
+  `vVERSION`, and for the shell in a folder of the same name. If those names change, change
+  them too.
 
 ## Here, on Linux
 
