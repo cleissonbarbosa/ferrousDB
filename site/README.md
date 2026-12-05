@@ -10,8 +10,9 @@ python3 -m http.server 8000 --directory target/github-pages
 ```
 
 Open `http://localhost:8000/`. **Try FerrousDB** fetches the same WebAssembly
-build as the npm package. The demo seeds a database in memory, previews a row
-update and reads the saved role back from the engine.
+build as the npm package. The playground runs the database in a Web Worker.
+Visitors can edit SQL, run queries, preview and apply writes, inspect the
+current rows, and reset the in-memory sample database.
 
 To publish, select **GitHub Actions** under the repository’s **Settings → Pages →
 Build and deployment → Source**. The Pages workflow builds from `main` and uploads

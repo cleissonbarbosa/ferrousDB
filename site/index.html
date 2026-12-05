@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="FerrousDB is an embedded SQL database in Rust for developers and coding agents. Preview a SQL change in your browser.">
+  <meta name="description" content="FerrousDB is an embedded SQL database in Rust for developers and coding agents. Edit, run and preview SQL in your browser.">
   <meta name="theme-color" content="#f7f1e3">
   <title>FerrousDB — Embedded SQL for coding agents</title>
   <link rel="icon" type="image/png" href="./assets/ferrousdb.png">
@@ -34,37 +34,44 @@
         </div>
       </div>
 
-      <section class="console" id="sql-preview" aria-labelledby="preview-title" tabindex="-1">
-        <h2 id="preview-title">SQL preview</h2>
-        <pre><code id="update-sql"><span class="sql-keyword">UPDATE</span> users
-<span class="sql-keyword">SET</span> role = <span class="sql-string">'guest'</span>
-<span class="sql-keyword">WHERE</span> active = <span class="sql-keyword">false</span>;</code></pre>
-        <button class="button" type="button" id="run-preview" hidden>Preview change</button>
-        <div class="preview-result" id="preview-result" hidden>
-          <table aria-label="Proposed change">
-            <thead>
-              <tr>
-                <th scope="col">Row</th>
-                <th scope="col">Before</th>
-                <th scope="col">After</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <th scope="row" id="row-name"></th>
-                <td><span class="before" id="role-before"></span></td>
-                <td><span class="after" id="role-after"></span></td>
-              </tr>
-            </tbody>
-          </table>
-          <button class="text-button" type="button" id="check-value">Check current value</button>
-          <p class="saved-role" id="saved-role" role="status"></p>
+      <section class="console" id="sql-preview" aria-labelledby="preview-title" tabindex="-1" data-state="idle">
+        <div class="console-heading">
+          <h2 id="preview-title">SQL playground</h2>
+          <span class="engine-indicator" aria-hidden="true"></span>
         </div>
-        <p class="demo-status" id="demo-status" role="status">Runs locally in this tab with sample data.</p>
-        <p class="demo-recovery" id="demo-recovery" hidden>
-          <a href="#install">Install the CLI to try the example locally</a>
-        </p>
-        <noscript><p>Enable JavaScript to run the preview, or <a href="#install">install the CLI</a>.</p></noscript>
+        <div class="playground" id="playground" hidden>
+          <div class="examples-picker" role="group" aria-label="Example statements">
+            <button type="button" data-example="update" aria-pressed="true">Update</button>
+            <button type="button" data-example="select" aria-pressed="false">Select</button>
+            <button type="button" data-example="insert" aria-pressed="false">Insert</button>
+            <button type="button" data-example="delete" aria-pressed="false">Delete</button>
+            <button type="button" data-example="hint" aria-pressed="false">Error hint</button>
+          </div>
+          <label class="editor-label" for="sql-input">SQL statement</label>
+          <textarea id="sql-input" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="sql-help" rows="4" maxlength="8000">UPDATE users
+SET role = 'guest'
+WHERE active = false;</textarea>
+          <p class="sql-help" id="sql-help">Edit one statement at a time. Writes require a preview and apply to the sample data in this tab.</p>
+          <div class="sql-actions" role="group" aria-label="SQL actions">
+            <button class="button" type="button" data-action="preview" aria-keyshortcuts="Control+Shift+Enter Meta+Shift+Enter">Preview change</button>
+            <button class="button button-outline" type="button" data-action="query" aria-keyshortcuts="Control+Enter Meta+Enter">Run query</button>
+            <button class="button button-apply" type="button" data-action="apply" disabled>Apply change</button>
+          </div>
+          <div class="sql-tools" role="group" aria-label="Sample database">
+            <button class="text-button" type="button" data-action="inspect">View current rows</button>
+            <button class="text-button" type="button" data-action="reset">Reset data</button>
+          </div>
+          <div role="status">
+            <p class="demo-status" id="demo-status">Runs locally in this tab with sample data.</p>
+            <p class="demo-hint" id="demo-hint" hidden></p>
+          </div>
+          <p class="demo-recovery" id="demo-recovery" hidden>
+            <a href="#install">Install the CLI to run these examples locally</a>
+          </p>
+          <div id="sql-result"></div>
+          <div id="current-rows"></div>
+        </div>
+        <noscript><p>Enable JavaScript to use the SQL playground, or <a href="#install">install the CLI</a>.</p></noscript>
       </section>
     </section>
 

@@ -23,9 +23,13 @@
   --cyan-light: #8cebf1;
   --coral: #ff9a84;
   --code-ink: #004f59;
+  --console-input: #231024;
   --sans: "Ferrous Sans", "Helvetica Neue", sans-serif;
   --mono: ui-monospace, "Cascadia Mono", "Liberation Mono", monospace;
   --gutter: clamp(1.25rem, 4vw, 4rem);
+  --motion-fast: 160ms;
+  --motion-enter: 420ms;
+  --motion-ease: cubic-bezier(0.2, 0.75, 0.3, 1);
 }
 
 *, *::before, *::after {
@@ -70,7 +74,7 @@ h1, h2, .brand, .button, dt, strong {
   font-weight: 900;
 }
 
-code, samp, pre, .saved-role {
+code, samp {
   font-family: var(--mono);
 }
 
@@ -202,71 +206,188 @@ h1 span {
   background: var(--cyan-light);
 }
 
-.button:disabled {
-  background: var(--light-rule);
-  cursor: wait;
+.button:disabled, .button[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .console {
-  display: flex;
-  min-height: 27.75rem;
-  flex-direction: column;
-  align-items: flex-start;
+  position: relative;
+  min-width: 0;
   padding: clamp(1.15rem, 3vw, 2.5rem);
   background: var(--console);
   color: var(--paper);
   scroll-margin-block: 1.25rem;
 }
 
+.console::before {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 3px;
+  background: var(--cyan);
+  content: "";
+  transform: scaleX(0.13);
+  transform-origin: left;
+}
+
+.console:focus-within::before, .console[data-state="busy"]::before {
+  transform: scaleX(1);
+}
+
 .console :focus-visible, .install :focus-visible {
   outline-color: var(--paper);
 }
 
-.console h2 {
-  width: 100%;
+.console-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
   padding-bottom: 0.7rem;
   border-bottom: 1px solid var(--light-rule);
+}
+
+.console-heading h2 {
   font-size: clamp(1.65rem, 3.1vw, 3rem);
   line-height: 1.04;
   letter-spacing: -0.045em;
 }
 
-.console pre {
-  width: 100%;
-  margin-block: 1.15rem 1.4rem;
-  overflow-x: auto;
-  font-size: clamp(0.86rem, 1.85vw, 1.55rem);
-  line-height: 1.48;
+.engine-indicator {
+  width: 0.62rem;
+  height: 0.62rem;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--light-rule);
 }
 
-.sql-keyword {
+.console[data-state="busy"] .engine-indicator,
+.console[data-state="ready"] .engine-indicator,
+.console[data-state="success"] .engine-indicator {
+  background: var(--cyan-light);
+}
+
+.console[data-state="error"] .engine-indicator {
+  background: var(--coral);
+}
+
+.examples-picker, .sql-actions, .sql-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.examples-picker {
+  margin-top: 1rem;
+}
+
+.examples-picker button {
+  min-height: 2.25rem;
+  padding: 0.24rem 0.6rem;
+  border: 1px solid var(--light-rule);
+  background: transparent;
+  color: var(--paper);
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+
+.examples-picker button[aria-pressed="true"] {
+  border-color: var(--cyan-light);
   color: var(--cyan-light);
 }
 
-.sql-string {
-  color: var(--coral);
+.examples-picker button:hover, .button-outline:hover {
+  background: #4e2c4d;
 }
 
-.preview-result {
+.editor-label {
+  display: block;
+  margin-block: 0.85rem 0.35rem;
+  color: #e2d1dc;
+  font-size: 0.87rem;
+}
+
+#sql-input {
+  display: block;
   width: 100%;
-  margin-top: 1.1rem;
+  min-height: 7.6rem;
+  padding: 0.8rem;
+  resize: vertical;
+  border: 1px solid var(--light-rule);
+  border-left: 3px solid var(--cyan);
+  background: var(--console-input);
+  color: var(--paper);
+  caret-color: var(--cyan-light);
+  font: 400 clamp(1rem, 1.6vw, 1.35rem)/1.45 var(--mono);
+}
+
+.sql-help, .demo-status, .demo-hint, .demo-recovery {
+  font-size: 0.9rem;
+}
+
+.sql-help {
+  margin-block: 0.55rem 0.9rem;
+  color: #e2d1dc;
+}
+
+.sql-actions .button {
+  min-height: 2.65rem;
+  padding-inline: 0.75rem;
+  font-size: 0.94rem;
+}
+
+.button-outline {
+  border: 1px solid var(--light-rule);
+  background: transparent;
+  color: var(--paper);
+}
+
+.button-apply, .button-apply:hover {
+  background: var(--cyan-light);
+}
+
+.sql-tools {
+  gap: 0.5rem 1rem;
+  margin-top: 0.2rem;
+}
+
+.result-block {
+  margin-top: 0.85rem;
+}
+
+.result-block h3 {
+  margin: 0 0 0.4rem;
+  font-size: 1rem;
+  font-weight: 900;
+}
+
+.result-block p {
+  margin-bottom: 0.4rem;
+  color: #e2d1dc;
+  font-size: 0.9rem;
+}
+
+.result-table {
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .console table {
   border-collapse: collapse;
   width: 100%;
-  font: 400 0.92rem/1.4 var(--mono);
+  font: 400 0.86rem/1.4 var(--mono);
   text-align: left;
 }
 
 .console th, .console td {
+  min-width: 3rem;
   padding: 0.42rem 0.5rem;
   border: 1px solid var(--light-rule);
+  overflow-wrap: anywhere;
 }
 
 .before, .after {
-  display: inline-block;
-  padding: 0.12em 0.35em;
   color: var(--ink);
 }
 
@@ -280,7 +401,6 @@ h1 span {
 
 .text-button {
   min-height: 2.75rem;
-  margin-block: 0.35rem;
   padding: 0;
   border: 0;
   background: transparent;
@@ -290,20 +410,25 @@ h1 span {
   text-underline-offset: 0.18em;
 }
 
-.saved-role {
-  font-size: 0.92rem;
-}
-
 .demo-status {
-  margin-top: auto;
-  padding-top: 0.9rem;
+  margin-top: 0.2rem;
   color: #e2d1dc;
-  font-size: 0.9rem;
 }
 
-.demo-recovery {
-  margin-top: 0.45rem;
-  font-size: 0.9rem;
+.console[data-state="error"] .demo-status {
+  color: var(--coral);
+}
+
+.demo-hint, .demo-recovery {
+  margin-top: 0.4rem;
+}
+
+.demo-hint {
+  color: var(--cyan-light);
+}
+
+.console noscript p {
+  margin-top: 1rem;
 }
 
 .evidence {
@@ -389,13 +514,6 @@ h1 span {
     max-width: 38rem;
   }
 
-  .console {
-    min-height: 0;
-  }
-
-  .console pre {
-    font-size: clamp(0.98rem, 3.8vw, 1.4rem);
-  }
 }
 
 @media (max-width: 34rem) {
@@ -414,5 +532,61 @@ h1 span {
     flex: 1 0 100%;
     padding: 0;
     border: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  @keyframes rise-in {
+    from {
+      opacity: 0.45;
+      transform: translateY(0.55rem);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes engine-busy {
+    50% { opacity: 0.3; }
+  }
+
+  .hero-copy h1, .hero-copy > p, .hero-copy .actions, .console {
+    animation: rise-in var(--motion-enter) var(--motion-ease) both;
+  }
+
+  .hero-copy > p {
+    animation-delay: 45ms;
+  }
+
+  .hero-copy .actions, .console {
+    animation-delay: 90ms;
+  }
+
+  .console::before {
+    transition: transform var(--motion-enter) var(--motion-ease);
+  }
+
+  .console[data-state="busy"] .engine-indicator {
+    animation: engine-busy 850ms ease-in-out 4;
+  }
+
+  .result-block, .evidence.in-view h2, .install.in-view h2 {
+    animation: rise-in var(--motion-enter) var(--motion-ease) both;
+  }
+
+  .button, .examples-picker button {
+    transition: transform var(--motion-fast) var(--motion-ease),
+      background-color var(--motion-fast) var(--motion-ease),
+      border-color var(--motion-fast) var(--motion-ease);
+  }
+
+  .button:active:not(:disabled, [aria-disabled="true"]),
+  .examples-picker button:active:not([aria-disabled="true"]) {
+    transform: translateY(2px);
   }
 }
