@@ -99,7 +99,8 @@ commit `d1c4d81`.
 
 - **Project website:** An English landing page with an in-browser WebAssembly
   playground for editing SQL, running queries and previewing changes, published
-  through GitHub Pages.
+  through GitHub Pages. The installation section links to the releases and
+  supported registries and provides copyable commands.
 
 - **Faster reads and loads.** In `ferrous-compat bench`, next to SQLite 3.54.1 and at 10,000
   orders, a `COUNT` of a range went from 9.3 times SQLite's time to 0.9, `ORDER BY ... LIMIT`
