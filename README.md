@@ -1,223 +1,191 @@
+<img src="gui/assets/icon/ferrousdb-256.png" alt="" width="88" align="right">
+
 # FerrousDB
 
-An embedded SQL database engine written in Rust with PostgreSQL-strict typing and a
-paged B+Tree + Write-Ahead Log (WAL) storage engine. Organized as a Cargo workspace:
+[![CI](https://github.com/cleissonbarbosa/ferrousDB/actions/workflows/ci.yml/badge.svg)](https://github.com/cleissonbarbosa/ferrousDB/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/cleissonbarbosa/ferrousDB?include_prereleases&label=release)](https://github.com/cleissonbarbosa/ferrousDB/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-- `ferrous_storage` ([crates/ferrous-storage/](crates/ferrous-storage)) — Format v2 paged storage engine (VFS, 4 KiB slotted pages with CRC-32C, Clock-Sweep buffer pool, binary WAL with multi-reader Snapshot Isolation & WAL-frame replication, XChaCha20-Poly1305 encryption at rest, async I/O, on-disk `TableBTree` & `IndexBTree`, persistent `SystemCatalog`)
-- `ferrous_db` (root crate) — SQL parser, cost-based planner (`ANALYZE`), Volcano streaming executor, advanced relational engine (CTEs, set ops, subqueries, window functions), optimistic MVCC (`BEGIN CONCURRENT`), CDC, Full-Text Search (BM25), Vector Search (HNSW), and public `Database` / `Connection` / `AsyncDatabase` APIs
-- `ferrousdb` ([crates/ferrous-cli/](crates/ferrous-cli)) — interactive command-line shell (`--json`, `--read-only`, `--mcp`, `--mcp-config`, `--pgwire`, `--from-sqlite`, safety limits, `.preview`, `.history`, `.undo`, `.restore`, `.branch`, `.diff`, `.import-sqlite`)
-- `ferrous_mcp` ([crates/ferrous-mcp/](crates/ferrous-mcp)) — Model Context Protocol (MCP `2026-07-28` stateless & legacy) stdio server
-- `ferrous_pgwire` ([crates/ferrous-pgwire/](crates/ferrous-pgwire)) — zero-dependency PostgreSQL Wire Protocol v3 server (`ferrousdb --pgwire 127.0.0.1:5432`)
-- `ferrous_ffi` ([crates/ferrous-ffi/](crates/ferrous-ffi)) — stable C-ABI (`cdylib`/`staticlib`) with `include/ferrousdb.h` and Python PEP 249 DB-API 2.0 + LangGraph `FerrousSaver` package ([packaging/python/](packaging/python))
-- `ferrous_wasm` ([crates/ferrous-wasm/](crates/ferrous-wasm)) — `wasm32-unknown-unknown` runtime, browser OPFS/IndexedDB bridge, and npm package with `better-sqlite3`-compatible persistence & Drizzle ORM adapter ([packaging/npm/](packaging/npm))
-- `ferrousdb-gui` ([gui/](gui)) — desktop client with its interface in Portuguese
+FerrousDB is an embedded SQL database written in Rust. It reads SQLite's dialect of SQL
+with strict column types, and keeps each database in one file plus a write-ahead log.
 
-> [!NOTE]
-> **Status: Early Beta (Pre-1.0).** FerrousDB's Format v2 storage engine is tested continuously with deterministic power-loss/torn-write simulation (DST), libFuzzer targets, and 724 differential SQLite compatibility tests (`0` crashes). APIs and minor on-disk metadata extensions may still evolve before `1.0`.
+It is built to be used by coding agents such as Claude Code, Codex and Cursor, not only
+by people. An error names the closest table or column and says what to write instead. A
+change can be previewed before it is written and undone after. Limits such as "no
+`DELETE` without `WHERE`" are checked by the engine, so they hold whatever the client.
 
-## Why FerrousDB for AI Agents & Local-First Apps
+There are only pre-releases so far: the file format and the APIs can still change.
 
-```sh
-# 1. Import an existing SQLite database in one command
-ferrousdb --from-sqlite app.sqlite app.ferrous
-
-# 2. Preview a risky change before it touches disk, with engine-enforced guardrails
-ferrousdb --require-where --no-drop --max-rows 100 app.ferrous
-sql> .preview UPDATE users SET role = 'member' WHERE active = false;
+```text
+$ ferrousdb --require-where app.ferrous
+sql> CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, role TEXT, active BOOLEAN);
+Table 'users' created successfully
+sql> INSERT INTO users VALUES (1, 'Ann', 'admin', true), (2, 'Bob', 'member', false);
+2 row(s) inserted into table 'users'
+sql> SELECT nme FROM users;
+Error: Column 'nme' not found
+Hint: Did you mean 'name'?
 sql> DELETE FROM users;
-Error: Limit exceeded: DELETE without WHERE is disallowed by connection limits
-Hint: Add a WHERE clause to restrict affected rows, or re-open without --require-where.
-
-# 3. Experiment on an isolated branch, inspect the diff, and 3-way merge back to main
-sql> .branch create migration-test
-sql> .branch switch migration-test
-sql> ALTER TABLE users ADD COLUMN verified BOOLEAN DEFAULT FALSE;
-sql> .diff main migration-test
-sql> .branch switch main
-sql> .branch merge migration-test --preview
-sql> .branch merge migration-test
-
-# 4. Inspect audited writes and surgically undo mistakes step-by-step
-sql> .history 10
+Error: Execution limit exceeded: DELETE without WHERE is disallowed by connection limits
+Hint: Add a WHERE clause to restrict which rows are modified, or relax allow_unfiltered_write if a full-table mutation is intended.
+sql> .preview UPDATE users SET role = 'guest' WHERE active = false
+Preview: 1 row change(s), 0 schema change(s)
+  ROW: {"op":"update","table":"users","row_id":2,"old":[2,"Bob","member",false],"new":[2,"Bob","guest",false]}
+sql> UPDATE users SET role = 'guest' WHERE active = false;
+1 row(s) updated in table 'users'
 sql> .undo 1
-
-# 5. Connect any PostgreSQL client/ORM (psql, DBeaver, Drizzle, Prisma, SQLAlchemy)
-ferrousdb --pgwire 127.0.0.1:5432 app.ferrous
+Undid back to before step #4: UPDATE users SET role = 'guest' WHERE active = false
 ```
-
-## Features
-
-- **Tables:** `CREATE`, `ALTER` and `DROP TABLE`, with `NOT NULL`, `UNIQUE`,
-  `PRIMARY KEY`, `CHECK`, `DEFAULT` and `REFERENCES` (with `CASCADE` and `SET NULL`). The types
-  are `INTEGER`, `REAL`, `TEXT`, `BOOLEAN`, `BLOB`, and `VECTOR`.
-- **Triggers:** `AFTER INSERT`, `UPDATE` or `DELETE`, for each row.
-- **Views:** `CREATE` and `DROP VIEW`. They are read-only.
-- **Data:** `INSERT` of one or many rows, `INSERT OR IGNORE`, `INSERT OR REPLACE` / `REPLACE INTO`,
-  `INSERT ... ON CONFLICT (...) DO NOTHING | DO UPDATE SET ...` (`excluded.<col>`), `UPDATE`,
-  `DELETE`, `RETURNING`, `NULL`, and generated columns (`GENERATED ALWAYS AS (...)`, `STORED` or `VIRTUAL`).
-- **Queries:** `JOIN`, `LEFT JOIN`, `RIGHT JOIN`, `FULL OUTER JOIN` and `CROSS JOIN`, `WHERE`,
-  `DISTINCT`, `GROUP BY`, `HAVING`, `ORDER BY` (with `COLLATE`), `LIMIT`, `OFFSET`, `COUNT`,
-  `SUM`, `AVG`, `TOTAL`, `MIN`, `MAX`, `GROUP_CONCAT`, `STRING_AGG`, `rowid`, CTEs
-  (`WITH` and `WITH RECURSIVE`), set operations (`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`),
-  uncorrelated & correlated subqueries (`FROM (SELECT ...)`, `IN (SELECT ...)`, `EXISTS`, scalar),
-  and window functions (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`,
-  window `SUM`/`COUNT`/`AVG`/`MIN`/`MAX`).
-- **Expressions:** arithmetic, the bits of numbers, `||`, `LIKE`, `GLOB`, `IS`, `IN`, `BETWEEN`,
-  `COLLATE`, `CASE`, `CAST`, `->` and `->>`, SQLite's functions of text (`TRIM`, `INSTR`,
-  `PRINTF`, ...), numbers (`ROUND`, `MOD`, ...), dates (`DATE`, `STRFTIME`, ...) and JSON
-  (`JSON_OBJECT`, `JSON_EXTRACT`, ...), plus Full-Text (`FTS_MATCH` with prefix `*` & `-negation`,
-  `FTS_SCORE`) and Vector (`VEC`, `VEC_DIMS`, `VEC_NORM`, `VEC_COSINE_DISTANCE`, `VEC_L2_DISTANCE`,
-  `VEC_DOT`) functions.
-- **Transactions & Concurrency:** `BEGIN`, `BEGIN CONCURRENT` (paged optimistic MVCC with
-  First-Committer-Wins conflict detection), `COMMIT`, `ROLLBACK` and named savepoints.
-- **Indexes, Maintenance & Optimizer:** `CREATE [UNIQUE] INDEX` (single & composite),
-  `CREATE FULLTEXT INDEX` (persisted zero-row-fetch BM25 inverted index), `CREATE VECTOR INDEX`
-  (incremental binary per-node HNSW graph with cosine/L2 metrics), `ANALYZE` statistics,
-  `VACUUM`, `PRAGMA` introspection (`table_info`, `index_list`, `user_version`, `journal_mode`,
-  `integrity_check`, `foreign_key_check`), virtual `sqlite_schema`/`sqlite_master`, cost-based
-  query planner (streaming scans, paged Hash/Index joins, Top-N heap, FTS & HNSW KNN routing),
-  and `EXPLAIN QUERY PLAN`.
-- **Security, Replication & Async:** transparent XChaCha20-Poly1305 encryption at rest
-  (`Database::open_encrypted`), bounded Change Data Capture (`Database::subscribe_cdc` /
-  `subscribe_cdc_bounded`), physical WAL frame replication (`export_wal_frames_since` /
-  `apply_wal_frames`), pluggable `DynVfsBackend` (`Database::open_with_vfs`), and runtime-agnostic
-  `AsyncDatabase` + `AsyncVfs`.
-- **AI-Agent Safety & Tooling:** structured `Diagnostic` (`code`, `location`, actionable `hint`, Levenshtein `suggestions`, 100% hint coverage on *Not supported* SQLite refusals), NDJSON `--json` & `--read-only` CLI modes, MCP stdio server (`ferrousdb --mcp`), PostgreSQL v3 wire server (`ferrousdb --pgwire`), pure-Rust SQLite 3 importer (`--from-sqlite` / `.import-sqlite`), engine-enforced `ExecutionLimits` (`--require-where`, `--no-drop`, `--no-write`, `--no-schema`, `--max-rows`), savepoint `preview` with volatile-function detection, step-level audit trail (`PRAGMA audit_log`, `.history`, `.undo`, MCP `history`/`undo`), Format v2 restore points, `.branch` / `.diff` / `.branch merge` (3-way conflict detection) + page-level `CowOverlayVfs` (`Database::open_cow_branch`), hybrid FTS + Vector RRF search (`Connection::hybrid_search`), [llms.txt](llms.txt), and Agent Skill ([skills/ferrousdb/SKILL.md](skills/ferrousdb/SKILL.md)).
-- **Ecosystem & Library:** C-ABI (`crates/ferrous-ffi`), Python PEP 249 DB-API 2.0 + LangGraph `FerrousSaver` ([packaging/python](packaging/python)), paged WebAssembly runtime (`crates/ferrous-wasm`) & npm package with `better-sqlite3`-style persistence & Drizzle ORM adapter ([packaging/npm](packaging/npm)), Homebrew formula ([packaging/homebrew/ferrousdb.rb](packaging/homebrew/ferrousdb.rb)), curl installer ([packaging/install.sh](packaging/install.sh)), and `cargo-binstall` metadata.
-- **GUI:** grid to sort, filter and edit rows, with changes reviewed as SQL before they
-  are written; SQL editor; schema editor and diagram; views; import and export of CSV,
-  JSON and SQL.
-
-Not supported: `NATURAL JOIN`, `BEFORE` and `INSTEAD OF` triggers, exact decimal types,
-table-valued functions in `FROM` such as `json_each`, local time (`localtime`), `CREATE TEMP TABLE`,
-and schemas or attached databases (`other.t`). Each is refused with an error.
-[docs/compat.md](docs/compat.md) shows the results of the SQLite compatibility suite.
 
 ## Install
 
-Each [release](https://github.com/cleissonbarbosa/FerrousDB/releases) has the shell and
-the GUI for x86-64 and ARM64. Until `0.1.0-rc.1` is out, [build from source](#build).
+Each [release](https://github.com/cleissonbarbosa/ferrousDB/releases) has the shell
+(`ferrousdb`) and the desktop app (`ferrousdb-gui`) for x86-64 and ARM64: `.deb`, `.rpm`
+and `.tar.gz` for Linux, `.tar.gz` and `.dmg` for macOS, `.zip` for Windows. The files
+are not signed, so macOS and Windows warn the first time the desktop app opens.
+`gh attestation verify FILE --repo cleissonbarbosa/ferrousDB` checks that a file was
+built by this repository's release workflow.
 
-| System | Shell | GUI |
-|--------|-------|-----|
-| Linux | `.deb`, `.rpm`, `.tar.gz` | `.deb`, `.rpm`, `.tar.gz` |
-| macOS | `.tar.gz` | `.dmg` |
-| Windows | `.zip` | `.zip` |
-
-The files are not signed, so macOS and Windows warn when the GUI is first opened. Check
-where a file came from with `gh attestation verify FILE --repo cleissonbarbosa/FerrousDB`.
-
-The shell is also a container image. Pre-releases have no `latest`, so name the version:
+While there are only pre-releases, `cargo install` and Docker need a version. Put the one
+on the release badge above in place of `VERSION`, without the `v`:
 
 ```sh
-docker run --rm -it --volume ferrousdb:/data ghcr.io/cleissonbarbosa/ferrousdb:0.1.0-rc.1
+cargo install ferrous_cli --version VERSION    # installs ferrousdb
+docker run --rm -it -v ferrousdb:/data ghcr.io/cleissonbarbosa/ferrousdb:VERSION app.ferrous
 ```
 
-## Build
-
-Needs Rust 1.89 for the library and the shell, and 1.95 for the GUI.
+As a library:
 
 ```sh
-cargo build --release                # target/release/ferrousdb
-cargo test --locked
-
-cd gui
-cargo build --release                # gui/target/release/ferrousdb-gui
-cargo test --locked --lib
+cargo add ferrous_db            # Rust
+npm install @ferrousdb/wasm     # JavaScript, through WebAssembly
+pip install --pre ferrousdb     # Python, through the C ABI
 ```
 
-## Run the REPL
+The Python package does not include the C library yet. Build it with
+`cargo build --release -p ferrous_ffi` from this repository and set `FERROUS_FFI_LIB` to
+the `libferrous_ffi` file in `target/release/`.
 
-```sh
-ferrousdb data.ferrous                        # reads statements from the terminal or a pipe
-ferrousdb data.ferrous -c "SELECT * FROM t"   # runs one and exits
-```
-
-```sql
-CREATE TABLE people (id INTEGER PRIMARY KEY, name VARCHAR(10) NOT NULL, age INT, active BOOLEAN);
-INSERT INTO people VALUES (1, 'Ann', 31, true), (2, 'Bob', NULL, false);
-INSERT INTO people (id, name) VALUES (3, 'Cy');
-SELECT name, age FROM people WHERE age > 10 OR age IS NULL ORDER BY age;
-```
-
-```text
-Table 'people' created successfully
-2 row(s) inserted into table 'people'
-Data inserted into table 'people' successfully
-name |  age
------+-----
-Bob  | NULL
-Cy   | NULL
-Ann  |   31
-(3 rows)
-```
-
-`.help` lists the dot commands: `.analyze`, `.checkpoint`, `.tables`, `.schema`, `.indexes`, `.read`, `.exit`.
-
-## Run the GUI
-
-```sh
-ferrousdb-gui data.ferrous
-```
-
-## Use it as a library
-
-```toml
-[dependencies]
-ferrous_db = { path = "/path/to/FerrousDB" }
-```
+## Use it from Rust
 
 ```rust
 use ferrous_db::{params, Database, Output};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let db = Database::open("example.ferrous")?; // or Database::in_memory()
+    let db = Database::open("app.ferrous")?; // or Database::in_memory()
     let mut conn = db.connect();
 
     conn.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT)")?;
-    // Values for `?` are never read as SQL, whatever is in them. `None` is NULL.
-    conn.execute_with(
-        "INSERT INTO users VALUES (?, ?), (?, ?)",
-        params![1, "Ann", 2, "Bob; --"],
-    )?;
+    // Values for `?` are bound after the SQL is split into tokens, so they are never read as SQL.
+    conn.execute_with("INSERT INTO users VALUES (?, ?), (?, ?)", params![1, "Ann", 2, "Bob; --"])?;
 
-    if let Output::Rows(result) = conn.execute("SELECT * FROM users WHERE id > 1")? {
-        println!("{:?}", result.rows); // [[Some(Integer(2)), Some(Text("Bob; --"))]]
+    if let Output::Rows(result) = conn.execute("SELECT name FROM users WHERE id > 1")? {
+        println!("{:?}", result.rows); // [[Some(Text("Bob; --"))]]
     }
     Ok(())
 }
 ```
 
-## Coming from SQLite
+## Performance next to SQLite
 
-`ferrous-compat`, in [compat/](compat), runs the same SQL in SQLite and in FerrousDB:
+`ferrous-compat bench` runs the same tables and statements in SQLite and in FerrousDB,
+on files, with each statement prepared once. These are the times at 100,000
+orders and 10,000 customers. A ratio below 1× means FerrousDB took less time.
+
+| Operation | SQLite | FerrousDB | Ratio |
+|---|---:|---:|---:|
+| Load every row, in one transaction | 115.1 ms | 502.3 ms | 4.4× |
+| `SELECT` one row by its key | 10 µs | 10 µs | 1.0× |
+| `SELECT` the rows of an indexed value | 32 µs | 34 µs | 1.0× |
+| `COUNT` the rows in a range | 3.6 ms | 2.9 ms | 0.8× |
+| `ORDER BY`, `LIMIT 10` | 4.5 ms | 4.1 ms | 0.9× |
+| `GROUP BY` | 24.1 ms | 9.3 ms | 0.4× |
+| `JOIN` and `GROUP BY` | 41.3 ms | 19.0 ms | 0.5× |
+| `INSERT` one row, outside a transaction | 1.3 ms | 599 µs | 0.5× |
+| `UPDATE` one row by its key, outside a transaction | 1.4 ms | 565 µs | 0.4× |
+| `DELETE` one row by its key, outside a transaction | 1.2 ms | 554 µs | 0.4× |
+| Open the file and count the rows | 434 µs | 71 µs | 0.2× |
+
+- Each time is the median of 21 runs, and of 3 for the load. Measured on 2026-12-04 at
+  commit `4f871be`, against the SQLite that `compat/` builds, on Linux with an AMD Ryzen 5
+  5600G and an NVMe SSD (ext4).
+- SQLite ran with its defaults, a rollback journal and `synchronous = FULL`, and with
+  foreign keys on, as FerrousDB always has them. FerrousDB commits through its
+  write-ahead log, so the single-row writes compare two ways of journaling. SQLite in WAL
+  mode was not measured.
+- Loading many rows is where FerrousDB is furthest behind: 2.3× SQLite's time at 1,000
+  orders, 3.9× at 10,000 and 4.4× at 100,000.
+
+To run it yourself: `cd compat && cargo run --release -- bench --full`.
+
+## SQL compatibility
+
+The compatibility suite runs each of its statements in SQLite and in FerrousDB and
+compares the rows, the counts and the tables after each. On 2026-12-04 it had 724: 573
+gave the same result and 12 more differed only in column names. 95 were refused: 38 used
+something FerrousDB does not support, and 57 broke a rule FerrousDB is stricter about,
+such as storing text in an `INTEGER` column. 37 gave another result, 7 ran in FerrousDB
+where SQLite refuses them, and none crashed. [docs/compat.md](docs/compat.md) has every
+statement, with the current counts, and a test writes it again from the suite.
+
+Not supported, and refused with an error that says so: `NATURAL JOIN`, `BEFORE` and
+`INSTEAD OF` triggers, exact decimal types, functions in `FROM` such as `json_each`,
+local time (`'localtime'`), `ATTACH` and schema names (`main.t`).
+
+## For agents and tools
+
+- `ferrousdb --mcp app.ferrous` runs an MCP server over stdio. `ferrousdb --mcp-config claude`
+  prints the command that registers it (also `codex`, `cursor`, `gemini` or `all`); it
+  edits no file.
+- `--json` prints one JSON object per statement.
+- `--read-only`, `--no-write`, `--no-schema`, `--no-drop`, `--require-where` and
+  `--max-rows N` set limits on the connection, which the engine enforces.
+- `.preview` shows what a statement would change without keeping it. `.history` lists the
+  last writes, `.undo` goes back before one of them, and `.restore` saves and returns to
+  named restore points. `.branch` and `.diff` try a change on a branch of the database
+  that can be merged or thrown away.
+- `--from-sqlite shop.sqlite` copies the tables, rows, indexes, views and triggers of a
+  SQLite file into the database.
+- `--pgwire 127.0.0.1:5432` serves the database over the PostgreSQL wire protocol (v3).
+- [llms.txt](llms.txt) and [skills/ferrousdb/SKILL.md](skills/ferrousdb/SKILL.md) describe
+  the SQL for a model. A test keeps `llms.txt` in step with the SQL reference.
+
+## Desktop app
+
+`ferrousdb-gui app.ferrous` opens a window for browsing and editing tables, running SQL,
+changing the schema, and importing or exporting CSV, JSON and SQL. Edits in the grid are
+shown as SQL and written only when confirmed. The interface is in Portuguese.
+
+![The desktop app with a table of customers open](gui/tests/snapshots/dados-claro.png)
+
+## Build from source
+
+Use a recent stable Rust. The oldest one the library and the shell build with is
+`rust-version` in [Cargo.toml](Cargo.toml); the desktop app needs a newer one.
 
 ```sh
-cd compat
-cargo run --release -- import shop.sqlite shop.ferrous   # copies a database, and lists what was refused
-cargo run --release -- run script.sql                    # lists the statements that are not the same
-cargo run --release -- bench                             # times the same work in both
-cargo run --release -- random                            # random statements in both: each kind of difference, cut down
+cargo build --release --locked                # target/release/ferrousdb
+cargo test --locked
+cd gui && cargo build --release --locked      # gui/target/release/ferrousdb-gui
 ```
 
-## Good to know
-
-- **Paged storage + WAL (Format v2):** Data and indexes live in 4 KiB slotted B+Tree pages
-  protected by per-page CRC-32C checksums. Writes append only modified pages to `<name>.wal`
-  and checkpoint back into the main file automatically (`CheckpointMode::Passive` / `Truncate`).
-- **Concurrency:** `Database` is `Clone + Send + Sync` and supports multiple concurrent
-  `Connection` readers with Snapshot Isolation alongside a single serialized writer.
-- **Format versioning:** Format v2 replaces legacy v1 files. Earlier format versions are
-  refused cleanly and left untouched.
-- **Indexes:** Single-column indexes, `PRIMARY KEY` and `UNIQUE` indexes are persisted on disk
-  and used for equality, range scans, joins, `COUNT(*)`, and `ORDER BY ... LIMIT`. `EXPLAIN QUERY PLAN`
-  shows the chosen access path.
-- `VARCHAR(n)` does not limit the length. `INTEGER` and `REAL` are 64-bit.
+| Path | Crate | |
+|---|---|---|
+| `src/` | `ferrous_db` | SQL engine and public API |
+| `crates/ferrous-storage/` | `ferrous_storage` | Pages, B+trees, write-ahead log, encryption |
+| `crates/ferrous-cli/` | `ferrous_cli` | The `ferrousdb` shell |
+| `crates/ferrous-mcp/` | `ferrous_mcp` | MCP server |
+| `crates/ferrous-pgwire/` | `ferrous_pgwire` | PostgreSQL wire protocol server |
+| `crates/ferrous-ffi/` | `ferrous_ffi` | C ABI ([`include/ferrousdb.h`](crates/ferrous-ffi/include/ferrousdb.h)) |
+| `crates/ferrous-wasm/` | `ferrous_wasm` | WebAssembly build |
+| `gui/` | `ferrous_gui` | Desktop app |
+| `compat/` | `ferrous_compat` | Comparison with SQLite: cases, importer, benchmark, random statements |
+| `fuzz/` | `ferrous_fuzz` | Fuzz targets |
 
 ## Documentation
 
 - [SQL reference](docs/sql.md)
-- [FerrousDB and SQLite](docs/compat.md), statement by statement
+- [FerrousDB and SQLite, statement by statement](docs/compat.md)
 - [Changelog](CHANGELOG.md)
 - [Making a release](packaging/README.md)
 
