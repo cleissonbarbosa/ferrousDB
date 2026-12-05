@@ -19,10 +19,24 @@ ferrous_pgwire.workspace = true
 serde_json.workspace = true
 sqlparser.workspace = true
 
+# Where `cargo binstall ferrous_cli` finds the shell: the archives of the GitHub release,
+# as release.yml names them. Each holds a folder of its own name, with the shell in it.
 [package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/ferrousdb-v{ version }-{ target }{ archive-suffix }"
-bin-dir = "ferrousdb{ binary-ext }"
+pkg-url = "{ repo }/releases/download/v{ version }/ferrousdb-{ version }-{ target }{ archive-suffix }"
+bin-dir = "ferrousdb-{ version }-{ target }/ferrousdb{ binary-ext }"
 pkg-fmt = "tgz"
 
+# Linux has only builds linked to musl, which run on any distribution.
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/ferrousdb-{ version }-x86_64-unknown-linux-musl{ archive-suffix }"
+bin-dir = "ferrousdb-{ version }-x86_64-unknown-linux-musl/ferrousdb{ binary-ext }"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/ferrousdb-{ version }-aarch64-unknown-linux-musl{ archive-suffix }"
+bin-dir = "ferrousdb-{ version }-aarch64-unknown-linux-musl/ferrousdb{ binary-ext }"
+
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
 pkg-fmt = "zip"

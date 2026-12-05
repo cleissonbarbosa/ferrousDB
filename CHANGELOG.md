@@ -432,6 +432,17 @@ commit `d1c4d81`.
 
 ### Fixed
 
+- No way to install the shell from a release found its files. `packaging/install.sh`, the
+  Homebrew formula and the `cargo-binstall` metadata of `ferrous_cli` asked for
+  `ferrousdb-v0.1.0-rc.4-x86_64-unknown-linux-gnu.tar.gz`, and a release has
+  `ferrousdb-0.1.0-rc.4-x86_64-unknown-linux-musl.tar.gz`, with the shell in a folder of
+  that name. `install.sh` also stopped before downloading anything while every release is a
+  pre-release, because GitHub then has no latest release: it now installs the newest release
+  that is not a pre-release or, while there is none, the newest pre-release, and checks the
+  archive against the release's `SHA256SUMS` first. `cargo binstall ferrous_cli` finds the
+  files from the next version published to crates.io. The formula is at 0.1.0-rc.4, with the
+  checksums of its files; the tap it is meant for, `cleissonbarbosa/homebrew-tap`, does not
+  exist yet.
 - A statement whose `RETURNING` could not be read or computed told its error after its rows
   were written, and they stayed: `INSERT INTO t VALUES (10, 'j', 100) RETURNING id, nope` gave
   `Column 'nope' not found` and left the row in `t`. So did an `UPDATE`, a `DELETE` and an
