@@ -16,7 +16,7 @@ change can be previewed before it is written and undone after. Limits such as "n
 
 There are only pre-releases so far: the file format and the APIs can still change.
 
-```text
+```sh
 $ ferrousdb --require-where app.ferrous
 sql> CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, role TEXT, active BOOLEAN);
 Table 'users' created successfully
