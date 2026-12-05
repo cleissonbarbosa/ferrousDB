@@ -153,7 +153,10 @@ local time (`'localtime'`), `ATTACH` and schema names (`main.t`).
 changing the schema, and importing or exporting CSV, JSON and SQL. Edits in the grid are
 shown as SQL and written only when confirmed. The interface is in Portuguese.
 
-![The desktop app with a table of customers open](gui/tests/snapshots/dados-claro.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="gui/tests/snapshots/sql-escuro.png">
+  <img src="gui/tests/snapshots/sql-claro.png" width="840" alt="A SQL query that selects the customers whose name contains 'claro' and orders them by name.">
+</picture>
 
 ## Build from source
 
