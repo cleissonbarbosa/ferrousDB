@@ -486,10 +486,144 @@ h1 span {
 }
 
 .install p {
-  padding-inline-start: clamp(1rem, 2.8vw, 2.1rem);
-  border-inline-start: 1px solid var(--light-rule);
   color: #e2d1dc;
   font-size: 0.94rem;
+}
+
+.install .release-note {
+  padding-inline-start: clamp(1rem, 2.8vw, 2.1rem);
+  border-inline-start: 1px solid var(--light-rule);
+}
+
+.native-downloads {
+  margin-block: clamp(2.4rem, 5vw, 4rem);
+}
+
+.install h3 {
+  margin: 0 0 0.45rem;
+  font-size: clamp(1.55rem, 3.2vw, 2.6rem);
+  font-weight: 900;
+  line-height: 1.1;
+  letter-spacing: -0.035em;
+}
+
+.platform-packages, .install-catalog {
+  display: grid;
+}
+
+.platform-packages {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-top: 1.1rem;
+  border-block: 1px solid var(--light-rule);
+}
+
+.platform-packages > div {
+  padding: 0.85rem 1rem;
+}
+
+.platform-packages > div + div {
+  border-inline-start: 1px solid var(--light-rule);
+}
+
+.platform-packages dd {
+  margin-top: 0.25rem;
+  color: #e2d1dc;
+  font-size: 0.92rem;
+}
+
+.install-catalog {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(2rem, 5vw, 4.5rem);
+}
+
+.install-method {
+  padding-block: 1rem;
+  border-top: 1px solid var(--light-rule);
+}
+
+.install-method h4 {
+  margin: 0 0 0.25rem;
+  font-size: 1.17rem;
+  font-weight: 900;
+}
+
+.install-method a, .install-details a {
+  color: var(--cyan-light);
+}
+
+.install-command {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.5rem;
+  margin-top: 0.7rem;
+  padding: 0.6rem 0.65rem 0.6rem 0.8rem;
+  border-inline-start: 2px solid var(--cyan);
+  background: var(--console-input);
+}
+
+.install-command pre {
+  min-width: 0;
+  align-self: center;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 400 0.87rem/1.5 var(--mono);
+}
+
+.copy-command {
+  min-height: 2rem;
+  padding: 0.25rem 0.55rem;
+  border: 1px solid var(--light-rule);
+  background: transparent;
+  color: var(--paper);
+  cursor: pointer;
+  font-size: 0.82rem;
+}
+
+.copy-command:hover {
+  border-color: var(--cyan-light);
+  color: var(--cyan-light);
+}
+
+.install-extras {
+  margin-top: 1.25rem;
+  border-block: 1px solid var(--light-rule);
+}
+
+.install-extras > details + details {
+  border-top: 1px solid var(--light-rule);
+}
+
+.install-details summary {
+  padding-block: 0.65rem;
+  cursor: pointer;
+  font-weight: 900;
+}
+
+.install-details[open] {
+  padding-bottom: 0.85rem;
+}
+
+.install-details .install-command + p {
+  margin-top: 0.65rem;
+}
+
+.crate-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  margin: 0.25rem 0 0;
+  padding-inline-start: 1.2rem;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 .site-footer {
@@ -514,6 +648,9 @@ h1 span {
     max-width: 38rem;
   }
 
+  .install-catalog {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 34rem) {
@@ -528,10 +665,23 @@ h1 span {
     border: 0;
   }
 
-  .install p {
+  .install .release-note {
     flex: 1 0 100%;
     padding: 0;
     border: 0;
+  }
+
+  .platform-packages {
+    grid-template-columns: 1fr;
+  }
+
+  .platform-packages > div {
+    padding-inline: 0;
+  }
+
+  .platform-packages > div + div {
+    border-inline-start: 0;
+    border-top: 1px solid var(--light-rule);
   }
 }
 
@@ -579,14 +729,15 @@ h1 span {
     animation: rise-in var(--motion-enter) var(--motion-ease) both;
   }
 
-  .button, .examples-picker button {
+  .button, .examples-picker button, .copy-command {
     transition: transform var(--motion-fast) var(--motion-ease),
       background-color var(--motion-fast) var(--motion-ease),
       border-color var(--motion-fast) var(--motion-ease);
   }
 
   .button:active:not(:disabled, [aria-disabled="true"]),
-  .examples-picker button:active:not([aria-disabled="true"]) {
+  .examples-picker button:active:not([aria-disabled="true"]),
+  .copy-command:active {
     transform: translateY(2px);
   }
 }

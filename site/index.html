@@ -9,6 +9,7 @@
   <link rel="icon" type="image/png" href="./assets/ferrousdb.png">
   <link rel="stylesheet" href="./styles.css">
   <script type="module" src="./demo.mjs"></script>
+  <script type="module" src="./install.mjs"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -30,7 +31,7 @@
         <p>An embedded SQL database in Rust for developers and coding agents.</p>
         <div class="actions">
           <a class="button" id="try-demo" href="#sql-preview">Try FerrousDB</a>
-          <a href="#install">Install the CLI</a>
+          <a href="#install">Install FerrousDB</a>
         </div>
       </div>
 
@@ -98,10 +99,139 @@ WHERE active = false;</textarea>
       <div class="frame">
         <h2 id="install-title">Run it locally.</h2>
         <div class="actions">
-          <a class="button" href="https://github.com/cleissonbarbosa/ferrousDB/releases">Download the CLI</a>
+          <a class="button" href="https://github.com/cleissonbarbosa/ferrousDB/releases">Download CLI or desktop app</a>
           <a href="https://github.com/cleissonbarbosa/ferrousDB/blob/main/docs/sql.md">Read the SQL docs</a>
-          <p>Pre-release. APIs and the file format may change.</p>
+          <p class="release-note">Pre-release examples use <a href="https://github.com/cleissonbarbosa/ferrousDB/releases/tag/v0.1.0-rc.4">v0.1.0-rc.4</a>. APIs and the file format may change.</p>
         </div>
+
+        <section class="native-downloads" aria-labelledby="native-title">
+          <h3 id="native-title">Native downloads</h3>
+          <p>GitHub Releases offers the CLI and desktop app for x86-64 and ARM64.</p>
+          <dl class="platform-packages">
+            <div>
+              <dt>Linux</dt>
+              <dd>CLI and desktop app in <code>.deb</code>, <code>.rpm</code> and <code>.tar.gz</code></dd>
+            </div>
+            <div>
+              <dt>macOS</dt>
+              <dd>CLI in <code>.tar.gz</code> and desktop app in <code>.dmg</code></dd>
+            </div>
+            <div>
+              <dt>Windows</dt>
+              <dd>CLI and desktop app in <code>.zip</code></dd>
+            </div>
+          </dl>
+        </section>
+
+        <div class="install-catalog">
+          <section aria-labelledby="cli-install-title">
+            <h3 id="cli-install-title">Command line</h3>
+            <article class="install-method">
+              <h4>Shell installer</h4>
+              <p>On Linux and macOS, the <a href="https://github.com/cleissonbarbosa/ferrousDB/blob/main/packaging/install.sh">installer</a> verifies the release checksum and installs to <code>~/.local/bin</code> by default.</p>
+              <div class="install-command">
+                <pre><code>curl -fsSL https://raw.githubusercontent.com/cleissonbarbosa/ferrousDB/main/packaging/install.sh | sh</code></pre>
+                <button type="button" class="copy-command" aria-label="Copy shell installer command" hidden>Copy</button>
+              </div>
+            </article>
+            <article class="install-method">
+              <h4>Cargo install</h4>
+              <p>Build the CLI from the <a href="https://crates.io/crates/ferrous_cli">ferrous_cli crate</a>.</p>
+              <div class="install-command">
+                <pre><code>cargo install --locked ferrous_cli --version 0.1.0-rc.4</code></pre>
+                <button type="button" class="copy-command" aria-label="Copy Cargo install command" hidden>Copy</button>
+              </div>
+            </article>
+            <article class="install-method">
+              <h4>Cargo Binstall</h4>
+              <p>Get a prebuilt binary with <a href="https://github.com/cargo-bins/cargo-binstall">cargo-binstall</a>.</p>
+              <div class="install-command">
+                <pre><code>cargo binstall ferrous_cli@0.1.0-rc.4</code></pre>
+                <button type="button" class="copy-command" aria-label="Copy Cargo Binstall command" hidden>Copy</button>
+              </div>
+            </article>
+            <article class="install-method">
+              <h4>Docker and GHCR</h4>
+              <p>Run the <a href="https://github.com/cleissonbarbosa/ferrousDB/pkgs/container/ferrousdb">CLI image</a> on Linux amd64 or arm64 with a volume for your database.</p>
+              <div class="install-command">
+                <pre><code>docker run --rm -it -v ferrousdb:/data ghcr.io/cleissonbarbosa/ferrousdb:0.1.0-rc.4 app.ferrous</code></pre>
+                <button type="button" class="copy-command" aria-label="Copy Docker command" hidden>Copy</button>
+              </div>
+            </article>
+          </section>
+
+          <section aria-labelledby="library-install-title">
+            <h3 id="library-install-title">Language packages</h3>
+            <article class="install-method">
+              <h4>JavaScript and npm</h4>
+              <p>Use the <a href="https://www.npmjs.com/package/@ferrousdb/wasm">WebAssembly package</a> in Node.js.</p>
+              <div class="install-command">
+                <pre><code>npm install @ferrousdb/wasm</code></pre>
+                <button type="button" class="copy-command" aria-label="Copy npm install command" hidden>Copy</button>
+              </div>
+            </article>
+            <article class="install-method">
+              <h4>Python and PyPI</h4>
+              <p>Install the <a href="https://pypi.org/project/ferrousdb/">Python bindings</a>. Build <code>ferrous_ffi</code> and set <code>FERROUS_FFI_LIB</code> to the resulting shared library. <a href="#c-library">Build the C library</a>.</p>
+              <div class="install-command">
+                <pre><code>python -m pip install --pre ferrousdb</code></pre>
+                <button type="button" class="copy-command" aria-label="Copy PyPI install command" hidden>Copy</button>
+              </div>
+            </article>
+            <article class="install-method">
+              <h4>Rust and crates.io</h4>
+              <p>Embed the database with the <a href="https://crates.io/crates/ferrous_db">ferrous_db crate</a>.</p>
+              <div class="install-command">
+                <pre><code>cargo add ferrous_db@0.1.0-rc.4</code></pre>
+                <button type="button" class="copy-command" aria-label="Copy Rust library install command" hidden>Copy</button>
+              </div>
+              <details class="install-details">
+                <summary>Companion Rust crates</summary>
+                <ul class="crate-links">
+                  <li><a href="https://crates.io/crates/ferrous_storage"><code>ferrous_storage</code></a></li>
+                  <li><a href="https://crates.io/crates/ferrous_ffi"><code>ferrous_ffi</code></a></li>
+                  <li><a href="https://crates.io/crates/ferrous_wasm"><code>ferrous_wasm</code></a></li>
+                  <li><a href="https://crates.io/crates/ferrous_mcp"><code>ferrous_mcp</code></a></li>
+                  <li><a href="https://crates.io/crates/ferrous_pgwire"><code>ferrous_pgwire</code></a></li>
+                </ul>
+              </details>
+            </article>
+          </section>
+        </div>
+
+        <div class="install-extras">
+          <details class="install-details">
+            <summary>Homebrew formula</summary>
+            <p>Add the <a href="https://github.com/cleissonbarbosa/ferrousDB/blob/main/packaging/homebrew/ferrousdb.rb">repository formula</a> to a local tap on Linux or macOS.</p>
+            <div class="install-command">
+              <pre><code>brew tap-new local/ferrousdb
+mkdir -p "$(brew --repository local/ferrousdb)/Formula"
+curl -fsSL https://raw.githubusercontent.com/cleissonbarbosa/ferrousDB/main/packaging/homebrew/ferrousdb.rb -o "$(brew --repository local/ferrousdb)/Formula/ferrousdb.rb"
+brew install local/ferrousdb/ferrousdb</code></pre>
+              <button type="button" class="copy-command" aria-label="Copy Homebrew setup commands" hidden>Copy</button>
+            </div>
+          </details>
+          <details class="install-details" id="c-library">
+            <summary>Build from source and C bindings</summary>
+            <p>Clone the repository and build the CLI and native library. See the <a href="https://github.com/cleissonbarbosa/ferrousDB#build-from-source">build instructions</a> for the desktop app and the <a href="https://github.com/cleissonbarbosa/ferrousDB/blob/main/crates/ferrous-ffi/include/ferrousdb.h">public C header</a> for native integration.</p>
+            <div class="install-command">
+              <pre><code>git clone https://github.com/cleissonbarbosa/ferrousDB.git
+cd ferrousDB
+cargo build --locked --release -p ferrous_cli -p ferrous_ffi</code></pre>
+              <button type="button" class="copy-command" aria-label="Copy source build commands" hidden>Copy</button>
+            </div>
+            <p>For Python, point <code>FERROUS_FFI_LIB</code> to the file in <code>target/release</code> for your platform. Use <code>libferrous_ffi.so</code> on Linux, <code>libferrous_ffi.dylib</code> on macOS, or <code>ferrous_ffi.dll</code> on Windows.</p>
+          </details>
+          <details class="install-details">
+            <summary>MCP and the agent skill</summary>
+            <p>The CLI includes the MCP server. Copy the configuration for your client with <code>ferrousdb --mcp-config all</code>. The repository also provides a <a href="https://github.com/cleissonbarbosa/ferrousDB/tree/main/skills/ferrousdb">FerrousDB skill</a> for coding agents.</p>
+            <div class="install-command">
+              <pre><code>ferrousdb --mcp app.ferrous</code></pre>
+              <button type="button" class="copy-command" aria-label="Copy MCP server command" hidden>Copy</button>
+            </div>
+          </details>
+        </div>
+        <p class="visually-hidden" id="copy-status" role="status"></p>
       </div>
     </section>
   </main>
