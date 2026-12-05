@@ -6,13 +6,13 @@ use std::{
 };
 
 use crate::core::{
-    condition::Condition,
+    condition::{Comparison, Condition},
     error_handling::FerrousDBError,
     filter::{self, Found},
     index::Index,
     query::{ambiguous, no_from, Join, JoinKind},
     row::{DataType, Row, Slot, ROW_ID},
-    scalar::{Column, Columns, Kind, Record},
+    scalar::{Column, Columns, Kind, Record, Scalar},
     table::{canonical_type, Table},
 };
 
@@ -529,6 +529,10 @@ pub(crate) enum HowFound<'s> {
     Hash(Vec<((usize, usize), usize)>),
     /// By the value of one column, in an index of it.
     Index((usize, usize), usize, &'s Index),
+    /// By the value of one INTEGER column, which has to be equal to what is
+    /// computed from the sources before it: in an index of the column if it
+    /// has one, or else in a table of all its rows made for the statement.
+    Computed(Scalar, usize, Option<&'s Index>),
 }
 
 impl<'s> HowFound<'s> {
@@ -565,11 +569,68 @@ impl<'s> HowFound<'s> {
                 return HowFound::Index(*left, *position, index);
             }
         }
-        match pairs.is_empty() {
-            true => HowFound::All,
-            false => HowFound::Hash(pairs),
+        if !pairs.is_empty() {
+            return HowFound::Hash(pairs);
+        }
+        match on.and_then(|on| computed_key(sources, at, on)) {
+            Some((key, position)) => {
+                let index = filter::index_of(&source.table, &source.indexes, position, false);
+                HowFound::Computed(key, position, index)
+            }
+            None => HowFound::All,
         }
     }
+}
+
+/// A column of the source at `at` whose stored type is INTEGER, and what `on`
+/// says it has to be equal to, when that is computed from the sources before
+/// it alone and is the same each time it is computed: `p.id = o.id % 100`.
+///
+/// Only an INTEGER: a text has a collation and a REAL can be equal to an
+/// INTEGER, which a table of the values would tell apart.
+///
+/// And only when no other part of `on` may fail: the rows that are not looked
+/// up are not tested, and `ON 1 / a.n > 0 AND b.id = a.id + 1` has to fail for
+/// a row of `a` that goes with none of `b`. What the column is equal to may
+/// fail, as the [`Finder`] then asks the `ON` of every row.
+fn computed_key(sources: &Sources, at: usize, on: &Condition) -> Option<(Scalar, usize)> {
+    let source_of = |column: &Column| match column.slot {
+        Some(Slot::Column(place)) => sources.columns.get(place).copied(),
+        _ => None,
+    };
+    let is_key = |key: &Scalar| {
+        let mut is_before = true;
+        key.visit(&mut |scalar| match scalar {
+            Scalar::Column(column) => {
+                is_before &= source_of(column).is_some_and(|(source, _)| source < at);
+            }
+            Scalar::Aggregate(_) => is_before = false,
+            _ => {}
+        });
+        is_before && key.volatile().is_none() && !key.is_random()
+    };
+    let parts = on.parts();
+    let unsure: Vec<usize> = (0..parts.len())
+        .filter(|&part| !parts[part].never_fails())
+        .collect();
+    parts.iter().enumerate().find_map(|(place, part)| {
+        let Condition::Compare(left, Comparison::Eq, right) = part else {
+            return None;
+        };
+        if unsure.iter().any(|&other| other != place) {
+            return None;
+        }
+        [(left, right), (right, left)]
+            .into_iter()
+            .find_map(|(column, key)| {
+                let Scalar::Column(column) = column else {
+                    return None;
+                };
+                let (source, position) = source_of(column)?;
+                let is_integer = sources.kind(column.slot?) == Some("INTEGER");
+                (source == at && is_integer && is_key(key)).then(|| (key.clone(), position))
+            })
+    })
 }
 
 /// Finds the rows of a source that may go with one of those before it.
@@ -580,6 +641,15 @@ enum Finder<'s> {
     Hash(Vec<(usize, usize)>, HashMap<Vec<&'s DataType>, Vec<usize>>),
     /// The same for one column that has an index.
     Index((usize, usize), &'s Index),
+    /// What is computed from the row on the left, and the rows by the INTEGER
+    /// that it has to be equal to.
+    Computed(Scalar, ByInteger<'s>, &'s [(usize, usize)]),
+}
+
+/// Where the rows of each value of an INTEGER column are.
+enum ByInteger<'s> {
+    Index(&'s Index),
+    Hash(HashMap<i64, Vec<usize>>),
 }
 
 impl<'s> Finder<'s> {
@@ -599,6 +669,25 @@ impl<'s> Finder<'s> {
                 }
                 Finder::Hash(pairs.into_iter().map(|(left, _)| left).collect(), found)
             }
+            HowFound::Computed(key, _, Some(index)) => {
+                Finder::Computed(key, ByInteger::Index(index), &sources.columns)
+            }
+            HowFound::Computed(key, position, None) => {
+                let mut found: HashMap<i64, Vec<usize>> = HashMap::new();
+                for (at, row) in source.table.rows.iter().enumerate() {
+                    match row.get(position) {
+                        Some(DataType::Integer(number)) => {
+                            found.entry(*number).or_default().push(at)
+                        }
+                        // NULL is equal to nothing.
+                        None => {}
+                        // Not what the type of the column says: the ON is
+                        // asked of every row.
+                        Some(_) => return Finder::All,
+                    }
+                }
+                Finder::Computed(key, ByInteger::Hash(found), &sources.columns)
+            }
         }
     }
 
@@ -611,10 +700,30 @@ impl<'s> Finder<'s> {
         visit: &mut dyn FnMut(usize) -> Result<(), FerrousDBError>,
     ) -> Result<(), FerrousDBError> {
         let value = |&(source, position): &(usize, usize)| left[source]?.get(position);
+        let mut all = || {
+            filter::count_read(count);
+            (0..count).try_for_each(&mut *visit)
+        };
         let found = match self {
-            Finder::All => {
-                filter::count_read(count);
-                return (0..count).try_for_each(visit);
+            Finder::All => return all(),
+            Finder::Computed(key, by, columns) => {
+                let record = JoinedRow {
+                    parts: left,
+                    columns,
+                };
+                match key.eval(record) {
+                    Ok(Some(value)) => match (value.as_ref(), by) {
+                        (DataType::Integer(_), ByInteger::Index(index)) => index.find(&value),
+                        (DataType::Integer(number), ByInteger::Hash(found)) => found.get(number),
+                        // A number of another type can be equal to an INTEGER.
+                        _ => return all(),
+                    },
+                    // NULL is equal to nothing.
+                    Ok(None) => None,
+                    // What fails is for the ON to say, as it is written: of
+                    // every row, and of none if there is none.
+                    Err(_) => return all(),
+                }
             }
             Finder::Hash(columns, positions) => {
                 let key: Option<Vec<&DataType>> = columns.iter().map(value).collect();

@@ -11,17 +11,26 @@
 //! decides it: [`crate::core::query::Query::how_read`] for a table read alone and
 //! [`Sources::how_joined`] for a join, which ask [`crate::core::filter::found`]. Which of several indexes is used depends on how
 //! many rows each finds, so it depends on the rows too.
+//!
+//! A database that is kept in pages reads its tables as its own planner
+//! says, and its steps are those of the plan that it runs ([`of_plan`]).
 
 use std::ops::Bound;
 
+use ferrous_storage::{PageId, PageReader};
+
 use crate::core::{
     db::FerrousDB,
+    error_handling::FerrousDBError,
+    executor::vector_index_has_the_first,
     filter::{Found, Lookup},
     index::Index,
     join::{HowFound, Source, Sources},
-    query::{Ordered, ResultSet},
+    paged::{CatalogState, IndexMeta, TableMeta},
+    planner::{IndexKeyRange, PhysicalPlan, Then},
+    query::{Ordered, ResultSet, Select},
     row::DataType,
-    table::{Constraint, Table},
+    table::{Constraint, Table, TableRule},
 };
 
 /// A step, with those it is made of.
@@ -133,10 +142,14 @@ impl Words<'_> {
         match how {
             HowFound::All if table.is_view => format!("SCAN VIEW {name}"),
             HowFound::All => format!("SCAN {name}"),
-            HowFound::Index(_, position, index) => {
+            HowFound::Index(_, position, index) | HowFound::Computed(_, position, Some(index)) => {
                 let index = self.index(table, index);
                 format!("SEARCH {name} USING {index} ({} = ?)", column(position))
             }
+            HowFound::Computed(_, position, None) => format!(
+                "SEARCH {name} USING A HASH TABLE OF ITS ROWS ({} = ?)",
+                column(position)
+            ),
             HowFound::Hash(pairs) => {
                 let asked = pairs
                     .iter()
@@ -172,9 +185,14 @@ impl Words<'_> {
 
 /// A source as a statement names it.
 fn name_of(source: &Source) -> String {
-    match source.qualifier == source.table.name {
-        true => source.table.name.clone(),
-        false => format!("{} AS {}", source.table.name, source.qualifier),
+    named(&source.table.name, &source.qualifier)
+}
+
+/// A table as a statement that calls it `qualifier` names it.
+fn named(table: &str, qualifier: &str) -> String {
+    match qualifier == table {
+        true => table.to_string(),
+        false => format!("{table} AS {qualifier}"),
     }
 }
 
@@ -182,26 +200,239 @@ fn name_of(source: &Source) -> String {
 fn asked(table: &Table, column: usize, by: &Lookup) -> String {
     let column = table.schema.get(column).map_or("?", |one| &one.name);
     match by {
-        Lookup::Values(values) if values.len() == 1 => format!("({column} = ?)"),
-        Lookup::Values(values) => {
-            let marks = vec!["?"; values.len()];
-            format!("({column} IN ({}))", marks.join(", "))
+        Lookup::Values(values) => format!("({})", one_of(column, values.len())),
+        Lookup::Range(low, high) => format!("({})", within(column, low, high).join(" AND ")),
+    }
+}
+
+/// A column that is asked to be one of `count` values.
+fn one_of(column: &str, count: usize) -> String {
+    match count {
+        1 => format!("{column} = ?"),
+        _ => format!("{column} IN ({})", vec!["?"; count].join(", ")),
+    }
+}
+
+/// A column that is asked to be within bounds, a part for each bound.
+fn within<T>(column: &str, low: &Bound<T>, high: &Bound<T>) -> Vec<String> {
+    let low = match low {
+        Bound::Included(_) => Some(format!("{column} >= ?")),
+        Bound::Excluded(_) => Some(format!("{column} > ?")),
+        Bound::Unbounded => None,
+    };
+    let high = match high {
+        Bound::Included(_) => Some(format!("{column} <= ?")),
+        Bound::Excluded(_) => Some(format!("{column} < ?")),
+        Bound::Unbounded => None,
+    };
+    low.into_iter().chain(high).collect()
+}
+
+/// How the tables of a `SELECT` are read by what does not read them as
+/// [`Words`] tells: a database that is kept in pages.
+pub(crate) struct Told {
+    /// The steps that read the tables, in the order they are taken.
+    pub(crate) steps: Vec<String>,
+    /// Whether the rows are read in the order of the `ORDER BY`, and so are
+    /// not sorted.
+    pub(crate) in_order: bool,
+}
+
+/// The steps that a database kept in pages takes to read the tables of
+/// `select` when it runs `plan`, which is the plan that
+/// [`crate::core::planner::CostBasedPlanner`] gives for it. `None` is of a
+/// `SELECT` that is not read from the pages: it is run on copies of its
+/// tables, which have no index, as [`FerrousDB::explain`] of them tells.
+pub(crate) fn of_plan<R: PageReader>(
+    reader: &R,
+    catalog: &CatalogState,
+    plan: &PhysicalPlan,
+    select: &Select,
+) -> Result<Option<Told>, FerrousDBError> {
+    let stored = Stored(catalog);
+    let first = select.from.as_ref();
+    let first = |table: &str| named(table, first.map_or(table, |from| from.qualifier()));
+    let mut in_order = false;
+    let steps = match plan {
+        PhysicalPlan::GeneralFallback => return Ok(None),
+        PhysicalPlan::O1TableCount { table, .. } => {
+            vec![format!("STORED ROW COUNT OF {}", first(table))]
         }
-        Lookup::Range(low, high) => {
-            let low = match low {
-                Bound::Included(_) => Some(format!("{column} >= ?")),
-                Bound::Excluded(_) => Some(format!("{column} > ?")),
-                Bound::Unbounded => None,
+        PhysicalPlan::IndexOnlyRangeCount { table, range, .. } => {
+            let search = stored.search(&first(table), table, range);
+            vec![format!("{search}, COUNTING ITS ENTRIES")]
+        }
+        PhysicalPlan::IndexPrefixScan {
+            table,
+            qualifier,
+            ranges,
+            ..
+        } => match ranges.first() {
+            Some(range) => vec![stored.search(&named(table, qualifier), table, range)],
+            None => vec![format!("SCAN {}", named(table, qualifier))],
+        },
+        PhysicalPlan::IndexOrderLimit {
+            table,
+            qualifier,
+            root_page,
+            descending,
+            ..
+        } => {
+            in_order = true;
+            let index = stored.index(table, *root_page);
+            let order = match descending {
+                true => "IN REVERSE ORDER",
+                false => "IN ORDER",
             };
-            let high = match high {
-                Bound::Included(_) => Some(format!("{column} <= ?")),
-                Bound::Excluded(_) => Some(format!("{column} < ?")),
-                Bound::Unbounded => None,
+            vec![format!(
+                "SCAN {} USING {index}, {order}",
+                named(table, qualifier)
+            )]
+        }
+        PhysicalPlan::TopNTableScan {
+            table, qualifier, ..
+        }
+        | PhysicalPlan::StreamingFilterLimit {
+            table, qualifier, ..
+        }
+        | PhysicalPlan::StreamingTableScan {
+            table, qualifier, ..
+        } => vec![format!("SCAN {}", named(table, qualifier))],
+        PhysicalPlan::PagedHashJoin {
+            left_table,
+            left_qualifier,
+            right_table,
+            right_qualifier,
+            right_col,
+            ..
+        } => {
+            let right = catalog.tables.get(right_table);
+            let column = right.and_then(|right| right.schema.get(*right_col));
+            vec![
+                format!("SCAN {}", named(left_table, left_qualifier)),
+                format!(
+                    "SEARCH {} USING A HASH TABLE OF ITS ROWS ({} = ?)",
+                    named(right_table, right_qualifier),
+                    column.map_or("?", |column| &column.name)
+                ),
+            ]
+        }
+        PhysicalPlan::PagedIndexNestedLoopJoin {
+            left_table,
+            left_qualifier,
+            right_table,
+            right_qualifier,
+            right_index_root,
+            ..
+        } => {
+            let index = stored.index(right_table, *right_index_root);
+            let columns = stored.columns(*right_index_root);
+            vec![
+                format!("SCAN {}", named(left_table, left_qualifier)),
+                format!(
+                    "SEARCH {} USING {index} ({} = ?)",
+                    named(right_table, right_qualifier),
+                    columns.first().map_or("?", |column| column)
+                ),
+            ]
+        }
+        PhysicalPlan::FullTextIndexScan {
+            table,
+            qualifier,
+            index_name,
+            ..
+        } => vec![format!(
+            "SEARCH {} USING FULLTEXT INDEX {index_name}",
+            named(table, qualifier)
+        )],
+        PhysicalPlan::VectorKnnScan {
+            table,
+            qualifier,
+            index_name,
+            ..
+        } => {
+            let name = named(table, qualifier);
+            let has_the_first = match catalog.tables.get(table) {
+                Some(tmeta) => vector_index_has_the_first(reader, tmeta, plan)?,
+                None => true,
             };
-            let both: Vec<String> = low.into_iter().chain(high).collect();
-            format!("({})", both.join(" AND "))
+            match has_the_first {
+                true => {
+                    in_order = true;
+                    vec![format!(
+                        "SEARCH {name} USING VECTOR INDEX {index_name}, FOR THE NEAREST ROWS"
+                    )]
+                }
+                false => vec![format!("SCAN {name}")],
+            }
+        }
+    };
+    Ok(Some(Told { steps, in_order }))
+}
+
+/// Words for the indexes of a database that is kept in pages.
+struct Stored<'c>(&'c CatalogState);
+
+impl Stored<'_> {
+    /// The index whose entries start at the page `root`.
+    fn at(&self, root: PageId) -> Option<&IndexMeta> {
+        let indexes = self.0.indexes.values().chain(self.0.key_indexes.values());
+        indexes.into_iter().find(|index| index.root_page == root)
+    }
+
+    /// The columns of the index at `root`, in its order.
+    fn columns(&self, root: PageId) -> Vec<&str> {
+        let columns = self.at(root).and_then(IndexMeta::plain_columns);
+        let columns = columns.unwrap_or_default().into_iter();
+        columns.map(|(column, _)| column).collect()
+    }
+
+    /// What the index of `table` at `root` is called.
+    fn index(&self, table: &str, root: PageId) -> String {
+        match (self.0.tables.get(table), self.at(root)) {
+            (Some(table), Some(index)) if index.is_internal_key => match is_primary(table, index) {
+                true => "PRIMARY KEY".to_string(),
+                false => "UNIQUE KEY".to_string(),
+            },
+            (_, Some(index)) => format!("INDEX {}", index.name),
+            (_, None) => "AN INDEX".to_string(),
         }
     }
+
+    /// The step that finds the rows of `table`, which the statement names
+    /// `name`, in a range of an index.
+    fn search(&self, name: &str, table: &str, range: &IndexKeyRange) -> String {
+        let index = self.index(table, range.root_page);
+        let columns = self.columns(range.root_page);
+        let equal = columns.iter().take(range.equal);
+        let mut asked: Vec<String> = equal.map(|column| format!("{column} = ?")).collect();
+        if let Some(column) = columns.get(range.equal) {
+            match &range.then {
+                Then::Nothing => {}
+                Then::OneOf(count) => asked.push(one_of(column, *count)),
+                Then::Within(low, high) => asked.extend(within(column, low, high)),
+            }
+        }
+        format!("SEARCH {name} USING {index} ({})", asked.join(" AND "))
+    }
+}
+
+/// Whether an index that was made for a key is that of the primary key of
+/// `table`, and not of a `UNIQUE`.
+fn is_primary(table: &TableMeta, index: &IndexMeta) -> bool {
+    let of_column = |column: &usize| {
+        let column = table.schema.get(*column);
+        column.is_some_and(|column| column.constraints.contains(&Constraint::PrimaryKey))
+    };
+    let of_table = |rule: &TableRule| match rule {
+        TableRule::PrimaryKey(names) => {
+            let columns = names.iter().map(|name| table.position(name));
+            columns.eq(index.key_columns.iter().map(|column| Some(*column)))
+        }
+        _ => false,
+    };
+    matches!(index.key_columns.as_slice(), [column] if of_column(column))
+        || (table.constraints.iter()).any(|constraint| of_table(&constraint.rule))
 }
 
 #[cfg(test)]

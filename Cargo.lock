@@ -10,7 +10,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "ferrous_cli"
-version = "0.1.0-rc.4"
+version = "0.1.0-rc.5"
 dependencies = [
  "ferrous_db",
  "ferrous_mcp",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous_db"
-version = "0.1.0-rc.4"
+version = "0.1.0-rc.5"
 dependencies = [
  "ferrous_storage",
  "getrandom",
@@ -33,14 +33,14 @@ dependencies = [
 
 [[package]]
 name = "ferrous_ffi"
-version = "0.1.0-rc.4"
+version = "0.1.0-rc.5"
 dependencies = [
  "ferrous_db",
 ]
 
 [[package]]
 name = "ferrous_mcp"
-version = "0.1.0-rc.4"
+version = "0.1.0-rc.5"
 dependencies = [
  "ferrous_db",
  "serde",
@@ -49,14 +49,14 @@ dependencies = [
 
 [[package]]
 name = "ferrous_pgwire"
-version = "0.1.0-rc.4"
+version = "0.1.0-rc.5"
 dependencies = [
  "ferrous_db",
 ]
 
 [[package]]
 name = "ferrous_storage"
-version = "0.1.0-rc.4"
+version = "0.1.0-rc.5"
 dependencies = [
  "getrandom",
  "thiserror",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous_wasm"
-version = "0.1.0-rc.4"
+version = "0.1.0-rc.5"
 dependencies = [
  "ferrous_db",
  "serde_json",

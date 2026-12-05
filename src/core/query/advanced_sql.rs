@@ -20,16 +20,23 @@ use sqlparser::ast::{
     WindowType,
 };
 
+mod tables;
+
+use self::tables::Tables;
 use crate::core::{
+    aggregate::is_aggregate,
     db::FerrousDB,
     error_handling::FerrousDBError,
     parser::limits,
-    query::{ResultSet, Select},
+    query::{refuse, ResultSet, Select},
     row::{DataType, Real},
     table::{ColumnSchema, Table},
 };
 
-const MAX_RECURSIVE_DEPTH: usize = 10_000;
+/// Most steps of a recursive WITH, each of which reads the rows that the step
+/// before it added. One that never ends is an error after this many, in a few
+/// seconds, where it would otherwise take all the memory there is.
+const MAX_RECURSIVE_STEPS: usize = 1_000_000;
 const MAX_QUERY_DEPTH: usize = 32;
 
 /// Returns `true` if `query` uses any advanced SQL feature handled by this
@@ -97,62 +104,198 @@ fn set_expr_is_advanced(body: &SetExpr) -> bool {
 fn expr_has_advanced(expr: &Expr) -> bool {
     match expr {
         Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
-        Expr::Function(f) => {
-            if f.over.is_some() {
-                return true;
-            }
-            if let FunctionArguments::List(list) = &f.args {
-                for arg in &list.args {
-                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
-                    | FunctionArg::Named {
-                        arg: FunctionArgExpr::Expr(e),
-                        ..
-                    } = arg
-                    {
-                        if expr_has_advanced(e) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            false
-        }
+        Expr::Function(function) if function.over.is_some() => true,
+        _ => inside(expr).is_some_and(|inside| inside.into_iter().any(expr_has_advanced)),
+    }
+}
+
+/// Whether there is a window function (`OVER`) in an expression, itself or
+/// inside it.
+fn contains_window(expr: &Expr) -> bool {
+    matches!(expr, Expr::Function(function) if function.over.is_some())
+        || inside(expr).is_some_and(|inside| inside.into_iter().any(contains_window))
+}
+
+/// The expressions that `expr` is computed on, for the kinds of expression
+/// that the engine computes. There is `None` for any other kind, which nothing
+/// here looks into: it goes whole to the engine, which refuses it.
+fn inside(expr: &Expr) -> Option<Vec<&Expr>> {
+    Some(match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) => Vec::new(),
+        Expr::Nested(one)
+        | Expr::UnaryOp { expr: one, .. }
+        | Expr::Cast { expr: one, .. }
+        | Expr::Collate { expr: one, .. }
+        | Expr::Ceil { expr: one, .. }
+        | Expr::Floor { expr: one, .. }
+        | Expr::IsNull(one)
+        | Expr::IsNotNull(one)
+        | Expr::IsTrue(one)
+        | Expr::IsNotTrue(one)
+        | Expr::IsFalse(one)
+        | Expr::IsNotFalse(one)
+        | Expr::IsUnknown(one)
+        | Expr::IsNotUnknown(one) => vec![one.as_ref()],
         Expr::BinaryOp { left, right, .. }
         | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right) => {
-            expr_has_advanced(left) || expr_has_advanced(right)
+        | Expr::IsNotDistinctFrom(left, right) => vec![left.as_ref(), right.as_ref()],
+        Expr::Like {
+            expr: one, pattern, ..
         }
-        Expr::UnaryOp { expr: e, .. }
-        | Expr::Nested(e)
-        | Expr::Cast { expr: e, .. }
-        | Expr::IsNull(e)
-        | Expr::IsNotNull(e)
-        | Expr::IsTrue(e)
-        | Expr::IsNotTrue(e)
-        | Expr::IsFalse(e)
-        | Expr::IsNotFalse(e) => expr_has_advanced(e),
+        | Expr::ILike {
+            expr: one, pattern, ..
+        } => vec![one.as_ref(), pattern.as_ref()],
         Expr::Between {
-            expr, low, high, ..
-        } => expr_has_advanced(expr) || expr_has_advanced(low) || expr_has_advanced(high),
-        Expr::InList { expr, list, .. } => {
-            expr_has_advanced(expr) || list.iter().any(expr_has_advanced)
-        }
+            expr: one,
+            low,
+            high,
+            ..
+        } => vec![one.as_ref(), low.as_ref(), high.as_ref()],
+        Expr::InList {
+            expr: one, list, ..
+        } => std::iter::once(one.as_ref()).chain(list).collect(),
         Expr::Case {
             operand,
             conditions,
             results,
             else_result,
-        } => {
-            operand.as_deref().is_some_and(expr_has_advanced)
-                || conditions.iter().any(expr_has_advanced)
-                || results.iter().any(expr_has_advanced)
-                || else_result.as_deref().is_some_and(expr_has_advanced)
+        } => (operand.as_deref().into_iter())
+            .chain(conditions)
+            .chain(results)
+            .chain(else_result.as_deref())
+            .collect(),
+        Expr::Substring {
+            expr: one,
+            substring_from,
+            substring_for,
+            ..
+        } => std::iter::once(one.as_ref())
+            .chain(substring_from.as_deref())
+            .chain(substring_for.as_deref())
+            .collect(),
+        Expr::Trim {
+            expr: one,
+            trim_what,
+            trim_characters,
+            ..
+        } => std::iter::once(one.as_ref())
+            .chain(trim_what.as_deref())
+            .chain(trim_characters.iter().flatten())
+            .collect(),
+        Expr::Function(function) => {
+            let mut all: Vec<&Expr> = Vec::new();
+            if let FunctionArguments::List(list) = &function.args {
+                for argument in &list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(one))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(one),
+                        ..
+                    } = argument
+                    {
+                        all.push(one);
+                    }
+                }
+            }
+            all.extend(function.filter.as_deref());
+            all.extend(function.within_group.iter().map(|by| &by.expr));
+            if let Some(WindowType::WindowSpec(spec)) = &function.over {
+                all.extend(&spec.partition_by);
+                all.extend(spec.order_by.iter().map(|by| &by.expr));
+            }
+            all
         }
-        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
-            expr_has_advanced(expr) || expr_has_advanced(pattern)
+        _ => return None,
+    })
+}
+
+/// [`inside`], to change what is there.
+fn inside_mut(expr: &mut Expr) -> Option<Vec<&mut Expr>> {
+    Some(match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) => Vec::new(),
+        Expr::Nested(one)
+        | Expr::UnaryOp { expr: one, .. }
+        | Expr::Cast { expr: one, .. }
+        | Expr::Collate { expr: one, .. }
+        | Expr::Ceil { expr: one, .. }
+        | Expr::Floor { expr: one, .. }
+        | Expr::IsNull(one)
+        | Expr::IsNotNull(one)
+        | Expr::IsTrue(one)
+        | Expr::IsNotTrue(one)
+        | Expr::IsFalse(one)
+        | Expr::IsNotFalse(one)
+        | Expr::IsUnknown(one)
+        | Expr::IsNotUnknown(one) => vec![one.as_mut()],
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right) => vec![left.as_mut(), right.as_mut()],
+        Expr::Like {
+            expr: one, pattern, ..
         }
-        _ => false,
-    }
+        | Expr::ILike {
+            expr: one, pattern, ..
+        } => vec![one.as_mut(), pattern.as_mut()],
+        Expr::Between {
+            expr: one,
+            low,
+            high,
+            ..
+        } => vec![one.as_mut(), low.as_mut(), high.as_mut()],
+        Expr::InList {
+            expr: one, list, ..
+        } => std::iter::once(one.as_mut()).chain(list).collect(),
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => (operand.as_deref_mut().into_iter())
+            .chain(conditions)
+            .chain(results)
+            .chain(else_result.as_deref_mut())
+            .collect(),
+        Expr::Substring {
+            expr: one,
+            substring_from,
+            substring_for,
+            ..
+        } => std::iter::once(one.as_mut())
+            .chain(substring_from.as_deref_mut())
+            .chain(substring_for.as_deref_mut())
+            .collect(),
+        Expr::Trim {
+            expr: one,
+            trim_what,
+            trim_characters,
+            ..
+        } => std::iter::once(one.as_mut())
+            .chain(trim_what.as_deref_mut())
+            .chain(trim_characters.iter_mut().flatten())
+            .collect(),
+        Expr::Function(function) => {
+            let mut all: Vec<&mut Expr> = Vec::new();
+            if let FunctionArguments::List(list) = &mut function.args {
+                for argument in &mut list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(one))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(one),
+                        ..
+                    } = argument
+                    {
+                        all.push(one);
+                    }
+                }
+            }
+            all.extend(function.filter.as_deref_mut());
+            all.extend(function.within_group.iter_mut().map(|by| &mut by.expr));
+            if let Some(WindowType::WindowSpec(spec)) = &mut function.over {
+                all.extend(&mut spec.partition_by);
+                all.extend(spec.order_by.iter_mut().map(|by| &mut by.expr));
+            }
+            all
+        }
+        _ => return None,
+    })
 }
 
 /// Validates an advanced query's syntax & supported clauses before execution.
@@ -167,7 +310,15 @@ fn validate_query_depth(query: &Query, depth: usize) -> Result<(), FerrousDBErro
         ));
     }
     if let Some(with) = &query.with {
-        for cte in &with.cte_tables {
+        for (at, cte) in with.cte_tables.iter().enumerate() {
+            let name = &cte.alias.name.value;
+            // The second would take the place of the first, without a word.
+            let is_it = |other: &ast::Cte| other.alias.name.value.eq_ignore_ascii_case(name);
+            if with.cte_tables[..at].iter().any(is_it) {
+                return Err(FerrousDBError::ParseError(format!(
+                    "WITH has two tables named '{name}'"
+                )));
+            }
             validate_query_depth(&cte.query, depth + 1)?;
         }
     }
@@ -235,6 +386,7 @@ fn validate_set_expr(body: &SetExpr, depth: usize) -> Result<(), FerrousDBError>
                 stack.push(right);
                 stack.push(left);
             }
+            SetExpr::Values(values) => validate_values(values)?,
             _ => {
                 return Err(FerrousDBError::ParseError(
                     "Unsupported query body".to_string(),
@@ -243,6 +395,115 @@ fn validate_set_expr(body: &SetExpr, depth: usize) -> Result<(), FerrousDBError>
         }
     }
     Ok(())
+}
+
+/// VALUES where a query can be: in a WITH, in FROM, or beside a UNION.
+fn validate_values(values: &ast::Values) -> Result<(), FerrousDBError> {
+    let ast::Values { explicit_row, rows } = values;
+    if *explicit_row {
+        return Err(FerrousDBError::ParseError(
+            "VALUES ROW is not supported".to_string(),
+        ));
+    }
+    let width = rows.first().map_or(0, Vec::len);
+    if let Some(other) = rows.iter().find(|row| row.len() != width) {
+        return Err(FerrousDBError::ParseError(format!(
+            "Every row of VALUES needs as many values as the first, which has {width}: one has {}",
+            other.len()
+        )));
+    }
+    rows.iter().flatten().try_for_each(validate_expr_windows)
+}
+
+/// The SELECT that gives one row of a VALUES. SQLite calls its columns
+/// `column1`, `column2` and so on.
+fn select_of_values(row: &[Expr]) -> ast::Select {
+    let named = |(at, value): (usize, &Expr)| AstSelectItem::ExprWithAlias {
+        expr: value.clone(),
+        alias: ast::Ident::new(format!("column{}", at + 1)),
+    };
+    ast::Select {
+        distinct: None,
+        top: None,
+        projection: row.iter().enumerate().map(named).collect(),
+        into: None,
+        from: Vec::new(),
+        lateral_views: Vec::new(),
+        prewhere: None,
+        selection: None,
+        group_by: ast::GroupByExpr::Expressions(Vec::new(), Vec::new()),
+        cluster_by: Vec::new(),
+        distribute_by: Vec::new(),
+        sort_by: Vec::new(),
+        having: None,
+        named_window: Vec::new(),
+        qualify: None,
+        window_before_qualify: false,
+        value_table_mode: None,
+        connect_by: None,
+    }
+}
+
+/// Whether a SELECT of `body` has the table `name` in its FROM. One inside a
+/// subquery does not count: SQLite refuses a table of a WITH that reads itself
+/// from there.
+fn reads_in_from(body: &SetExpr, name: &str) -> bool {
+    let mut bodies = vec![body];
+    while let Some(body) = bodies.pop() {
+        match body {
+            SetExpr::Select(select) => {
+                let mut factors: Vec<&TableFactor> = Vec::new();
+                for from in &select.from {
+                    factors.push(&from.relation);
+                    factors.extend(from.joins.iter().map(|join| &join.relation));
+                }
+                while let Some(factor) = factors.pop() {
+                    match factor {
+                        TableFactor::Table {
+                            name: ObjectName(parts),
+                            ..
+                        } => {
+                            if matches!(parts.as_slice(), [only] if only.value == name) {
+                                return true;
+                            }
+                        }
+                        TableFactor::NestedJoin {
+                            table_with_joins, ..
+                        } => {
+                            factors.push(&table_with_joins.relation);
+                            factors
+                                .extend(table_with_joins.joins.iter().map(|join| &join.relation));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                bodies.push(left);
+                bodies.push(right);
+            }
+            SetExpr::Query(query) => bodies.push(&query.body),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `body` as a query of its own, with nothing before or after it.
+fn query_of(body: SetExpr) -> Query {
+    Query {
+        with: None,
+        body: Box::new(body),
+        order_by: None,
+        limit: None,
+        limit_by: Vec::new(),
+        offset: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+    }
 }
 
 fn validate_expr_windows(expr: &Expr) -> Result<(), FerrousDBError> {
@@ -357,12 +618,58 @@ fn validate_table_factor(tf: &TableFactor, depth: usize) -> Result<(), FerrousDB
 
 /// Executes an advanced SQL query string against an in-memory [`FerrousDB`] snapshot.
 pub(crate) fn execute_advanced_sql(db: &FerrousDB, sql: &str) -> Result<ResultSet, FerrousDBError> {
+    on_a_deep_stack(sql, || {
+        execute_advanced_sql_inner(|| Tables::copied(db), sql)
+    })
+}
+
+/// The tables of a database that is kept in pages, for a query that reads
+/// them only where it has to.
+pub(crate) trait Stored: Sync {
+    /// The table of this name with all its rows and without the indexes of
+    /// its keys, or `None` if the database has no such table.
+    fn table(&self, name: &str) -> Result<Option<Table>, FerrousDBError>;
+
+    /// What a `SELECT` of tables and views of the database gives, where it is
+    /// read from the pages without reading a whole table: a count that the
+    /// catalog has, or rows that an index or a `LIMIT` tells. `None` where it
+    /// is not, which a failure is too: the `SELECT` is then run on copies of
+    /// its tables, and fails there as it is to fail.
+    fn select_part(&self, select: &Select) -> Option<ResultSet>;
+
+    /// The same, where it is read from the pages by reading its tables
+    /// whole, a row at a time, without a copy of them being made.
+    fn select_whole(&self, select: &Select) -> Option<ResultSet>;
+}
+
+/// As [`execute_advanced_sql`], on a database that is kept in pages.
+///
+/// `schema` has the views of the database and its tables without their rows.
+/// The rows of the tables in `read`, which are those that the query may read,
+/// are taken from `stored` when a part of the query reads them, once for the
+/// query, and not at all for a part that `stored` runs on the pages.
+pub(crate) fn execute_advanced_sql_stored(
+    schema: FerrousDB,
+    stored: &dyn Stored,
+    read: HashSet<String>,
+    sql: &str,
+) -> Result<ResultSet, FerrousDBError> {
+    on_a_deep_stack(sql, move || {
+        execute_advanced_sql_inner(|| Tables::stored(schema, stored, read), sql)
+    })
+}
+
+/// Runs a query on a stack that fits the tree of a long one.
+fn on_a_deep_stack(
+    sql: &str,
+    run: impl FnOnce() -> Result<ResultSet, FerrousDBError> + Send,
+) -> Result<ResultSet, FerrousDBError> {
     #[cfg(not(target_arch = "wasm32"))]
     if sql.len() > 128 {
         return std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(16 * 1024 * 1024)
-                .spawn_scoped(s, || execute_advanced_sql_inner(db, sql))
+                .spawn_scoped(s, run)
                 .map_err(FerrousDBError::IoError)?
                 .join()
                 .unwrap_or_else(|_| {
@@ -372,7 +679,7 @@ pub(crate) fn execute_advanced_sql(db: &FerrousDB, sql: &str) -> Result<ResultSe
                 })
         });
     }
-    execute_advanced_sql_inner(db, sql)
+    run()
 }
 
 /// Rewrites bound parameter tokens (`TripleSingleQuotedString` and synthetic
@@ -648,7 +955,10 @@ fn normalize_bound_values_in_expr(expr: &mut Expr) {
     }
 }
 
-fn execute_advanced_sql_inner(db: &FerrousDB, sql: &str) -> Result<ResultSet, FerrousDBError> {
+fn execute_advanced_sql_inner<'s>(
+    tables: impl FnOnce() -> Tables<'s>,
+    sql: &str,
+) -> Result<ResultSet, FerrousDBError> {
     let mut stmts = limits::parse_within_limits(sql, |parser| {
         parser
             .parse_statements()
@@ -662,20 +972,32 @@ fn execute_advanced_sql_inner(db: &FerrousDB, sql: &str) -> Result<ResultSet, Fe
     normalize_bound_values_in_query(query);
     validate_query(query)?;
     let mut ctx = EvalCtx {
-        db: db.clone(),
+        tables: tables(),
         temp_seq: 0,
         depth: 0,
+        max_recursive_steps: MAX_RECURSIVE_STEPS,
+        run_once: true,
+        rows_one_by_one: 0,
     };
     ctx.eval_query(query)
 }
 
-struct EvalCtx {
-    db: FerrousDB,
+struct EvalCtx<'s> {
+    /// The tables that the query reads, and those that its parts give.
+    tables: Tables<'s>,
     temp_seq: usize,
     depth: usize,
+    /// [`MAX_RECURSIVE_STEPS`], which a test makes fewer.
+    max_recursive_steps: usize,
+    /// Whether correlated subqueries are run once for all the rows of the
+    /// outer table where they can be. A test turns it off, to compare.
+    run_once: bool,
+    /// For how many rows of an outer table correlated subqueries were run one
+    /// by one, which a test counts.
+    rows_one_by_one: usize,
 }
 
-impl EvalCtx {
+impl EvalCtx<'_> {
     fn next_temp_name(&mut self, prefix: &str) -> String {
         self.temp_seq += 1;
         format!("__ferrous_{prefix}_{}", self.temp_seq)
@@ -712,7 +1034,7 @@ impl EvalCtx {
         for row_vals in &rs.rows {
             table.add_row(row_vals.clone())?;
         }
-        self.db.tables.insert(name.to_string(), table);
+        self.tables.put(name.to_string(), table);
         Ok(())
     }
 
@@ -729,21 +1051,18 @@ impl EvalCtx {
     }
 
     fn eval_query_inner(&mut self, query: &Query) -> Result<ResultSet, FerrousDBError> {
-        // Save shadowed tables if a CTE overrides an existing table name.
+        // What a WITH of an outer query made with the same name is put back
+        // when this one ends, and a table of the database is seen again.
         let mut saved_tables: Vec<(String, Option<Table>)> = Vec::new();
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
                 let name = cte.alias.name.value.clone();
                 let aliases: Vec<String> =
                     cte.alias.columns.iter().map(|c| c.value.clone()).collect();
-                let prev = self.db.tables.get(&name).cloned();
+                let prev = self.tables.made(&name);
                 saved_tables.push((name.clone(), prev));
 
-                let rs = if with.recursive {
-                    self.eval_recursive_cte(&name, &aliases, &cte.query)?
-                } else {
-                    self.eval_query(&cte.query)?
-                };
+                let rs = self.eval_cte(&name, &aliases, &cte.query)?;
                 self.insert_temp_table(&name, &rs, Some(&aliases))?;
             }
         }
@@ -752,6 +1071,7 @@ impl EvalCtx {
             SetExpr::SetOperation { .. } => self.eval_set_operation_chain(&query.body)?,
             SetExpr::Query(inner) => self.eval_query(inner)?,
             SetExpr::Select(sel) => self.eval_select_block(sel, query)?,
+            SetExpr::Values(values) => self.eval_values(values)?,
             _ => {
                 return Err(FerrousDBError::ParseError(
                     "Unsupported query body".to_string(),
@@ -767,15 +1087,10 @@ impl EvalCtx {
             apply_limit_offset(&mut base, query.limit.as_ref(), query.offset.as_ref())?;
         }
 
-        // Restore any CTE-shadowed tables.
         for (name, prev) in saved_tables.into_iter().rev() {
             match prev {
-                Some(t) => {
-                    self.db.tables.insert(name, t);
-                }
-                None => {
-                    self.db.tables.remove(&name);
-                }
+                Some(t) => self.tables.put(name, t),
+                None => self.tables.take(&name),
             }
         }
 
@@ -822,22 +1137,46 @@ impl EvalCtx {
         self.eval_query(&q)
     }
 
-    fn eval_recursive_cte(
+    /// The rows of a VALUES, each computed as a SELECT without FROM.
+    fn eval_values(&mut self, values: &ast::Values) -> Result<ResultSet, FerrousDBError> {
+        let mut rows = values.rows.iter();
+        let first = rows.next().ok_or_else(|| {
+            FerrousDBError::ParseError("VALUES needs at least one row".to_string())
+        })?;
+        let mut out = self.eval_query(&query_of(SetExpr::Select(Box::new(select_of_values(
+            first,
+        )))))?;
+        for row in rows {
+            let select = SetExpr::Select(Box::new(select_of_values(row)));
+            out.rows.extend(self.eval_query(&query_of(select))?.rows);
+        }
+        Ok(out)
+    }
+
+    /// The rows of a table of a WITH. It is recursive if it is a UNION whose
+    /// second part reads the table itself, whether RECURSIVE is written or
+    /// not: SQLite goes by that too, and takes the word for nothing.
+    fn eval_cte(
         &mut self,
         name: &str,
         aliases: &[String],
         cte_query: &Query,
     ) -> Result<ResultSet, FerrousDBError> {
-        let SetExpr::SetOperation {
-            op: SetOperator::Union,
-            set_quantifier,
-            left,
-            right,
-        } = cte_query.body.as_ref()
-        else {
-            // Non-recursive query inside a WITH RECURSIVE block.
-            return self.eval_query(cte_query);
+        let (set_quantifier, left, right) = match cte_query.body.as_ref() {
+            SetExpr::SetOperation {
+                op: SetOperator::Union,
+                set_quantifier,
+                left,
+                right,
+            } if reads_in_from(right, name) => (set_quantifier, left, right),
+            _ => return self.eval_query(cte_query),
         };
+        if reads_in_from(left, name) {
+            return Err(FerrousDBError::ParseError(format!(
+                "Recursive WITH '{name}' reads itself before its last UNION: \
+                 only the SELECT after it can"
+            )));
+        }
         let union_all = matches!(set_quantifier, SetQuantifier::All);
         let anchor = self.eval_set_expr(left)?;
         let cols = if !aliases.is_empty() {
@@ -853,16 +1192,47 @@ impl EvalCtx {
         };
         let mut working = anchor.rows;
 
-        for _ in 0..MAX_RECURSIVE_DEPTH {
-            if working.is_empty() {
-                break;
+        // A LIMIT ends the recursion, as in SQLite, and is the usual way to
+        // end one that has no WHERE. With an ORDER BY the rows it keeps are
+        // not the first ones made.
+        let enough = match (&cte_query.order_by, &cte_query.limit) {
+            (None, Some(limit)) => {
+                let skipped = match &cte_query.offset {
+                    Some(offset) => parse_usize_expr("OFFSET", &offset.value)?,
+                    None => 0,
+                };
+                Some(parse_usize_expr("LIMIT", limit)?.saturating_add(skipped))
+            }
+            _ => None,
+        };
+        // A step that is one SELECT of tables is read once and run for each
+        // step. Any other is read again each time, which it needs: what stands
+        // for its subqueries depends on the rows of the step.
+        let step = match right.as_ref() {
+            SetExpr::Select(_) if !set_expr_is_advanced(right) => {
+                Some(Select::from_ast(&query_of(right.as_ref().clone()))?)
+            }
+            _ => None,
+        };
+
+        let mut steps = 0usize;
+        while !working.is_empty() && enough.is_none_or(|enough| accumulated.len() < enough) {
+            steps += 1;
+            if steps > self.max_recursive_steps {
+                return Err(FerrousDBError::ParseError(format!(
+                    "Recursive WITH '{name}' did not end after {} steps",
+                    self.max_recursive_steps
+                )));
             }
             let work_rs = ResultSet {
                 columns: cols.clone(),
                 rows: working,
             };
             self.insert_temp_table(name, &work_rs, Some(aliases))?;
-            let next_rs = self.eval_set_expr(right)?;
+            let next_rs = match &step {
+                Some(step) => self.tables.select(step)?,
+                None => self.eval_set_expr(right)?,
+            };
             if next_rs.columns.len() != cols.len() {
                 return Err(FerrousDBError::ParseError(format!(
                     "Recursive CTE '{name}' column count mismatch: {} vs {}",
@@ -921,6 +1291,13 @@ impl EvalCtx {
         {
             return self.eval_correlated_select(&sel, outer_query);
         }
+        // Elsewhere, a subquery knows nothing of the row around it.
+        if let Some(qualifier) = row_read_by_subquery(&sel) {
+            return Err(FerrousDBError::ParseError(format!(
+                "A subquery reads the row of {qualifier} around it, which is done only where the \
+                 SELECT around it has one table in FROM and no GROUP BY, HAVING or window function"
+            )));
+        }
 
         // 2. Rewrite uncorrelated subqueries (`EXISTS`, `IN (SELECT ...)`, scalar `(SELECT ...)`)
         //    in WHERE, HAVING, and projection.
@@ -953,7 +1330,7 @@ impl EvalCtx {
             return self.eval_window_select(&sel, &win_outer);
         }
 
-        // 5. Lower to standard `Select` and execute against `self.db`!
+        // 5. Lower to standard `Select` and run it on the tables.
         let plain_q = Query {
             with: None,
             body: Box::new(SetExpr::Select(Box::new(sel))),
@@ -968,7 +1345,7 @@ impl EvalCtx {
             format_clause: None,
         };
         let parsed = Select::from_ast(&plain_q)?;
-        self.db.select(&parsed)
+        self.tables.select(&parsed)
     }
 
     fn rewrite_table_factor(&mut self, tf: &mut TableFactor) -> Result<(), FerrousDBError> {
@@ -1277,7 +1654,7 @@ impl EvalCtx {
 
         let final_name = self.next_temp_name("joined");
         cur_table.name = final_name.clone();
-        self.db.tables.insert(final_name.clone(), cur_table);
+        self.tables.put(final_name.clone(), cur_table);
 
         // Rewrite qualified references in projection, WHERE, GROUP BY, HAVING, ORDER BY.
         for item in &mut sel.projection {
@@ -1320,7 +1697,10 @@ impl EvalCtx {
         Ok(())
     }
 
-    fn table_factor_to_table(&self, tf: &TableFactor) -> Result<(Table, String), FerrousDBError> {
+    fn table_factor_to_table(
+        &mut self,
+        tf: &TableFactor,
+    ) -> Result<(Table, String), FerrousDBError> {
         let TableFactor::Table { name, alias, .. } = tf else {
             return Err(FerrousDBError::ParseError(
                 "Unsupported table factor in join".to_string(),
@@ -1331,170 +1711,141 @@ impl EvalCtx {
             .as_ref()
             .map(|a| a.name.value.clone())
             .unwrap_or_else(|| tname.clone());
-        if let Some(t) = self.db.tables.get(&tname) {
+        if let Some(t) = self.tables.table(&tname)? {
             Ok((t.clone(), qual))
-        } else if self.db.views.contains_key(&tname) {
-            Ok((self.db.view_table(&tname)?, qual))
+        } else if self.tables.is_view(&tname) {
+            Ok((self.tables.view_table(&tname)?, qual))
         } else {
             Err(FerrousDBError::TableNotFound(tname))
         }
     }
 
-    /// Evaluates a `SELECT` containing one or more window functions (`OVER (...)`).
+    /// Evaluates a `SELECT` with window functions (`OVER (...)`) among what it
+    /// gives, each alone or inside another expression.
+    ///
+    /// A first SELECT, which has none of them, gives the rows there are, with
+    /// what each window function is computed on and what the rest reads. The
+    /// window functions are computed on those rows. An expression around some
+    /// of them is computed last, by a SELECT on a table of what it reads.
     fn eval_window_select(
         &mut self,
         sel: &ast::Select,
         outer_query: &Query,
     ) -> Result<ResultSet, FerrousDBError> {
-        // Build a base SELECT that evaluates every non-window projection item AND
-        // every expression referenced inside window PARTITION BY / ORDER BY / args!
-        let mut base_items: Vec<AstSelectItem> = Vec::new();
-        let mut plan_cols: Vec<WindowColPlan> = Vec::new();
-
-        for (idx, item) in sel.projection.iter().enumerate() {
-            match item {
-                AstSelectItem::Wildcard(_) => {
-                    base_items.push(item.clone());
-                    plan_cols.push(WindowColPlan::Wildcard);
-                }
-                AstSelectItem::UnnamedExpr(e) => {
-                    let out_name = e.to_string();
-                    if let Some(spec) = extract_window_func(e)? {
-                        let wplan = register_window_exprs(spec, &mut base_items);
-                        plan_cols.push(WindowColPlan::Window {
-                            alias: out_name,
-                            spec: wplan,
-                        });
-                    } else {
-                        let base_idx = base_items.len();
-                        base_items.push(AstSelectItem::ExprWithAlias {
-                            expr: e.clone(),
-                            alias: ast::Ident::new(format!("__wbase_{idx}")),
-                        });
-                        plan_cols.push(WindowColPlan::BaseCol {
-                            alias: out_name,
-                            base_idx,
-                        });
-                    }
-                }
-                AstSelectItem::ExprWithAlias { expr: e, alias } => {
-                    let out_name = alias.value.clone();
-                    if let Some(spec) = extract_window_func(e)? {
-                        let wplan = register_window_exprs(spec, &mut base_items);
-                        plan_cols.push(WindowColPlan::Window {
-                            alias: out_name,
-                            spec: wplan,
-                        });
-                    } else {
-                        let base_idx = base_items.len();
-                        base_items.push(AstSelectItem::ExprWithAlias {
-                            expr: e.clone(),
-                            alias: ast::Ident::new(format!("__wbase_{idx}")),
-                        });
-                        plan_cols.push(WindowColPlan::BaseCol {
-                            alias: out_name,
-                            base_idx,
-                        });
-                    }
-                }
-                _ => {
-                    return Err(FerrousDBError::ParseError(
-                        "Unsupported projection item with window functions".to_string(),
-                    ));
-                }
-            }
+        let mut plan = WindowPlan::default();
+        if let ast::GroupByExpr::Expressions(grouped, _) = &sel.group_by {
+            plan.grouped = grouped.iter().map(ToString::to_string).collect();
         }
-
-        // If ALL columns were window functions (e.g. `SELECT ROW_NUMBER() OVER () FROM t`),
-        // add a dummy constant `1` so the base SELECT produces 1 row per input row.
-        if base_items.is_empty() {
-            base_items.push(AstSelectItem::ExprWithAlias {
-                expr: Expr::Value(Value::Number("1".to_string(), false)),
-                alias: ast::Ident::new("__wdummy"),
+        let mut given: Vec<WindowColPlan> = Vec::new();
+        for item in &sel.projection {
+            let (expr, name) = match item {
+                AstSelectItem::Wildcard(_) | AstSelectItem::QualifiedWildcard(..) => {
+                    given.push(WindowColPlan::Star(plan.star(item.clone())));
+                    continue;
+                }
+                AstSelectItem::UnnamedExpr(expr) => (expr, None),
+                AstSelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
+            };
+            given.push(if is_window(expr) {
+                let name = name.unwrap_or_else(|| expr.to_string());
+                WindowColPlan::Window(name, plan.window(expr)?)
+            } else if contains_window(expr) {
+                let name = name.unwrap_or_else(|| expr.to_string());
+                let mut around = expr.clone();
+                plan.around(&mut around)?;
+                WindowColPlan::Around(name, Box::new(around))
+            } else {
+                // Without a name of its own, it has the one that the first
+                // SELECT gives it, as in a SELECT without window functions.
+                match name {
+                    Some(name) => WindowColPlan::Item(Some(name), plan.item(expr.clone())),
+                    None => WindowColPlan::Item(None, plan.unnamed(expr.clone())),
+                }
             });
         }
+        // Without an item, the first SELECT would give no row to number.
+        if plan.items.is_empty() {
+            plan.item(Expr::Value(Value::Number("1".to_string(), false)));
+        }
 
-        let mut base_sel = sel.clone();
-        base_sel.projection = base_items;
-        base_sel.distinct = None;
-        let base_q = Query {
-            with: None,
-            body: Box::new(SetExpr::Select(Box::new(base_sel))),
-            order_by: None,
-            limit: None,
-            limit_by: Vec::new(),
-            offset: None,
-            fetch: None,
-            locks: Vec::new(),
-            for_clause: None,
-            settings: None,
-            format_clause: None,
+        let mut first = sel.clone();
+        first.projection = plan.items.clone();
+        first.distinct = None;
+        let first = Select::from_ast(&query_of(SetExpr::Select(Box::new(first))))?;
+        let (first, kinds) = self.tables.select_with_kinds(&first)?;
+        let places = plan.places(&first.columns)?;
+        if kinds.len() != first.columns.len() {
+            return Err(lost_columns());
+        }
+        for window in &mut plan.windows {
+            window.place(&places);
+        }
+        let mut windows: Vec<Vec<Option<DataType>>> = Vec::with_capacity(plan.windows.len());
+        for window in &plan.windows {
+            windows.push(compute_window_column(&first.rows, window)?);
+        }
+        let around: Vec<&Expr> = (given.iter())
+            .filter_map(|one| match one {
+                WindowColPlan::Around(_, expr) => Some(expr.as_ref()),
+                _ => None,
+            })
+            .collect();
+        let around = match around.is_empty() {
+            true => Vec::new(),
+            false => self.eval_around(&plan, &around, &first, &kinds, &places, &windows)?,
         };
-        let parsed_base = Select::from_ast(&base_q)?;
-        let base_rs = self.db.select(&parsed_base)?;
-        let nrows = base_rs.rows.len();
 
-        // Compute every window column across all `nrows`.
-        let mut computed_windows: Vec<Vec<Option<DataType>>> = Vec::new();
-        for col in &plan_cols {
-            if let WindowColPlan::Window { spec, .. } = col {
-                computed_windows.push(compute_window_column(&base_rs.rows, spec)?);
-            }
+        // Where the values of each column of the result are.
+        enum Values<'a> {
+            First(usize),
+            Computed(&'a [Option<DataType>]),
         }
-
-        // Assemble final output columns & rows.
-        let mut out_cols: Vec<String> = Vec::new();
-        let mut out_rows: Vec<Vec<Option<DataType>>> = vec![Vec::new(); nrows];
-        let mut win_cursor = 0usize;
-        // Count how many columns Wildcard expanded to if present at index 0.
-        let non_wildcard_count = plan_cols
-            .iter()
-            .filter(|c| !matches!(c, WindowColPlan::Wildcard))
-            .count();
-        let _ = non_wildcard_count;
-
-        for col in &plan_cols {
-            match col {
-                WindowColPlan::Wildcard => {
-                    // Take all columns from `base_rs` that don't have internal `__w` prefix.
-                    for (ci, cname) in base_rs.columns.iter().enumerate() {
-                        if !cname.starts_with("__w") {
-                            out_cols.push(cname.clone());
-                            for r in 0..nrows {
-                                out_rows[r].push(base_rs.rows[r][ci].clone());
-                            }
-                        }
+        let mut columns: Vec<String> = Vec::new();
+        let mut values: Vec<Values> = Vec::new();
+        let mut computed = around.iter();
+        for one in &given {
+            match one {
+                WindowColPlan::Star(item) => {
+                    for column in places[*item].clone() {
+                        columns.push(first.columns[column].clone());
+                        values.push(Values::First(column));
                     }
                 }
-                WindowColPlan::BaseCol { alias, base_idx } => {
-                    // Find actual column index accounting for any preceding Wildcard.
-                    let actual_idx = find_base_col(&base_rs.columns, *base_idx);
-                    out_cols.push(alias.clone());
-                    for r in 0..nrows {
-                        out_rows[r].push(base_rs.rows[r][actual_idx].clone());
-                    }
+                WindowColPlan::Item(name, item) => {
+                    let column = places[*item].start;
+                    columns.push(
+                        name.clone()
+                            .unwrap_or_else(|| first.columns[column].clone()),
+                    );
+                    values.push(Values::First(column));
                 }
-                WindowColPlan::Window { alias, .. } => {
-                    out_cols.push(alias.clone());
-                    let vals = &computed_windows[win_cursor];
-                    win_cursor += 1;
-                    for r in 0..nrows {
-                        out_rows[r].push(vals[r].clone());
-                    }
+                WindowColPlan::Window(name, window) => {
+                    columns.push(name.clone());
+                    values.push(Values::Computed(&windows[*window]));
+                }
+                WindowColPlan::Around(name, _) => {
+                    columns.push(name.clone());
+                    values.push(Values::Computed(computed.next().ok_or_else(lost_columns)?));
                 }
             }
         }
+        let mut rows: Vec<Vec<Option<DataType>>> = (first.rows.iter().enumerate())
+            .map(|(row, of_first)| {
+                let value = |values: &Values| match values {
+                    Values::First(column) => of_first[*column].clone(),
+                    Values::Computed(computed) => computed[row].clone(),
+                };
+                values.iter().map(value).collect()
+            })
+            .collect();
 
         // Apply DISTINCT if requested.
         if sel.distinct.is_some() {
             let mut seen = HashSet::new();
-            out_rows.retain(|r| seen.insert(r.clone()));
+            rows.retain(|r| seen.insert(r.clone()));
         }
 
-        let mut out = ResultSet {
-            columns: out_cols,
-            rows: out_rows,
-        };
+        let mut out = ResultSet { columns, rows };
         if let Some(ob) = &outer_query.order_by {
             apply_result_order_by(&mut out, &ob.exprs)?;
         }
@@ -1505,14 +1856,136 @@ impl EvalCtx {
         )?;
         Ok(out)
     }
+
+    /// Computes the expressions that are around window functions, for each row
+    /// of the first SELECT: `around` are those that [`WindowPlan::around`]
+    /// made, which read a table of what `plan.read` says, a row for each row.
+    /// The table has the types that the first SELECT says, so that what is
+    /// refused of a type is refused whatever the rows are.
+    fn eval_around(
+        &mut self,
+        plan: &WindowPlan,
+        around: &[&Expr],
+        first: &ResultSet,
+        kinds: &[Option<String>],
+        places: &[std::ops::Range<usize>],
+        windows: &[Vec<Option<DataType>>],
+    ) -> Result<Vec<Vec<Option<DataType>>>, FerrousDBError> {
+        const ROW: &str = "__ferrous_row";
+        let count = first.rows.len();
+        let value = |read: Read, row: usize| -> &Option<DataType> {
+            match read {
+                Read::Item(item) => &first.rows[row][places[item].start],
+                Read::Window(window) => &windows[window][row],
+            }
+        };
+        let mut schema = vec![ColumnSchema::new(ROW.to_string(), "INTEGER".to_string())];
+        for (name, read) in &plan.read {
+            let declared = match *read {
+                Read::Item(item) => kinds[places[item].start].clone(),
+                Read::Window(window) => plan.windows[window].gives(kinds),
+            };
+            let kind = match declared {
+                Some(kind) => kind,
+                None => kind_of_values(name, (0..count).map(|row| value(*read, row)))?,
+            };
+            schema.push(ColumnSchema::new(name.clone(), kind));
+        }
+        let name = self.next_temp_name("win");
+        let mut table = Table::new(name.clone(), schema);
+        for row in 0..count {
+            let mut values = Vec::with_capacity(plan.read.len() + 1);
+            values.push(Some(DataType::Integer(row as i64)));
+            values.extend(plan.read.iter().map(|(_, read)| value(*read, row).clone()));
+            table.add_row(values)?;
+        }
+
+        // Each row says which it is, so the order they come in does not matter.
+        let mut select = select_of_values(&[]);
+        select
+            .projection
+            .push(AstSelectItem::UnnamedExpr(Expr::Identifier(
+                ast::Ident::new(ROW),
+            )));
+        for (at, expr) in around.iter().enumerate() {
+            select.projection.push(AstSelectItem::ExprWithAlias {
+                expr: (*expr).clone(),
+                alias: ast::Ident::new(format!("{ROW}_{at}")),
+            });
+        }
+        select.from = vec![ast::TableWithJoins {
+            relation: TableFactor::Table {
+                name: ObjectName(vec![ast::Ident::new(name.clone())]),
+                alias: None,
+                args: None,
+                with_hints: Vec::new(),
+                version: None,
+                with_ordinality: false,
+                partitions: Vec::new(),
+            },
+            joins: Vec::new(),
+        }];
+        self.tables.put(name.clone(), table);
+        let computed = Select::from_ast(&query_of(SetExpr::Select(Box::new(select))))
+            .and_then(|select| self.tables.select(&select));
+        self.tables.take(&name);
+        let computed = computed?;
+
+        let mut out: Vec<Vec<Option<DataType>>> = vec![vec![None; count]; around.len()];
+        let mut seen = vec![false; count];
+        for values in computed.rows {
+            let mut values = values.into_iter();
+            let row = match values.next() {
+                Some(Some(DataType::Integer(row))) => usize::try_from(row).ok(),
+                _ => None,
+            };
+            let row = row.filter(|row| seen.get(*row) == Some(&false));
+            let row = row.ok_or_else(lost_columns)?;
+            seen[row] = true;
+            for (column, value) in out.iter_mut().zip(values) {
+                column[row] = value;
+            }
+        }
+        match seen.into_iter().all(|seen| seen) {
+            true => Ok(out),
+            false => Err(lost_columns()),
+        }
+    }
 }
 
-fn find_base_col(columns: &[String], base_idx: usize) -> usize {
-    let target = format!("__wbase_{base_idx}");
-    columns
-        .iter()
-        .position(|c| c == &target)
-        .unwrap_or(base_idx.min(columns.len().saturating_sub(1)))
+/// What is wrong when a SELECT with window functions does not find the columns
+/// that it asked its first SELECT for, which is a fault of the engine.
+fn lost_columns() -> FerrousDBError {
+    FerrousDBError::ParseError(
+        "A SELECT with window functions did not find the columns it is computed from".to_string(),
+    )
+}
+
+/// Whether an expression is a window function, with nothing around it.
+fn is_window(expr: &Expr) -> bool {
+    matches!(expr, Expr::Function(function) if function.over.is_some())
+}
+
+/// The type that values have which have none by how they are written: that of
+/// the first, which the others have to be of.
+fn kind_of_values<'a>(
+    name: &str,
+    values: impl Iterator<Item = &'a Option<DataType>>,
+) -> Result<String, FerrousDBError> {
+    let mut kind: Option<&'static str> = None;
+    for value in values.flatten() {
+        let this = kind_name(value);
+        match kind {
+            None => kind = Some(this),
+            Some(first) if first != this => {
+                return Err(FerrousDBError::ParseError(format!(
+                    "{name} gives {first} and {this} values, and inside an expression it has to give one type"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(kind.unwrap_or("TEXT").to_string())
 }
 
 fn has_right_or_full_join(sel: &ast::Select) -> bool {
@@ -1529,7 +2002,7 @@ fn has_right_or_full_join(sel: &ast::Select) -> bool {
 fn has_window_functions(sel: &ast::Select) -> bool {
     sel.projection.iter().any(|item| match item {
         AstSelectItem::UnnamedExpr(e) | AstSelectItem::ExprWithAlias { expr: e, .. } => {
-            matches!(e, Expr::Function(f) if f.over.is_some())
+            contains_window(e)
         }
         _ => false,
     })
@@ -1658,16 +2131,21 @@ fn datum_to_ast_expr(v: Option<DataType>) -> Expr {
 fn infer_col_type(rows: &[Vec<Option<DataType>>], col: usize) -> &'static str {
     for r in rows {
         if let Some(Some(v)) = r.get(col) {
-            return match v {
-                DataType::Integer(_) => "INTEGER",
-                DataType::Real(_) => "REAL",
-                DataType::Text(_) => "TEXT",
-                DataType::Boolean(_) => "BOOLEAN",
-                DataType::Blob(_) => "BLOB",
-            };
+            return kind_name(v);
         }
     }
     "TEXT"
+}
+
+/// The name of the type of a value.
+fn kind_name(value: &DataType) -> &'static str {
+    match value {
+        DataType::Integer(_) => "INTEGER",
+        DataType::Real(_) => "REAL",
+        DataType::Text(_) => "TEXT",
+        DataType::Boolean(_) => "BOOLEAN",
+        DataType::Blob(_) => "BLOB",
+    }
 }
 
 // ===========================================================================
@@ -1782,19 +2260,15 @@ fn apply_result_order_by(
                 .columns
                 .iter()
                 .position(|c| c == &id.value)
-                .ok_or_else(|| FerrousDBError::ColumnNotFound(id.value.clone()))?,
+                .ok_or_else(|| not_of_result(&ob.expr, &rs.columns))?,
             Expr::CompoundIdentifier(parts) => {
                 let last = &parts.last().unwrap().value;
                 rs.columns
                     .iter()
                     .position(|c| c == last)
-                    .ok_or_else(|| FerrousDBError::ColumnNotFound(last.clone()))?
+                    .ok_or_else(|| not_of_result(&ob.expr, &rs.columns))?
             }
-            other => {
-                return Err(FerrousDBError::ParseError(format!(
-                    "Unsupported ORDER BY expression in set/window query: {other}"
-                )));
-            }
+            other => return Err(not_of_result(other, &rs.columns)),
         };
         keys.push((col_idx, asc, nulls_first));
     }
@@ -1809,6 +2283,16 @@ fn apply_result_order_by(
         Ordering::Equal
     });
     Ok(())
+}
+
+/// What is wrong with an `ORDER BY` that is not by a column of the result,
+/// where that is all it can be by: the rows are sorted after they are made,
+/// when what they were made from is no longer there.
+fn not_of_result(by: &Expr, columns: &[String]) -> FerrousDBError {
+    FerrousDBError::ParseError(format!(
+        "ORDER BY {by} is not a column of the result, which has {}",
+        columns.join(", ")
+    ))
 }
 
 fn apply_limit_offset(
@@ -2020,23 +2504,267 @@ struct BoundWindowSpec {
     frame: Option<ParsedWindowFrame>,
 }
 
+impl BoundWindowSpec {
+    /// Turns where each of its expressions is among the items of the first
+    /// SELECT into where its column is in the rows: `*` gives several columns,
+    /// so the two are not the same.
+    fn place(&mut self, places: &[std::ops::Range<usize>]) {
+        let place = |item: &mut usize| *item = places[*item].start;
+        self.arg_col.iter_mut().for_each(place);
+        self.default_col.iter_mut().for_each(place);
+        self.partition_cols.iter_mut().for_each(place);
+        self.order_cols
+            .iter_mut()
+            .for_each(|(item, _, _)| place(item));
+    }
+
+    /// The type of what it gives, where that is known without looking at the
+    /// rows. `kinds` are the types of the columns of the first SELECT, and it
+    /// has been [placed](BoundWindowSpec::place) among them.
+    fn gives(&self, kinds: &[Option<String>]) -> Option<String> {
+        let of = |column: Option<usize>| column.and_then(|column| kinds.get(column)?.clone());
+        match &self.kind {
+            WindowKind::RowNumber
+            | WindowKind::Rank
+            | WindowKind::DenseRank
+            | WindowKind::CountStar
+            | WindowKind::Count => Some("INTEGER".to_string()),
+            WindowKind::Avg => Some("REAL".to_string()),
+            WindowKind::Sum
+            | WindowKind::Min
+            | WindowKind::Max
+            | WindowKind::FirstValue
+            | WindowKind::LastValue => of(self.arg_col),
+            WindowKind::Lag { has_default, .. } | WindowKind::Lead { has_default, .. } => {
+                let kind = of(self.arg_col);
+                match *has_default && of(self.default_col) != kind {
+                    true => None,
+                    false => kind,
+                }
+            }
+        }
+    }
+}
+
+/// Where a column that a SELECT with window functions gives comes from.
 enum WindowColPlan {
-    Wildcard,
-    BaseCol {
-        alias: String,
-        base_idx: usize,
-    },
-    Window {
-        alias: String,
-        spec: BoundWindowSpec,
-    },
+    /// `*` or `t.*`: every column of an item of the first SELECT.
+    Star(usize),
+    /// What has no window function in it: an item of the first SELECT, under
+    /// the name it is given with `AS`, or else the name it has there.
+    Item(Option<String>, usize),
+    /// A window function, by its place among those of the [`WindowPlan`].
+    Window(String, usize),
+    /// An expression around window functions, as [`WindowPlan::around`] made
+    /// it.
+    Around(String, Box<Expr>),
+}
+
+/// What an expression around window functions reads.
+#[derive(Clone, Copy)]
+enum Read {
+    /// An item of the first SELECT.
+    Item(usize),
+    /// A window function.
+    Window(usize),
+}
+
+/// What a SELECT with window functions is computed from.
+#[derive(Default)]
+struct WindowPlan {
+    /// The items of the SELECT that is run first, which has no window
+    /// function. Most have a name that says which they are, and what follows
+    /// `*` or `t.*` always has one, so that the columns of each can be told
+    /// from those of the next.
+    items: Vec<AstSelectItem>,
+    /// The window functions, in the order they are written.
+    windows: Vec<BoundWindowSpec>,
+    /// What the expressions around window functions read, each under the name
+    /// that they read it by, which is how it is written: an error that names
+    /// it says what the statement says.
+    read: Vec<(String, Read)>,
+    /// What the SELECT groups by, as it is written.
+    grouped: Vec<String>,
+}
+
+impl WindowPlan {
+    /// The name of an item of the first SELECT, by its place among them.
+    fn name(item: usize) -> String {
+        format!("__ferrous_w{item}")
+    }
+
+    /// Adds an expression to the first SELECT, and says where it is.
+    fn item(&mut self, expr: Expr) -> usize {
+        let item = self.items.len();
+        self.items.push(AstSelectItem::ExprWithAlias {
+            expr,
+            alias: ast::Ident::new(Self::name(item)),
+        });
+        item
+    }
+
+    /// Adds `*` or `t.*` to the first SELECT, and says where it is.
+    fn star(&mut self, star: AstSelectItem) -> usize {
+        self.end_star();
+        self.items.push(star);
+        self.items.len() - 1
+    }
+
+    /// Adds an expression to the first SELECT under the name that the SELECT
+    /// gives it, and says where it is.
+    fn unnamed(&mut self, expr: Expr) -> usize {
+        self.end_star();
+        self.items.push(AstSelectItem::UnnamedExpr(expr));
+        self.items.len() - 1
+    }
+
+    /// After `*` or `t.*`, adds an item that says where its columns end.
+    fn end_star(&mut self) {
+        if self.items.last().is_some_and(is_star) {
+            self.item(Expr::Value(Value::Number("1".to_string(), false)));
+        }
+    }
+
+    /// Where the columns of each item of the first SELECT are among `columns`,
+    /// which are those of its rows.
+    fn places(&self, columns: &[String]) -> Result<Vec<std::ops::Range<usize>>, FerrousDBError> {
+        let mut places = Vec::with_capacity(self.items.len());
+        let mut next = 0;
+        for (item, written) in self.items.iter().enumerate() {
+            let end = if !is_star(written) {
+                let named = matches!(written, AstSelectItem::ExprWithAlias { .. });
+                if named && columns.get(next) != Some(&Self::name(item)) {
+                    return Err(lost_columns());
+                }
+                next + 1
+            } else if item + 1 == self.items.len() {
+                columns.len()
+            } else {
+                // Up to the item after it, which has a name.
+                let after = Self::name(item + 1);
+                let found = columns[next..].iter().position(|column| *column == after);
+                next + found.ok_or_else(lost_columns)?
+            };
+            places.push(next..end);
+            next = end;
+        }
+        match next == columns.len() {
+            true => Ok(places),
+            false => Err(lost_columns()),
+        }
+    }
+
+    /// Adds a window function, with what it is computed on, and says which it
+    /// is.
+    fn window(&mut self, expr: &Expr) -> Result<usize, FerrousDBError> {
+        let spec = extract_window_func(expr)?.ok_or_else(lost_columns)?;
+        let ParsedWindowSpec {
+            kind,
+            arg_expr,
+            default_expr,
+            partition_by,
+            order_by,
+            frame,
+        } = spec;
+        let on = (arg_expr.iter().chain(&default_expr))
+            .chain(&partition_by)
+            .chain(order_by.iter().map(|(by, _, _)| by));
+        if on.into_iter().any(contains_window) {
+            return Err(FerrousDBError::ParseError(format!(
+                "The window function {expr} is computed on another window function"
+            )));
+        }
+        let bound = BoundWindowSpec {
+            kind,
+            arg_col: arg_expr.map(|on| self.item(on)),
+            default_col: default_expr.map(|on| self.item(on)),
+            partition_cols: (partition_by.into_iter()).map(|by| self.item(by)).collect(),
+            order_cols: (order_by.into_iter())
+                .map(|(by, asc, nulls_first)| (self.item(by), asc, nulls_first))
+                .collect(),
+            frame,
+        };
+        self.windows.push(bound);
+        Ok(self.windows.len() - 1)
+    }
+
+    /// Makes of an expression around window functions one that is computed
+    /// afterwards, on a table of what it reads: each window function in it,
+    /// and each column, aggregate and expression that is grouped by, becomes
+    /// the name of a column of that table. The rest stays as it is written, so
+    /// it is computed for the rows it is written for and no other: a branch of
+    /// a `CASE` that would fail fails only where it is taken.
+    fn around(&mut self, expr: &mut Expr) -> Result<(), FerrousDBError> {
+        let text = expr.to_string();
+        let read = match expr {
+            Expr::Value(_) => return Ok(()),
+            Expr::Function(function) if function.over.is_some() => Read::Window(self.window(expr)?),
+            Expr::Function(function) if is_aggregate_call(function) => {
+                if inside(expr).is_some_and(|inside| inside.into_iter().any(contains_window)) {
+                    return Err(FerrousDBError::ParseError(format!(
+                        "The aggregate {text} is computed on a window function"
+                    )));
+                }
+                Read::Item(self.item(expr.clone()))
+            }
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                Read::Item(self.item(expr.clone()))
+            }
+            _ if self.grouped.contains(&text) => Read::Item(self.item(expr.clone())),
+            _ => match inside_mut(expr) {
+                Some(inside) => {
+                    for one in inside {
+                        self.around(one)?;
+                    }
+                    return Ok(());
+                }
+                // What the engine does not compute, which it says of the whole.
+                None => Read::Item(self.item(expr.clone())),
+            },
+        };
+        let mut name = text.clone();
+        let mut copies = 1;
+        while (self.read.iter()).any(|(used, _)| used.eq_ignore_ascii_case(&name)) {
+            copies += 1;
+            name = format!("{text} ({copies})");
+        }
+        self.read.push((name.clone(), read));
+        *expr = Expr::Identifier(ast::Ident::with_quote('"', name));
+        Ok(())
+    }
+}
+
+/// Whether an item of a SELECT is `*` or `t.*`.
+fn is_star(item: &AstSelectItem) -> bool {
+    matches!(
+        item,
+        AstSelectItem::Wildcard(_) | AstSelectItem::QualifiedWildcard(..)
+    )
+}
+
+/// Whether a call is one of an aggregate, as the engine reads it: `MAX` and
+/// `MIN` of several values are of those values.
+fn is_aggregate_call(function: &ast::Function) -> bool {
+    let name = function.name.to_string();
+    let of_values = name.eq_ignore_ascii_case("MAX") || name.eq_ignore_ascii_case("MIN");
+    let several = matches!(&function.args, FunctionArguments::List(list) if list.args.len() > 1);
+    function.over.is_none() && is_aggregate(&name) && !(of_values && several)
 }
 
 fn extract_window_func(expr: &Expr) -> Result<Option<ParsedWindowSpec>, FerrousDBError> {
     let Expr::Function(func) = expr else {
         return Ok(None);
     };
-    let Some(over) = &func.over else {
+    let ast::Function {
+        name,
+        parameters,
+        args,
+        filter,
+        null_treatment,
+        over,
+        within_group,
+    } = func;
+    let Some(over) = over else {
         return Ok(None);
     };
     let WindowType::WindowSpec(WindowSpec {
@@ -2056,12 +2784,33 @@ fn extract_window_func(expr: &Expr) -> Result<Option<ParsedWindowSpec>, FerrousD
         ));
     }
     let frame = window_frame.as_ref().map(parse_window_frame).transpose()?;
+    refuse(null_treatment.is_some(), "IGNORE NULLS or RESPECT NULLS")?;
+    refuse(!within_group.is_empty(), "WITHIN GROUP")?;
+    refuse(
+        !matches!(parameters, FunctionArguments::None),
+        "functions with parameters",
+    )?;
 
-    let name = func.name.to_string().to_uppercase();
-    let args: Vec<&FunctionArg> = match &func.args {
-        FunctionArguments::List(list) => list.args.iter().collect(),
+    let name = name.to_string().to_uppercase();
+    let args: Vec<&FunctionArg> = match args {
+        FunctionArguments::List(ast::FunctionArgumentList {
+            duplicate_treatment,
+            args,
+            clauses,
+        }) => {
+            refuse(
+                matches!(duplicate_treatment, Some(ast::DuplicateTreatment::Distinct)),
+                "DISTINCT in a window function",
+            )?;
+            if !clauses.is_empty() {
+                return Err(FerrousDBError::ParseError(
+                    "Unsupported window function arguments".to_string(),
+                ));
+            }
+            args.iter().collect()
+        }
         FunctionArguments::None => Vec::new(),
-        _ => {
+        FunctionArguments::Subquery(_) => {
             return Err(FerrousDBError::ParseError(
                 "Unsupported window function arguments".to_string(),
             ));
@@ -2162,6 +2911,59 @@ fn extract_window_func(expr: &Expr) -> Result<Option<ParsedWindowSpec>, FerrousD
         }
     };
 
+    // FILTER leaves rows out of what an aggregate is computed on: it is the
+    // aggregate of what there is in the rows where the condition is true.
+    let (kind, arg_expr) = match filter {
+        None => (kind, arg_expr),
+        Some(filter) => {
+            let on = match (&kind, arg_expr) {
+                (WindowKind::CountStar, _) => Expr::Value(Value::Number("1".to_string(), false)),
+                (
+                    WindowKind::Count
+                    | WindowKind::Sum
+                    | WindowKind::Avg
+                    | WindowKind::Min
+                    | WindowKind::Max,
+                    Some(on),
+                ) => on,
+                _ => {
+                    return Err(FerrousDBError::ParseError(format!(
+                        "{name} is not an aggregate, and FILTER is only for aggregates"
+                    )));
+                }
+            };
+            let kind = match kind {
+                WindowKind::CountStar => WindowKind::Count,
+                kind => kind,
+            };
+            let only = Expr::Case {
+                operand: None,
+                conditions: vec![filter.as_ref().clone()],
+                results: vec![on],
+                else_result: None,
+            };
+            (kind, Some(only))
+        }
+    };
+
+    // None of them is given a value that it would not look at.
+    let most = match name.as_str() {
+        "ROW_NUMBER" | "RANK" | "DENSE_RANK" => 0,
+        "LAG" | "LEAD" => 3,
+        _ => 1,
+    };
+    if args.len() > most {
+        let takes = match most {
+            0 => "no value".to_string(),
+            1 => "1 value".to_string(),
+            most => format!("at most {most} values"),
+        };
+        return Err(FerrousDBError::ParseError(format!(
+            "The window function {name} takes {takes}, not {}",
+            args.len()
+        )));
+    }
+
     let order_by = raw_order_by
         .iter()
         .map(|ob| {
@@ -2179,36 +2981,6 @@ fn extract_window_func(expr: &Expr) -> Result<Option<ParsedWindowSpec>, FerrousD
         order_by,
         frame,
     }))
-}
-
-fn register_window_exprs(
-    spec: ParsedWindowSpec,
-    base_items: &mut Vec<AstSelectItem>,
-) -> BoundWindowSpec {
-    let mut push = |e: Expr| -> usize {
-        let idx = base_items.len();
-        base_items.push(AstSelectItem::ExprWithAlias {
-            expr: e,
-            alias: ast::Ident::new(format!("__warg_{idx}")),
-        });
-        idx
-    };
-    let arg_col = spec.arg_expr.map(&mut push);
-    let default_col = spec.default_expr.map(&mut push);
-    let partition_cols = spec.partition_by.into_iter().map(&mut push).collect();
-    let order_cols = spec
-        .order_by
-        .into_iter()
-        .map(|(e, asc, nf)| (push(e), asc, nf))
-        .collect();
-    BoundWindowSpec {
-        kind: spec.kind,
-        arg_col,
-        default_col,
-        partition_cols,
-        order_cols,
-        frame: spec.frame,
-    }
 }
 
 fn compute_window_column(
@@ -2312,23 +3084,25 @@ fn compute_window_column(
             WindowKind::FirstValue => {
                 let ac = spec.arg_col.unwrap();
                 let frame = effective_window_frame(spec);
+                let mut peers = Peers::new(frame, !spec.order_cols.is_empty());
                 for (pos, &ri) in part.iter().enumerate() {
-                    out[ri] =
-                        match compute_frame_slice(frame, pos, &part, &spec.order_cols, is_peer) {
-                            Some((s, e)) if s < e => rows[part[s]][ac].clone(),
-                            _ => None,
-                        };
+                    let peers = peers.of(pos, &part, is_peer);
+                    out[ri] = match compute_frame_slice(frame, pos, plen, peers) {
+                        Some((s, e)) if s < e => rows[part[s]][ac].clone(),
+                        _ => None,
+                    };
                 }
             }
             WindowKind::LastValue => {
                 let ac = spec.arg_col.unwrap();
                 let frame = effective_window_frame(spec);
+                let mut peers = Peers::new(frame, !spec.order_cols.is_empty());
                 for (pos, &ri) in part.iter().enumerate() {
-                    out[ri] =
-                        match compute_frame_slice(frame, pos, &part, &spec.order_cols, is_peer) {
-                            Some((s, e)) if s < e => rows[part[e - 1]][ac].clone(),
-                            _ => None,
-                        };
+                    let peers = peers.of(pos, &part, is_peer);
+                    out[ri] = match compute_frame_slice(frame, pos, plen, peers) {
+                        Some((s, e)) if s < e => rows[part[e - 1]][ac].clone(),
+                        _ => None,
+                    };
                 }
             }
             WindowKind::CountStar
@@ -2338,19 +3112,74 @@ fn compute_window_column(
             | WindowKind::Min
             | WindowKind::Max => {
                 let frame = effective_window_frame(spec);
+                let mut peers = Peers::new(frame, !spec.order_cols.is_empty());
+                // What is computed of the rows of a frame, and which they are.
+                let mut fold = WindowFold::new(&spec.kind);
+                let mut folded = (0, 0);
                 for (pos, &ri) in part.iter().enumerate() {
-                    let slice =
-                        match compute_frame_slice(frame, pos, &part, &spec.order_cols, is_peer) {
-                            Some((s, e)) => &part[s..e],
-                            None => &[],
-                        };
-                    out[ri] = eval_window_agg(&spec.kind, spec.arg_col, rows, slice)?;
+                    let peers = peers.of(pos, &part, is_peer);
+                    let (start, end) =
+                        compute_frame_slice(frame, pos, plen, peers).unwrap_or((0, 0));
+                    // A frame that starts where the one before it did, and
+                    // ends no sooner, has the rows of that one first: the
+                    // whole partition for each of its rows, or a total up to
+                    // each row, is not computed again from its first row.
+                    if folded.0 != start || folded.1 > end {
+                        fold = WindowFold::new(&spec.kind);
+                        folded = (start, start);
+                    }
+                    for &at in &part[folded.1.min(end)..end] {
+                        fold.add(spec.arg_col.and_then(|ac| rows[at][ac].as_ref()))?;
+                    }
+                    folded = (start, end);
+                    out[ri] = fold.value()?;
                 }
             }
         }
     }
 
     Ok(out)
+}
+
+/// The rows of a partition that are equal to one of them in what the window
+/// is ordered by, for the rows of the partition asked in their order: each
+/// run of equal rows is looked for once.
+struct Peers {
+    /// Whether a frame says where it starts and ends by them.
+    asked: bool,
+    start: usize,
+    end: usize,
+}
+
+impl Peers {
+    fn new(frame: ParsedWindowFrame, ordered: bool) -> Self {
+        Peers {
+            asked: ordered && frame.units == FrameUnit::Range,
+            start: 0,
+            end: 0,
+        }
+    }
+
+    /// Where the rows equal to the one at `pos` start and end in `part`.
+    /// Without an order they are all equal.
+    fn of(
+        &mut self,
+        pos: usize,
+        part: &[usize],
+        is_peer: impl Fn(usize, usize) -> bool,
+    ) -> (usize, usize) {
+        if !self.asked {
+            return (0, part.len());
+        }
+        if pos >= self.end {
+            let mut end = pos + 1;
+            while end < part.len() && is_peer(part[pos], part[end]) {
+                end += 1;
+            }
+            (self.start, self.end) = (pos, end);
+        }
+        (self.start, self.end)
+    }
 }
 
 fn effective_window_frame(spec: &BoundWindowSpec) -> ParsedWindowFrame {
@@ -2372,14 +3201,15 @@ fn effective_window_frame(spec: &BoundWindowSpec) -> ParsedWindowFrame {
     }
 }
 
+/// Where the frame of the row at `pos` starts and ends, in a partition of
+/// `plen` rows. `peers` is where the rows equal to it in what the window is
+/// ordered by start and end, which a `RANGE` frame is told by.
 fn compute_frame_slice(
     frame: ParsedWindowFrame,
     pos: usize,
-    part: &[usize],
-    order_cols: &[(usize, bool, bool)],
-    is_peer: impl Fn(usize, usize) -> bool,
+    plen: usize,
+    peers: (usize, usize),
 ) -> Option<(usize, usize)> {
-    let plen = part.len();
     if plen == 0 {
         return None;
     }
@@ -2409,19 +3239,7 @@ fn compute_frame_slice(
             Some((s, e))
         }
         FrameUnit::Range => {
-            let (peer_start, peer_end) = if order_cols.is_empty() {
-                (0, plen)
-            } else {
-                let mut s = pos;
-                while s > 0 && is_peer(part[pos], part[s - 1]) {
-                    s -= 1;
-                }
-                let mut e = pos + 1;
-                while e < plen && is_peer(part[pos], part[e]) {
-                    e += 1;
-                }
-                (s, e)
-            };
+            let (peer_start, peer_end) = peers;
             let start = match frame.start {
                 FrameBound::UnboundedPreceding => 0,
                 FrameBound::CurrentRow => peer_start,
@@ -2443,119 +3261,117 @@ fn compute_frame_slice(
     }
 }
 
-fn eval_window_agg(
-    kind: &WindowKind,
-    arg_col: Option<usize>,
-    rows: &[Vec<Option<DataType>>],
-    slice: &[usize],
-) -> Result<Option<DataType>, FerrousDBError> {
-    match kind {
-        WindowKind::CountStar => Ok(Some(DataType::Integer(slice.len() as i64))),
-        WindowKind::Count => {
-            let ac = arg_col.unwrap();
-            let c = slice.iter().filter(|&&ri| rows[ri][ac].is_some()).count();
-            Ok(Some(DataType::Integer(c as i64)))
+/// What an aggregate window function has of the rows of a frame that it was
+/// given so far, in their order.
+struct WindowFold<'r> {
+    kind: &'r WindowKind,
+    /// How many rows, and how many of them have a value.
+    rows: i64,
+    values: u64,
+    /// The total of SUM, in whole numbers until one of them is not.
+    whole: i128,
+    real: f64,
+    is_real: bool,
+    /// The total of AVG.
+    total: f64,
+    /// The least or the greatest, of MIN and MAX.
+    best: Option<&'r DataType>,
+}
+
+impl<'r> WindowFold<'r> {
+    fn new(kind: &'r WindowKind) -> Self {
+        WindowFold {
+            kind,
+            rows: 0,
+            values: 0,
+            whole: 0,
+            real: 0.0,
+            is_real: false,
+            total: 0.0,
+            best: None,
         }
-        WindowKind::Sum => {
-            let ac = arg_col.unwrap();
-            let mut int_acc: i128 = 0;
-            let mut real_acc: f64 = 0.0;
-            let mut is_real = false;
-            let mut any = false;
-            for &ri in slice {
-                if let Some(v) = &rows[ri][ac] {
-                    any = true;
-                    match v {
-                        DataType::Integer(n) => {
-                            if is_real {
-                                real_acc += *n as f64;
-                            } else {
-                                int_acc += i128::from(*n);
-                            }
-                        }
-                        DataType::Real(r) => {
-                            if !is_real {
-                                real_acc = int_acc as f64;
-                                is_real = true;
-                            }
-                            real_acc += r.get();
-                        }
-                        _ => {
-                            return Err(FerrousDBError::TypeMismatch(
-                                "SUM requires numeric values".to_string(),
-                            ));
-                        }
+    }
+
+    /// Takes the next row of the frame: what it has of the column that the
+    /// function is of, which `COUNT(*)` has none.
+    fn add(&mut self, value: Option<&'r DataType>) -> Result<(), FerrousDBError> {
+        self.rows += 1;
+        let Some(value) = value else {
+            return Ok(());
+        };
+        self.values += 1;
+        match self.kind {
+            WindowKind::Sum => match value {
+                DataType::Integer(n) => {
+                    if self.is_real {
+                        self.real += *n as f64;
+                    } else {
+                        self.whole += i128::from(*n);
                     }
                 }
+                DataType::Real(r) => {
+                    if !self.is_real {
+                        self.real = self.whole as f64;
+                        self.is_real = true;
+                    }
+                    self.real += r.get();
+                }
+                _ => {
+                    return Err(FerrousDBError::TypeMismatch(
+                        "SUM requires numeric values".to_string(),
+                    ));
+                }
+            },
+            WindowKind::Avg => match value {
+                DataType::Integer(n) => self.total += *n as f64,
+                DataType::Real(r) => self.total += r.get(),
+                _ => {
+                    return Err(FerrousDBError::TypeMismatch(
+                        "AVG requires numeric values".to_string(),
+                    ));
+                }
+            },
+            WindowKind::Min if self.best.is_none_or(|best| value < best) => {
+                self.best = Some(value);
             }
-            if !any {
-                return Ok(None);
+            WindowKind::Max if self.best.is_none_or(|best| value > best) => {
+                self.best = Some(value);
             }
-            if is_real {
-                let r = Real::new(real_acc)
-                    .ok_or_else(|| FerrousDBError::Evaluation("SUM overflow".into()))?;
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// What the function gives for the rows taken.
+    fn value(&self) -> Result<Option<DataType>, FerrousDBError> {
+        match self.kind {
+            WindowKind::CountStar => Ok(Some(DataType::Integer(self.rows))),
+            WindowKind::Count => Ok(Some(DataType::Integer(self.values as i64))),
+            WindowKind::Sum => {
+                if self.values == 0 {
+                    return Ok(None);
+                }
+                if self.is_real {
+                    let r = Real::new(self.real)
+                        .ok_or_else(|| FerrousDBError::Evaluation("SUM overflow".into()))?;
+                    Ok(Some(DataType::Real(r)))
+                } else {
+                    let n = i64::try_from(self.whole)
+                        .map_err(|_| FerrousDBError::Evaluation("SUM integer overflow".into()))?;
+                    Ok(Some(DataType::Integer(n)))
+                }
+            }
+            WindowKind::Avg => {
+                if self.values == 0 {
+                    return Ok(None);
+                }
+                let r = Real::new(self.total / self.values as f64)
+                    .ok_or_else(|| FerrousDBError::Evaluation("AVG overflow".into()))?;
                 Ok(Some(DataType::Real(r)))
-            } else {
-                let n = i64::try_from(int_acc)
-                    .map_err(|_| FerrousDBError::Evaluation("SUM integer overflow".into()))?;
-                Ok(Some(DataType::Integer(n)))
             }
+            WindowKind::Min | WindowKind::Max => Ok(self.best.cloned()),
+            _ => unreachable!(),
         }
-        WindowKind::Avg => {
-            let ac = arg_col.unwrap();
-            let mut sum = 0.0f64;
-            let mut count = 0u64;
-            for &ri in slice {
-                if let Some(v) = &rows[ri][ac] {
-                    match v {
-                        DataType::Integer(n) => {
-                            sum += *n as f64;
-                            count += 1;
-                        }
-                        DataType::Real(r) => {
-                            sum += r.get();
-                            count += 1;
-                        }
-                        _ => {
-                            return Err(FerrousDBError::TypeMismatch(
-                                "AVG requires numeric values".to_string(),
-                            ));
-                        }
-                    }
-                }
-            }
-            if count == 0 {
-                return Ok(None);
-            }
-            let r = Real::new(sum / count as f64)
-                .ok_or_else(|| FerrousDBError::Evaluation("AVG overflow".into()))?;
-            Ok(Some(DataType::Real(r)))
-        }
-        WindowKind::Min => {
-            let ac = arg_col.unwrap();
-            let mut best: Option<&DataType> = None;
-            for &ri in slice {
-                if let Some(v) = &rows[ri][ac] {
-                    if best.is_none_or(|b| v < b) {
-                        best = Some(v);
-                    }
-                }
-            }
-            Ok(best.cloned())
-        }
-        WindowKind::Max => {
-            let ac = arg_col.unwrap();
-            let mut best: Option<&DataType> = None;
-            for &ri in slice {
-                if let Some(v) = &rows[ri][ac] {
-                    if best.is_none_or(|b| v > b) {
-                        best = Some(v);
-                    }
-                }
-            }
-            Ok(best.cloned())
-        }
-        _ => unreachable!(),
     }
 }
 
@@ -2587,6 +3403,25 @@ fn has_correlated_subquery(sel: &ast::Select) -> bool {
         }
     }
     false
+}
+
+/// How a table in the `FROM` of a SELECT is called of which a subquery of the
+/// SELECT reads the row, if there is one.
+fn row_read_by_subquery(sel: &ast::Select) -> Option<String> {
+    let items = sel.projection.iter().filter_map(|item| match item {
+        AstSelectItem::UnnamedExpr(expr) | AstSelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        _ => None,
+    });
+    let exprs: Vec<&Expr> = (sel.selection.iter())
+        .chain(&sel.having)
+        .chain(items)
+        .collect();
+    let tables = sel.from.iter().flat_map(|from| {
+        std::iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation))
+    });
+    tables
+        .filter_map(table_factor_qual)
+        .find(|qualifier| (exprs.iter()).any(|expr| expr_has_correlated_subquery(expr, qualifier)))
 }
 
 fn single_from_target(sel: &ast::Select) -> Option<(String, Option<String>)> {
@@ -2968,7 +3803,7 @@ fn subst_outer_in_expr(
     }
 }
 
-impl EvalCtx {
+impl EvalCtx<'_> {
     fn eval_correlated_select(
         &mut self,
         sel: &ast::Select,
@@ -2980,7 +3815,7 @@ impl EvalCtx {
         let outer_qual = outer_alias.as_deref().unwrap_or(&outer_table).to_string();
 
         // Read all rows of the outer table (or view).
-        let outer_rs = if let Some(tbl) = self.db.tables.get(&outer_table) {
+        let outer_rs = if let Some(tbl) = self.tables.table(&outer_table)? {
             ResultSet {
                 columns: tbl.schema.iter().map(|c| c.name.clone()).collect(),
                 rows: tbl.rows.iter().map(|r| r.values.clone()).collect(),
@@ -2992,7 +3827,7 @@ impl EvalCtx {
             );
             let parsed = crate::core::parser::sql_parser::parse_sql(&scan_q)?;
             if let crate::core::parser::command::SQLCommand::SelectFrom(s) = parsed {
-                self.db.select(&s)?
+                self.tables.select(&s)?
             } else {
                 return Err(FerrousDBError::TableNotFound(outer_table));
             }
@@ -3003,7 +3838,7 @@ impl EvalCtx {
         let single_row_table = self.next_temp_name("corr");
 
         // Build column schema for the single-row ephemeral table.
-        let schema: Vec<ColumnSchema> = if let Some(tbl) = self.db.tables.get(&outer_table) {
+        let schema: Vec<ColumnSchema> = if let Some(tbl) = self.tables.table(&outer_table)? {
             tbl.schema.clone()
         } else {
             outer_rs
@@ -3034,7 +3869,21 @@ impl EvalCtx {
             });
         }
 
-        for row_vals in &outer_rs.rows {
+        // Where each subquery can be run once for all the rows, it is: there
+        // is then no row left to run them for.
+        let mut left: &[Vec<Option<DataType>>] = &outer_rs.rows;
+        let once = match self.run_once {
+            true => self.eval_decorrelated(sel, &outer_qual, &outer_rs, &schema),
+            false => None,
+        };
+        if let Some((columns, rows)) = once {
+            out_cols = Some(columns);
+            out_rows = rows;
+            left = &[];
+        }
+
+        for row_vals in left {
+            self.rows_one_by_one += 1;
             let mut row_map: HashMap<String, Option<DataType>> = HashMap::new();
             for (cname, val) in outer_rs.columns.iter().zip(row_vals.iter()) {
                 row_map.insert(cname.clone(), val.clone());
@@ -3074,7 +3923,7 @@ impl EvalCtx {
 
             let mut tmp_tbl = Table::new(single_row_table.clone(), schema.clone());
             tmp_tbl.add_row(row_vals.clone())?;
-            self.db.tables.insert(single_row_table.clone(), tmp_tbl);
+            self.tables.put(single_row_table.clone(), tmp_tbl);
 
             let plain_q = Query {
                 with: None,
@@ -3090,7 +3939,7 @@ impl EvalCtx {
                 format_clause: None,
             };
             let parsed = Select::from_ast(&plain_q)?;
-            let row_rs = self.db.select(&parsed)?;
+            let row_rs = self.tables.select(&parsed)?;
             if out_cols.is_none() {
                 // Use original SQL text for unnamed subquery columns for SQLite compatibility.
                 let mut cols = Vec::with_capacity(row_rs.columns.len());
@@ -3119,7 +3968,7 @@ impl EvalCtx {
             }
             out_rows.extend(row_rs.rows);
         }
-        self.db.tables.remove(&single_row_table);
+        self.tables.take(&single_row_table);
 
         let mut out = ResultSet {
             columns: out_cols.unwrap_or_default(),
@@ -3139,6 +3988,494 @@ impl EvalCtx {
         )?;
         Ok(out)
     }
+}
+
+/// The rows of a SELECT with correlated subqueries, and the names of their
+/// columns.
+type Correlated = (Vec<String>, Vec<Vec<Option<DataType>>>);
+
+/// The correlated subqueries of a SELECT that were each run once for all the
+/// rows of the outer table, as columns to put beside its own.
+struct Lifted<'a> {
+    /// How the outer table is called in the SELECT.
+    qualifier: &'a str,
+    /// The rows of the outer table.
+    outer: &'a ResultSet,
+    /// Each column: its name, its type and its value for each row.
+    columns: Vec<(String, String, Vec<Option<DataType>>)>,
+}
+
+/// A correlated subquery that reads the outer row only as what some of its own
+/// columns are equal to.
+struct ByKey {
+    /// Each of those columns, with the place of the column of the outer table
+    /// that it is equal to.
+    keys: Vec<(Expr, usize)>,
+    /// The SELECT of the subquery, without those comparisons.
+    rest: ast::Select,
+}
+
+impl ByKey {
+    /// Reads a subquery as one, if it is one: a SELECT with nothing but what
+    /// it gives, what it reads and a `WHERE`, whose `WHERE` says of the outer
+    /// table only that a column of it is equal to a column of the subquery.
+    fn read(query: &Query, qualifier: &str, outer: &[String]) -> Option<ByKey> {
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return None;
+        };
+        if *query != query_of(query.body.as_ref().clone()) {
+            return None;
+        }
+        let mut rest = select.as_ref().clone();
+        let projection = std::mem::take(&mut rest.projection);
+        let from = std::mem::take(&mut rest.from);
+        let selection = rest.selection.take()?;
+        if rest != select_of_values(&[]) {
+            return None;
+        }
+        // One that gives another value each time is run for each row.
+        if query.to_string().to_ascii_uppercase().contains("RANDOM") {
+            return None;
+        }
+
+        let mut keys = Vec::new();
+        for part in conjuncts(selection) {
+            match key_of(&part, qualifier) {
+                Some((column, of_outer)) => {
+                    let of_outer = outer.iter().position(|name| *name == of_outer)?;
+                    keys.push((column, of_outer));
+                }
+                None => {
+                    rest.selection = Some(match rest.selection.take() {
+                        None => part,
+                        Some(before) => Expr::BinaryOp {
+                            left: Box::new(before),
+                            op: ast::BinaryOperator::And,
+                            right: Box::new(part),
+                        },
+                    });
+                }
+            }
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        rest.projection = projection;
+        rest.from = from;
+        let left = query_of(SetExpr::Select(Box::new(rest.clone())));
+        match query_references_qualifier(&left, qualifier) {
+            true => None,
+            false => Some(ByKey { keys, rest }),
+        }
+    }
+
+    /// The SELECT that gives, for each value that the columns compared have,
+    /// that value and then `value` of the rows that have it.
+    fn grouped(&self, value: Option<Expr>) -> Query {
+        let mut grouped = self.rest.clone();
+        let named = |(at, expr): (usize, Expr)| AstSelectItem::ExprWithAlias {
+            expr,
+            alias: ast::Ident::new(format!("__ferrous_k{at}")),
+        };
+        let keys = self.keys.iter().map(|(column, _)| column.clone());
+        grouped.projection = keys.clone().chain(value).enumerate().map(named).collect();
+        grouped.group_by = ast::GroupByExpr::Expressions(keys.collect(), Vec::new());
+        query_of(SetExpr::Select(Box::new(grouped)))
+    }
+
+    /// What the columns of the outer table that are compared have in a row.
+    /// There is none where one is NULL, which is equal to nothing, and it
+    /// fails where one is not an integer: only those are known to be equal
+    /// when they are the same.
+    fn key_of_outer(&self, row: &[Option<DataType>]) -> Result<Option<Vec<i64>>, NotByKey> {
+        integers(self.keys.iter().map(|(_, of_outer)| &row[*of_outer]))
+    }
+}
+
+/// What says that a subquery cannot be run once for all the rows.
+struct NotByKey;
+
+/// The integers that values are. There is none if one of them is NULL.
+fn integers<'a>(
+    values: impl Iterator<Item = &'a Option<DataType>>,
+) -> Result<Option<Vec<i64>>, NotByKey> {
+    let mut key = Vec::new();
+    for value in values {
+        match value {
+            Some(DataType::Integer(integer)) => key.push(*integer),
+            None => return Ok(None),
+            Some(_) => return Err(NotByKey),
+        }
+    }
+    Ok(Some(key))
+}
+
+/// What a condition says with `AND` between, in the order it is written.
+fn conjuncts(condition: Expr) -> Vec<Expr> {
+    let mut parts = Vec::new();
+    let mut left = vec![condition];
+    while let Some(one) = left.pop() {
+        match one {
+            Expr::BinaryOp {
+                left: first,
+                op: ast::BinaryOperator::And,
+                right: second,
+            } => {
+                left.push(*second);
+                left.push(*first);
+            }
+            Expr::Nested(inside)
+                if matches!(
+                    *inside,
+                    Expr::BinaryOp {
+                        op: ast::BinaryOperator::And,
+                        ..
+                    }
+                ) =>
+            {
+                left.push(*inside);
+            }
+            one => parts.push(one),
+        }
+    }
+    parts
+}
+
+/// The column of a subquery and the column of the outer table that a part of
+/// its `WHERE` says are equal, if that is what it says.
+fn key_of(part: &Expr, qualifier: &str) -> Option<(Expr, String)> {
+    let Expr::BinaryOp {
+        left,
+        op: ast::BinaryOperator::Eq,
+        right,
+    } = part
+    else {
+        return None;
+    };
+    let of_outer = |expr: &Expr| match expr {
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 && parts[0].value == qualifier => {
+            Some(parts[1].value.clone())
+        }
+        _ => None,
+    };
+    let is_column = |expr: &Expr| match expr {
+        Expr::Identifier(_) => true,
+        Expr::CompoundIdentifier(parts) => parts.len() == 2 && parts[0].value != qualifier,
+        _ => false,
+    };
+    [(left, right), (right, left)]
+        .into_iter()
+        .find_map(|(column, outer)| {
+            let outer = of_outer(outer)?;
+            is_column(column).then(|| (column.as_ref().clone(), outer))
+        })
+}
+
+impl EvalCtx<'_> {
+    /// Computes a SELECT with correlated subqueries without running them for
+    /// each row of the outer table: each is run once, grouped by what it
+    /// compares with the outer row, and what it gives for each row is a column
+    /// beside those of the outer table, on which the SELECT is then run once.
+    ///
+    /// There is `None` wherever that is not known to give what running them
+    /// row by row gives, and on any error: what is refused and what fails is
+    /// then refused and fails as [`EvalCtx::eval_correlated_select`] has it.
+    fn eval_decorrelated(
+        &mut self,
+        sel: &ast::Select,
+        qualifier: &str,
+        outer: &ResultSet,
+        schema: &[ColumnSchema],
+    ) -> Option<Correlated> {
+        let table = self.next_temp_name("corr");
+        let found = self.try_decorrelated(sel, qualifier, outer, schema, &table);
+        self.tables.take(&table);
+        found.ok().flatten()
+    }
+
+    fn try_decorrelated(
+        &mut self,
+        sel: &ast::Select,
+        qualifier: &str,
+        outer: &ResultSet,
+        schema: &[ColumnSchema],
+        table: &str,
+    ) -> Result<Option<Correlated>, FerrousDBError> {
+        let mut once = sel.clone();
+        let mut lifted = Lifted {
+            qualifier,
+            outer,
+            columns: Vec::new(),
+        };
+        if let Some(condition) = &mut once.selection {
+            if !self.lift_correlated(condition, &mut lifted)? {
+                return Ok(None);
+            }
+        }
+        for item in &mut once.projection {
+            if let AstSelectItem::UnnamedExpr(expr) | AstSelectItem::ExprWithAlias { expr, .. } =
+                item
+            {
+                if !self.lift_correlated(expr, &mut lifted)? {
+                    return Ok(None);
+                }
+            }
+        }
+        // One that is where nothing here looks is still to be run for each row.
+        if lifted.columns.is_empty() || has_correlated_subquery(&once) {
+            return Ok(None);
+        }
+
+        // The others give the same for every row.
+        if let Some(condition) = &mut once.selection {
+            self.rewrite_subqueries_in_expr(condition)?;
+        }
+        let mut projection = Vec::with_capacity(once.projection.len());
+        for item in std::mem::take(&mut once.projection) {
+            match item {
+                AstSelectItem::UnnamedExpr(mut expr) => {
+                    self.rewrite_subqueries_in_expr(&mut expr)?;
+                    projection.push(AstSelectItem::UnnamedExpr(expr));
+                }
+                AstSelectItem::ExprWithAlias { mut expr, alias } => {
+                    self.rewrite_subqueries_in_expr(&mut expr)?;
+                    projection.push(AstSelectItem::ExprWithAlias { expr, alias });
+                }
+                // `*` is the columns of the outer table, and not those beside
+                // them.
+                AstSelectItem::Wildcard(options) | AstSelectItem::QualifiedWildcard(_, options) => {
+                    if options != ast::WildcardAdditionalOptions::default() {
+                        return Ok(None);
+                    }
+                    projection.extend(outer.columns.iter().map(|column| {
+                        AstSelectItem::UnnamedExpr(Expr::CompoundIdentifier(vec![
+                            ast::Ident::new(qualifier),
+                            ast::Ident::new(column.as_str()),
+                        ]))
+                    }));
+                }
+            }
+        }
+        once.projection = projection;
+        once.from[0].relation = TableFactor::Table {
+            name: ObjectName(vec![ast::Ident::new(table)]),
+            alias: Some(TableAlias {
+                name: ast::Ident::new(qualifier),
+                columns: Vec::new(),
+            }),
+            args: None,
+            with_hints: Vec::new(),
+            version: None,
+            with_ordinality: false,
+            partitions: Vec::new(),
+        };
+
+        let mut schema = schema.to_vec();
+        for (name, kind, _) in &lifted.columns {
+            schema.push(ColumnSchema::new(name.clone(), kind.clone()));
+        }
+        let mut beside = Table::new(table.to_string(), schema);
+        for (at, row) in outer.rows.iter().enumerate() {
+            let mut values = row.clone();
+            values.extend(lifted.columns.iter().map(|(_, _, of)| of[at].clone()));
+            beside.add_row(values)?;
+        }
+        self.tables.put(table.to_string(), beside);
+        let parsed = Select::from_ast(&query_of(SetExpr::Select(Box::new(once))))?;
+        let found = self.tables.select(&parsed)?;
+
+        // The names are those that running it for each row gives.
+        let mut columns = Vec::with_capacity(found.columns.len());
+        for item in &sel.projection {
+            match item {
+                AstSelectItem::Wildcard(_) | AstSelectItem::QualifiedWildcard(_, _) => {
+                    columns.extend(outer.columns.iter().cloned());
+                }
+                AstSelectItem::UnnamedExpr(expr) if expr_has_advanced(expr) => {
+                    columns.push(expr.to_string());
+                }
+                _ => match found.columns.get(columns.len()) {
+                    Some(column) => columns.push(column.clone()),
+                    None => return Ok(None),
+                },
+            }
+        }
+        match columns.len() == found.columns.len() {
+            true => Ok(Some((columns, found.rows))),
+            false => Ok(None),
+        }
+    }
+
+    /// Puts a column of `lifted` in the place of each correlated subquery of
+    /// an expression. It is `false` if one of them cannot be run once for all
+    /// the rows.
+    fn lift_correlated(
+        &mut self,
+        expr: &mut Expr,
+        lifted: &mut Lifted,
+    ) -> Result<bool, FerrousDBError> {
+        let values = match expr {
+            Expr::Exists { subquery, negated }
+                if query_references_qualifier(subquery, lifted.qualifier) =>
+            {
+                self.exists_by_key(subquery, *negated, lifted)?
+                    .map(|values| ("BOOLEAN".to_string(), values))
+            }
+            Expr::Subquery(subquery) if query_references_qualifier(subquery, lifted.qualifier) => {
+                match self.value_by_key(subquery, lifted)? {
+                    Some(values) => Some((kind_of_values("A subquery", values.iter())?, values)),
+                    None => None,
+                }
+            }
+            // Those that are not correlated are run once, afterwards.
+            Expr::Exists { .. } | Expr::Subquery(_) => return Ok(true),
+            Expr::InSubquery {
+                expr: of, subquery, ..
+            } => {
+                return match query_references_qualifier(subquery, lifted.qualifier) {
+                    true => Ok(false),
+                    false => self.lift_correlated(of, lifted),
+                };
+            }
+            _ => {
+                for one in inside_mut(expr).unwrap_or_default() {
+                    if !self.lift_correlated(one, lifted)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+        };
+        let Some((kind, values)) = values else {
+            return Ok(false);
+        };
+        let name = format!("__ferrous_s{}", lifted.columns.len());
+        *expr = Expr::CompoundIdentifier(vec![
+            ast::Ident::new(lifted.qualifier),
+            ast::Ident::new(name.as_str()),
+        ]);
+        lifted.columns.push((name, kind, values));
+        Ok(true)
+    }
+
+    /// Whether a correlated `EXISTS` is true, or `NOT EXISTS` if `negated`,
+    /// for each row of the outer table. There is `None` if it cannot be known
+    /// by running the subquery once.
+    fn exists_by_key(
+        &mut self,
+        subquery: &Query,
+        negated: bool,
+        lifted: &Lifted,
+    ) -> Result<Option<Vec<Option<DataType>>>, FerrousDBError> {
+        let Some(by) = ByKey::read(subquery, lifted.qualifier, &lifted.outer.columns) else {
+            return Ok(None);
+        };
+        // What it gives is not computed, so it has to be what cannot fail.
+        let cannot_fail = |item: &AstSelectItem| match item {
+            AstSelectItem::Wildcard(_) | AstSelectItem::QualifiedWildcard(..) => true,
+            AstSelectItem::UnnamedExpr(expr) | AstSelectItem::ExprWithAlias { expr, .. } => {
+                matches!(
+                    expr,
+                    Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+                )
+            }
+        };
+        if !by.rest.projection.iter().all(cannot_fail) {
+            return Ok(None);
+        }
+        // With no row of the outer table it is refused as it is for each row,
+        // and it has no row, unless it has one whatever the rows are.
+        if !self
+            .eval_query(&without_outer(subquery, lifted))?
+            .rows
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        let mut found: HashSet<Vec<i64>> = HashSet::new();
+        for row in self.eval_query(&by.grouped(None))?.rows {
+            match integers(row.iter()) {
+                Ok(Some(key)) => found.insert(key),
+                Ok(None) => continue,
+                Err(NotByKey) => return Ok(None),
+            };
+        }
+        let mut values = Vec::with_capacity(lifted.outer.rows.len());
+        for row in &lifted.outer.rows {
+            let exists = match by.key_of_outer(row) {
+                Ok(Some(key)) => found.contains(&key),
+                Ok(None) => false,
+                Err(NotByKey) => return Ok(None),
+            };
+            values.push(Some(DataType::Boolean(exists != negated)));
+        }
+        Ok(Some(values))
+    }
+
+    /// What a correlated subquery that is an aggregate gives for each row of
+    /// the outer table. There is `None` if it cannot be known by running the
+    /// subquery once.
+    fn value_by_key(
+        &mut self,
+        subquery: &Query,
+        lifted: &Lifted,
+    ) -> Result<Option<Vec<Option<DataType>>>, FerrousDBError> {
+        let Some(by) = ByKey::read(subquery, lifted.qualifier, &lifted.outer.columns) else {
+            return Ok(None);
+        };
+        let value = match by.rest.projection.as_slice() {
+            [AstSelectItem::UnnamedExpr(value)
+            | AstSelectItem::ExprWithAlias { expr: value, .. }]
+                if !contains_window(value) =>
+            {
+                value.clone()
+            }
+            _ => return Ok(None),
+        };
+        // With no row of the outer table it is refused as it is for each row.
+        // An aggregate then gives one row, of no rows, which is what it gives
+        // for an outer row that nothing is equal to; what is no aggregate
+        // gives none.
+        let none = self.eval_query(&without_outer(subquery, lifted))?;
+        let [none] = none.rows.as_slice() else {
+            return Ok(None);
+        };
+        let [none] = none.as_slice() else {
+            return Ok(None);
+        };
+        let mut found: HashMap<Vec<i64>, Option<DataType>> = HashMap::new();
+        for mut row in self.eval_query(&by.grouped(Some(value)))?.rows {
+            let Some(value) = row.pop() else {
+                return Ok(None);
+            };
+            match integers(row.iter()) {
+                Ok(Some(key)) => found.insert(key, value),
+                Ok(None) => continue,
+                Err(NotByKey) => return Ok(None),
+            };
+        }
+        let mut values = Vec::with_capacity(lifted.outer.rows.len());
+        for row in &lifted.outer.rows {
+            let key = match by.key_of_outer(row) {
+                Ok(key) => key,
+                Err(NotByKey) => return Ok(None),
+            };
+            let value = key.and_then(|key| found.get(&key));
+            values.push(value.unwrap_or(none).clone());
+        }
+        Ok(Some(values))
+    }
+}
+
+/// A correlated subquery as it is for an outer row that has NULL in every
+/// column.
+fn without_outer(subquery: &Query, lifted: &Lifted) -> Query {
+    let nulls = (lifted.outer.columns.iter())
+        .map(|column| (column.clone(), None))
+        .collect();
+    let mut without = subquery.clone();
+    subst_outer_in_query(&mut without, lifted.qualifier, &nulls);
+    without
 }
 
 /// Substitutes outer-row references ONLY inside nested subqueries within `expr`
@@ -3220,5 +4557,244 @@ fn subst_subqueries_outer(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::parser::dialect::FerrousDialect;
+
+    /// Runs `sql` with `most` steps for a recursive WITH.
+    fn run(sql: &str, most: usize) -> Result<ResultSet, FerrousDBError> {
+        let statements = sqlparser::parser::Parser::parse_sql(&FerrousDialect, sql).unwrap();
+        let [Statement::Query(query)] = statements.as_slice() else {
+            panic!("{sql} is not a query");
+        };
+        let mut ctx = EvalCtx {
+            tables: Tables::copied(&FerrousDB::in_memory()),
+            temp_seq: 0,
+            depth: 0,
+            max_recursive_steps: most,
+            run_once: true,
+            rows_one_by_one: 0,
+        };
+        ctx.eval_query(query)
+    }
+
+    /// Customers, their orders and the payments of those. Some customers have
+    /// no order, some orders are of nobody or of a customer there is not, and
+    /// the orders of customer 40 add up to nothing.
+    fn shop() -> FerrousDB {
+        let mut db = FerrousDB::in_memory();
+        for table in [
+            "CREATE TABLE cust (id INTEGER PRIMARY KEY, name TEXT, active INTEGER, ref INTEGER, \
+             score REAL)",
+            "CREATE TABLE ord (id INTEGER PRIMARY KEY, customer_id INTEGER, status TEXT, \
+             total INTEGER)",
+            "CREATE TABLE pay (id INTEGER PRIMARY KEY, order_id INTEGER, amount INTEGER, \
+             status TEXT)",
+            "CREATE VIEW active AS SELECT id, name FROM cust WHERE active = 1",
+        ] {
+            db.execute(table).unwrap();
+        }
+        let mut rows = Vec::new();
+        for id in 1..=40 {
+            let reference = match id % 6 {
+                0 => "NULL".to_string(),
+                _ => (id * 3 % 50).to_string(),
+            };
+            let (active, score) = (id % 4 != 0, id as f64 / 2.0);
+            rows.push(format!(
+                "INSERT INTO cust VALUES ({id}, 'c{}', {}, {reference}, {score:?})",
+                id % 9,
+                i32::from(active)
+            ));
+        }
+        for id in 1..=150 {
+            let customer = match (id * 7) % 47 {
+                0 => "NULL".to_string(),
+                // Nobody else has an order of customer 40.
+                40 => "44".to_string(),
+                customer => customer.to_string(),
+            };
+            let status = ["completed", "open", "cancelled"][id % 3];
+            let total = id * 13 % 50;
+            rows.push(format!(
+                "INSERT INTO ord VALUES ({id}, {customer}, '{status}', {total})"
+            ));
+            if id % 4 != 1 {
+                let amount = id * 37 % 1000;
+                let status = ["approved", "refused"][id % 5 / 4];
+                rows.push(format!(
+                    "INSERT INTO pay VALUES ({}, {id}, {amount}, '{status}')",
+                    id + 1000
+                ));
+            }
+        }
+        rows.push("INSERT INTO ord VALUES (900, 40, 'completed', 0)".to_string());
+        for row in rows {
+            db.execute(&row).unwrap();
+        }
+        db
+    }
+
+    /// Runs `sql` on `db`, with correlated subqueries run once for all the
+    /// rows where they can be if `once`. Gives what it gives, and for how many
+    /// rows they were run one by one.
+    fn correlated(db: &FerrousDB, sql: &str, once: bool) -> (Result<ResultSet, String>, usize) {
+        let statements = sqlparser::parser::Parser::parse_sql(&FerrousDialect, sql).unwrap();
+        let [Statement::Query(query)] = statements.as_slice() else {
+            panic!("{sql} is not a query");
+        };
+        let mut ctx = EvalCtx {
+            tables: Tables::copied(db),
+            temp_seq: 0,
+            depth: 0,
+            max_recursive_steps: MAX_RECURSIVE_STEPS,
+            run_once: once,
+            rows_one_by_one: 0,
+        };
+        let found = ctx.eval_query(query).map_err(|error| error.to_string());
+        (found, ctx.rows_one_by_one)
+    }
+
+    /// Checks that `sql` gives the same with its correlated subqueries run
+    /// once and run for each row, and says for how many rows they were run
+    /// one by one where they could be run once.
+    fn same_both_ways(db: &FerrousDB, sql: &str) -> usize {
+        let (once, one_by_one) = correlated(db, sql, true);
+        let (each, for_each) = correlated(db, sql, false);
+        assert!(for_each > 0, "{sql}: has nothing run for each row");
+        match (once, each) {
+            (Ok(once), Ok(each)) => {
+                assert_eq!(once.columns, each.columns, "{sql}");
+                assert_eq!(once.rows, each.rows, "{sql}");
+            }
+            (once, each) => assert_eq!(once.err(), each.err(), "{sql}"),
+        }
+        one_by_one
+    }
+
+    #[test]
+    fn correlated_subqueries_run_once_give_what_running_them_for_each_row_gives() {
+        let db = shop();
+        for sql in [
+            // The query of the benchmark that did not end.
+            "SELECT c.id, c.name, (SELECT COUNT(*) FROM ord o WHERE o.customer_id = c.id \
+             AND o.status = 'completed') AS completed FROM cust c WHERE c.active = 1 AND EXISTS \
+             (SELECT 1 FROM ord o JOIN pay p ON p.order_id = o.id WHERE o.customer_id = c.id \
+             AND p.amount > 500 AND p.status = 'approved') ORDER BY completed DESC, c.id LIMIT 10",
+            "SELECT c.id, (SELECT SUM(o.total) FROM ord o WHERE o.customer_id = c.id) AS total, \
+             (SELECT MAX(o.total) - MIN(o.total) FROM ord o WHERE c.id = o.customer_id \
+             AND o.total > 0) AS spread FROM cust c",
+            "SELECT c.name FROM cust c WHERE NOT EXISTS (SELECT * FROM ord o \
+             WHERE o.customer_id = c.id AND o.status = 'completed')",
+            "SELECT c.id, EXISTS (SELECT o.id FROM ord o WHERE o.customer_id = c.id) AS has, \
+             (SELECT COUNT(*) FROM cust) AS everyone FROM cust c",
+            "SELECT * FROM cust c WHERE (SELECT COUNT(*) FROM ord o WHERE o.customer_id = c.id) \
+             >= 4 OR c.id IN (SELECT customer_id FROM ord WHERE total = 0)",
+            "SELECT c.*, (SELECT AVG(o.total) FROM ord o WHERE o.customer_id = c.id \
+             AND o.total = c.ref) AS two FROM cust c",
+            "SELECT c.id, (SELECT COUNT(*) FROM ord o WHERE o.total = c.ref) AS by_ref FROM cust c",
+            "SELECT DISTINCT (SELECT COUNT(*) FROM ord o WHERE o.customer_id = c.id) AS n \
+             FROM cust c ORDER BY n DESC LIMIT 3 OFFSET 1",
+            "SELECT c.id, COALESCE((SELECT SUM(o.total) FROM ord o WHERE (o.customer_id = c.id \
+             AND o.status <> 'open')), 0) + 1 AS more FROM cust c WHERE c.ref IS NOT NULL",
+            "SELECT c.id, (SELECT COUNT(DISTINCT o.status) FROM ord o WHERE o.customer_id = c.id) \
+             AS kinds, (SELECT GROUP_CONCAT(o.status) FROM ord o WHERE o.customer_id = c.id \
+             AND o.total > 40) AS names FROM cust c",
+            "SELECT c.id, (SELECT COUNT(*) FROM (SELECT * FROM ord WHERE total > 9) o \
+             WHERE o.customer_id = c.id) AS n FROM cust c",
+            "SELECT v.name, (SELECT MIN(o.total) FROM ord o WHERE o.customer_id = v.id) AS least \
+             FROM active v WHERE EXISTS (SELECT 1 FROM pay p WHERE p.order_id = v.id)",
+            "SELECT cust.id FROM cust WHERE (SELECT COUNT(*) FROM ord o \
+             WHERE o.customer_id = cust.id) = 0 ORDER BY 1 DESC",
+        ] {
+            assert_eq!(same_both_ways(&db, sql), 0, "{sql}: was not run once");
+        }
+    }
+
+    #[test]
+    fn a_correlated_subquery_that_cannot_be_run_once_is_run_for_each_row() {
+        let db = shop();
+        for sql in [
+            // What is compared is not an integer.
+            "SELECT c.id, (SELECT COUNT(*) FROM ord o WHERE o.status = c.name) AS n FROM cust c",
+            "SELECT c.id, (SELECT COUNT(*) FROM ord o WHERE o.customer_id = c.score) AS n \
+             FROM cust c",
+            // Nor are they said to be equal.
+            "SELECT c.id, (SELECT COUNT(*) FROM ord o WHERE o.customer_id > c.id) AS n FROM cust c",
+            "SELECT c.id, (SELECT COUNT(*) FROM ord o WHERE o.customer_id = c.id + 1) AS n \
+             FROM cust c",
+            "SELECT c.id FROM cust c WHERE EXISTS (SELECT 1 FROM ord o WHERE o.customer_id = c.id \
+             OR o.total = c.ref)",
+            // What is no aggregate gives a row or none.
+            "SELECT c.id, (SELECT o.status FROM ord o WHERE o.customer_id = c.id \
+             AND o.total = 49) AS status FROM cust c",
+            "SELECT c.id FROM cust c WHERE c.id IN (SELECT o.customer_id FROM ord o \
+             WHERE o.total > c.ref)",
+            "SELECT c.id, (SELECT COUNT(*) FROM ord o WHERE o.customer_id = c.id LIMIT 1) AS n \
+             FROM cust c",
+            "SELECT c.id, (SELECT o.customer_id FROM ord o WHERE o.customer_id = c.id \
+             GROUP BY o.customer_id) AS n FROM cust c",
+            // What an EXISTS gives may fail, and does where there is a row.
+            "SELECT c.id FROM cust c WHERE EXISTS (SELECT 1 / o.total FROM ord o \
+             WHERE o.customer_id = c.id AND o.id < 3)",
+            // It fails for one customer, as it does for each row.
+            "SELECT c.id, (SELECT 100 / SUM(o.total) FROM ord o WHERE o.customer_id = c.id) AS n \
+             FROM cust c",
+            "SELECT c.id, (SELECT COUNT(*) + ABS(RANDOM()) * 0 FROM ord o \
+             WHERE o.customer_id = c.id) AS n FROM cust c",
+        ] {
+            assert_eq!(same_both_ways(&db, sql), 40, "{sql}: was run once");
+        }
+
+        // The orders of customer 40 add up to nothing, which is divided by.
+        let (failed, _) = correlated(
+            &db,
+            "SELECT c.id, (SELECT 100 / SUM(o.total) FROM ord o WHERE o.customer_id = c.id) AS n \
+             FROM cust c",
+            true,
+        );
+        assert!(failed.unwrap_err().contains("divides by zero"));
+    }
+
+    #[test]
+    fn a_recursive_with_that_does_not_end_is_an_error_and_not_fewer_rows() {
+        for endless in [
+            "WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM a) SELECT COUNT(*) FROM a",
+            // The same rows again and again, which UNION ALL keeps.
+            "WITH a(n) AS (SELECT 1 UNION ALL SELECT n FROM a) SELECT COUNT(*) FROM a",
+            // A step with a subquery is read again each time.
+            "WITH a(n) AS (SELECT 1 UNION ALL SELECT n + (SELECT 1) FROM a) SELECT COUNT(*) FROM a",
+        ] {
+            let error = run(endless, 50).unwrap_err().to_string();
+            assert!(
+                error.contains("Recursive WITH 'a' did not end after 50 steps"),
+                "{endless}: {error}"
+            );
+        }
+
+        // The step that finds nothing more is the fiftieth.
+        let ended = "WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM a WHERE n < 50) \
+                     SELECT COUNT(*), MAX(n) FROM a";
+        let fifty = Some(DataType::Integer(50));
+        assert_eq!(run(ended, 50).unwrap().rows, [[fifty.clone(), fifty]]);
+        assert!(run(ended, 49).is_err());
+
+        // UNION leaves out what it has, so the same rows end it.
+        let repeated = "WITH a(n) AS (SELECT 1 UNION SELECT n FROM a) SELECT COUNT(*) FROM a";
+        assert_eq!(
+            run(repeated, 50).unwrap().rows,
+            [[Some(DataType::Integer(1))]]
+        );
+        // And a LIMIT ends what has no end of its own.
+        let limited = "WITH a(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM a LIMIT 7) \
+                       SELECT COUNT(*) FROM a";
+        assert_eq!(
+            run(limited, 50).unwrap().rows,
+            [[Some(DataType::Integer(7))]]
+        );
     }
 }

@@ -576,24 +576,19 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
             vector_root,
             query_vec,
             needed,
-            nulls_first,
-            col_not_null,
             ..
         } => {
             let tmeta = &catalog.tables[table];
-            if *nulls_first && !*col_not_null {
-                let indexed = crate::core::vector::hnsw_paged_node_count(reader, *vector_root)?;
-                if indexed != Some(tmeta.row_count) {
-                    let sources = Sources::new(vec![Source {
-                        qualifier: qualifier.clone(),
-                        table: Cow::Owned(tmeta.empty_table()),
-                        indexes: Vec::new(),
-                        rows_known: true,
-                    }]);
-                    let prepared = Prepared::new(select, &sources)?;
-                    let mut stream = TableScanStream::new(reader, tmeta)?;
-                    return Ok(Some(prepared.run_streaming_rows(|| stream.next_row())?));
-                }
+            if !vector_index_has_the_first(reader, tmeta, plan)? {
+                let sources = Sources::new(vec![Source {
+                    qualifier: qualifier.clone(),
+                    table: Cow::Owned(tmeta.empty_table()),
+                    indexes: Vec::new(),
+                    rows_known: true,
+                }]);
+                let prepared = Prepared::new(select, &sources)?;
+                let mut stream = TableScanStream::new(reader, tmeta)?;
+                return Ok(Some(prepared.run_streaming_rows(|| stream.next_row())?));
             }
             let ef = needed.saturating_mul(4).max(64);
             let hits = crate::core::vector::hnsw_search_paged(
@@ -615,6 +610,29 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
 
         PhysicalPlan::GeneralFallback => Ok(None),
     }
+}
+
+/// Whether the vector index of a [`PhysicalPlan::VectorKnnScan`] has the rows
+/// that come first. Where a row without a vector comes before the others and
+/// the column may have none, it has them only if it has every row of the
+/// table: the rows are otherwise all read and sorted. Any other plan reads
+/// what it says.
+pub(crate) fn vector_index_has_the_first<R: PageReader>(
+    reader: &R,
+    tmeta: &TableMeta,
+    plan: &PhysicalPlan,
+) -> Result<bool, FerrousDBError> {
+    let PhysicalPlan::VectorKnnScan {
+        vector_root,
+        nulls_first: true,
+        col_not_null: false,
+        ..
+    } = plan
+    else {
+        return Ok(true);
+    };
+    let indexed = crate::core::vector::hnsw_paged_node_count(reader, *vector_root)?;
+    Ok(indexed == Some(tmeta.row_count))
 }
 
 /// Which columns are wanted, without those after the last that is: what is

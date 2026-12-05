@@ -26,6 +26,22 @@ INSERT INTO u SELECT id, name FROM t WHERE n > 10;
 INSERT INTO u (name, id) SELECT name, id + 20 FROM u ORDER BY id DESC LIMIT 2;
 SELECT * FROM u ORDER BY id;
 
+-- # WITH before INSERT
+
+WITH RECURSIVE seq (x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM seq WHERE x < 4) INSERT INTO u SELECT x, 'n' || CAST(x AS TEXT) FROM seq;
+WITH big AS (SELECT id, name FROM t WHERE n > 10) INSERT INTO u (name, id) SELECT name, id + 10 FROM big;
+SELECT * FROM u ORDER BY id;
+-- The tables of a WITH are for a SELECT.
+WITH one AS (SELECT 1) INSERT INTO u VALUES (9, 'z');
+
+-- # INSERT ... SELECT with UNION, WITH and subqueries
+
+INSERT INTO u SELECT id, name FROM t WHERE n > 20 UNION ALL SELECT 99, 'z';
+INSERT INTO u WITH big AS (SELECT id, name FROM t WHERE n > 20) SELECT id + 10, name FROM big;
+INSERT INTO u SELECT s.id + 20, s.name FROM (SELECT id, name FROM t) AS s WHERE s.id IN (SELECT id FROM t WHERE n < 30);
+INSERT INTO u VALUES (50, 'v') UNION VALUES (50, 'v');
+SELECT * FROM u ORDER BY id;
+
 -- # INSERT OR IGNORE
 
 INSERT OR IGNORE INTO t VALUES (1, 'x', 0), (9, 'y', 90);

@@ -108,6 +108,19 @@ SELECT id, row_number() OVER (ORDER BY price DESC, id) AS n FROM sales ORDER BY 
 SELECT id, sum(amount) OVER (PARTITION BY region) FROM sales;
 SELECT id, rank() OVER (ORDER BY price) AS r FROM sales ORDER BY id;
 SELECT id, lag(amount) OVER (ORDER BY id) AS before FROM sales ORDER BY id;
+SELECT id, row_number() OVER (ORDER BY id) AS n, product, price FROM sales ORDER BY id;
+SELECT sales.*, rank() OVER (ORDER BY price) AS r FROM sales ORDER BY id;
+SELECT id, count(*) FILTER (WHERE amount > 5) OVER (PARTITION BY region) AS big FROM sales ORDER BY id;
+SELECT sum(DISTINCT amount) OVER () FROM sales;
+
+-- # A window function inside an expression
+
+SELECT id, round(avg(price) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), 2) AS moving FROM sales ORDER BY id;
+SELECT id, amount - lag(amount) OVER (ORDER BY id) AS change FROM sales ORDER BY id;
+SELECT id, CASE WHEN row_number() OVER (PARTITION BY region ORDER BY id) = 1 THEN region ELSE '' END AS first FROM sales ORDER BY id;
+SELECT region, sum(amount) AS total, round(100.0 * sum(amount) / sum(sum(amount)) OVER (), 1) AS share FROM sales GROUP BY region ORDER BY region;
+SELECT id FROM sales WHERE row_number() OVER (ORDER BY id) < 3;
+SELECT sum(row_number() OVER ()) OVER () FROM sales;
 
 -- # VALUES as a query
 

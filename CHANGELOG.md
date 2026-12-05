@@ -7,6 +7,34 @@ commit `d1c4d81`.
 
 ### Breaking changes
 
+- `SQLCommand::InsertSelect` keeps its query as a `SourceQuery`: `SourceQuery::Select`, which
+  is the `Select` it had, or `SourceQuery::Extended`, the SQL of a query with `WITH`, `UNION`
+  and the like. Code that matches on the command reads the `Select` from the first.
+- A `WITH` with two tables of one name is refused with `WITH has two tables named 'w'`, as in
+  SQLite. The second took the place of the first without a word.
+- A window function is refused when it is given what it would not look at: `DISTINCT`, as in
+  `SUM(DISTINCT x) OVER ()`, which SQLite refuses too
+  (`SELECT does not support DISTINCT in a window function`), and a value too many, as in
+  `ROW_NUMBER(1) OVER ()` (`The window function ROW_NUMBER takes no value, not 1`). Both ran,
+  with the word or the value left out.
+- Three refusals say something else, each with a hint that says what to write. A window function
+  where none is read, as in a `WHERE`, says
+  `The window function ROW_NUMBER() OVER (ORDER BY id) cannot be used here`, which was
+  `SELECT does not support window functions (OVER)`. An `ORDER BY` that is not a column of the
+  result, after a `UNION` and beside a window function or a subquery that reads the row around
+  it, says `ORDER BY price is not a column of the result, which has id, n`, which was
+  `Column 'price' not found` or `Unsupported ORDER BY expression in set/window query`. And a
+  subquery that reads the row around it where the `SELECT` around has a `JOIN` or a `GROUP BY`
+  says `A subquery reads the row of s around it, which is done only where ...`, which was
+  `Column 's.id' not found`.
+- `EXPLAIN QUERY PLAN`, with `Database` and in the shell, tells the plan that runs the
+  `SELECT`, so the `detail` of some steps is other words. A `COUNT(*)` of a whole table says
+  `STORED ROW COUNT OF t`, which was `SCAN t`, and one that an index answers ends in
+  `, COUNTING ITS ENTRIES`. A `JOIN` that puts the rows of the joined table in a table says
+  `SEARCH c USING A HASH TABLE OF ITS ROWS (id = ?)`, which was
+  `SEARCH c USING PRIMARY KEY (id = ?)`. What reads a view says `SCAN` of the tables of the
+  view, where it named an index. The columns `id`, `parent` and `detail` are as they were, and
+  so is all of it for a `FerrousDB`. [docs/sql.md](docs/sql.md#explain-query-plan) has the words.
 - **Format v2 paged storage engine:** Database files now use the 4 KiB paged B+Tree + binary
   WAL format (`ferrous_storage`). Legacy Format v1 files are refused cleanly with an
   unsupported-version error; there is no automatic migration.
@@ -97,6 +125,77 @@ commit `d1c4d81`.
 
 ### Added
 
+- **`WITH` before `INSERT`, and any query as the rows of an `INSERT`.**
+  `WITH ... INSERT INTO t SELECT ...` is read as SQLite reads it, with recursive tables too.
+  After `INSERT INTO t`, a compound query (`UNION`, `VALUES ... UNION VALUES ...`), a `WITH`,
+  subqueries and window functions are read, where only one plain `SELECT` was. It is so in
+  `FerrousDB` and in `Database`, with parameters and in prepared statements; the query reads
+  the open transaction, and a statement that fails leaves nothing. Refused, each with a hint
+  that says what to write: `WITH` before `INSERT ... VALUES` and `DEFAULT VALUES`,
+  `INSERT OR ...` after a `WITH`, a `WITH` in both places, and `WITH` before `UPDATE` or
+  `DELETE`.
+- **A window function inside an expression**, as in `ROUND(AVG(x) OVER (...), 2)`,
+  `x - LAG(x) OVER (...)`, a `CASE`, and `100.0 * SUM(x) / SUM(SUM(x)) OVER ()` with a
+  `GROUP BY`. It was read only as a whole item of a `SELECT`, and refused inside anything else.
+  What is around it sees a value of one type, whatever the rows are, so that what is refused
+  for a type, such as `note || ROW_NUMBER() OVER (...)`, is refused with no row too.
+  `docs/sql.md` has a section on window functions, and one on subqueries.
+- `FILTER (WHERE ...)` before `OVER`, for `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`, and `t.*`
+  beside a window function.
+- **A subquery that reads the row around it is run once for all the rows**, and not once for
+  each, when it is an `EXISTS`, a `NOT EXISTS` or an aggregate such as `(SELECT COUNT(*) ...)`
+  whose `WHERE` ties a column of its own to one of that row with `=`, both integers, as in
+  `WHERE o.customer_id = c.id AND o.status = 'paid'`. It gives the same rows, and the same
+  error where one of them fails. A query of 100,000 customers with one of each kind on
+  500,000 orders did not end in 4 minutes, and takes 3 seconds. The other subqueries that read
+  the row around them are run for each row, as before.
+- **A query with `WITH`, `UNION`, a subquery or a window function copies a table only where it
+  has to**, with `Database` and in the shell. Each one copied every table that it names, all
+  its rows, made the indexes of the copy, and then copied all of it once more, before it read
+  a row: `SELECT COUNT(*) FROM order_items UNION ALL SELECT COUNT(*) FROM orders` took 3.4
+  seconds on 2,000,000 and 500,000 rows, each time, where each `SELECT` alone takes none. Now
+  a part of the query that counts a table, or that an index or a `LIMIT` answers, reads the
+  pages as the same `SELECT` alone does. A table that is read whole is copied once for the
+  query, when a second part reads it, and the indexes of the copy are made only for a table
+  that many parts read, as a subquery that is run for each row does. The rows are the same.
+  Six counts with `UNION ALL` on 3,000,000 rows went from 5.0 seconds to 0.16, a moving
+  average over a `WITH` from 2.7 to 0.7, and the query above of 100,000 customers from 3.4 to
+  2.2. A query on a `FerrousDB`, which has its tables in memory, copies them as before.
+- **An aggregate window function is not computed again from the first row of its frame for
+  each row.** `SUM(x) OVER (PARTITION BY g)` added up the partition once for each of its rows,
+  6.2 seconds for 100,000 rows in 8 partitions, and takes 0.08. A total up to each row, with
+  `ORDER BY` or `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, is the same, and so are
+  `COUNT`, `AVG`, `MIN` and `MAX`. A frame that starts at another row for each row, as
+  `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW`, is computed as before. With the change above, a
+  `WITH` of a three-table join, ranked by `ROW_NUMBER` and totalled by `SUM` in 100,000 rows,
+  went from 10.9 seconds to 3.0.
+- **A `SELECT` that joins three tables or more, or that reads a view, makes no index of the
+  copies it is run on**, with `Database` and in the shell. Such a statement copied each table
+  that it reads and made every index of each copy before it read a row, which took longer
+  than the join itself. It now looks up the rows that it joins in a table of them, as it did
+  for a column that has no index, and gives the same rows in the same order. A join of six
+  tables with 3,000,000 rows went from 4.9 seconds to 3.8, and from 1.3 GB of memory to 0.75;
+  one of three tables from 3.7 seconds to 2.2; a count through a view of 500,000 rows from
+  1.3 to 0.3. A `SELECT` of one table, and a `JOIN` of two tables by one column of each, are
+  read from the file as before, and so is every `SELECT` of a `FerrousDB`.
+- **`EXPLAIN QUERY PLAN` reads no row**, with `Database` and in the shell. It copied every
+  table of the `SELECT` and made the indexes of the copies to tell the steps: 1.3 seconds for
+  a table of 500,000 rows and 3.6 for the join of six tables above, where it now takes none.
+  It has words for what it did not tell: an index of several columns
+  (`(customer_id = ? AND created_at >= ?)`), the count that is kept with a table, a count in
+  an index alone, and a full-text or a vector index.
+- **`VALUES` as a query**, in a `WITH`, in parentheses in `FROM` and beside a `UNION`, with
+  the columns `column1`, `column2` and so on of SQLite. Alone, as a statement, it is still
+  refused.
+- A table of a `WITH` is recursive by what it reads, with the word `RECURSIVE` or without it,
+  as in SQLite, and a `LIMIT` after its step ends it.
+- A prepared `WITH ... SELECT`, or another query of that kind, runs with `Statement::query`,
+  which said `Only SELECT can be run as a query`.
+- A `JOIN` looks up the rows of a table whose `INTEGER` column has to be equal to what is
+  computed from the tables before it, as in `ON p.id = o.id % 100 + 1`: in an index of the
+  column, or in a table of its rows made for the statement. It read every row of the table
+  for each row on its left. `EXPLAIN QUERY PLAN` says `SEARCH` for it. A load of 2,000,000
+  rows that joins 20,000 products this way did not end in 14 minutes, and takes 8 seconds.
 - **Project website:** An English landing page with an in-browser WebAssembly
   playground for editing SQL, running queries and previewing changes, published
   through GitHub Pages. The installation section links to the releases and
@@ -437,6 +536,31 @@ commit `d1c4d81`.
 
 ### Fixed
 
+- A recursive `WITH` stopped after 10,000 steps and gave the rows it had by then, without a
+  word, so a sequence to 500,000 had only its first numbers. It now goes to its end, and one
+  that has none fails after 1,000,000 steps with
+  `Recursive WITH 'seq' did not end after 1000000 steps`.
+- A window function beside `*`, as in `SELECT *, ROW_NUMBER() OVER (PARTITION BY state ...)`,
+  was partitioned and ordered by other columns than the ones it names, and gave other numbers.
+- A column written after a window function showed the values of the column after it:
+  `SELECT a, ROW_NUMBER() OVER (...) AS r, b, c FROM t` gave `c` under `b`.
+- `FILTER (WHERE ...)` before `OVER` was read and left out, so `COUNT(*) FILTER (WHERE x > 5) OVER ()`
+  counted every row.
+- A column written with its table and without `AS` beside a window function, as `t.b`, was
+  called `t.b` and not `b`, so that `ORDER BY b` and a `SELECT b` around it did not find it.
+- A recursive `WITH` that reads itself before its last `UNION` failed with
+  `Table 'x' not found`. It says that only the `SELECT` after it can.
+- A `WITH` that has the name of a table gave the wrong rows when the `SELECT` after it had a
+  `WHERE` on a column that the table has an index or a key of: the rows of the `WITH` were
+  looked for in the index of the table, which is of other rows. On a table `o` with an index
+  of `c`, `WITH o AS (SELECT id, c, s FROM o WHERE s <> 'a') SELECT id FROM o WHERE c = 10`
+  gave no row where there were two.
+- `EXPLAIN QUERY PLAN`, with `Database` and in the shell, told the steps of another plan than
+  the one that is run: what a database in memory with every index of one column would do. A
+  `SELECT` that reads an index of two columns was told as `SCAN orders`, and is told as
+  `SEARCH orders USING INDEX idx_orders_customer_date (customer_id = ? AND created_at >= ?)`.
+  A `JOIN` of two tables that reads the joined one whole into a table was told to ask its
+  key. The steps are now those of the plan that the `SELECT` is run by.
 - No way to install the shell from a release found its files. `packaging/install.sh`, the
   Homebrew formula and the `cargo-binstall` metadata of `ferrous_cli` asked for
   `ferrousdb-v0.1.0-rc.4-x86_64-unknown-linux-gnu.tar.gz`, and a release has

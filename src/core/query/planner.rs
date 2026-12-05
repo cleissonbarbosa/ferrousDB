@@ -98,6 +98,33 @@ pub struct IndexKeyRange {
     pub covers_all_predicates: bool,
     pub estimated_rows: f64,
     pub cost: PlanCost,
+    /// How many of the first columns of the index are each equal to a value.
+    pub equal: usize,
+    /// What is asked of the column after those.
+    pub then: Then,
+}
+
+/// What a range of an index asks of the column that comes after those that
+/// are each equal to a value. `EXPLAIN QUERY PLAN` writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Then {
+    /// Nothing: every entry with those values is read.
+    Nothing,
+    /// To be one of this many values.
+    OneOf(usize),
+    /// To be within bounds, each of them one that is itself within or not.
+    Within(Bound<()>, Bound<()>),
+}
+
+impl Then {
+    fn within((low, high): &ValueRange) -> Self {
+        let shape = |bound: &Bound<DataType>| match bound {
+            Bound::Included(_) => Bound::Included(()),
+            Bound::Excluded(_) => Bound::Excluded(()),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        Then::Within(shape(low), shape(high))
+    }
 }
 
 /// Concrete physical execution plan selected by [`CostBasedPlanner`].
@@ -1050,6 +1077,8 @@ fn plan_indexed_where(
                     covers_all_predicates: covers_all,
                     estimated_rows: est_rows / (vals.len().max(1) as f64),
                     cost: PlanCost::index_scan(est_rows, tree_height),
+                    equal: 0,
+                    then: Then::OneOf(vals.len()),
                 });
             }
             let total_cost = PlanCost::index_scan(est_rows, tree_height * vals.len() as f64);
@@ -1063,6 +1092,8 @@ fn plan_indexed_where(
             continue;
         }
 
+        let equal = prefix_svs.len();
+        let then = trailing_range.map_or(Then::Nothing, |(_, bounds, _)| Then::within(bounds));
         let (low_key, high_key) = build_prefix_range_keys(&prefix_svs, trailing_range)?;
 
         // Option A: Index-Only Range Count for `SELECT COUNT(*) FROM t WHERE ...`!
@@ -1076,6 +1107,8 @@ fn plan_indexed_where(
                 covers_all_predicates: true,
                 estimated_rows: est_rows,
                 cost: c_cost,
+                equal,
+                then,
             };
             if best_count
                 .as_ref()
@@ -1105,6 +1138,8 @@ fn plan_indexed_where(
                 covers_all_predicates: covers_all,
                 estimated_rows: est_rows,
                 cost: i_cost,
+                equal,
+                then,
             };
             best_scan = Some((vec![range], !covers_all, i_cost));
         }

@@ -24,6 +24,9 @@
 - [Expressions](docs/sql.md#expressions)
 - [Conditions (WHERE, CHECK)](docs/sql.md#conditions-where-check)
 - [SELECT](docs/sql.md#select)
+- [WITH, VALUES and compound queries](docs/sql.md#with-values-and-compound-queries)
+- [Subqueries](docs/sql.md#subqueries)
+- [Window functions](docs/sql.md#window-functions)
 - [JOIN](docs/sql.md#join)
 - [Constraints](docs/sql.md#constraints)
 - [Changing a table](docs/sql.md#changing-a-table)
@@ -54,20 +57,20 @@
 
 | Kind | Statements | What it means |
 |---|---:|---|
-| Same | 573 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
+| Same | 604 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
 | Other names | 12 | The same values, under other column names. SQLite promises names only for columns with `AS`. |
 | Not supported | 38 | SQLite runs it; FerrousDB refuses it as something it does not support. |
-| Stricter | 57 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
+| Stricter | 58 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
 | Different | 37 | Both run it, and the rows, the count or the tables after it differ. |
 | Looser | 7 | FerrousDB runs what SQLite refuses. |
 | Crashed | 0 | FerrousDB panicked. |
-| **All** | **724** | |
+| **All** | **756** | |
 
 | Refusals (SQLite ran) | Total | With hint | Coverage |
 |---|---:|---:|---:|
 | Not supported | 38 | 38 | 100% |
-| Stricter | 57 | 54 | 94% |
-| **All refusals** | **95** | **92** | **96%** |
+| Stricter | 58 | 55 | 94% |
+| **All refusals** | **96** | **93** | **96%** |
 
 ## Documentation & packaging
 

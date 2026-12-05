@@ -15,3 +15,11 @@ SELECT id, sum(amount) OVER (PARTITION BY region) FROM sales
 SELECT id, rank() OVER (ORDER BY price) AS r FROM sales ORDER BY id
 ;
 SELECT id, lag(amount) OVER (ORDER BY id) AS before FROM sales ORDER BY id
+;
+SELECT id, row_number() OVER (ORDER BY id) AS n, product, price FROM sales ORDER BY id
+;
+SELECT sales.*, rank() OVER (ORDER BY price) AS r FROM sales ORDER BY id
+;
+SELECT id, count(*) FILTER (WHERE amount > 5) OVER (PARTITION BY region) AS big FROM sales ORDER BY id
+;
+SELECT sum(DISTINCT amount) OVER () FROM sales

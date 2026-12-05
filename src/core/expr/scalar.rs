@@ -28,7 +28,6 @@ use crate::core::{
         limits::{parse_within_limits, parser_error},
         sql_parser::{literal, literal_error},
     },
-    query::refuse,
     row::{hex, Real, Row, Slot},
     table::{canonical_type, Table},
 };
@@ -2013,7 +2012,12 @@ impl Scalar {
                 ))),
             };
         }
-        refuse(function.over.is_some(), "window functions (OVER)")?;
+        // One that a SELECT gives is computed before any of it gets here.
+        if function.over.is_some() {
+            return Err(parse_error(format!(
+                "The window function {function} cannot be used here"
+            )));
+        }
         let Some(known) = Function::named(&name) else {
             return Err(parse_error(format!("Unknown function {name}")));
         };

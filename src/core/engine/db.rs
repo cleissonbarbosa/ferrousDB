@@ -22,7 +22,7 @@ use crate::core::{
     paged,
     params::{self, Param},
     permissions::keep_permissions,
-    query::{self, Output, ResultSet, Select},
+    query::{self, Output, ResultSet},
     row::Row,
     scalar::{Kind, Scalar},
     table::{canonical_type, kept_as, ColumnSchema, Table, TableConstraint},
@@ -34,7 +34,7 @@ use crate::core::{
 };
 use crate::{
     core::parser::{
-        command::{Assignment, Inserted, SQLCommand},
+        command::{Assignment, Inserted, SQLCommand, SourceQuery},
         sql_parser::parse_sql_with,
     },
     params, DataType,
@@ -48,7 +48,7 @@ const LOG_FILE_NAME: &str = "ferrousdb.log";
 
 pub(crate) enum InsertSource<'a> {
     Values(Vec<Vec<Inserted>>),
-    Select(&'a Select),
+    Query(&'a SourceQuery),
 }
 
 pub enum PageResult<'a> {
@@ -294,21 +294,38 @@ impl FerrousDB {
                 &columns,
                 rows.into_iter().map(Vec::into_iter),
             ),
-            InsertSource::Select(select) => {
-                let reading = self.reading(select, true, 0)?;
-                let width = reading.width();
-                if width != columns.len() {
-                    return Err(FerrousDBError::ParseError(format!(
+            InsertSource::Query(query) => {
+                let fits = |width: usize| {
+                    match width == columns.len() {
+                    true => Ok(()),
+                    false => Err(FerrousDBError::ParseError(format!(
                         "INSERT into table '{table_name}' has {} target columns but SELECT returns {width}",
                         columns.len()
-                    )));
+                    ))),
                 }
-                for &column in &columns {
-                    generated::refuse_value(&table.schema[column])?;
-                }
-                // Read all the source rows before the first write, even if it
-                // reads the target itself or a view of it.
-                let rows = reading.run()?.rows.into_iter();
+                };
+                let refuse_generated = || {
+                    let mut targets = columns.iter().map(|&column| &table.schema[column]);
+                    targets.try_for_each(generated::refuse_value)
+                };
+                // All the source rows are read before the first write, even if
+                // the query reads the target itself or a view of it.
+                let rows = match query {
+                    SourceQuery::Select(select) => {
+                        let reading = self.reading(select, true, 0)?;
+                        fits(reading.width())?;
+                        refuse_generated()?;
+                        reading.run()?.rows
+                    }
+                    // How many columns it has is known only from its result.
+                    SourceQuery::Extended(sql) => {
+                        let result = crate::core::advanced_sql::execute_advanced_sql(self, sql)?;
+                        fits(result.columns.len())?;
+                        refuse_generated()?;
+                        result.rows
+                    }
+                };
+                let rows = rows.into_iter();
                 let rows = rows.map(|row| row.into_iter().map(Inserted::Value));
                 fit_insert_rows(table, &defaults, &columns, rows)
             }
@@ -769,7 +786,7 @@ impl FerrousDB {
                 table,
                 columns,
                 query,
-            } => self.insert(&table, columns, InsertSource::Select(&query)),
+            } => self.insert(&table, columns, InsertSource::Query(&query)),
             SQLCommand::SelectFrom(select) => self.select(&select).map(Output::Rows),
             SQLCommand::ExtendedQuery(sql) => {
                 crate::core::advanced_sql::execute_advanced_sql(self, &sql).map(Output::Rows)

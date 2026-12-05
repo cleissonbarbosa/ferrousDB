@@ -110,7 +110,12 @@ impl Aggregate {
             over,
             within_group,
         } = function;
-        refuse(over.is_some(), "window functions (OVER)")?;
+        // One that a SELECT gives is computed before any of it gets here.
+        if over.is_some() {
+            return Err(FerrousDBError::ParseError(format!(
+                "The window function {function} cannot be used here"
+            )));
+        }
         refuse(null_treatment.is_some(), "IGNORE NULLS or RESPECT NULLS")?;
         let filter = filter
             .as_deref()

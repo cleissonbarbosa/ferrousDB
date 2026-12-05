@@ -21,6 +21,10 @@ SELECT id FROM t AS x WHERE NOT EXISTS (SELECT 1 FROM t AS y WHERE y.n > x.n);
 -- # Correlated subqueries
 
 SELECT id, (SELECT count(*) FROM t AS y WHERE y.grp = x.grp) FROM t AS x;
+SELECT id, (SELECT count(*) FROM t AS y WHERE y.n = x.n AND y.grp = 'a') AS same FROM t AS x;
+SELECT id, (SELECT sum(y.n) FROM t AS y WHERE y.id = x.id AND y.n > 15) AS big FROM t AS x;
+SELECT id FROM t AS x WHERE NOT EXISTS (SELECT 1 FROM t AS y WHERE y.id = x.n) ORDER BY id;
+SELECT id FROM t AS x WHERE x.grp <> 'b' AND EXISTS (SELECT 1 FROM t AS y JOIN t AS z ON z.id = y.id + 1 WHERE y.id = x.id AND z.n > 15);
 
 -- # Subqueries in FROM
 
@@ -35,6 +39,23 @@ WITH a AS (SELECT 1 AS x), b AS (SELECT x + 1 AS y FROM a) SELECT y FROM b;
 -- # WITH RECURSIVE
 
 WITH RECURSIVE c (x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT x FROM c;
+-- As many steps as it takes.
+WITH RECURSIVE c (x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 12000) SELECT count(*), max(x) FROM c;
+-- The first SELECT can be VALUES.
+WITH RECURSIVE c (x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT sum(x) FROM c;
+-- UNION leaves out the rows that it already has, which is what ends this one.
+WITH RECURSIVE c (x) AS (SELECT 1 UNION SELECT (x * 2) % 7 FROM c) SELECT x FROM c ORDER BY x;
+-- A LIMIT ends one that would go on.
+WITH RECURSIVE c (x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 4) SELECT x FROM c;
+-- It is recursive by what it reads, with the word or without it.
+WITH c (x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3) SELECT x FROM c;
+
+-- # VALUES as a query
+
+WITH v (a, b) AS (VALUES (1, 'x'), (2, 'y')) SELECT a, b FROM v;
+SELECT column1, column2 FROM (VALUES (1, 'x'), (2, 'y'));
+SELECT 1 UNION ALL VALUES (2), (3);
+VALUES (1), (2);
 
 -- # UNION and UNION ALL
 

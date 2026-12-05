@@ -596,7 +596,48 @@ fn hint_for_parse(detail: &str, sql: Option<&str>) -> Option<String> {
     }
     if detail.contains("Subqueries are not supported") {
         return Some(
-            "Subqueries are supported in SELECT queries (FROM, IN, EXISTS, scalar) but not inside UPDATE/DELETE/CHECK; run the SELECT first and pass the value.".to_string(),
+            "A subquery is read in a SELECT: among its items, in WHERE and HAVING (alone, after IN and after EXISTS) and in FROM. It is not read in ON, GROUP BY or ORDER BY, nor in UPDATE, DELETE, CHECK, generated columns and indexes. In a SELECT, give its value a name in a WITH or in a subquery in FROM and use the name; elsewhere, run the SELECT first and pass the value.".to_string(),
+        );
+    }
+    if detail.contains("WITH has two tables named") {
+        return Some(
+            "Give each table of the WITH its own name: WITH a AS (...), b AS (...) SELECT ..."
+                .to_string(),
+        );
+    }
+    if detail.contains("Every row of VALUES needs as many values as the first") {
+        return Some(
+            "Give every row the same number of values, with NULL where one has none: VALUES (1, 'a'), (2, NULL).".to_string(),
+        );
+    }
+    if detail.contains("WITH before INSERT needs a SELECT") {
+        return Some(
+            "Leave the WITH out of an INSERT ... VALUES, or give the rows with a SELECT that reads its tables: WITH w AS (...) INSERT INTO t SELECT ... FROM w.".to_string(),
+        );
+    }
+    if detail.contains("WITH both before INSERT and before its SELECT") {
+        return Some(
+            "Write the tables of both in the WITH before INSERT, with a comma between them: WITH a AS (...), b AS (...) INSERT INTO t SELECT ...".to_string(),
+        );
+    }
+    if detail.contains("WITH before UPDATE") || detail.contains("WITH before DELETE") {
+        return Some(
+            "WITH is read before SELECT and before INSERT ... SELECT; run its query first and pass the values to the UPDATE or DELETE.".to_string(),
+        );
+    }
+    if detail.contains("OR in an INSERT after WITH") {
+        return Some(
+            "INSERT OR IGNORE and INSERT OR REPLACE take VALUES, not a query; leave the rows that conflict out of the SELECT with WHERE.".to_string(),
+        );
+    }
+    if detail.contains("Recursive WITH") && detail.contains("did not end after") {
+        return Some(
+            "Each step reads only the rows the step before it added. End it with a WHERE in the SELECT after UNION ALL, such as WHERE n < 1000, or with LIMIT; for more rows than the limit, CROSS JOIN two shorter ones.".to_string(),
+        );
+    }
+    if detail.contains("Recursive WITH") && detail.contains("reads itself before its last UNION") {
+        return Some(
+            "Write one SELECT that reads the table itself, after the last UNION or UNION ALL; for two kinds of step, CROSS JOIN it with the rows that tell them apart.".to_string(),
         );
     }
     if detail.contains("Unsupported query type") || detail.contains("Unsupported query body") {
@@ -687,6 +728,54 @@ fn hint_for_parse(detail: &str, sql: Option<&str>) -> Option<String> {
     if detail.contains("Named WINDOW references are not supported") {
         return Some(
             "Inline the OVER (...) window specification directly in the function call.".to_string(),
+        );
+    }
+    if detail.contains("The window function") && detail.contains("cannot be used here") {
+        return Some(
+            "A window function (OVER) is computed only among the columns that a SELECT gives. To filter, group or sort by it, compute it in a subquery in FROM under a name (AS), and use the name outside: SELECT ... FROM (SELECT x, ROW_NUMBER() OVER (ORDER BY x) AS n FROM t) WHERE n <= 3.".to_string(),
+        );
+    }
+    if detail.contains("is computed on another window function")
+        || detail.contains("is computed on a window function")
+    {
+        return Some(
+            "Compute the inner window function in a subquery in FROM under a name (AS), and compute the outer one on that name.".to_string(),
+        );
+    }
+    if detail.contains("DISTINCT in a window function") {
+        return Some(
+            "SQLite refuses it too. Remove the duplicates first, in a subquery in FROM with SELECT DISTINCT or GROUP BY, and compute the window function on its rows.".to_string(),
+        );
+    }
+    if detail.contains("FILTER is only for aggregates") {
+        return Some(
+            "FILTER (WHERE ...) is read after COUNT, SUM, AVG, MIN and MAX. For the others, leave the rows out in WHERE, or in a subquery in FROM.".to_string(),
+        );
+    }
+    if detail.contains("The window function") && detail.contains(" takes ") {
+        return Some(
+            "ROW_NUMBER(), RANK() and DENSE_RANK() take no value; COUNT, SUM, AVG, MIN, MAX, FIRST_VALUE and LAST_VALUE take one; LAG and LEAD take a value, then how many rows away, then what to give where there is no such row.".to_string(),
+        );
+    }
+    if detail.contains("A subquery reads the row of") {
+        return Some(
+            "Do the JOIN or the GROUP BY first, in a WITH or in a subquery in FROM, and put the subquery beside its rows: WITH j AS (SELECT a.id, b.n FROM a JOIN b ON b.a = a.id) SELECT * FROM j WHERE EXISTS (SELECT 1 FROM c WHERE c.a = j.id).".to_string(),
+        );
+    }
+    if detail.contains("is not a column of the result, which has") {
+        return Some(
+            "After UNION, INTERSECT and EXCEPT, and beside a window function or a subquery that reads the row around it, ORDER BY takes a column of the result, by its name or by its place (ORDER BY 2). Give what you sort by a name in the SELECT list (AS), or sort outside: SELECT a FROM (SELECT a, b, ROW_NUMBER() OVER (ORDER BY a) AS n FROM t) ORDER BY b.".to_string(),
+        );
+    }
+    if detail.contains("Unsupported window function") {
+        return Some(
+            "The window functions are ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN and MAX.".to_string(),
+        );
+    }
+    if detail.contains("and inside an expression it has to give one type") {
+        return Some(
+            "Give both one type with CAST, as in LAG(CAST(n AS TEXT), 1, 'none') OVER (...)."
+                .to_string(),
         );
     }
 

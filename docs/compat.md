@@ -8,30 +8,30 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Kind | Statements | What it means |
 |---|---:|---|
-| Same | 573 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
+| Same | 604 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
 | Other names | 12 | The same values, under other column names. SQLite promises names only for columns with `AS`. |
 | Not supported | 38 | SQLite runs it; FerrousDB refuses it as something it does not support. |
-| Stricter | 57 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
+| Stricter | 58 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
 | Different | 37 | Both run it, and the rows, the count or the tables after it differ. |
 | Looser | 7 | FerrousDB runs what SQLite refuses. |
 | Crashed | 0 | FerrousDB panicked. |
-| **All** | **724** | |
+| **All** | **756** | |
 
 | Refusals (SQLite ran) | Total | With hint | Coverage |
 |---|---:|---:|---:|
 | Not supported | 38 | 38 | 100% |
-| Stricter | 57 | 54 | 94% |
-| **All refusals** | **95** | **92** | **96%** |
+| Stricter | 58 | 55 | 94% |
+| **All refusals** | **96** | **93** | **96%** |
 
 | Case | Statements | Same | Not the same |
 |---|---:|---:|---:|
 | [Tables and columns](#tables-and-columns) | 69 | 50 | 19 |
 | [Values and types](#values-and-types) | 30 | 12 | 18 |
 | [Constraints](#constraints) | 69 | 60 | 9 |
-| [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 41 | 39 | 2 |
-| [SELECT](#select) | 53 | 47 | 6 |
+| [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 50 | 47 | 3 |
+| [SELECT](#select) | 63 | 57 | 6 |
 | [Joins](#joins) | 25 | 21 | 4 |
-| [Subqueries, WITH and compound SELECT](#subqueries-with-and-compound-select) | 19 | 17 | 2 |
+| [Subqueries, WITH and compound SELECT](#subqueries-with-and-compound-select) | 32 | 30 | 2 |
 | [Expressions](#expressions) | 63 | 46 | 17 |
 | [Functions](#functions) | 116 | 83 | 33 |
 | [Indexes](#indexes) | 30 | 27 | 3 |
@@ -174,6 +174,8 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | INSERT ... VALUES | Same | 5 | 0 |
 | INSERT ... DEFAULT VALUES | Same | 2 | 0 |
 | INSERT ... SELECT | Same | 3 | 0 |
+| WITH before INSERT | Stricter | 3 | 1 |
+| INSERT ... SELECT with UNION, WITH and subqueries | Same | 5 | 0 |
 | INSERT OR IGNORE | Same | 2 | 0 |
 | INSERT OR REPLACE and REPLACE | Same | 3 | 0 |
 | INSERT ... ON CONFLICT | Same | 4 | 0 |
@@ -185,8 +187,9 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
-| [67](../compat/cases/04-changes.sql#L67) | `UPDATE t SET n = (SELECT max(n) FROM t) WHERE id = 1;` | `ran, 1 row changed` | **Not supported** `Parse error: Subqueries are not supported, as in (SELECT max(n) FROM t)` |
-| [68](../compat/cases/04-changes.sql#L68) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 30), (2, 'b', 20), (3, 'c', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
+| [35](../compat/cases/04-changes.sql#L35) | `WITH one AS (SELECT 1) INSERT INTO u VALUES (9, 'z');` | `ran` | **Stricter** `Parse error: WITH before INSERT needs a SELECT to read its tables: INSERT INTO t SELECT ... FROM one of them`<br>*The tables of a WITH are for a SELECT.* |
+| [83](../compat/cases/04-changes.sql#L83) | `UPDATE t SET n = (SELECT max(n) FROM t) WHERE id = 1;` | `ran, 1 row changed` | **Not supported** `Parse error: Subqueries are not supported, as in (SELECT max(n) FROM t)` |
+| [84](../compat/cases/04-changes.sql#L84) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 30), (2, 'b', 20), (3, 'c', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
 
 ## SELECT
 
@@ -209,7 +212,8 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | A column that is not grouped | Stricter | 0 | 2 |
 | group_concat and string_agg | Same | 5 | 0 |
 | FILTER | Same | 1 | 0 |
-| Window functions | Same | 4 | 0 |
+| Window functions | Same | 8 | 0 |
+| A window function inside an expression | Same | 6 | 0 |
 | VALUES as a query | Not supported | 0 | 1 |
 | rowid | Partial | 0 | 2 |
 
@@ -218,9 +222,9 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | [53](../compat/cases/05-select.sql#L53) | `SELECT id FROM sales ORDER BY id LIMIT -1 OFFSET 4;` | `[id] (5), (6)` | **Stricter** `Parse error: LIMIT needs a number of rows, not -1`<br>*A negative LIMIT is no limit in SQLite.* |
 | [89](../compat/cases/05-select.sql#L89) | `SELECT region, product FROM sales WHERE product = 'apple' GROUP BY region;` | `[region, product] ('east', 'apple'), ('north', 'apple'), ('south', 'apple')` | **Stricter** `Parse error: Column 'product' has to be in GROUP BY or in an aggregate such as MIN(product)`<br>*SQLite takes it from one of the rows of the group.* |
 | [91](../compat/cases/05-select.sql#L91) | `SELECT region, product, max(amount) FROM sales GROUP BY region;` | `[region, product, max(amount)] ('east', 'pear', 8), ('north', 'apple', 10), ('south', 'apple', 7)` | **Stricter** `Parse error: Column 'product' has to be in GROUP BY or in an aggregate such as MIN(product)`<br>*With max, from the row that has the max.* |
-| [114](../compat/cases/05-select.sql#L114) | `VALUES (1, 'a'), (2, 'b');` | `[column1, column2] (1, 'a'), (2, 'b')` | **Not supported** `Parse error: Unsupported query type` |
-| [118](../compat/cases/05-select.sql#L118) | `SELECT rowid, id FROM sales WHERE id < 3;` | `[id, id] (1, 1), (2, 2)` | **Other names** `[rowid, id] (1, 1), (2, 2)` |
-| [119](../compat/cases/05-select.sql#L119) | `SELECT oid, _rowid_ FROM sales WHERE id = 1;` | `[id, id] (1, 1)` | **Stricter** `Column 'oid' not found` |
+| [127](../compat/cases/05-select.sql#L127) | `VALUES (1, 'a'), (2, 'b');` | `[column1, column2] (1, 'a'), (2, 'b')` | **Not supported** `Parse error: Unsupported query type` |
+| [131](../compat/cases/05-select.sql#L131) | `SELECT rowid, id FROM sales WHERE id < 3;` | `[id, id] (1, 1), (2, 2)` | **Other names** `[rowid, id] (1, 1), (2, 2)` |
+| [132](../compat/cases/05-select.sql#L132) | `SELECT oid, _rowid_ FROM sales WHERE id = 1;` | `[id, id] (1, 1)` | **Stricter** `Column 'oid' not found` |
 
 ## Joins
 
@@ -256,17 +260,18 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | Scalar subqueries | Other names | 1 | 1 |
 | IN (SELECT ...) | Same | 2 | 0 |
 | EXISTS | Same | 2 | 0 |
-| Correlated subqueries | Same | 1 | 0 |
-| Subqueries in FROM | Partial | 1 | 1 |
+| Correlated subqueries | Same | 5 | 0 |
+| Subqueries in FROM | Same | 2 | 0 |
 | WITH | Same | 2 | 0 |
-| WITH RECURSIVE | Same | 1 | 0 |
+| WITH RECURSIVE | Same | 6 | 0 |
+| VALUES as a query | Partial | 3 | 1 |
 | UNION and UNION ALL | Same | 3 | 0 |
 | INTERSECT and EXCEPT | Same | 2 | 0 |
 
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
 | [8](../compat/cases/07-subqueries.sql#L8) | `SELECT id, (SELECT max(n) FROM t) FROM t;` | `[id, (SELECT max(n) FROM t)] (1, 30), (2, 30), (3, 30) and 1 more` | **Other names** `[id, 30] (1, 30), (2, 30), (3, 30) and 1 more` |
-| [28](../compat/cases/07-subqueries.sql#L28) | `SELECT * FROM (VALUES (1), (2));` | `[column1] (1), (2)` | **Not supported** `Parse error: Unsupported query body` |
+| [58](../compat/cases/07-subqueries.sql#L58) | `VALUES (1), (2);` | `[column1] (1), (2)` | **Not supported** `Parse error: Unsupported query type` |
 
 ## Expressions
 

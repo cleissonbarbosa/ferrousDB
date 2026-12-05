@@ -494,7 +494,16 @@ fn less<T: PartialOrd>(left: &Option<T>, right: &Option<T>) -> bool {
 #[test]
 fn an_index_changes_nothing_but_the_time() {
     type Holds = fn(&Values, &Values) -> bool;
-    let conditions: [(&str, Holds); 5] = [
+    let conditions: [(&str, Holds); 9] = [
+        // What a column is equal to is computed from the table on the left.
+        ("u.k = t.k + 1", |t, u| equal(&t.0.map(|k| k + 1), &u.0)),
+        ("(t.k * 5 + 1) % 4 = u.k AND t.s = u.s", |t, u| {
+            equal(&t.0.map(|k| (k * 5 + 1) % 4), &u.0) && equal(&t.1, &u.1)
+        }),
+        // A number of another type, which is equal to an INTEGER all the same.
+        ("u.k = t.k * 1.0", |t, u| equal(&t.0, &u.0)),
+        // From the table on the right, which says nothing of where its rows are.
+        ("t.k = u.k - 1", |t, u| equal(&t.0, &u.0.map(|k| k - 1))),
         ("t.k = u.k", |t, u| equal(&t.0, &u.0)),
         ("u.k = t.k AND t.s = u.s", |t, u| {
             equal(&t.0, &u.0) && equal(&t.1, &u.1)
@@ -581,8 +590,65 @@ fn large_tables_are_joined_in_no_time() {
     assert_eq!(rows(&db, sql), ["19999|n1"]);
     // All the pairs are 400 million.
     assert!(started.elapsed().as_secs() < 20);
+    // And when what is equal is computed, with no index and with one.
+    let computed = "SELECT COUNT(*), MIN(name) FROM t JOIN u ON u.id = (t.u * 7 + 3) % 20000";
+    let started = std::time::Instant::now();
+    assert_eq!(rows(&db, computed), ["20000|n0"]);
+    assert!(started.elapsed().as_secs() < 20);
     run_all(&mut db, &["CREATE INDEX ON u (id)"]);
     assert_eq!(rows(&db, sql), ["19999|n1"]);
+    assert_eq!(rows(&db, computed), ["20000|n0"]);
+}
+
+/// A key that cannot be computed fails the statement where a loop over all
+/// the pairs would, and nowhere else.
+#[test]
+fn what_a_column_is_equal_to_fails_as_it_is_written() {
+    let mut db = db(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, k INT)",
+        "CREATE TABLE u (id INT PRIMARY KEY, k INT)",
+        "INSERT INTO t VALUES (1, 2), (2, 0), (3, NULL), (4, 3)",
+    ]);
+    let sql = |kind: &str| format!("SELECT t.id, u.id FROM t {kind} u ON u.k = 6 / t.k ORDER BY 1");
+    for indexed in [false, true] {
+        // With no row to ask it of, nothing is computed.
+        assert_eq!(rows(&db, &sql("JOIN")), [""; 0]);
+        assert_eq!(
+            rows(&db, &sql("LEFT JOIN")),
+            ["1|NULL", "2|NULL", "3|NULL", "4|NULL"]
+        );
+        run_all(&mut db, &["INSERT INTO u VALUES (1, 3), (2, 2), (3, NULL)"]);
+        for kind in ["JOIN", "LEFT JOIN"] {
+            let err = db.query(&sql(kind)).unwrap_err().to_string();
+            assert!(err.contains("divides by zero"), "{kind}: {err}");
+            // Another part of the ON that fails does, for the rows that go
+            // with none as well.
+            for on in [
+                "6 / t.k > 0 AND u.k = 99",
+                "u.k = t.id + 90 AND 6 / t.k > 0",
+            ] {
+                let sql = format!("SELECT t.id FROM t {kind} u ON {on}");
+                let err = db.query(&sql).unwrap_err().to_string();
+                assert!(err.contains("divides by zero"), "{sql}: {err}");
+            }
+        }
+        run_all(&mut db, &["UPDATE t SET k = 1 WHERE id = 2"]);
+        assert_eq!(rows(&db, &sql("JOIN")), ["1|1", "4|2"]);
+        assert_eq!(
+            rows(&db, &sql("LEFT JOIN")),
+            ["1|1", "2|NULL", "3|NULL", "4|2"]
+        );
+        if !indexed {
+            run_all(
+                &mut db,
+                &[
+                    "DELETE FROM u",
+                    "UPDATE t SET k = 0 WHERE id = 2",
+                    "CREATE INDEX u_k ON u (k)",
+                ],
+            );
+        }
+    }
 }
 
 #[test]

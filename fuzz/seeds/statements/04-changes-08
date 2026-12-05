@@ -10,10 +10,10 @@ CREATE TABLE changes (id INTEGER, n INTEGER)
 ;
 INSERT INTO changes VALUES (1, 100)
 ;
-UPDATE t SET n = n * 2
+INSERT INTO t VALUES (1, 'x', 0) ON CONFLICT (id) DO UPDATE SET n = n + 1
 ;
-UPDATE t SET name = upper(name), n = n + 1 WHERE id >= 2
+INSERT INTO t VALUES (2, 'y', 0) ON CONFLICT DO NOTHING
 ;
-UPDATE t SET n = NULL WHERE name = 'nobody'
+INSERT INTO t VALUES (3, 'z', 5) ON CONFLICT (id) DO UPDATE SET name = excluded.name
 ;
 SELECT * FROM t

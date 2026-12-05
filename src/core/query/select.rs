@@ -26,7 +26,7 @@ use crate::core::{
     aggregate::{Aggregate, Total},
     condition::Condition,
     error_handling::FerrousDBError,
-    explain::{Step, Words},
+    explain::{Step, Told, Words},
     filter::{self, Found},
     index::Index,
     join::{Joining, Source, Sources},
@@ -1062,12 +1062,14 @@ impl Prepared {
 
     /// The steps that running it on `sources` takes, as `EXPLAIN QUERY PLAN`
     /// tells them. `views` has the steps of the sources that are views, by
-    /// their places, which are part of the steps that read them.
+    /// their places, which are part of the steps that read them. With `told`,
+    /// the sources are read as that says, and not as they would be here.
     pub(crate) fn explain(
         &mut self,
         sources: &Sources,
         words: &Words,
         mut views: HashMap<usize, Vec<Step>>,
+        told: Option<Told>,
     ) -> Result<Vec<Step>, FerrousDBError> {
         // One that is wrong is told when it would be read.
         for joining in &mut self.joins {
@@ -1084,6 +1086,14 @@ impl Prepared {
             |at: usize, detail: String| Step::of(detail, views.remove(&at).unwrap_or_default());
         let mut steps = Vec::new();
         let mut sorted = !self.query.plan.order.is_empty();
+        if let Some(told) = told {
+            sorted &= !told.in_order;
+            steps.extend(told.steps.into_iter().map(Step::new));
+            if sorted {
+                steps.push(Step::new("SORT FOR ORDER BY".to_string()));
+            }
+            return Ok(steps);
+        }
         match sources.only() {
             Some(source) => {
                 let (found, ordered) = self.query.how_read(source, filter);
@@ -2966,10 +2976,6 @@ mod tests {
     #[test]
     fn every_clause_that_is_not_supported_is_refused() {
         for (sql, clause) in [
-            (
-                "WITH x AS (SELECT 1) INSERT INTO items (name) VALUES ('x')",
-                "WITH",
-            ),
             ("SELECT name FROM items LIMIT 1 BY city", "LIMIT BY"),
             ("SELECT name FROM items FETCH FIRST 1 ROWS ONLY", "FETCH"),
             ("SELECT name FROM items FOR UPDATE", "FOR UPDATE"),
@@ -3098,6 +3104,11 @@ mod tests {
         }
         for (sql, words) in [
             ("VALUES (1)", "Unsupported query type"),
+            // A WITH before INSERT is read, for the SELECT that gives the rows.
+            (
+                "WITH x AS (SELECT 1) INSERT INTO items (name) VALUES ('x')",
+                "WITH before INSERT needs a SELECT",
+            ),
             (
                 "SELECT SOUNDEX(name) FROM items",
                 "Unknown function SOUNDEX",

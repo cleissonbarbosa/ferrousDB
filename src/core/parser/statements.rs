@@ -15,7 +15,7 @@ use sqlparser::{
         self, AlterTableOperation, AssignmentTarget, ColumnDef, ColumnOptionDef, CreateIndex,
         CreateTableOptions, Delete, Expr, FromTable, Insert, MySQLColumnPosition, ObjectName,
         ObjectType, OrderByExpr, Query, SetExpr, Statement, TableFactor, TableWithJoins, Values,
-        ViewColumnDef,
+        ViewColumnDef, With,
     },
     keywords::Keyword,
     parser::Parser,
@@ -23,11 +23,12 @@ use sqlparser::{
 };
 
 use super::{
-    command::{Assignment, ConflictAction, Inserted, SQLCommand},
+    command::{Assignment, ConflictAction, Inserted, SQLCommand, SourceQuery},
     limits::parser_error,
     statement_end::StatementEnd,
 };
 use crate::core::{
+    advanced_sql,
     alter::{Alteration, Place},
     condition::Condition,
     constraints::{column_from_definition, constraint_to_add, refuse_forgotten_words},
@@ -51,12 +52,40 @@ impl Words {
     /// semicolons before the first one.
     pub(super) fn ahead_of(parser: &mut Parser) -> Self {
         while parser.consume_token(&Token::SemiColon) {}
+        Self::next_in(parser)
+    }
+
+    fn next_in(parser: &Parser) -> Self {
         let tokens = (0..Self::MOST).map(|n| parser.peek_nth_token(n).token);
         Words(
             tokens
                 .take_while(|token| matches!(token, Token::Word(_) | Token::Period))
                 .collect(),
         )
+    }
+
+    /// The words of the statement that a WITH is written before, such as the
+    /// INSERT of `WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a`.
+    /// `parser`, which is before the WITH, is left where it is.
+    ///
+    /// `None` if there is no WITH there, or its tables are not written as
+    /// expected, which the parser then says.
+    pub(super) fn after_with(parser: &mut Parser) -> Option<Self> {
+        let mut taken = 0;
+        let words = skip_with(parser, &mut taken).then(|| Self::next_in(parser));
+        for _ in 0..taken {
+            parser.prev_token();
+        }
+        words
+    }
+
+    /// Whether the statement is an INSERT with the OR that only SQLite has.
+    pub(super) fn is_insert_or(&self) -> bool {
+        self.keyword(0) == Keyword::INSERT && self.keyword(1) == Keyword::OR
+    }
+
+    pub(super) fn starts_with(&self, keyword: Keyword) -> bool {
+        self.keyword(0) == keyword
     }
 
     /// What a statement about a trigger starts with. The SQL parser reads only
@@ -109,6 +138,62 @@ impl Words {
     }
 }
 
+/// Takes `WITH [RECURSIVE] name [(columns)] AS (query)`, and the other tables
+/// after commas, from `parser`, and adds how many tokens that was to `taken`.
+/// Returns whether all of it was there.
+///
+/// Tokens are taken, not looked at ahead, because looking `n` tokens ahead
+/// costs `n`, and a WITH can be most of a long statement.
+fn skip_with(parser: &mut Parser, taken: &mut usize) -> bool {
+    let mut take = |parser: &mut Parser| {
+        *taken += 1;
+        parser.next_token().token
+    };
+    let is = |token: &Token, keyword: Keyword| matches!(token, Token::Word(word) if word.quote_style.is_none() && word.keyword == keyword);
+    // Up to the bracket that closes the one just taken.
+    let close = |parser: &mut Parser, take: &mut dyn FnMut(&mut Parser) -> Token| {
+        let mut depth = 1usize;
+        while depth > 0 {
+            match take(parser) {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::EOF => return false,
+                _ => {}
+            }
+        }
+        true
+    };
+
+    if !is(&take(parser), Keyword::WITH) {
+        return false;
+    }
+    if is(&parser.peek_token().token, Keyword::RECURSIVE) {
+        take(parser);
+    }
+    loop {
+        if !matches!(take(parser), Token::Word(_)) {
+            return false;
+        }
+        let mut next = take(parser);
+        if next == Token::LParen {
+            if !close(parser, &mut take) {
+                return false;
+            }
+            next = take(parser);
+        }
+        if !is(&next, Keyword::AS) {
+            return false;
+        }
+        if take(parser) != Token::LParen || !close(parser, &mut take) {
+            return false;
+        }
+        if parser.peek_token().token != Token::Comma {
+            return true;
+        }
+        take(parser);
+    }
+}
+
 /// The first two words, enough to tell which statement it is.
 impl std::fmt::Display for Words {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -117,8 +202,11 @@ impl std::fmt::Display for Words {
     }
 }
 
+/// Reads an INSERT. `with` is the WITH written before it, whose tables the
+/// query that gives the rows can read.
 pub(super) fn insert(
     insert: &Insert,
+    with: Option<&With>,
     words: &Words,
     or_conflict: Option<ConflictAction>,
 ) -> Result<SQLCommand, FerrousDBError> {
@@ -152,6 +240,17 @@ pub(super) fn insert(
         .as_deref()
         .map(parse_returning_items)
         .transpose()?;
+    // Only a query reads the tables of a WITH: values are computed without
+    // any table.
+    let is_query = source
+        .as_deref()
+        .is_some_and(|source| !matches!(*source.body, SetExpr::Values(_)));
+    if with.is_some() && !is_query {
+        return Err(error(
+            "WITH before INSERT needs a SELECT to read its tables: \
+             INSERT INTO t SELECT ... FROM one of them",
+        ));
+    }
     let Some(source) = source else {
         // DEFAULT VALUES, which names no columns.
         return match columns.is_empty() {
@@ -196,11 +295,10 @@ pub(super) fn insert(
                 "ON CONFLICT, OR IGNORE, OR REPLACE or RETURNING with INSERT ... SELECT",
             ));
         }
-        let query = Select::from_ast(source)?;
         return Ok(SQLCommand::InsertSelect {
             table,
             columns,
-            query,
+            query: source_query(with, source)?,
         });
     };
     let rows = rows
@@ -409,6 +507,31 @@ pub(super) fn parse_returning_items(
 }
 
 /// The rows written after VALUES, if this is an INSERT ... VALUES.
+/// The query of an `INSERT ... SELECT`, with the WITH written before the
+/// INSERT, if any, as its own.
+fn source_query(with: Option<&With>, source: &Query) -> Result<SourceQuery, FerrousDBError> {
+    // A query in brackets is refused there, as SQLite refuses it after INSERT.
+    let in_brackets = matches!(*source.body, SetExpr::Query(_));
+    if in_brackets || (with.is_none() && !advanced_sql::is_advanced_query(source)) {
+        return Select::from_ast(source).map(SourceQuery::Select);
+    }
+    let mut query = source.clone();
+    if let Some(with) = with {
+        // The inner one could give a table the name of one of the outer, which
+        // one list cannot say.
+        if query.with.is_some() {
+            return Err(error(
+                "WITH both before INSERT and before its SELECT is not supported: \
+                 put all the tables in the first WITH",
+            ));
+        }
+        query.with = Some(with.clone());
+    }
+    advanced_sql::validate_query(&query)?;
+    advanced_sql::normalize_bound_values_in_query(&mut query);
+    Ok(SourceQuery::Extended(query.to_string()))
+}
+
 fn rows_of(source: &Query) -> Result<Option<&[Vec<Expr>]>, FerrousDBError> {
     let Query {
         with,

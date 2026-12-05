@@ -46,6 +46,26 @@ pub enum Inserted {
     Default,
 }
 
+/// The query whose rows an `INSERT ... SELECT` adds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourceQuery {
+    /// One `SELECT`, bound to what it reads before any row is looked at.
+    Select(Select),
+    /// A query with what only the extended engine reads, such as `WITH` or
+    /// `UNION`, as the SQL that [`SQLCommand::ExtendedQuery`] keeps. A `WITH`
+    /// written before the `INSERT` is at the start of it.
+    Extended(String),
+}
+
+impl std::fmt::Display for SourceQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SourceQuery::Select(select) => select.fmt(f),
+            SourceQuery::Extended(sql) => f.write_str(sql),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SQLCommand {
     CreateTable {
@@ -113,12 +133,12 @@ pub enum SQLCommand {
         /// The values of each row.
         rows: Vec<Vec<Inserted>>,
     },
-    /// Inserts the rows of a SELECT, read before the target changes.
+    /// Inserts the rows of a query, read before the target changes.
     InsertSelect {
         table: String,
         /// The target columns in order, or `None` for all of them.
         columns: Option<Vec<String>>,
-        query: Select,
+        query: SourceQuery,
     },
     SelectFrom(Select),
     /// Extended `SELECT` handled by the advanced relational engine: CTEs

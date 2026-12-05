@@ -4,7 +4,7 @@
 mod common;
 
 use common::run_all;
-use ferrous_db::{params, DataType, FerrousDB};
+use ferrous_db::{params, Connection, DataType, Database, FerrousDB};
 
 fn shop() -> FerrousDB {
     let mut db = FerrousDB::in_memory();
@@ -127,7 +127,7 @@ fn a_table_is_read_whole_or_through_an_index() {
 #[test]
 fn each_table_of_a_join_says_how_its_rows_are_found() {
     let db = shop();
-    let cases: [(&str, &[&str]); 5] = [
+    let cases: [(&str, &[&str]); 10] = [
         (
             "SELECT c.city, count(*) FROM orders AS o JOIN customers AS c ON c.id = o.customer \
              GROUP BY c.city",
@@ -161,6 +161,36 @@ fn each_table_of_a_join_says_how_its_rows_are_found() {
                 "0: SCAN orders AS o",
                 "0: SORT FOR ORDER BY",
             ],
+        ),
+        // An INTEGER column equal to what is computed from the tables before.
+        (
+            "SELECT * FROM orders o JOIN customers c ON c.id = o.customer % 3 + 1",
+            &[
+                "0: SCAN orders AS o",
+                "0: SEARCH customers AS c USING PRIMARY KEY (id = ?)",
+            ],
+        ),
+        (
+            "SELECT * FROM customers c JOIN orders o ON c.id - 1 = o.n AND o.total > 5",
+            &[
+                "0: SCAN customers AS c",
+                "0: SEARCH orders AS o USING A HASH TABLE OF ITS ROWS (n = ?)",
+            ],
+        ),
+        // Not when another part of the ON may fail, for a row that is not
+        // looked up.
+        (
+            "SELECT * FROM customers c JOIN orders o ON o.n = c.id - 1 AND 10 / o.n > 1",
+            &["0: SCAN customers AS c", "0: SCAN orders AS o"],
+        ),
+        // Not one of another type, nor what is not the same each time.
+        (
+            "SELECT * FROM customers c JOIN orders o ON o.total = c.id * 2",
+            &["0: SCAN customers AS c", "0: SCAN orders AS o"],
+        ),
+        (
+            "SELECT * FROM customers c JOIN orders o ON o.n = c.id + ABS(RANDOM()) % 2",
+            &["0: SCAN customers AS c", "0: SCAN orders AS o"],
         ),
     ];
     for (sql, expected) in cases {
@@ -311,4 +341,439 @@ fn rows_without_a_value_are_read_first_in_their_order() {
     let int = |n| vec![Some(DataType::Integer(n))];
     assert_eq!(ids(ascending), [int(4), int(2)]);
     assert_eq!(ids(descending), [int(3), int(1)]);
+}
+
+// A database that is kept in pages
+
+/// The statements that make a shop with enough rows for an index to be worth
+/// reading. No two indexes of a table start with the same column: which of
+/// them is read would not be told by the statement.
+fn shop_with_many_rows() -> Vec<String> {
+    let rows = |count: i64, row: &dyn Fn(i64) -> String| {
+        let rows: Vec<String> = (1..=count).map(row).collect();
+        rows.join(", ")
+    };
+    let customers = rows(50, &|id| {
+        let city = ["Recife", "Belém", "Natal"][(id % 3) as usize];
+        format!("({id}, 'c{id}', 'c{id}@x', '{city}')")
+    });
+    let orders = rows(2000, &|id| {
+        let status = ["new", "paid", "sent", "back"][(id % 4) as usize];
+        let (customer, day) = (id % 50 + 1, id % 28 + 1);
+        format!("({id}, {customer}, {id}.5, '{status}', '2025-01-{day:02}')")
+    });
+    let items = rows(4000, &|id| format!("({id}, {}, {})", id % 2000 + 1, id % 7));
+    let stock = rows(200, &|id| format!("({}, {}, {id})", id % 10, id / 10));
+    let schema = [
+        "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE, \
+         city TEXT)",
+        "CREATE TABLE orders (id INT PRIMARY KEY, customer INT NOT NULL REFERENCES customers (id), \
+         total REAL NOT NULL, status TEXT, day TEXT NOT NULL)",
+        "CREATE TABLE items (id INT PRIMARY KEY, order_id INT NOT NULL, qty INT)",
+        "CREATE TABLE stock (store INT, product INT, qty INT NOT NULL, PRIMARY KEY (store, product))",
+        "CREATE INDEX orders_customer_day ON orders (customer, day)",
+        "CREATE INDEX orders_total ON orders (total)",
+        "CREATE INDEX by_status ON orders USING HASH (status)",
+        "CREATE INDEX items_order ON items (order_id)",
+        "CREATE VIEW big AS SELECT id, customer, total FROM orders WHERE total > 100",
+    ];
+    let mut statements: Vec<String> = schema.iter().map(|sql| sql.to_string()).collect();
+    statements.extend([
+        format!("INSERT INTO customers VALUES {customers}"),
+        format!("INSERT INTO orders VALUES {orders}"),
+        format!("INSERT INTO items VALUES {items}"),
+        format!("INSERT INTO stock VALUES {stock}"),
+    ]);
+    statements
+}
+
+/// What a statement starts with, to tell which one failed.
+fn start_of(sql: &str) -> String {
+    sql.chars().take(60).collect()
+}
+
+/// The shop in a database that is kept in pages.
+fn shop_in_pages() -> Connection {
+    let mut shop = Database::in_memory().connect();
+    for sql in shop_with_many_rows() {
+        let done = shop.execute(&sql);
+        done.unwrap_or_else(|err| panic!("{}: {err}", start_of(&sql)));
+    }
+    shop
+}
+
+/// The steps of the plan of `sql` in a database in pages, each as
+/// `parent: detail`.
+fn steps(shop: &Connection, sql: &str) -> Vec<String> {
+    let sql = format!("EXPLAIN QUERY PLAN {sql}");
+    let result = shop
+        .query(&sql)
+        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    assert_eq!(result.columns, ["id", "parent", "detail"]);
+    let step = |row: &Vec<Option<DataType>>| match row.as_slice() {
+        [Some(DataType::Integer(_)), Some(DataType::Integer(parent)), Some(DataType::Text(detail))] =>
+        {
+            format!("{parent}: {detail}")
+        }
+        other => panic!("{sql}: {other:?}"),
+    };
+    result.rows.iter().map(step).collect()
+}
+
+/// The name of the way that the database runs `sql`, which is what its
+/// planner gives for it: `IndexPrefixScan`, `GeneralFallback`.
+fn way(shop: &Connection, sql: &str) -> String {
+    let plan = shop
+        .plan_select(sql)
+        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    let plan = format!("{plan:?}");
+    let name = plan.split(|c: char| !c.is_alphanumeric()).next();
+    name.unwrap_or_default().to_string()
+}
+
+/// A database in pages reads its tables as its planner says, and that is
+/// what the steps tell: an index of several columns, the count that is kept,
+/// a table of the rows of the other side of a join.
+#[test]
+fn a_database_in_pages_tells_the_way_that_it_runs() {
+    let shop = shop_in_pages();
+    let cases: [(&str, &str, &[&str]); 22] = [
+        (
+            "SELECT COUNT(*) FROM orders",
+            "O1TableCount",
+            &["0: STORED ROW COUNT OF orders"],
+        ),
+        // The name that a statement gives its only table is not kept.
+        (
+            "SELECT COUNT(*) AS n FROM orders AS o",
+            "O1TableCount",
+            &["0: STORED ROW COUNT OF orders"],
+        ),
+        (
+            "SELECT COUNT(*) FROM orders WHERE customer = 7",
+            "IndexOnlyRangeCount",
+            &[
+                "0: SEARCH orders USING INDEX orders_customer_day (customer = ?), \
+               COUNTING ITS ENTRIES",
+            ],
+        ),
+        (
+            "SELECT COUNT(*) FROM orders WHERE customer = 7 AND day >= '2025-01-10'",
+            "IndexOnlyRangeCount",
+            &["0: SEARCH orders USING INDEX orders_customer_day \
+               (customer = ? AND day >= ?), COUNTING ITS ENTRIES"],
+        ),
+        (
+            "SELECT * FROM orders WHERE id = 2",
+            "IndexPrefixScan",
+            &["0: SEARCH orders USING PRIMARY KEY (id = ?)"],
+        ),
+        (
+            "SELECT * FROM customers WHERE email = 'c7@x'",
+            "IndexPrefixScan",
+            &["0: SEARCH customers USING UNIQUE KEY (email = ?)"],
+        ),
+        // An index of two columns: the first equal to a value, the second
+        // within bounds. What else the WHERE says is tested on the rows.
+        (
+            "SELECT * FROM orders WHERE customer = 7 AND day > '2025-01-10' \
+             AND day <= '2025-01-20' AND status = 'new' ORDER BY total",
+            "IndexPrefixScan",
+            &[
+                "0: SEARCH orders USING INDEX orders_customer_day \
+                 (customer = ? AND day > ? AND day <= ?)",
+                "0: SORT FOR ORDER BY",
+            ],
+        ),
+        (
+            "SELECT * FROM orders WHERE status IN ('new', 'paid')",
+            "IndexPrefixScan",
+            &["0: SEARCH orders USING INDEX by_status (status IN (?, ?))"],
+        ),
+        (
+            "SELECT * FROM stock WHERE store = 3 AND product = 4",
+            "IndexPrefixScan",
+            &["0: SEARCH stock USING PRIMARY KEY (store = ? AND product = ?)"],
+        ),
+        (
+            "SELECT * FROM stock WHERE store = 3",
+            "IndexPrefixScan",
+            &["0: SEARCH stock USING PRIMARY KEY (store = ?)"],
+        ),
+        (
+            "SELECT id FROM orders ORDER BY total DESC LIMIT 10",
+            "IndexOrderLimit",
+            &["0: SCAN orders USING INDEX orders_total, IN REVERSE ORDER"],
+        ),
+        (
+            "SELECT id FROM orders ORDER BY total LIMIT 10 OFFSET 5",
+            "IndexOrderLimit",
+            &["0: SCAN orders USING INDEX orders_total, IN ORDER"],
+        ),
+        // No index of the column: every row is read, and the first ones kept.
+        (
+            "SELECT id FROM orders ORDER BY status LIMIT 3",
+            "TopNTableScan",
+            &["0: SCAN orders", "0: SORT FOR ORDER BY"],
+        ),
+        (
+            "SELECT * FROM orders LIMIT 3",
+            "StreamingFilterLimit",
+            &["0: SCAN orders"],
+        ),
+        (
+            "SELECT status, COUNT(*) FROM orders GROUP BY status ORDER BY status",
+            "StreamingTableScan",
+            &["0: SCAN orders", "0: SORT FOR ORDER BY"],
+        ),
+        (
+            "SELECT * FROM orders WHERE total + 0 = 1",
+            "StreamingTableScan",
+            &["0: SCAN orders"],
+        ),
+        // The table on the right is the small one: all its rows are put in
+        // a table, although its key has an index.
+        (
+            "SELECT c.name, o.total FROM orders AS o JOIN customers AS c ON c.id = o.customer \
+             WHERE o.status = 'new'",
+            "PagedHashJoin",
+            &[
+                "0: SCAN orders AS o",
+                "0: SEARCH customers AS c USING A HASH TABLE OF ITS ROWS (id = ?)",
+            ],
+        ),
+        // It is the large one: its index is asked for each row on the left.
+        (
+            "SELECT c.name, o.total FROM customers AS c JOIN orders AS o ON o.customer = c.id",
+            "PagedIndexNestedLoopJoin",
+            &[
+                "0: SCAN customers AS c",
+                "0: SEARCH orders AS o USING INDEX orders_customer_day (customer = ?)",
+            ],
+        ),
+        (
+            "SELECT * FROM customers c LEFT JOIN orders o ON o.id = c.id ORDER BY c.name",
+            "PagedIndexNestedLoopJoin",
+            &[
+                "0: SCAN customers AS c",
+                "0: SEARCH orders AS o USING PRIMARY KEY (id = ?)",
+                "0: SORT FOR ORDER BY",
+            ],
+        ),
+        (
+            "SELECT * FROM customers JOIN items ON items.qty = customers.id",
+            "PagedHashJoin",
+            &[
+                "0: SCAN customers",
+                "0: SEARCH items USING A HASH TABLE OF ITS ROWS (qty = ?)",
+            ],
+        ),
+        (
+            "SELECT 1 + 1",
+            "GeneralFallback",
+            &["0: ONE ROW, OF NO TABLE"],
+        ),
+        (
+            "SELECT name FROM sqlite_schema ORDER BY name",
+            "GeneralFallback",
+            &["0: SCAN sqlite_schema", "0: SORT FOR ORDER BY"],
+        ),
+    ];
+    for (sql, expected_way, expected) in cases {
+        assert_eq!(way(&shop, sql), expected_way, "{sql}");
+        assert_eq!(steps(&shop, sql), expected, "{sql}");
+        shop.query(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+}
+
+/// What is not read from the pages is run on copies of its tables, which have
+/// no index: the steps name none, and say that the rows of a table that is
+/// joined by a column are looked up in a table of them. The rows are those
+/// that a database in memory gives with the indexes, in the same order.
+#[test]
+fn what_is_run_on_copies_of_the_tables_asks_no_index() {
+    let shop = shop_in_pages();
+    let cases: [(&str, &[&str]); 10] = [
+        (
+            "SELECT c.city, SUM(i.qty) FROM orders o JOIN customers c ON c.id = o.customer \
+             JOIN items i ON i.order_id = o.id WHERE o.id < 40 GROUP BY c.city ORDER BY c.city",
+            &[
+                "0: SCAN orders AS o",
+                "0: SEARCH customers AS c USING A HASH TABLE OF ITS ROWS (id = ?)",
+                "0: SEARCH items AS i USING A HASH TABLE OF ITS ROWS (order_id = ?)",
+                "0: SORT FOR ORDER BY",
+            ],
+        ),
+        (
+            "SELECT c.id, o.id, i.id FROM customers c JOIN orders o ON o.customer = c.id \
+             JOIN items i ON i.order_id = o.id WHERE c.id = 3 AND o.day = '2025-01-03'",
+            &[
+                "0: SCAN customers AS c",
+                "0: SEARCH orders AS o USING A HASH TABLE OF ITS ROWS (customer = ?)",
+                "0: SEARCH items AS i USING A HASH TABLE OF ITS ROWS (order_id = ?)",
+            ],
+        ),
+        (
+            "SELECT c.id, o.id, i.id FROM customers c LEFT JOIN orders o ON o.customer = c.id \
+             AND o.total < 60 LEFT JOIN items i ON i.order_id = o.id AND i.qty = 3 \
+             WHERE c.id < 6",
+            &[
+                "0: SCAN customers AS c",
+                "0: SEARCH orders AS o USING A HASH TABLE OF ITS ROWS (customer = ?)",
+                "0: SEARCH items AS i USING A HASH TABLE OF ITS ROWS (order_id = ?)",
+            ],
+        ),
+        (
+            "SELECT * FROM big WHERE customer = 2",
+            &["0: SCAN VIEW big", "1: SCAN orders"],
+        ),
+        (
+            "SELECT id FROM big ORDER BY total DESC LIMIT 5",
+            &["0: SCAN VIEW big", "1: SCAN orders", "0: SORT FOR ORDER BY"],
+        ),
+        (
+            "SELECT c.name, b.total FROM customers c JOIN big b ON b.customer = c.id \
+             WHERE c.id = 9 ORDER BY b.total LIMIT 4",
+            &[
+                "0: SCAN customers AS c",
+                "0: SEARCH big AS b USING A HASH TABLE OF ITS ROWS (customer = ?)",
+                "2: SCAN orders",
+                "0: SORT FOR ORDER BY",
+            ],
+        ),
+        // Two columns in the ON: no plan of the pages is of that.
+        (
+            "SELECT s.qty, o.id FROM stock s JOIN orders o ON o.id = s.qty \
+             AND o.customer = s.product",
+            &[
+                "0: SCAN stock AS s",
+                "0: SEARCH orders AS o USING A HASH TABLE OF ITS ROWS (id = ? AND customer = ?)",
+            ],
+        ),
+        (
+            "SELECT s.qty, o.id FROM stock s JOIN orders o ON o.id = s.qty \
+             AND o.customer = s.store + 1",
+            &[
+                "0: SCAN stock AS s",
+                "0: SEARCH orders AS o USING A HASH TABLE OF ITS ROWS (id = ?)",
+            ],
+        ),
+        (
+            "SELECT c.id, o.id FROM customers c JOIN orders o ON o.id = c.id * 40",
+            &[
+                "0: SCAN customers AS c",
+                "0: SEARCH orders AS o USING A HASH TABLE OF ITS ROWS (id = ?)",
+            ],
+        ),
+        (
+            "SELECT COUNT(*) FROM customers CROSS JOIN stock",
+            &["0: SCAN customers", "0: SCAN stock"],
+        ),
+    ];
+    // The same tables, in memory and with their indexes.
+    let mut in_memory = FerrousDB::in_memory();
+    for sql in shop_with_many_rows() {
+        let done = in_memory.execute(&sql);
+        done.unwrap_or_else(|err| panic!("{}: {err}", start_of(&sql)));
+    }
+    for (sql, expected) in cases {
+        assert_eq!(way(&shop, sql), "GeneralFallback", "{sql}");
+        let told = steps(&shop, sql);
+        assert_eq!(told, expected, "{sql}");
+        let asks_an_index = |step: &String| step.contains("INDEX") || step.contains("KEY");
+        assert!(!told.iter().any(asks_an_index), "{sql}: {told:?}");
+        let found = shop.query(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert!(!found.rows.is_empty(), "{sql}");
+        assert_eq!(found, in_memory.query(sql).unwrap(), "{sql}");
+    }
+}
+
+/// It reads the `SELECT` as running it does, in the tables that an open
+/// transaction has, and reads no row: a view that fails when it is read does
+/// not make it fail.
+#[test]
+fn a_database_in_pages_reads_no_row_for_the_plan() {
+    let mut shop = shop_in_pages();
+    for sql in [
+        "SELECT nope FROM orders",
+        "SELECT * FROM orders WHERE nope = 1",
+        "SELECT * FROM orders ORDER BY nope",
+        "SELECT * FROM orders o JOIN customers c ON c.nope = o.id",
+        "SELECT * FROM orders o JOIN customers c ON c.id = o.customer JOIN items i ON i.x = o.id",
+        "SELECT * FROM missing",
+        "SELECT status FROM orders GROUP BY day",
+    ] {
+        let run = shop.query(sql).unwrap_err().to_string();
+        let told = shop.query(&format!("EXPLAIN QUERY PLAN {sql}"));
+        assert_eq!(told.unwrap_err().to_string(), run, "{sql}");
+    }
+    let found = shop.query_with(
+        "EXPLAIN QUERY PLAN SELECT * FROM orders WHERE id = ?",
+        params![1],
+    );
+    let detail = "SEARCH orders USING PRIMARY KEY (id = ?)".to_string();
+    assert_eq!(found.unwrap().rows[0][2], Some(DataType::Text(detail)));
+
+    shop.begin().unwrap();
+    for sql in [
+        "CREATE TABLE t (a INT PRIMARY KEY, b INT)",
+        "INSERT INTO t VALUES (1, 0), (2, 5)",
+        "CREATE VIEW fails AS SELECT a, 1 / b AS x FROM t",
+    ] {
+        shop.execute(sql).unwrap();
+    }
+    assert_eq!(
+        steps(&shop, "SELECT * FROM fails WHERE a = 1"),
+        ["0: SCAN VIEW fails", "1: SCAN t"]
+    );
+    assert!(shop.query("SELECT * FROM fails").is_err());
+    assert_eq!(
+        steps(&shop, "SELECT * FROM t WHERE a = 2"),
+        ["0: SEARCH t USING PRIMARY KEY (a = ?)"]
+    );
+    shop.rollback().unwrap();
+    let gone = shop.query("EXPLAIN QUERY PLAN SELECT * FROM t");
+    assert!(gone.unwrap_err().to_string().contains("'t'"));
+}
+
+/// A full-text index and a vector index are named when they are what is
+/// read, and a vector index is not when the rows without a vector, which it
+/// does not have, come first.
+#[test]
+fn an_index_of_words_or_of_vectors_is_told_when_it_is_read() {
+    let mut db = Database::in_memory().connect();
+    for sql in [
+        "CREATE TABLE articles (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+        "INSERT INTO articles VALUES (1, 'Rust embedded database'), (2, 'Python tutorial'), \
+         (3, 'Rust systems programming')",
+        "CREATE FULLTEXT INDEX articles_body ON articles (body)",
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, emb VECTOR(3))",
+        "INSERT INTO items VALUES (1, 'north', VEC('[1.0, 0.0, 0.0]')), \
+         (2, 'east', VEC('[0.0, 1.0, 0.0]')), (3, 'ne', VEC('[0.7, 0.7, 0.0]'))",
+        "CREATE VECTOR INDEX items_emb ON items (emb) USING cosine",
+    ] {
+        db.execute(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+    let words = "SELECT id FROM articles WHERE FTS_MATCH(body, 'rust database')";
+    assert_eq!(way(&db, words), "FullTextIndexScan");
+    assert_eq!(
+        steps(&db, words),
+        ["0: SEARCH articles USING FULLTEXT INDEX articles_body"]
+    );
+    let nearest = "SELECT label FROM items \
+                   ORDER BY VEC_COSINE_DISTANCE(emb, VEC('[0.95, 0.05, 0.0]')) ASC LIMIT 2";
+    assert_eq!(way(&db, nearest), "VectorKnnScan");
+    assert_eq!(
+        steps(&db, nearest),
+        ["0: SEARCH items USING VECTOR INDEX items_emb, FOR THE NEAREST ROWS"]
+    );
+    let first = db.query(nearest).unwrap().rows;
+    db.execute("INSERT INTO items VALUES (4, 'none', NULL)")
+        .unwrap();
+    assert_eq!(way(&db, nearest), "VectorKnnScan");
+    assert_eq!(
+        steps(&db, nearest),
+        ["0: SCAN items", "0: SORT FOR ORDER BY"]
+    );
+    assert_ne!(db.query(nearest).unwrap().rows, first);
 }

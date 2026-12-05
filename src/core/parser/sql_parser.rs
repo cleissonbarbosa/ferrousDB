@@ -1,5 +1,11 @@
-use crate::{core::error_handling::FerrousDBError, core::parser::command::SQLCommand, DataType};
-use sqlparser::ast::{DescribeAlias, Expr, SetExpr, Statement, UnaryOperator, Value};
+use crate::{
+    core::error_handling::FerrousDBError,
+    core::parser::command::{SQLCommand, SourceQuery},
+    DataType,
+};
+use sqlparser::ast::{
+    DescribeAlias, Expr, Insert, Query, SetExpr, Statement, UnaryOperator, Value, With,
+};
 
 use super::statements::{self, Words};
 use super::triggers;
@@ -126,8 +132,13 @@ pub(crate) fn check_written(sql: &str, has_parameters: bool) -> Result<(), Ferro
             }
             return supported_select(explained(&statements_of(parser)?)?).map(|_| ());
         }
+        let after_with = words_after_with(parser)?;
         let ast = statements_of(parser)?;
         match the_statement(&ast, has_parameters)? {
+            Statement::Query(query) if written_after_with(query) => {
+                let (_, insert) = insert_after_with(query)?;
+                statements::check_insert_options(insert, &after_with.unwrap_or(words))
+            }
             Statement::Query(query) => {
                 if crate::core::advanced_sql::is_advanced_query(query) {
                     crate::core::advanced_sql::validate_query(query)
@@ -209,6 +220,108 @@ fn the_statement(ast: &[Statement], has_parameters: bool) -> Result<&Statement, 
 
 fn single_statements() -> FerrousDBError {
     FerrousDBError::ParseError("Only single SQL statements are supported".to_string())
+}
+
+/// Fails if `command`, read with marks for its parameters, has one in a query
+/// for the extended engine. That engine reads the text again where the values
+/// that take the place of the marks are not, so such a statement is read
+/// again each time it runs, with its values in it.
+fn without_marks_in_extended(
+    command: SQLCommand,
+    marked: bool,
+) -> Result<SQLCommand, FerrousDBError> {
+    let text = match &command {
+        SQLCommand::ExtendedQuery(text)
+        | SQLCommand::InsertSelect {
+            query: SourceQuery::Extended(text),
+            ..
+        } => text,
+        _ => return Ok(command),
+    };
+    match marked && Marks::are_in(text) {
+        true => Err(FerrousDBError::ParseError(
+            "A parameter in a query that is read again as the statement runs".to_string(),
+        )),
+        false => Ok(command),
+    }
+}
+
+/// The words of the statement after a WITH, if `parser` is before one.
+///
+/// The parser reads `INSERT OR IGNORE` only when nothing is before it, and
+/// what it says of one after a WITH is that the SQL is wrong, which it is not.
+fn words_after_with(parser: &mut Parser) -> Result<Option<Words>, FerrousDBError> {
+    let Some(words) = Words::after_with(parser) else {
+        return Ok(None);
+    };
+    let refused = if words.is_insert_or() {
+        "OR in an INSERT after WITH"
+    } else if words.starts_with(Keyword::DELETE) {
+        "WITH before DELETE"
+    } else if words.starts_with(Keyword::UPDATE) {
+        "WITH before UPDATE"
+    } else {
+        return Ok(Some(words));
+    };
+    Err(FerrousDBError::ParseError(format!(
+        "{refused} is not supported"
+    )))
+}
+
+/// Whether `query` is a statement that changes rows, with a WITH before it,
+/// which the parser reads as a query.
+fn written_after_with(query: &Query) -> bool {
+    matches!(*query.body, SetExpr::Insert(_) | SetExpr::Update(_))
+}
+
+/// The WITH and the INSERT of `WITH ... INSERT`.
+fn insert_after_with(query: &Query) -> Result<(&With, &Insert), FerrousDBError> {
+    let Query {
+        with,
+        body,
+        order_by,
+        limit,
+        limit_by,
+        offset,
+        fetch,
+        locks,
+        for_clause,
+        settings,
+        format_clause,
+    } = query;
+    let insert = match body.as_ref() {
+        SetExpr::Insert(Statement::Insert(insert)) => insert,
+        SetExpr::Update(_) => {
+            return Err(FerrousDBError::ParseError(
+                "WITH before UPDATE is not supported".to_string(),
+            ))
+        }
+        _ => {
+            return Err(FerrousDBError::ParseError(
+                "WITH is supported before SELECT and INSERT only".to_string(),
+            ))
+        }
+    };
+    // The parser reads none of these after an INSERT.
+    statements::refuse(
+        "INSERT",
+        &[
+            (order_by.is_some(), "ORDER BY"),
+            (limit.is_some() || !limit_by.is_empty(), "LIMIT"),
+            (offset.is_some(), "OFFSET"),
+            (fetch.is_some(), "FETCH"),
+            (!locks.is_empty() || for_clause.is_some(), "FOR"),
+            (settings.is_some(), "SETTINGS"),
+            (format_clause.is_some(), "FORMAT"),
+        ],
+    )?;
+    match with {
+        Some(with) => Ok((with, insert)),
+        // An INSERT is a query for the parser only after a WITH.
+        None => Err(FerrousDBError::ParseError(
+            "WITH is supported before SELECT and INSERT only".to_string(),
+        )),
+    }
 }
 
 /// The `SELECT` that follows `EXPLAIN QUERY PLAN`.
@@ -319,6 +432,7 @@ fn read_command(
     // Handle SQLite `INSERT OR IGNORE INTO ...` and `INSERT OR REPLACE INTO ...`
     // cleanly regardless of GenericDialect's insert-or rules.
     let or_conflict = parse_insert_or_prefix(parser)?;
+    let after_with = words_after_with(parser)?;
     let ast = statements_of(parser)?;
     let statement = the_statement(&ast, has_parameters)?;
     if marked && !marks_are_alone(statement) {
@@ -364,13 +478,23 @@ fn read_command(
                 })
             }
         }
-        Statement::Insert(insert) => statements::insert(insert, &words, or_conflict),
+        Statement::Insert(insert) => {
+            let command = statements::insert(insert, None, &words, or_conflict)?;
+            without_marks_in_extended(command, marked)
+        }
+        Statement::Query(query) if written_after_with(query) => {
+            let (with, insert) = insert_after_with(query)?;
+            let words = after_with.unwrap_or(words);
+            let command = statements::insert(insert, Some(with), &words, None)?;
+            without_marks_in_extended(command, marked)
+        }
         Statement::Query(query) => {
             if crate::core::advanced_sql::is_advanced_query(query) {
                 crate::core::advanced_sql::validate_query(query)?;
                 let mut normalized = (**query).clone();
                 crate::core::advanced_sql::normalize_bound_values_in_query(&mut normalized);
-                Ok(SQLCommand::ExtendedQuery(normalized.to_string()))
+                let command = SQLCommand::ExtendedQuery(normalized.to_string());
+                without_marks_in_extended(command, marked)
             } else {
                 Select::from_ast(query).map(SQLCommand::SelectFrom)
             }
@@ -776,7 +900,6 @@ mod tests {
             ("INSERT INTO t (a) DEFAULT VALUES", "DEFAULT"),
             ("INSERT INTO t (a, a) SELECT a, a FROM u", "more than once"),
             ("INSERT INTO t (VALUES (1))", "found: ("),
-            ("INSERT INTO t VALUES (1) UNION VALUES (2)", "UNION"),
             ("INSERT INTO t TABLE u", "Unsupported query type"),
             ("INSERT INTO t VALUES (1), (2) LIMIT 1", "LIMIT"),
             ("INSERT INTO t VALUES (1), (2) OFFSET 1", "OFFSET"),

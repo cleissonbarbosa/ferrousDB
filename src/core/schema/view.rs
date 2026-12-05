@@ -10,7 +10,7 @@ use crate::core::{
     clock,
     db::FerrousDB,
     error_handling::FerrousDBError,
-    explain::{self, Step, Words},
+    explain::{self, Step, Told, Words},
     join::{Source, Sources},
     names::sql_name,
     parser::{command::SQLCommand, sql_parser::parse_sql},
@@ -144,12 +144,40 @@ impl FerrousDB {
         self.reading(select, true, 0)?.run()
     }
 
+    /// Runs a `SELECT` as [`FerrousDB::select`] does, and gives with its rows
+    /// the type of each of their columns, where it has one.
+    pub(crate) fn select_with_kinds(
+        &self,
+        select: &Select,
+    ) -> Result<(ResultSet, Vec<Option<String>>), FerrousDBError> {
+        let _running = clock::start();
+        let reading = self.reading(select, true, 0)?;
+        let kinds = (reading.prepared.columns(&reading.sources))
+            .map(|(_, kind)| kind.map(str::to_string))
+            .collect();
+        Ok((reading.run()?, kinds))
+    }
+
     /// The steps that a `SELECT` takes to read what it reads, as the rows of
     /// `EXPLAIN QUERY PLAN`.
     pub(crate) fn explain(&self, select: &Select) -> Result<ResultSet, FerrousDBError> {
         let _running = clock::start();
         let reading = self.reading(select, true, 0)?;
-        Ok(explain::result(reading.explain(&Words(self))?))
+        Ok(explain::result(reading.explain(&Words(self), None)?))
+    }
+
+    /// As [`FerrousDB::explain`], of a `SELECT` whose tables are read as
+    /// `told` and not as this database would read them. The `SELECT` is
+    /// read against this database all the same, and one that is wrong
+    /// fails.
+    pub(crate) fn explain_told(
+        &self,
+        select: &Select,
+        told: Told,
+    ) -> Result<ResultSet, FerrousDBError> {
+        let _running = clock::start();
+        let reading = self.reading(select, true, 0)?;
+        Ok(explain::result(reading.explain(&Words(self), Some(told))?))
     }
 
     /// Makes a `SELECT` ready to be run. `rows` and `depth` are as in
@@ -332,8 +360,9 @@ impl Reading<'_> {
     }
 
     /// The steps it takes. No view is read: a view is asked for nothing that
-    /// the rows of another view would tell.
-    fn explain(self, words: &Words) -> Result<Vec<Step>, FerrousDBError> {
+    /// the rows of another view would tell. With `told`, its tables are read
+    /// as that says.
+    fn explain(self, words: &Words, told: Option<Told>) -> Result<Vec<Step>, FerrousDBError> {
         let Reading {
             mut prepared,
             sources,
@@ -342,9 +371,9 @@ impl Reading<'_> {
         let mut steps = HashMap::new();
         for (at, mut view) in views {
             view.give_only(&prepared, &sources, at);
-            steps.insert(at, view.explain(words)?);
+            steps.insert(at, view.explain(words, None)?);
         }
-        prepared.explain(&sources, words, steps)
+        prepared.explain(&sources, words, steps, told)
     }
 
     /// Gives no more of the result than what `reader`, which has it at `at` of

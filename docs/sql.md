@@ -18,6 +18,9 @@ nothing.
 - [Expressions](#expressions)
 - [Conditions (WHERE, CHECK)](#conditions-where-check)
 - [SELECT](#select)
+- [WITH, VALUES and compound queries](#with-values-and-compound-queries)
+- [Subqueries](#subqueries)
+- [Window functions](#window-functions)
 - [JOIN](#join)
 - [Constraints](#constraints)
 - [Changing a table](#changing-a-table)
@@ -254,8 +257,14 @@ in the current transaction.
   list so the engine computes them. Each row is checked using the usual INSERT type
   and constraint rules, and the inserted rows fire the target table's triggers.
 - A failure in the query, a row or a trigger rolls back the statement. The source
-  supports the ordinary SELECT clauses, including joins, grouping, ordering, limits
-  and offsets. `WITH`, compound queries and subqueries are refused.
+  is any query: the ordinary SELECT clauses, including joins, grouping, ordering, limits
+  and offsets, and also `WITH`, compound queries such as `UNION`, subqueries and window
+  functions. `INSERT INTO t VALUES (1) UNION VALUES (2)` is one too.
+- A `WITH` goes before the `SELECT` or, as in SQLite, before the `INSERT`, and not in both
+  places: see [WITH, VALUES and compound queries](#with-values-and-compound-queries). Before
+  the `INSERT` its tables are for a `SELECT`, so it is refused with `VALUES`, with
+  `DEFAULT VALUES` and with `INSERT OR ...`. `WITH` before `UPDATE` or `DELETE` is refused.
+- A query in parentheses, `INSERT INTO t (id) (SELECT 1)`, is refused, as in SQLite.
 
 ```sql
 CREATE TABLE queue (id INT PRIMARY KEY, state TEXT DEFAULT 'new');
@@ -273,6 +282,38 @@ id  | state
   1 | new
  11 | new
 (2 rows)
+```
+
+With a `WITH` before the `INSERT`, and with a compound query:
+
+```sql
+WITH RECURSIVE seq (n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < 3)
+INSERT INTO queue SELECT n + 100, 'r' || CAST(n AS TEXT) FROM seq;
+INSERT INTO queue (id) SELECT id + 1000 FROM queue WHERE id > 100 UNION ALL SELECT 2000;
+SELECT * FROM queue WHERE id > 100 ORDER BY id;
+WITH one AS (SELECT 1) INSERT INTO queue VALUES (5, 'x');
+WITH one AS (SELECT 1 AS id) INSERT OR IGNORE INTO queue (id) SELECT id FROM one;
+WITH a AS (SELECT 7 AS id) INSERT INTO queue (id) WITH b AS (SELECT 8 AS id) SELECT id FROM b;
+WITH old AS (SELECT id FROM queue) DELETE FROM queue WHERE id > 1000;
+```
+
+```text
+3 row(s) inserted into table 'queue'
+4 row(s) inserted into table 'queue'
+  id | state
+-----+------
+ 101 | r1
+ 102 | r2
+ 103 | r3
+1101 | new
+1102 | new
+1103 | new
+2000 | new
+(7 rows)
+Error: Parse error: WITH before INSERT needs a SELECT to read its tables: INSERT INTO t SELECT ... FROM one of them
+Error: Parse error: OR in an INSERT after WITH is not supported
+Error: Parse error: WITH both before INSERT and before its SELECT is not supported: put all the tables in the first WITH
+Error: Parse error: WITH before DELETE is not supported
 ```
 
 In the library, `parse_sql` returns `SQLCommand::InsertSelect { table, columns, query }`
@@ -398,7 +439,9 @@ the items of a `SELECT`, in `WHERE`, `ON`, `GROUP BY`, `HAVING`, `ORDER BY` and 
   in a `CHECK`, in a generated column nor in an index, which have to be the same whenever they are
   looked at.
 - Refused: other functions (`Unknown function SOUNDEX`), functions in `FROM` such as
-  `json_each`, window functions, `a::type`, `TRY_CAST`, `^`, and subqueries.
+  `json_each`, `a::type`, `TRY_CAST` and `^`. [Window functions](#window-functions) and
+  [subqueries](#subqueries) are for a `SELECT`, and are refused in `UPDATE`, `DELETE`, `CHECK`,
+  generated columns and indexes.
 
 ```sql
 CREATE TABLE cart (id INT PRIMARY KEY, item TEXT, price REAL, n INT);
@@ -718,7 +761,9 @@ Conditions are used by `SELECT`, `UPDATE`, `DELETE` and by `CHECK`.
 - What is applied to a condition needs it in brackets, as in `(a = 1) = b` and
   `(a < b) IS NULL`: `a < b < c` is refused.
 - Refused: `IS TRUE`, `IS FALSE`, `SIMILAR TO`, `RLIKE`, `REGEXP`, `ANY` and `ALL`
-  (`Unsupported condition ... use =, !=, <, ...`), `EXISTS`, `IN (SELECT ...)` and other subqueries.
+  (`Unsupported condition ... use =, !=, <, ...`). `EXISTS`, `IN (SELECT ...)` and the other
+  [subqueries](#subqueries) are for the `WHERE` and the `HAVING` of a `SELECT`, and are refused
+  in `UPDATE`, `DELETE` and `CHECK`.
 
 ```sql
 CREATE TABLE goods (id INT PRIMARY KEY, name TEXT, price REAL, stock INT, CHECK (price >= 0 AND name NOT LIKE ' %'));
@@ -891,8 +936,10 @@ FROM table [[AS] alias]
 - `HAVING` is a condition on the groups: `HAVING COUNT(*) > 1`.
 - `LIMIT 0` returns no rows. A negative `LIMIT` fails with `LIMIT needs a number of rows, not -1`.
   `OFFSET` works without `LIMIT`.
-- Refused clauses and forms: `UNION` and other set operations, subqueries in `FROM`, `WITH`,
-  window functions (`OVER`), `FETCH` (use `LIMIT`), `TOP`, `DISTINCT ON`, `FOR UPDATE`, `INTO`.
+- `WITH`, `UNION` and the other compound queries, and `VALUES` in the place of a query are in
+  [WITH, VALUES and compound queries](#with-values-and-compound-queries). A query inside
+  another is in [Subqueries](#subqueries), and `OVER` in [Window functions](#window-functions).
+- Refused clauses and forms: `FETCH` (use `LIMIT`), `TOP`, `DISTINCT ON`, `FOR UPDATE`, `INTO`.
   Each one is named in its error message.
 
 ```sql
@@ -900,7 +947,6 @@ SELECT city, COUNT(*), SUM(price), MIN(price), MAX(note) FROM sales GROUP BY cit
 SELECT city, COUNT(price) AS n FROM sales GROUP BY city HAVING COUNT(price) > 0 ORDER BY n DESC;
 SELECT COUNT(DISTINCT price), SUM(DISTINCT price) FROM sales;
 SELECT AVG(price) FROM sales;
-SELECT city FROM sales UNION SELECT city FROM sales;
 SELECT id FROM sales GROUP BY city;
 ```
 
@@ -925,7 +971,6 @@ AVG(price)
 ----------
       6.75
 (1 row)
-Error: Parse error: SELECT does not support UNION
 Error: Parse error: Column 'id' has to be in GROUP BY or in an aggregate such as MIN(id)
 ```
 
@@ -984,6 +1029,339 @@ id
 (5 rows)
 ```
 
+## WITH, VALUES and compound queries
+
+```text
+[WITH [RECURSIVE] name [(column, ...)] AS (query) [, ...]]
+query [UNION [ALL] | INTERSECT | EXCEPT query] ...
+[ORDER BY key, ...] [LIMIT n] [OFFSET n]
+```
+
+A query is a `SELECT` or, beside a `UNION`, in a `WITH` and in parentheses in `FROM`,
+`VALUES (...), (...)`.
+
+- A table of a `WITH` is there for its statement alone: for the `SELECT`, for the tables of
+  the same `WITH` that come after it, and for their subqueries. One with the name of a table
+  of the database is read in its place. Two of one name are refused:
+  `WITH has two tables named 'w'`.
+- With a list of columns, the query has to give as many:
+  `CTE 'w' specifies 1 column(s), but query returns 2`.
+- `WITH` goes before a `SELECT` and before an [`INSERT ... SELECT`](#inserting-query-results).
+  Before `UPDATE` and `DELETE` it is refused.
+- A table of a `WITH` is recursive when its query is `first UNION [ALL] step` and `step` reads
+  the table itself in its `FROM`, with the word `RECURSIVE` or without it, as in SQLite. The
+  rows of `first` are its first rows. `step` is then run again and again, each time reading
+  only the rows that were added the time before, until it adds none. With `UNION`, a row
+  that the table already has is not added, which ends it too.
+- A `LIMIT`, with or without `OFFSET`, after the step ends it when it has that many rows. One
+  that does not end fails after 1,000,000 steps, and is never cut short without a word:
+  `Recursive WITH 'seq' did not end after 1000000 steps`.
+- Only the `SELECT` after the last `UNION` reads the table itself:
+  `Recursive WITH 'seq' reads itself before its last UNION: only the SELECT after it can`.
+- `UNION` leaves out the rows it has twice and `UNION ALL` keeps them. `INTERSECT` has the rows
+  of both, and `EXCEPT` those of the first that the second has not. The queries give as many
+  columns as each other, `Set operation requires matching column counts (1 vs 2)`, which are
+  called as in the first. An `ORDER BY`, a `LIMIT` and an `OFFSET` at the end are of them all.
+- `VALUES` in the place of a query has the columns `column1`, `column2` and so on, as in
+  SQLite, and every row has as many values as the first. Alone, as a statement, it is
+  refused: write `SELECT 1, 'a' UNION ALL SELECT 2, 'b'`.
+
+With the table `sales` of [SELECT](#select):
+
+```sql
+WITH big AS (SELECT * FROM sales WHERE price > 5),
+     cities (name, n) AS (SELECT city, COUNT(*) FROM big GROUP BY city)
+SELECT name, n FROM cities ORDER BY name;
+SELECT city FROM sales UNION SELECT city FROM sales;
+```
+
+```text
+name | n
+-----+--
+Rio  | 1
+Sao  | 2
+(2 rows)
+city
+----
+Rio
+Sao
+NULL
+(3 rows)
+```
+
+```sql
+WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 4)
+SELECT n, n * n AS square FROM seq;
+WITH seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq LIMIT 3) SELECT n FROM seq;
+WITH seq (n) AS (SELECT 1 UNION SELECT (n * 2) % 7 FROM seq) SELECT n FROM seq ORDER BY n;
+WITH RECURSIVE seq (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq) SELECT COUNT(*) FROM seq;
+```
+
+```text
+n | square
+--+-------
+1 |      1
+2 |      4
+3 |      9
+4 |     16
+(4 rows)
+n
+-
+1
+2
+3
+(3 rows)
+n
+-
+1
+2
+4
+(3 rows)
+Error: Parse error: Recursive WITH 'seq' did not end after 1000000 steps
+```
+
+```sql
+WITH v (id, name) AS (VALUES (1, 'a'), (2, 'b')) SELECT * FROM v;
+SELECT * FROM (VALUES (1, 'a'), (2, 'b'));
+SELECT 1 UNION ALL VALUES (2), (3);
+VALUES (1), (2);
+WITH v AS (VALUES (1, 'a'), (2)) SELECT * FROM v;
+```
+
+```text
+id | name
+---+-----
+ 1 | a
+ 2 | b
+(2 rows)
+column1 | column2
+--------+--------
+      1 | a
+      2 | b
+(2 rows)
+1
+-
+1
+2
+3
+(3 rows)
+Error: Parse error: Unsupported query type
+Error: Parse error: Every row of VALUES needs as many values as the first, which has 2: one has 1
+```
+
+## Subqueries
+
+A subquery is a query in parentheses inside a `SELECT`.
+
+```text
+(query)                       one value: one column, and one row at most
+value [NOT] IN (query)        one column
+[NOT] EXISTS (query)
+FROM (query) [[AS] alias]     a table, also after JOIN
+```
+
+- It is read among the items of a `SELECT`, in its `WHERE`, in its `HAVING` and in its `FROM`.
+  In `ON`, `GROUP BY` and `ORDER BY` it is refused, `Subqueries are not supported, as in (SELECT 1)`:
+  give its value a name in a `WITH` or in a subquery in `FROM`. It is refused in `UPDATE`,
+  `DELETE`, `CHECK`, generated columns and indexes too.
+- One that is a value is `NULL` when it has no row, and fails when it has more than one,
+  `Scalar subquery returned more than one row`, or more than one column,
+  `Scalar subquery must return exactly 1 column`.
+- A subquery can read the row of the `SELECT` around it, by the name of its table or by its
+  alias, as in `WHERE v.sale = s.id`. A name without a table is looked for in the subquery
+  first, as in SQLite.
+- This is done where the `SELECT` around has one table in `FROM` and no `GROUP BY`, `HAVING`
+  or window function. Elsewhere it is refused, and the join or the grouping goes first, in a
+  `WITH` or in a subquery in `FROM`.
+- An `ORDER BY` of a `SELECT` with such a subquery takes the columns of the result, by name
+  or by place: `ORDER BY s.price is not a column of the result, which has id, n`.
+- A subquery that reads the row around it is run once for each row, so that it costs the rows
+  around times the rows inside. Two kinds are run once for all the rows instead, and give the
+  same: `EXISTS` and `NOT EXISTS`, and a value that is an aggregate, as `(SELECT COUNT(*) ...)`,
+  when the subquery has only `FROM`, with or without `JOIN`, and `WHERE`, and all that its
+  `WHERE` says of the row around is that a column of its own is equal to one of that row, as
+  `v.sale = s.id`, both integers. The rest of the `WHERE` is joined to it with `AND`.
+
+With the table `sales` of [SELECT](#select):
+
+```sql
+CREATE TABLE visits (id INT PRIMARY KEY, sale INT, minutes INT);
+INSERT INTO visits VALUES (1, 1, 30), (2, 1, 15), (3, 3, 20), (4, 9, 5);
+SELECT id, price FROM sales WHERE price > (SELECT AVG(price) FROM sales);
+SELECT id FROM sales WHERE id IN (SELECT sale FROM visits) ORDER BY id;
+SELECT city, n FROM (SELECT city, COUNT(*) AS n FROM sales GROUP BY city) WHERE n > 1;
+SELECT (SELECT id FROM sales WHERE id > 9) AS none;
+SELECT (SELECT id FROM sales);
+```
+
+```text
+Table 'visits' created successfully
+4 row(s) inserted into table 'visits'
+id | price
+---+------
+ 1 |    10
+ 3 |     7
+ 5 |     7
+(3 rows)
+id
+--
+ 1
+ 3
+(2 rows)
+city | n
+-----+--
+Rio  | 2
+Sao  | 2
+(2 rows)
+none
+----
+NULL
+(1 row)
+Error: Evaluation error: Scalar subquery returned more than one row
+```
+
+Reading the row around, here that of `s`:
+
+```sql
+SELECT s.id, (SELECT SUM(v.minutes) FROM visits v WHERE v.sale = s.id) AS minutes
+FROM sales s
+WHERE NOT EXISTS (SELECT 1 FROM visits v WHERE v.sale = s.id AND v.minutes < 20);
+SELECT s.city, COUNT(*) FROM sales s WHERE EXISTS (SELECT 1 FROM visits v WHERE v.sale = s.id) GROUP BY s.city;
+WITH seen AS (SELECT s.city FROM sales s WHERE EXISTS (SELECT 1 FROM visits v WHERE v.sale = s.id))
+SELECT city, COUNT(*) FROM seen GROUP BY city;
+SELECT id FROM sales ORDER BY (SELECT 1);
+```
+
+```text
+id | minutes
+---+--------
+ 2 |    NULL
+ 3 |      20
+ 4 |    NULL
+ 5 |    NULL
+(4 rows)
+Error: Parse error: A subquery reads the row of s around it, which is done only where the SELECT around it has one table in FROM and no GROUP BY, HAVING or window function
+city | COUNT(*)
+-----+---------
+Rio  |        1
+Sao  |        1
+(2 rows)
+Error: Parse error: Subqueries are not supported, as in (SELECT 1)
+```
+
+## Window functions
+
+```text
+function(...) [FILTER (WHERE condition)] OVER (
+    [PARTITION BY expression, ...]
+    [ORDER BY key [ASC | DESC] [NULLS FIRST | NULLS LAST], ...]
+    [ROWS | RANGE  start | BETWEEN start AND end])
+
+start, end: UNBOUNDED PRECEDING | n PRECEDING | CURRENT ROW | n FOLLOWING | UNBOUNDED FOLLOWING
+```
+
+A window function gives each row a value computed on other rows of the result: those with the
+same `PARTITION BY`, in the order of its `ORDER BY`.
+
+- The functions are `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG(value [, rows [, default]])`,
+  `LEAD` with the same, `FIRST_VALUE(value)`, `LAST_VALUE(value)`, and the aggregates `COUNT(*)`,
+  `COUNT(value)`, `SUM`, `AVG`, `MIN` and `MAX`. Others are refused by name:
+  `Unsupported window function: NTILE`.
+- They are computed after `WHERE`, `GROUP BY` and `HAVING`, on the rows these leave. With
+  `GROUP BY`, what they are given is of the groups: `SUM(SUM(price)) OVER ()` is the total
+  of the totals.
+- A window function is an item of a `SELECT`, or a part of one, as in
+  `ROUND(AVG(price) OVER (...), 1)`, `price - LAG(price) OVER (...)` and a `CASE`.
+- What is around it sees a value of one type, whatever the rows are: `ROW_NUMBER`, `RANK`,
+  `DENSE_RANK` and `COUNT` are `INTEGER`, `AVG` is `REAL`, and the others have the type of
+  their value. So `note || ROW_NUMBER() OVER (...)` is refused as `note || 1` is, and a `LAG` or
+  `LEAD` whose default is of another type is refused inside an expression:
+  `LAG(price, 1, 'none') OVER (ORDER BY id) gives TEXT and INTEGER values, and inside an expression it has to give one type`.
+- Anywhere else, in `WHERE`, `ON`, `GROUP BY`, `HAVING`, `ORDER BY`, `UPDATE` and `DELETE`, it is
+  refused: `The window function ROW_NUMBER() OVER (ORDER BY id) cannot be used here`. Compute
+  it in a subquery in `FROM`, under a name, and use the name outside.
+- An `ORDER BY` of a `SELECT` with a window function takes the columns of the result, by name
+  or by place: `ORDER BY price is not a column of the result, which has id, n`.
+- Without `ROWS` or `RANGE`, a function with an `ORDER BY` sees from the first row of its
+  partition to the last one that sorts as its own, and one without sees the whole partition, as
+  in SQLite. `ROWS` counts rows, and `ROWS 2 PRECEDING` ends at the row itself. `RANGE` takes
+  only `UNBOUNDED` and `CURRENT ROW`:
+  `Numeric offsets in RANGE window frames are not supported`.
+- `FILTER (WHERE ...)` leaves rows out of what `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` are
+  computed on. For the others it is refused:
+  `ROW_NUMBER is not an aggregate, and FILTER is only for aggregates`.
+- Refused: `DISTINCT` inside, as in SQLite, a window function or an aggregate computed on a
+  window function, `GROUPS`, `IGNORE NULLS`, and a window with a name, `OVER w` with
+  `WINDOW w AS (...)`. A value too many is refused as well:
+  `The window function ROW_NUMBER takes no value, not 1`.
+
+```sql
+SELECT id, city, price,
+       ROW_NUMBER() OVER (PARTITION BY city ORDER BY price DESC, id) AS place,
+       SUM(price) OVER (PARTITION BY city) AS of_city
+FROM sales ORDER BY id;
+SELECT id, price, price - LAG(price) OVER (ORDER BY id) AS more,
+       ROUND(AVG(price) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), 1) AS moving
+FROM sales ORDER BY id;
+SELECT city, SUM(price) AS total, ROUND(100.0 * SUM(price) / SUM(SUM(price)) OVER (), 1) AS share
+FROM sales GROUP BY city ORDER BY total DESC;
+SELECT id, COUNT(*) FILTER (WHERE price > 5) OVER () AS dear FROM sales WHERE id < 3;
+```
+
+```text
+id | city | price | place | of_city
+---+------+-------+-------+--------
+ 1 | Rio  |    10 |     1 |      10
+ 2 | Rio  |  NULL |     2 |      10
+ 3 | Sao  |     7 |     1 |      14
+ 4 | NULL |     3 |     1 |       3
+ 5 | Sao  |     7 |     2 |      14
+(5 rows)
+id | price | more | moving
+---+-------+------+-------
+ 1 |    10 | NULL |   10.0
+ 2 |  NULL | NULL |   10.0
+ 3 |     7 | NULL |    7.0
+ 4 |     3 |   -4 |    5.0
+ 5 |     7 |    4 |    5.0
+(5 rows)
+city | total | share
+-----+-------+------
+Sao  |    14 |  51.9
+Rio  |    10 |  37.0
+NULL |     3 |  11.1
+(3 rows)
+id | dear
+---+-----
+ 1 |    1
+ 2 |    1
+(2 rows)
+```
+
+```sql
+SELECT id FROM sales WHERE ROW_NUMBER() OVER (ORDER BY id) < 3;
+SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS n FROM sales) WHERE n < 3;
+SELECT id, note || ROW_NUMBER() OVER (ORDER BY id) FROM sales;
+SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS n FROM sales ORDER BY price;
+SELECT SUM(DISTINCT price) OVER () FROM sales;
+SELECT SUM(ROW_NUMBER() OVER ()) OVER () FROM sales;
+SELECT NTILE(2) OVER (ORDER BY id) FROM sales;
+```
+
+```text
+Error: Parse error: The window function ROW_NUMBER() OVER (ORDER BY id) cannot be used here
+id
+--
+ 1
+ 2
+(2 rows)
+Error: Parse error: || takes TEXT, and "ROW_NUMBER() OVER (ORDER BY id)" is INTEGER
+Error: Parse error: ORDER BY price is not a column of the result, which has id, n
+Error: Parse error: SELECT does not support DISTINCT in a window function
+Error: Parse error: The window function SUM(ROW_NUMBER() OVER ()) OVER () is computed on another window function
+Error: Parse error: Unsupported window function: NTILE
+```
+
 ## JOIN
 
 A `SELECT` can read several tables and views, put together from left to right.
@@ -998,9 +1376,12 @@ A `SELECT` can read several tables and views, put together from left to right.
   called as it is in its table. When two would have the same name, both have the one of
   their table before it, such as `people.name`.
 - Rows come in the order of the first table, and then in that of the next.
-- Columns of one type that have to be equal are looked up, in an index of the joined table
-  if there is one, such as the index of its `PRIMARY KEY`. Other conditions are tested for
-  every pair of rows.
+- Columns of one type that have to be equal are looked up: in an index of the joined table,
+  such as the index of its `PRIMARY KEY`, or in a table of its rows that is made for the
+  statement. [`EXPLAIN QUERY PLAN`](#explain-query-plan) tells which. So is an `INTEGER` column of the
+  joined table that has to be equal to what is computed from the tables before it, as in
+  `ON p.id = o.id % 100 + 1`, when no other part of the `ON` can fail. Other conditions are
+  tested for every pair of rows.
 - What a `WHERE` says of the tables that are already put together is tested before the next
   one is joined, so the rows it leaves out are joined with nothing: in
   `FROM a JOIN b ON ... WHERE a.n = 1 AND b.s = 'x'`, only the rows of `a` with that `n` are
@@ -1476,18 +1857,23 @@ t_a_b on t (a, b)
   every row, so a row takes as long to add however many there are. A row with `NULL` in a
   column of the key is in none of its indexes. The index of a key of one column is used as any
   other index of the column.
-- An index on one column and of all the rows is used in three ways. A [`JOIN`](#join) finds
-  with it the rows of the table it joins. A `WHERE` that says what the column is equal to, or
+- An index on one column and of all the rows is used in three ways. A [`JOIN`](#join) of two
+  tables by one column of each finds with it the rows of the table it joins, when that table
+  has many times the rows of the other, some twenty or more: asking the index for each row
+  then costs less than reading the table. A `WHERE` that says what the column is equal to, or
   between which values it is, reads only those rows, and not the whole table: `n = 1`,
   `n IN (1, 2)`, `n > 1`, `n BETWEEN 1 AND 5`, `n >= 1 AND n < 5`, `n = 1 AND name LIKE 'a%'`.
   Of several such parts, it reads the one with the fewest rows. And an `ORDER BY` whose first
   key is the column, with a `LIMIT`, reads the rows in the order of the index until it has
   enough, instead of sorting them all.
-- A `WHERE` reads an index in `SELECT`, `UPDATE` and `DELETE`, for the first table of a `FROM`,
+- A `WHERE` reads an index in `UPDATE` and `DELETE`, and in a `SELECT` of one table,
   with values of the type of the column or numbers that are exactly one of them (`2` for a
   `REAL`, `2.0` for an `INTEGER`), and when no part of the `WHERE` can fail as a division can.
-  It does so for the first table of a [view](#views) too, with what is asked of the view. Only
-  a `BTREE` index answers about bounds and order; a `HASH` one answers `=` and `IN`.
+  Only a `BTREE` index answers about bounds and order; a `HASH` one answers `=` and `IN`.
+- A `SELECT` that joins three tables or more, or two by more than one column of each, or that
+  reads a [view](#views), asks no index. It reads every row of its tables once, and looks up
+  the rows of a table that is joined by its columns in a table of them made for the
+  statement.
 - An `ORDER BY` reads an index when the `SELECT` reads one table, has no `GROUP BY`, `DISTINCT`
   or aggregate, has no key or part of its `WHERE` that can fail, and has no index of another
   column for its `WHERE`.
@@ -1501,14 +1887,20 @@ t_a_b on t (a, b)
 ```sql
 CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, email TEXT UNIQUE);
 CREATE TABLE orders (id INTEGER PRIMARY KEY, customer INTEGER REFERENCES customers (id), total REAL, status TEXT);
+CREATE TABLE items (order_id INTEGER, line INTEGER, qty INTEGER);
 CREATE INDEX orders_customer ON orders (customer);
 CREATE INDEX orders_total ON orders (total);
+CREATE INDEX items_line ON items (order_id, line);
 CREATE VIEW big AS SELECT id, customer, total FROM orders WHERE total > 100;
 EXPLAIN QUERY PLAN SELECT * FROM orders WHERE id = 2;
 EXPLAIN QUERY PLAN SELECT * FROM orders WHERE total BETWEEN 100 AND 200 AND status = 'new';
+EXPLAIN QUERY PLAN SELECT * FROM items WHERE order_id = 2 AND line > 1;
+EXPLAIN QUERY PLAN SELECT COUNT(*) FROM orders;
+EXPLAIN QUERY PLAN SELECT COUNT(*) FROM orders WHERE customer = 2;
 EXPLAIN QUERY PLAN SELECT id, total FROM orders ORDER BY total DESC LIMIT 10;
 EXPLAIN QUERY PLAN SELECT status FROM orders ORDER BY status;
 EXPLAIN QUERY PLAN SELECT c.name, o.total FROM orders AS o JOIN customers AS c ON c.id = o.customer WHERE o.status = 'new';
+EXPLAIN QUERY PLAN SELECT c.name, i.qty FROM orders AS o JOIN customers AS c ON c.id = o.customer JOIN items AS i ON i.order_id = o.id;
 EXPLAIN QUERY PLAN SELECT * FROM big WHERE customer = 2;
 EXPLAIN SELECT 1;
 ```
@@ -1516,8 +1908,10 @@ EXPLAIN SELECT 1;
 ```text
 Table 'customers' created successfully
 Table 'orders' created successfully
+Table 'items' created successfully
 Index 'orders_customer' created on orders.customer
 Index 'orders_total' created on orders.total
+Index 'items_line' created on items (order_id, line)
 View 'big' created
 id | parent | detail
 ---+--------+-----------------------------------------
@@ -1526,6 +1920,18 @@ id | parent | detail
 id | parent | detail
 ---+--------+-------------------------------------------------------------------
  1 |      0 | SEARCH orders USING INDEX orders_total (total >= ? AND total <= ?)
+(1 row)
+id | parent | detail
+---+--------+----------------------------------------------------------------
+ 1 |      0 | SEARCH items USING INDEX items_line (order_id = ? AND line > ?)
+(1 row)
+id | parent | detail
+---+--------+---------------------------
+ 1 |      0 | STORED ROW COUNT OF orders
+(1 row)
+id | parent | detail
+---+--------+-------------------------------------------------------------------------------
+ 1 |      0 | SEARCH orders USING INDEX orders_customer (customer = ?), COUNTING ITS ENTRIES
 (1 row)
 id | parent | detail
 ---+--------+-------------------------------------------------------
@@ -1542,9 +1948,15 @@ id | parent | detail
  2 |      0 | SEARCH customers AS c USING PRIMARY KEY (id = ?)
 (2 rows)
 id | parent | detail
----+--------+---------------------------------------------------------
+---+--------+----------------------------------------------------------------
+ 1 |      0 | SCAN orders AS o
+ 2 |      0 | SEARCH customers AS c USING A HASH TABLE OF ITS ROWS (id = ?)
+ 3 |      0 | SEARCH items AS i USING A HASH TABLE OF ITS ROWS (order_id = ?)
+(3 rows)
+id | parent | detail
+---+--------+--------------
  1 |      0 | SCAN VIEW big
- 2 |      1 | SEARCH orders USING INDEX orders_customer (customer = ?)
+ 2 |      1 | SCAN orders
 (2 rows)
 Error: Parse error: EXPLAIN is supported only as EXPLAIN QUERY PLAN, of a SELECT
 ```
@@ -1556,25 +1968,44 @@ Error: Parse error: EXPLAIN is supported only as EXPLAIN QUERY PLAN, of a SELECT
 - The words are close to those of SQLite, and not the same:
   - `SCAN t`: every row of `t` is read. `SCAN VIEW v`: every row that the view gives.
   - `SEARCH t USING INDEX i (a = ?)`: the index `i` finds the rows with a value of `a`, or with
-    one of several, `(a IN (?, ?))`, or within bounds, `(a > ? AND a <= ?)`. `USING PRIMARY KEY`
-    and `USING UNIQUE KEY` are the indexes of the [keys](#indexes). Values are written `?`.
+    one of several, `(a IN (?, ?))`, or within bounds, `(a > ? AND a <= ?)`. Of an index of
+    several columns, the first ones are each equal to a value and the one after them may be
+    within bounds: `(a = ? AND b > ?)`. `USING PRIMARY KEY` and `USING UNIQUE KEY` are the
+    indexes of the [keys](#indexes). Values are written `?`.
+  - `, COUNTING ITS ENTRIES`: a `COUNT(*)` whose `WHERE` the index answers whole counts what
+    the index has, and reads no row of the table.
+  - `STORED ROW COUNT OF t`: a `COUNT(*)` of a whole table reads no row either. The number of
+    its rows is kept with the table.
   - `, IN ORDER` and `, IN REVERSE ORDER`: the rows are read in the order of the index for an
     `ORDER BY`, until there are as many as its `LIMIT` and `OFFSET` need.
-  - `SCAN t FOR NULL IN a`: before those, every row is read for those without a value in `a`,
-    which come first in ascending order and are in no index. It is so only when some rows
-    have none.
-  - `SEARCH t USING A HASH TABLE OF ITS ROWS (a = ?)`: a `JOIN` finds the rows of `t` by columns
-    that have no index, in a table of all its rows made for the statement.
+  - `SEARCH t USING A HASH TABLE OF ITS ROWS (a = ?)`: a `JOIN` finds the rows of `t` by its
+    columns in a table of all its rows made for the statement, and asks no index.
+  - `SEARCH t USING FULLTEXT INDEX i`: a `WHERE` with `FTS_MATCH` reads the rows that the
+    full-text index finds. `SEARCH t USING VECTOR INDEX i, FOR THE NEAREST ROWS`: an
+    `ORDER BY` of a distance, with a `LIMIT`, reads the rows that the vector index finds.
   - `SORT FOR ORDER BY`: the rows are sorted. `ONE ROW, OF NO TABLE`: a `SELECT` without `FROM`.
-- The steps are those the `SELECT` takes, as they are told by what decides them. Of several
-  indexes that a `WHERE` can read, it reads the one that finds the fewest rows, so a plan can
-  change as the rows do.
+- The steps are those of the plan that runs the `SELECT`, not of another reckoning. The index
+  that a `WHERE` reads, and whether a `JOIN` of two tables asks an index or makes a table of
+  the rows, are told by how many rows the tables have and by what `ANALYZE` counted of them
+  if it was run, so a plan can change as the rows do. When two indexes of a table start with the same
+  column and either would do, which of them is read is not told by the statement.
+- A `SELECT` of one table, and a `JOIN` of two tables by one column of each, are read from the
+  file as their steps say. Any other `SELECT` is run on copies of the tables it reads, which
+  have no index: a `JOIN` of three tables or more, or by more than one column, and one that
+  reads a view. Every row of each of its tables is read once, and the rows of a table that is
+  joined by its columns are looked up in a table of them.
 - It takes [parameters](#parameters) as a `SELECT` does, and changes nothing. A `SELECT` that
   is wrong, as one that names a column there is not, fails in it the same way.
-- No row of a view is read for it, so a view that fails when it is read does not make it fail.
-  When it runs, a view in a `JOIN` may be asked only for the rows that go with the values of
-  another view before it, if those are few ([Views](#views)); the plan, which does not read
-  those values, leaves that out, and the view may read fewer rows than it says.
+- No row is read for it, of a table or of a view, so a view that fails when it is read does
+  not make it fail.
+- A `FerrousDB`, the database of the library that is whole in memory, reads its tables in its
+  own way and tells its own steps. An index of one column answers its `JOIN`s of any number of
+  tables and the first table of a view. `SCAN t FOR NULL IN a` is a step of it: before the rows
+  in the order of an index, every row is read for those without a value in `a`, which come
+  first in ascending order and are in no index. A view in a `JOIN` may be asked only for the
+  rows that go with the values of another view before it, if those are few ([Views](#views));
+  its plan, which does not read those values, leaves that out, and the view may read fewer
+  rows than it says.
 - Refused: `EXPLAIN` without `QUERY PLAN`, and `EXPLAIN QUERY PLAN` of anything but a `SELECT`.
 
 ## Triggers
@@ -1695,9 +2126,11 @@ CREATE VIEW cheap (what, cost) AS SELECT "name", price FROM p WHERE price < 9.8;
 - What it shows is worked out each time it is read, from the rows there are.
 - It makes no more rows than the statement that reads it wants, where it can tell. The parts of a
   `WHERE` or an `ON` that name only its columns are tested on the rows it is made of, before they
-  are joined, sorted or grouped, and an index of a table may answer them. With an index on
-  `p (name)`, `SELECT * FROM cheap WHERE what = 'pen'` reads only the rows of `p` with that name.
+  are joined, sorted or grouped: `SELECT * FROM cheap WHERE what = 'pen'` computes nothing of
+  the rows of `p` with another name.
   So are the values that a column of it has to be equal to in a `JOIN`, if they are 32 or fewer.
+  The rows of the tables of a view are all read for that, and no index is asked, but in a
+  `FerrousDB`, which is whole in memory and may ask an index of a table for them.
   Columns that the statement does not name are not computed. With a `LIMIT`, and no `WHERE`,
   `ORDER BY`, `DISTINCT` or groups, it stops at the last row of that.
 - The rows and the errors are the same as if it made them all. So nothing is left out where

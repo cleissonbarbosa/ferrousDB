@@ -28,7 +28,7 @@ use crate::core::{
     error_handling::FerrousDBError,
     params::{self, Marks, Param, Running, Shape},
     parser::{
-        command::{Assignment, ConflictAction, Inserted, SQLCommand},
+        command::{Assignment, ConflictAction, Inserted, SQLCommand, SourceQuery},
         dialect::FerrousDialect,
         limits::parser_error,
         sql_parser::{check_written, parse_marked, parse_sql_with},
@@ -262,6 +262,10 @@ impl Statement {
         let _running = Running::with(Arc::clone(&self.texts), values);
         match command.as_ref() {
             SQLCommand::SelectFrom(select) => db.select(select),
+            // One with parameters is not kept as a command: see `new`.
+            SQLCommand::ExtendedQuery(sql) => {
+                crate::core::advanced_sql::execute_advanced_sql(db, sql)
+            }
             SQLCommand::ExplainQueryPlan(select) => db.explain(select),
             _ => Err(FerrousDBError::ParseError(
                 "Only SELECT can be run as a query".to_string(),
@@ -449,8 +453,15 @@ fn each_text(command: &mut SQLCommand, visit: &mut dyn FnMut(&mut String)) {
     match command {
         SQLCommand::SelectFrom(select)
         | SQLCommand::ExplainQueryPlan(select)
-        | SQLCommand::InsertSelect { query: select, .. } => texts_of_select(select, visit),
-        SQLCommand::ExtendedQuery(sql) => visit(sql),
+        | SQLCommand::InsertSelect {
+            query: SourceQuery::Select(select),
+            ..
+        } => texts_of_select(select, visit),
+        SQLCommand::ExtendedQuery(sql)
+        | SQLCommand::InsertSelect {
+            query: SourceQuery::Extended(sql),
+            ..
+        } => visit(sql),
         SQLCommand::InsertInto { rows, .. } => {
             for value in rows.iter_mut().flatten() {
                 if let Inserted::Expr(text) = value {

@@ -1632,7 +1632,9 @@ fn an_insert_with_an_unknown_clause_is_refused() {
         "INSERT INTO t (a) VALUES (1) LIMIT 0",
         "INSERT INTO t (a) VALUES (1) ORDER BY 1",
         "INSERT INTO t (a) WITH x AS (SELECT 1) VALUES (1)",
-        "INSERT INTO t (a) SELECT a FROM u UNION SELECT a FROM u",
+        "WITH x AS (SELECT 1) INSERT INTO t (a) VALUES (1)",
+        "WITH x AS (SELECT 1) INSERT OR REPLACE INTO t (a) SELECT * FROM x",
+        "INSERT INTO t (a) (SELECT a FROM u UNION SELECT a FROM u)",
     ]);
 }
 

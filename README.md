@@ -46,6 +46,13 @@ are not signed, so macOS and Windows warn the first time the desktop app opens.
 `gh attestation verify FILE --repo cleissonbarbosa/ferrousDB` checks that a file was
 built by this repository's release workflow.
 
+On Linux or macOS, this puts the shell of the newest release in `~/.local/bin`, after
+checking it against the release's `SHA256SUMS`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/cleissonbarbosa/ferrousDB/main/packaging/install.sh | sh
+```
+
 While there are only pre-releases, `cargo install` and Docker need a version. Put the one
 on the release badge above in place of `VERSION`, without the `v`:
 
@@ -88,35 +95,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Performance next to SQLite
 
-`ferrous-compat bench` runs the same tables and statements in SQLite and in FerrousDB,
-on files, with each statement prepared once. These are the times at 100,000
-orders and 10,000 customers. A ratio below 1× means FerrousDB took less time.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-dark.gif">
+  <img src="docs/images/bench-light.gif" width="840" alt="Animated bar chart of SQLite and FerrousDB doing the same work on 100,000 orders. FerrousDB takes 4.4 times as long to load the rows in one transaction, the same time to select one row by its key or the rows of an indexed value, 1.1 to 2.6 times less for COUNT of a range, ORDER BY with LIMIT, GROUP BY and a JOIN with GROUP BY, 2.2 to 2.5 times less for one INSERT, UPDATE or DELETE outside a transaction, and 6.1 times less to open the file and count the rows.">
+</picture>
 
-| Operation | SQLite | FerrousDB | Ratio |
-|---|---:|---:|---:|
-| Load every row, in one transaction | 115.1 ms | 502.3 ms | 4.4× |
-| `SELECT` one row by its key | 10 µs | 10 µs | 1.0× |
-| `SELECT` the rows of an indexed value | 32 µs | 34 µs | 1.0× |
-| `COUNT` the rows in a range | 3.6 ms | 2.9 ms | 0.8× |
-| `ORDER BY`, `LIMIT 10` | 4.5 ms | 4.1 ms | 0.9× |
-| `GROUP BY` | 24.1 ms | 9.3 ms | 0.4× |
-| `JOIN` and `GROUP BY` | 41.3 ms | 19.0 ms | 0.5× |
-| `INSERT` one row, outside a transaction | 1.3 ms | 599 µs | 0.5× |
-| `UPDATE` one row by its key, outside a transaction | 1.4 ms | 565 µs | 0.4× |
-| `DELETE` one row by its key, outside a transaction | 1.2 ms | 554 µs | 0.4× |
-| Open the file and count the rows | 434 µs | 71 µs | 0.2× |
+`ferrous-compat bench` runs the same tables and statements in both, on files, with each
+statement prepared once. SQLite ran with its defaults, a rollback journal and
+`synchronous = FULL`, and with foreign keys on, as FerrousDB always has them. FerrousDB
+commits through its write-ahead log, so the single-row writes compare two ways of
+journaling; SQLite in WAL mode was not measured. Loading many rows is where FerrousDB is
+furthest behind: 2.3× SQLite's time at 1,000 orders, 3.9× at 10,000 and 4.4× at 100,000.
 
-- Each time is the median of 21 runs, and of 3 for the load. Measured on 2026-12-04 at
-  commit `4f871be`, against the SQLite that `compat/` builds, on Linux with an AMD Ryzen 5
-  5600G and an NVMe SSD (ext4).
-- SQLite ran with its defaults, a rollback journal and `synchronous = FULL`, and with
-  foreign keys on, as FerrousDB always has them. FerrousDB commits through its
-  write-ahead log, so the single-row writes compare two ways of journaling. SQLite in WAL
-  mode was not measured.
-- Loading many rows is where FerrousDB is furthest behind: 2.3× SQLite's time at 1,000
-  orders, 3.9× at 10,000 and 4.4× at 100,000.
+To measure again and draw the GIF from the new times:
 
-To run it yourself: `cd compat && cargo run --release -- bench --full`.
+```sh
+cd compat
+cargo run --release -- bench --full > target/bench.md
+python3 tools/bench_gif.py target/bench.md --note "DATE, commit COMMIT, MACHINE."
+```
 
 ## SQL compatibility
 

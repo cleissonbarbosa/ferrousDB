@@ -49,7 +49,7 @@ use crate::core::{
     },
     params::{self, Param},
     parser::{
-        command::{Assignment, ConflictAction, Inserted, SQLCommand},
+        command::{Assignment, ConflictAction, Inserted, SQLCommand, SourceQuery},
         sql_parser::{parse_sql, parse_sql_with},
     },
     prepared::Statement,
@@ -2188,15 +2188,11 @@ impl Connection {
 
     fn run_extended_query(&self, sql: &str) -> Result<ResultSet, FerrousDBError> {
         if let Some(active) = &self.active_tx {
-            let needed = referenced_tables_in_sql(&active.catalog, sql);
-            let temp = materialize_subset(&active.tx, &active.catalog, &needed, &needed)?;
-            return crate::core::advanced_sql::execute_advanced_sql(&temp, sql);
+            return execute_extended_paged(&active.tx, &active.catalog, sql);
         }
         let view = self.db.backend.begin_read()?;
         let cat = self.db.load_catalog_shared(&view)?;
-        let needed = referenced_tables_in_sql(&cat, sql);
-        let temp = materialize_subset(&view, &cat, &needed, &needed)?;
-        crate::core::advanced_sql::execute_advanced_sql(&temp, sql)
+        execute_extended_paged(&view, &cat, sql)
     }
 
     fn run_explain(&self, select: &Select) -> Result<ResultSet, FerrousDBError> {
@@ -2282,13 +2278,17 @@ impl Connection {
         &mut self,
         table_name: &str,
         columns: Option<Vec<String>>,
-        query: &Select,
+        query: &SourceQuery,
     ) -> Result<Output, FerrousDBError> {
         let count = self.with_atomic_write(|conn| {
             // Read source rows first (before mutating target — handles self-insert cleanly!).
-            let result_set = {
-                let active = conn.active_tx.as_ref().unwrap();
-                execute_select_paged(&active.tx, &active.catalog, query)?
+            let result_set = match query {
+                SourceQuery::Select(select) => {
+                    let active = conn.active_tx.as_ref().unwrap();
+                    execute_select_paged(&active.tx, &active.catalog, select)?
+                }
+                // It reads the tables as the open transaction has them.
+                SourceQuery::Extended(sql) => conn.run_extended_query(sql)?,
             };
             let mut done = PagedDone::with_cdc(conn.should_record_events());
             let inserted = {
@@ -4450,31 +4450,133 @@ fn execute_select_paged<R: PageReader>(
         return Ok(rs);
     }
 
-    // 2. General fallback for joins, views, GROUP BY, HAVING, DISTINCT, complex expressions.
-    let needed = referenced_tables(catalog, select);
-    let pure_table_scan = select.joins.is_empty()
-        && select.condition.is_none()
-        && select
-            .from
-            .as_ref()
-            .is_some_and(|r| catalog.tables.contains_key(&r.table));
-    let indexed_tables = if pure_table_scan {
-        HashSet::new()
-    } else {
-        needed.clone()
-    };
-    let temp = materialize_subset(reader, catalog, &needed, &indexed_tables)?;
-    temp.select(select)
+    // 2. General fallback: joins of three tables and more or by anything but
+    //    one pair of columns, views, and what has no table.
+    copies_for(reader, catalog, select, true)?.select(select)
 }
 
+/// The database that a `SELECT` is run on where it is not read from the
+/// pages: copies of the tables it reads, and no index of them. Making an
+/// index takes as long as reading its table does, for one statement, and
+/// what the statement joins by is looked up in a table of the rows instead
+/// (`HowFound::Hash`).
+///
+/// Without `rows` the copies have none, for [`execute_explain_paged`]: with
+/// no index to ask, how the tables are read is told by the statement alone.
+fn copies_for<R: PageReader>(
+    reader: &R,
+    catalog: &CatalogState,
+    select: &Select,
+    rows: bool,
+) -> Result<FerrousDB, FerrousDBError> {
+    let needed = referenced_tables(catalog, select);
+    if rows {
+        return materialize_subset(reader, catalog, &needed, &HashSet::new());
+    }
+    let mut copies = materialize_schema_only(catalog);
+    copies.indexes.clear();
+    for name in needed {
+        if !catalog.tables.contains_key(&name) {
+            let schema = build_virtual_sqlite_schema(catalog, &name);
+            copies.tables.insert(name, schema);
+        }
+    }
+    Ok(copies)
+}
+
+/// Runs a query with `WITH`, `UNION`, a subquery or a window function. The
+/// rows of a table are copied only when a part of it has to read them all,
+/// once for the query.
+fn execute_extended_paged<R: PageReader + Sync>(
+    reader: &R,
+    catalog: &CatalogState,
+    sql: &str,
+) -> Result<ResultSet, FerrousDBError> {
+    let read = referenced_tables_in_sql(catalog, sql);
+    let stored = StoredTables { reader, catalog };
+    let schema = materialize_schema_only(catalog);
+    crate::core::advanced_sql::execute_advanced_sql_stored(schema, &stored, read, sql)
+}
+
+/// The tables of `catalog` as `reader` has them.
+struct StoredTables<'a, R> {
+    reader: &'a R,
+    catalog: &'a CatalogState,
+}
+
+impl<R: PageReader + Sync> crate::core::advanced_sql::Stored for StoredTables<'_, R> {
+    fn table(&self, name: &str) -> Result<Option<Table>, FerrousDBError> {
+        if let Some(tmeta) = self.catalog.tables.get(name) {
+            let mut table = tmeta.empty_table();
+            table.rows = table_scan_all(self.reader, tmeta)?;
+            return Ok(Some(table));
+        }
+        let is_schema = name.eq_ignore_ascii_case("sqlite_schema")
+            || name.eq_ignore_ascii_case("sqlite_master");
+        Ok(is_schema.then(|| build_virtual_sqlite_schema(self.catalog, name)))
+    }
+
+    fn select_part(&self, select: &Select) -> Option<ResultSet> {
+        self.select(select, false)
+    }
+
+    fn select_whole(&self, select: &Select) -> Option<ResultSet> {
+        self.select(select, true)
+    }
+}
+
+impl<R: PageReader> StoredTables<'_, R> {
+    /// Runs a `SELECT` on the pages, if the way to do it reads whole tables
+    /// when `whole`, and if it reads none whole when not.
+    fn select(&self, select: &Select, whole: bool) -> Option<ResultSet> {
+        use crate::core::planner::{CostBasedPlanner, PhysicalPlan};
+        let _running = clock::start();
+        let mut read = None;
+        let plan = CostBasedPlanner::plan_select_keeping(self.catalog, select, &mut read).ok()?;
+        let reads_whole = match plan {
+            PhysicalPlan::O1TableCount { .. }
+            | PhysicalPlan::IndexOnlyRangeCount { .. }
+            | PhysicalPlan::IndexPrefixScan { .. }
+            | PhysicalPlan::IndexOrderLimit { .. }
+            | PhysicalPlan::StreamingFilterLimit { .. }
+            | PhysicalPlan::FullTextIndexScan { .. }
+            | PhysicalPlan::VectorKnnScan { .. } => false,
+            PhysicalPlan::TopNTableScan { .. }
+            | PhysicalPlan::StreamingTableScan { .. }
+            | PhysicalPlan::PagedHashJoin { .. }
+            | PhysicalPlan::PagedIndexNestedLoopJoin { .. } => true,
+            PhysicalPlan::GeneralFallback => return None,
+        };
+        if reads_whole != whole {
+            return None;
+        }
+        let run = crate::core::executor::execute_physical_plan(
+            self.reader,
+            self.catalog,
+            &plan,
+            select,
+            read,
+        );
+        run.ok().flatten()
+    }
+}
+
+/// The steps that [`execute_select_paged`] takes for `select`: those of the
+/// plan that it runs on the pages, or else those of the `SELECT` on copies of
+/// its tables, which have no index. No row is read for it.
 fn execute_explain_paged<R: PageReader>(
     reader: &R,
     catalog: &CatalogState,
     select: &Select,
 ) -> Result<ResultSet, FerrousDBError> {
-    let needed = referenced_tables(catalog, select);
-    let temp = materialize_subset(reader, catalog, &needed, &needed)?;
-    temp.explain(select)
+    let mut read = None;
+    let plan =
+        crate::core::planner::CostBasedPlanner::plan_select_keeping(catalog, select, &mut read)?;
+    let copies = copies_for(reader, catalog, select, false)?;
+    match crate::core::explain::of_plan(reader, catalog, &plan, select)? {
+        Some(told) => copies.explain_told(select, told),
+        None => copies.explain(select),
+    }
 }
 
 // ===========================================================================
@@ -4925,5 +5027,98 @@ mod tests {
         let report = w.check_physical_integrity().unwrap();
         assert_eq!(report.catalog_entries, 3); // 1 table + 1 PK key index + 1 named index
         assert!(w.check_integrity().unwrap().problems.is_empty());
+    }
+
+    /// What a `SELECT` is run on when it is not read from the pages has no
+    /// index, of a key either, so its steps are told by the statement alone:
+    /// `EXPLAIN QUERY PLAN`, which reads no row, tells those that are taken.
+    #[test]
+    fn the_copies_a_select_is_run_on_are_explained_without_their_rows() {
+        let db = Database::in_memory();
+        let mut conn = db.connect();
+        for sql in [
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER, s TEXT UNIQUE)",
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, a INTEGER REFERENCES a (id), x REAL)",
+            "CREATE TABLE c (id INTEGER PRIMARY KEY, b INTEGER, t TEXT)",
+            "CREATE INDEX b_a ON b (a)",
+            "CREATE INDEX b_x ON b (x)",
+            "CREATE INDEX c_b ON c (b)",
+            "CREATE VIEW some AS SELECT id, a, x FROM b WHERE x > 2 ORDER BY x",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        conn.begin().unwrap();
+        for id in 0..60i64 {
+            let s = format!("s{id}");
+            conn.execute_with(
+                "INSERT INTO a VALUES (?, ?, ?)",
+                crate::params![id, id % 7, s],
+            )
+            .unwrap();
+            for part in 0..3 {
+                let b = id * 3 + part;
+                conn.execute_with(
+                    "INSERT INTO b VALUES (?, ?, ?)",
+                    crate::params![b, id, (b % 11) as f64],
+                )
+                .unwrap();
+                conn.execute_with("INSERT INTO c VALUES (?, ?, 't')", crate::params![b, b])
+                    .unwrap();
+            }
+        }
+        conn.commit().unwrap();
+
+        let view = db.inner.backend.begin_read().unwrap();
+        let catalog = db.inner.load_catalog(&view).unwrap();
+        let statements = [
+            "SELECT * FROM a JOIN b ON b.a = a.id JOIN c ON c.b = b.id WHERE a.id = 3",
+            "SELECT a.s, count(*) FROM a JOIN b ON b.a = a.id JOIN c ON c.b = b.id \
+             GROUP BY a.s ORDER BY a.s LIMIT 5",
+            "SELECT * FROM some WHERE a = 2",
+            "SELECT * FROM some ORDER BY x LIMIT 3",
+            "SELECT * FROM a JOIN some ON some.a = a.id WHERE a.id < 4 ORDER BY a.n",
+            "SELECT * FROM a JOIN b ON b.x > a.n",
+            "SELECT * FROM a CROSS JOIN b",
+            "SELECT * FROM a JOIN b ON b.a = a.id + 1",
+            "SELECT * FROM a JOIN b ON b.a = a.id AND b.x = a.n",
+            "SELECT name FROM sqlite_schema ORDER BY name",
+            "SELECT 1",
+        ];
+        for sql in statements {
+            let SQLCommand::SelectFrom(select) = parse_sql(sql).unwrap() else {
+                panic!("{sql}");
+            };
+            let plan = crate::core::planner::CostBasedPlanner::plan_select(&catalog, &select);
+            let is_run_on_copies = matches!(
+                plan,
+                Ok(crate::core::planner::PhysicalPlan::GeneralFallback)
+            );
+            assert!(is_run_on_copies, "{sql}: {plan:?}");
+            let with_rows = copies_for(&view, &catalog, &select, true).unwrap();
+            let without = copies_for(&view, &catalog, &select, false).unwrap();
+            for copies in [&with_rows, &without] {
+                assert!(copies.indexes.is_empty(), "{sql}");
+                let mut keys = copies.tables.values();
+                assert!(
+                    keys.all(|table| table.keys.single(&table.schema).next().is_none()),
+                    "{sql}"
+                );
+            }
+            let steps = with_rows.explain(&select).unwrap().rows;
+            assert_eq!(steps, without.explain(&select).unwrap().rows, "{sql}");
+            assert_eq!(
+                steps,
+                execute_explain_paged(&view, &catalog, &select)
+                    .unwrap()
+                    .rows
+            );
+            for step in &steps {
+                let Some(DataType::Text(detail)) = &step[2] else {
+                    panic!("{sql}: {step:?}");
+                };
+                let asks_an_index = ["INDEX", "KEY"].iter().any(|word| detail.contains(word));
+                assert!(!asks_an_index, "{sql}: {detail}");
+            }
+        }
     }
 }
