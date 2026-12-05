@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="FerrousDB is an embedded SQL database in Rust for developers and coding agents. Preview a SQL change in your browser.">
+  <meta name="theme-color" content="#f7f1e3">
+  <title>FerrousDB — Embedded SQL for coding agents</title>
+  <link rel="icon" type="image/png" href="./assets/ferrousdb.png">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./demo.mjs"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header frame">
+    <a class="brand" href="./" aria-label="FerrousDB home">
+      <img src="./assets/ferrousdb.png" alt="" width="48" height="48">
+      FerrousDB
+    </a>
+    <nav aria-label="Main">
+      <a href="https://github.com/cleissonbarbosa/ferrousDB/blob/main/docs/sql.md">Docs</a>
+      <a href="https://github.com/cleissonbarbosa/ferrousDB">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero frame" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <h1 id="hero-title"><span>See what</span> <span>your SQL</span> <span>will change.</span></h1>
+        <p>An embedded SQL database in Rust for developers and coding agents.</p>
+        <div class="actions">
+          <a class="button" id="try-demo" href="#sql-preview">Try FerrousDB</a>
+          <a href="#install">Install the CLI</a>
+        </div>
+      </div>
+
+      <section class="console" id="sql-preview" aria-labelledby="preview-title" tabindex="-1">
+        <h2 id="preview-title">SQL preview</h2>
+        <pre><code id="update-sql"><span class="sql-keyword">UPDATE</span> users
+<span class="sql-keyword">SET</span> role = <span class="sql-string">'guest'</span>
+<span class="sql-keyword">WHERE</span> active = <span class="sql-keyword">false</span>;</code></pre>
+        <button class="button" type="button" id="run-preview" hidden>Preview change</button>
+        <div class="preview-result" id="preview-result" hidden>
+          <table aria-label="Proposed change">
+            <thead>
+              <tr>
+                <th scope="col">Row</th>
+                <th scope="col">Before</th>
+                <th scope="col">After</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row" id="row-name"></th>
+                <td><span class="before" id="role-before"></span></td>
+                <td><span class="after" id="role-after"></span></td>
+              </tr>
+            </tbody>
+          </table>
+          <button class="text-button" type="button" id="check-value">Check current value</button>
+          <p class="saved-role" id="saved-role" role="status"></p>
+        </div>
+        <p class="demo-status" id="demo-status" role="status">Runs locally in this tab with sample data.</p>
+        <p class="demo-recovery" id="demo-recovery" hidden>
+          <a href="#install">Install the CLI to try the example locally</a>
+        </p>
+        <noscript><p>Enable JavaScript to run the preview, or <a href="#install">install the CLI</a>.</p></noscript>
+      </section>
+    </section>
+
+    <section class="evidence frame" aria-labelledby="evidence-title">
+      <h2 id="evidence-title">Built for coding agents.</h2>
+      <dl class="examples">
+        <div>
+          <dt>Errors that suggest a fix</dt>
+          <dd><samp>Did you mean <strong>'name'</strong>?</samp></dd>
+        </div>
+        <div>
+          <dt>Limits enforced by the engine</dt>
+          <dd>With <code>--require-where</code>, the engine refuses <code>DELETE</code> without <code>WHERE</code>.</dd>
+        </div>
+        <div>
+          <dt>Preview, branch and undo</dt>
+          <dd><a href="https://github.com/cleissonbarbosa/ferrousDB/blob/main/docs/sql.md#preview-restore-points-and-branches"><code>.preview</code>, <code>.branch</code> and <code>.undo</code></a> in the CLI.</dd>
+        </div>
+      </dl>
+      <p class="engine-note">FerrousDB uses a paged B+Tree and write-ahead log for storage. It accepts a subset of SQLite SQL with strict column types.</p>
+    </section>
+
+    <section class="install" id="install" aria-labelledby="install-title">
+      <div class="frame">
+        <h2 id="install-title">Run it locally.</h2>
+        <div class="actions">
+          <a class="button" href="https://github.com/cleissonbarbosa/ferrousDB/releases">Download the CLI</a>
+          <a href="https://github.com/cleissonbarbosa/ferrousDB/blob/main/docs/sql.md">Read the SQL docs</a>
+          <p>Pre-release. APIs and the file format may change.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer frame">
+    <a class="brand" href="./">FerrousDB</a>
+    <nav aria-label="Footer">
+      <a href="https://github.com/cleissonbarbosa/ferrousDB/blob/main/LICENSE">MIT License</a>
+      <a href="https://github.com/cleissonbarbosa/ferrousDB">GitHub</a>
+    </nav>
+  </footer>
+</body>
+</html>
