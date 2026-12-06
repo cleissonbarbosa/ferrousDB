@@ -440,7 +440,7 @@ jobs:
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.version=$VERSION" \
-            --label "org.opencontainers.image.licenses=MIT" \
+            --label "org.opencontainers.image.licenses=AGPL-3.0-or-later" \
             --label "org.opencontainers.image.description=$description" \
             --annotation "index:org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --annotation "index:org.opencontainers.image.description=$description" \

@@ -6,7 +6,7 @@ edition = "2021"
 rust-version = "1.89"
 publish = false
 description = "Compares FerrousDB with SQLite: the table of differences, an importer of SQLite files and a benchmark"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 
 # Its own workspace, so SQLite, which is C, never enters the engine's lock file.
 [workspace]

@@ -2,7 +2,7 @@
   "name": "@ferrousdb/wasm",
   "version": "0.1.0-rc.5",
   "description": "FerrousDB embedded SQL database compiled to WebAssembly (Format v2 paged B+Tree + WAL engine).",
-  "license": "MIT",
+  "license": "AGPL-3.0-or-later",
   "type": "module",
   "main": "./index.mjs",
   "types": "./index.d.ts",

@@ -7,6 +7,11 @@ commit `d1c4d81`.
 
 ### Breaking changes
 
+- FerrousDB is under the GNU Affero General Public License, version 3 or any later version
+  (`AGPL-3.0-or-later`), instead of MIT: the crates, the shell, the GUI, the C library, the npm
+  and Python packages and the container image. Whoever conveys a program that includes
+  FerrousDB, or lets people use a changed FerrousDB over a network, has to offer its source
+  under the same license. Releases up to `0.1.0-rc.5` stay under MIT.
 - `SQLCommand::InsertSelect` keeps its query as a `SourceQuery`: `SourceQuery::Select`, which
   is the `Select` it had, or `SourceQuery::Extended`, the SQL of a query with `WITH`, `UNION`
   and the like. Code that matches on the command reads the `Select` from the first.

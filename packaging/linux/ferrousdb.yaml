@@ -12,7 +12,7 @@ description: |
   FerrousDB is an embedded SQL database written in Rust, inspired by SQLite,
   for educational purposes. This package has its command-line shell.
 homepage: https://github.com/cleissonbarbosa/FerrousDB
-license: MIT
+license: AGPL-3.0-or-later
 
 contents:
   - src: stage/ferrousdb

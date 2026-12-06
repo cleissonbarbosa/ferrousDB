@@ -8,7 +8,7 @@ class Ferrousdb < Formula
   desc "Embedded SQL database for coding agents, with preview, undo and branches"
   homepage "https://github.com/cleissonbarbosa/FerrousDB"
   version "0.1.0-rc.4"
-  license "MIT"
+  license "AGPL-3.0-or-later"
 
   on_macos do
     on_arm do

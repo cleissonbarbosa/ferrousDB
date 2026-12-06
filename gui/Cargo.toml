@@ -4,7 +4,7 @@ version = "0.1.0-rc.5"
 edition = "2021"
 publish = false
 description = "Desktop client for FerrousDB"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 
 # Its own workspace, so building the GUI never touches the engine's lock file.
 [workspace]

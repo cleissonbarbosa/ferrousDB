@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/cleissonbarbosa/ferrousDB/actions/workflows/ci.yml/badge.svg)](https://github.com/cleissonbarbosa/ferrousDB/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/cleissonbarbosa/ferrousDB?include_prereleases&label=release)](https://github.com/cleissonbarbosa/ferrousDB/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
 
 FerrousDB is an embedded SQL database written in Rust. It reads SQLite's dialect of SQL
 with strict column types, and keeps each database in one file plus a write-ahead log.
@@ -192,4 +192,9 @@ cd gui && cargo build --release --locked      # gui/target/release/ferrousdb-gui
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Copyright (C) 2024 Cleisson Barbosa
+
+FerrousDB is free software: you can redistribute it and/or modify it under the terms of the
+GNU Affero General Public License as published by the Free Software Foundation, either version
+3 of the License, or (at your option) any later version. See [LICENSE](LICENSE). Releases up to
+`0.1.0-rc.5` were published under MIT.
