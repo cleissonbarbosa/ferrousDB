@@ -12,6 +12,7 @@ target/
 .ruff_cache/
 __pycache__/
 packaging/npm/dist/
+packaging/npm/LICENSE
 packaging/python/dist/
 */tests/**/*.png
 gui/tests/snapshots/*.png

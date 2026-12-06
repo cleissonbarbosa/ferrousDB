@@ -3,7 +3,7 @@
 # FerrousDB
 
 [![CI](https://github.com/cleissonbarbosa/ferrousDB/actions/workflows/ci.yml/badge.svg)](https://github.com/cleissonbarbosa/ferrousDB/actions/workflows/ci.yml)
-[![Latest release](https://img.shields.io/github/v/release/cleissonbarbosa/ferrousDB?include_prereleases&label=release)](https://github.com/cleissonbarbosa/ferrousDB/releases)
+[![Latest release](https://img.shields.io/github/v/release/cleissonbarbosa/ferrousDB?label=release)](https://github.com/cleissonbarbosa/ferrousDB/releases)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
 
 FerrousDB is an embedded SQL database written in Rust. It reads SQLite's dialect of SQL
@@ -14,7 +14,8 @@ by people. An error names the closest table or column and says what to write ins
 change can be previewed before it is written and undone after. Limits such as "no
 `DELETE` without `WHERE`" are checked by the engine, so they hold whatever the client.
 
-There are only pre-releases so far: the file format and the APIs can still change.
+`0.1.0` is the first public release. While in the `0.x` series, the file format and public
+APIs may still evolve between minor versions.
 
 ```sh
 $ ferrousdb --require-where app.ferrous
@@ -53,12 +54,12 @@ checking it against the release's `SHA256SUMS`:
 curl -fsSL https://raw.githubusercontent.com/cleissonbarbosa/ferrousDB/main/packaging/install.sh | sh
 ```
 
-While there are only pre-releases, `cargo install` and Docker need a version. Put the one
-on the release badge above in place of `VERSION`, without the `v`:
+From crates.io, `cargo-binstall`, or Docker:
 
 ```sh
-cargo install ferrous_cli --version VERSION    # installs ferrousdb
-docker run --rm -it -v ferrousdb:/data ghcr.io/cleissonbarbosa/ferrousdb:VERSION app.ferrous
+cargo install --locked ferrous_cli             # installs ferrousdb
+cargo binstall ferrous_cli                     # prebuilt binary from GitHub Releases
+docker run --rm -it -v ferrousdb:/data ghcr.io/cleissonbarbosa/ferrousdb app.ferrous
 ```
 
 As a library:
@@ -66,7 +67,7 @@ As a library:
 ```sh
 cargo add ferrous_db            # Rust
 npm install @ferrousdb/wasm     # JavaScript, through WebAssembly
-pip install --pre ferrousdb     # Python, through the C ABI
+pip install ferrousdb           # Python, through the C ABI
 ```
 
 The Python package does not include the C library yet. Build it with
@@ -117,13 +118,16 @@ python3 tools/bench_gif.py target/bench.md --note "DATE, commit COMMIT, MACHINE.
 
 ## SQL compatibility
 
+<!-- compat-summary:start -->
 The compatibility suite runs each of its statements in SQLite and in FerrousDB and
-compares the rows, the counts and the tables after each. On 2026-12-04 it had 724: 573
-gave the same result and 12 more differed only in column names. 95 were refused: 38 used
-something FerrousDB does not support, and 57 broke a rule FerrousDB is stricter about,
-such as storing text in an `INTEGER` column. 37 gave another result, 7 ran in FerrousDB
-where SQLite refuses them, and none crashed. [docs/compat.md](docs/compat.md) has every
-statement, with the current counts, and a test writes it again from the suite.
+compares the rows, the counts and the tables after each. It currently covers 756
+statements: 604 gave the same result and 12 more differed only in column names. 96 were
+refused: 38 used something FerrousDB does not support (100% with an actionable hint), and
+58 broke a rule FerrousDB is stricter about, such as storing text in an `INTEGER` column.
+37 gave another result, 7 ran in FerrousDB where SQLite refuses them, and 0 crashed.
+<!-- compat-summary:end -->
+[docs/compat.md](docs/compat.md) has every statement, with the current counts, and a test
+writes it again from the suite.
 
 Not supported, and refused with an error that says so: `NATURAL JOIN`, `BEFORE` and
 `INSTEAD OF` triggers, exact decimal types, functions in `FROM` such as `json_each`,

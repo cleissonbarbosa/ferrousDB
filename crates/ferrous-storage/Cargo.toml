@@ -6,6 +6,9 @@ rust-version.workspace = true
 description = "Paged B+Tree and WAL storage engine for FerrousDB."
 license.workspace = true
 repository.workspace = true
+readme = "../../README.md"
+keywords = ["database", "storage", "btree", "wal", "embedded"]
+categories = ["database-implementations"]
 
 [dependencies]
 thiserror.workspace = true

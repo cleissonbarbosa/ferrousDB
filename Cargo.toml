@@ -25,7 +25,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.0-rc.5"
+version = "0.1.0"
 edition = "2021"
 # The only line of this file that starts with `rust-version = "`: the CI job
 # `msrv` reads the version from it, and a second one gives it two.
@@ -34,10 +34,10 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/cleissonbarbosa/FerrousDB"
 
 [workspace.dependencies]
-ferrous_storage = { path = "crates/ferrous-storage", version = "0.1.0-rc.5" }
-ferrous_db = { path = ".", version = "0.1.0-rc.5" }
-ferrous_mcp = { path = "crates/ferrous-mcp", version = "0.1.0-rc.5" }
-ferrous_pgwire = { path = "crates/ferrous-pgwire", version = "0.1.0-rc.5" }
+ferrous_storage = { path = "crates/ferrous-storage", version = "0.1.0" }
+ferrous_db = { path = ".", version = "0.1.0" }
+ferrous_mcp = { path = "crates/ferrous-mcp", version = "0.1.0" }
+ferrous_pgwire = { path = "crates/ferrous-pgwire", version = "0.1.0" }
 serde = { version = "1.0.204", features = ["derive"] }
 sqlparser = "0.51.0"
 thiserror = "1.0"
@@ -56,7 +56,23 @@ readme = "README.md"
 keywords = ["database", "sql", "embedded", "repl"]
 categories = ["database-implementations"]
 # Only the files a user of the library needs.
-exclude = ["/.github", "/packaging", "/crates", "/gui", "/compat", "/fuzz"]
+exclude = [
+    "/.github",
+    "/.claude",
+    "/.codex",
+    "/packaging",
+    "/crates",
+    "/gui",
+    "/compat",
+    "/fuzz",
+    "/docs/images",
+    "/docs/promo",
+    "/site",
+    "/skills",
+    "/AGENTS.md",
+    "/CLAUDE.md",
+    "/Makefile",
+]
 
 [dependencies]
 ferrous_storage.workspace = true

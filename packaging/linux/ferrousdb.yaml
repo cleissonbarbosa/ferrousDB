@@ -9,8 +9,10 @@ priority: optional
 maintainer: Cleisson Barbosa <cleissonbarbosa@users.noreply.github.com>
 description: |
   Shell for FerrousDB databases
-  FerrousDB is an embedded SQL database written in Rust, inspired by SQLite,
-  for educational purposes. This package has its command-line shell.
+  FerrousDB is an embedded SQL database written in Rust with strict column
+  types, a paged B+Tree + WAL storage engine, and safety features for coding
+  agents (preview, undo, limits, branches, MCP, and pgwire). This package
+  provides the command-line shell.
 homepage: https://github.com/cleissonbarbosa/FerrousDB
 license: AGPL-3.0-or-later
 

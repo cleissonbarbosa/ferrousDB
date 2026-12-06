@@ -18,14 +18,14 @@ When a change touches one of these, it goes this way:
 
 ## Workspaces
 
-- **Root (`Cargo.toml`)** — 5 crates: `ferrous_storage` (`crates/ferrous-storage/`), `ferrous_db` (`src/`, organized into 7 domain modules under `src/core/`: `parser/`, `expr/`, `schema/`, `query/`, `engine/`, `search/`, `runtime/`), `ferrous_cli` (`crates/ferrous-cli/`, binary `ferrousdb`), `ferrous_ffi` (`crates/ferrous-ffi/`, C-ABI), and `ferrous_wasm` (`crates/ferrous-wasm/`, `wasm32-unknown-unknown`).
+- **Root (`Cargo.toml`)** — 7 crates: `ferrous_storage` (`crates/ferrous-storage/`), `ferrous_db` (`src/`, organized into 7 domain modules under `src/core/`: `parser/`, `expr/`, `schema/`, `query/`, `engine/`, `search/`, `runtime/`), `ferrous_cli` (`crates/ferrous-cli/`, binary `ferrousdb`), `ferrous_ffi` (`crates/ferrous-ffi/`, C-ABI), `ferrous_wasm` (`crates/ferrous-wasm/`, `wasm32-unknown-unknown`), `ferrous_mcp` (`crates/ferrous-mcp/`, MCP stdio server), and `ferrous_pgwire` (`crates/ferrous-pgwire/`, PostgreSQL wire protocol v3 server).
 - **`gui/`** — crate `ferrous_gui`, binary `ferrousdb-gui` (egui/eframe). Separate `[workspace]`, with its own `Cargo.lock` and `target/`.
 - **`compat/`** — crate `ferrous_compat`, binary `ferrous-compat`: differential SQLite 3.54.1 compatibility suite, importer, benchmarks, and randomized fuzzer. Separate `[workspace]`.
 - **`fuzz/`** — crate `ferrous_fuzz`: `cargo fuzz` targets (nightly) and helpers (stable). Separate `[workspace]`.
 
 Cargo commands run at the root never build or test `gui/`, `compat/` or `fuzz/`. They use the library's public API (the re-exports in `src/lib.rs`), so after changing a public signature, also build them.
 
-The `version` in `Cargo.toml` and `gui/Cargo.toml` must be the same, and the four lock files, the npm package and the Python package follow it. `make bump VERSION=0.1.0-rc.4` sets it in all of them (`packaging/bump-version.sh`), and `make version-check` says what was left behind.
+The `version` in `Cargo.toml` and `gui/Cargo.toml` must be the same, and the four lock files, the npm package and the Python package follow it. `make bump VERSION=0.1.0` sets it in all of them (`packaging/bump-version.sh`), and `make version-check` says what was left behind.
 
 ## Commands
 
@@ -85,7 +85,7 @@ cargo fuzz tmin --sanitizer none statements artifacts/statements/crash-...   # t
 - With `-fork=2 -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1` after the others, a run goes on after a failure, to find several. What a run finds is in `artifacts/<target>/`; what it learned is in `corpus/<target>/`. Both are ignored by git: a minimized input that fails is kept in `reproducers/<target>/`, with a line in `reproducers/README.md`.
 
 - The engine and the shell must build with Rust 1.89 (`rust-version` in `Cargo.toml`; the CI job `msrv` tests it). Do not use newer std APIs there. The GUI needs 1.95.
-- CI (`.github/workflows/ci.yml`) builds and tests the engine and the GUI on Linux, macOS and Windows, tests `compat/` on Linux, and runs `cargo audit` on the four lock files. It runs the helpers' tests of `fuzz/` on stable, but not the targets, which need nightly. `fuzz/Cargo.lock` was started from the root's, so that the engine fuzzed is built with the same dependencies; keep the two the same. Its `fmt` and `clippy` jobs are `continue-on-error`, but the root crate passes both today: keep it that way.
+- CI (`.github/workflows/ci.yml`) builds and tests the engine and the GUI on Linux, macOS and Windows, tests `compat/` on Linux, and runs `cargo audit` on the four lock files. It runs the helpers' tests of `fuzz/` on stable, but not the targets, which need nightly. `fuzz/Cargo.lock` was started from the root's, so that the engine fuzzed is built with the same dependencies; keep the two the same. Its `fmt` and `clippy` jobs are enforced in CI: keep all workspaces passing both.
 - Running the shell or `FerrousDB::new()` without a path uses `data.ferrous` in the current directory and leaves `data.ferrous.lock` and `ferrousdb.log` beside it. All three are ignored by git. Tests use `FerrousDB::in_memory()` or a `TempDir` from `tests/common`.
 
 ## Tests

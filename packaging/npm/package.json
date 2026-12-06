@@ -1,6 +1,6 @@
 {
   "name": "@ferrousdb/wasm",
-  "version": "0.1.0-rc.5",
+  "version": "0.1.0",
   "description": "FerrousDB embedded SQL database compiled to WebAssembly (Format v2 paged B+Tree + WAL engine).",
   "license": "AGPL-3.0-or-later",
   "type": "module",
@@ -24,6 +24,7 @@
     "drizzle.mjs",
     "drizzle.d.ts",
     "dist/ferrous_wasm.wasm",
+    "LICENSE",
     "README.md"
   ],
   "scripts": {

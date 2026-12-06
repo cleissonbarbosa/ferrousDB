@@ -91,6 +91,103 @@ fn render_llms_txt(sql_md: &str, compat_md: &str) -> String {
     out
 }
 
+struct CompatCounts<'a> {
+    all: usize,
+    same: usize,
+    other_names: usize,
+    not_supported: usize,
+    stricter: usize,
+    different: usize,
+    looser: usize,
+    crashed: usize,
+    not_supported_hint_pct: &'a str,
+}
+
+fn parse_compat_counts(compat_md: &str) -> CompatCounts<'_> {
+    let mut same = None;
+    let mut other_names = None;
+    let mut not_supported = None;
+    let mut stricter = None;
+    let mut different = None;
+    let mut looser = None;
+    let mut crashed = None;
+    let mut all = None;
+    let mut not_supported_hint_pct = None;
+
+    let mut in_refusals = false;
+    for line in compat_md.lines() {
+        if line.starts_with("| Refusals (SQLite ran) |") {
+            in_refusals = true;
+            continue;
+        }
+        if line.trim().is_empty() {
+            in_refusals = false;
+            continue;
+        }
+        if !line.starts_with('|') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        if in_refusals {
+            if cols[1] == "Not supported" && cols.len() >= 5 {
+                not_supported_hint_pct = Some(cols[4]);
+            }
+            continue;
+        }
+        let count = cols[2].trim_matches('*').parse::<usize>().ok();
+        match (cols[1], count) {
+            ("Same", Some(n)) => same = Some(n),
+            ("Other names", Some(n)) => other_names = Some(n),
+            ("Not supported", Some(n)) => not_supported = Some(n),
+            ("Stricter", Some(n)) => stricter = Some(n),
+            ("Different", Some(n)) => different = Some(n),
+            ("Looser", Some(n)) => looser = Some(n),
+            ("Crashed", Some(n)) => crashed = Some(n),
+            ("**All**", Some(n)) => all = Some(n),
+            _ => {}
+        }
+    }
+
+    CompatCounts {
+        all: all.expect("missing **All** row in docs/compat.md"),
+        same: same.expect("missing Same row in docs/compat.md"),
+        other_names: other_names.expect("missing Other names row in docs/compat.md"),
+        not_supported: not_supported.expect("missing Not supported row in docs/compat.md"),
+        stricter: stricter.expect("missing Stricter row in docs/compat.md"),
+        different: different.expect("missing Different row in docs/compat.md"),
+        looser: looser.expect("missing Looser row in docs/compat.md"),
+        crashed: crashed.expect("missing Crashed row in docs/compat.md"),
+        not_supported_hint_pct: not_supported_hint_pct
+            .expect("missing Not supported refusal hint row in docs/compat.md"),
+    }
+}
+
+fn render_readme_compat_summary(compat_md: &str) -> String {
+    let counts = parse_compat_counts(compat_md);
+    let refused = counts.not_supported + counts.stricter;
+    format!(
+        "The compatibility suite runs each of its statements in SQLite and in FerrousDB and\n\
+         compares the rows, the counts and the tables after each. It currently covers {}\n\
+         statements: {} gave the same result and {} more differed only in column names. {} were\n\
+         refused: {} used something FerrousDB does not support ({} with an actionable hint), and\n\
+         {} broke a rule FerrousDB is stricter about, such as storing text in an `INTEGER` column.\n\
+         {} gave another result, {} ran in FerrousDB where SQLite refuses them, and {} crashed.",
+        counts.all,
+        counts.same,
+        counts.other_names,
+        refused,
+        counts.not_supported,
+        counts.not_supported_hint_pct,
+        counts.stricter,
+        counts.different,
+        counts.looser,
+        counts.crashed,
+    )
+}
+
 #[test]
 fn llms_txt_matches_docs_sql_and_compat() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -111,5 +208,32 @@ fn llms_txt_matches_docs_sql_and_compat() {
     assert_eq!(
         actual, expected,
         "llms.txt is out of date with docs/sql.md and docs/compat.md; run UPDATE_SNAPSHOTS=1 cargo test --locked --test llms_txt"
+    );
+
+    // Keep the compatibility summary block in README.md in step with docs/compat.md too.
+    let readme_path = root.join("README.md");
+    let readme = fs::read_to_string(&readme_path)
+        .expect("read README.md")
+        .replace("\r\n", "\n");
+    let start_marker = "<!-- compat-summary:start -->\n";
+    let end_marker = "\n<!-- compat-summary:end -->";
+    let start = readme
+        .find(start_marker)
+        .expect("README.md missing <!-- compat-summary:start --> marker")
+        + start_marker.len();
+    let end = readme[start..]
+        .find(end_marker)
+        .map(|offset| start + offset)
+        .expect("README.md missing <!-- compat-summary:end --> marker");
+    let expected_summary = render_readme_compat_summary(&compat_md);
+    if env::var_os("UPDATE_SNAPSHOTS").is_some() {
+        let updated = format!("{}{}{}", &readme[..start], expected_summary, &readme[end..]);
+        fs::write(&readme_path, updated).expect("write README.md");
+        return;
+    }
+    assert_eq!(
+        &readme[start..end],
+        expected_summary,
+        "README.md compatibility counts are out of date with docs/compat.md; run UPDATE_SNAPSHOTS=1 cargo test --locked --test llms_txt"
     );
 }

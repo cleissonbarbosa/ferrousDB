@@ -114,8 +114,7 @@ pub fn show(
         })
         .collect();
     let mut first = true;
-    let count = tab.draft.columns.len();
-    for at in 0..count {
+    for (at, column_references) in references.iter().enumerate() {
         let (rect, _) = ui.allocate_exact_size(vec2(head.width(), ROW), Sense::hover());
         // The ones beside those that are seen are there too, so the keyboard
         // can go to them.
@@ -135,7 +134,7 @@ pub fn show(
             changed: changes.get(at).copied().unwrap_or_default(),
             is_new: has_base && column.origin.is_none(),
             selected: selected == Some(column.id),
-            references: &references[at],
+            references: column_references,
             keys,
             computed,
             editable,

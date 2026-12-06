@@ -3,6 +3,8 @@ name: GitHub Pages
 on:
   push:
     branches: [main]
+  release:
+    types: [published]
   pull_request:
     paths:
       - ".github/workflows/pages.yml"
@@ -35,18 +37,20 @@ jobs:
           rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown --no-self-update
           rustup default stable
       - name: Build the static site
+        env:
+          FERROUSDB_SITE_VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
         run: bash site/build.sh
       - name: Configure GitHub Pages
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'release')
         uses: actions/configure-pages@v6
       - name: Upload the Pages artifact
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'release')
         uses: actions/upload-pages-artifact@v5
         with:
           path: target/github-pages
 
   deploy:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'release')
     needs: build
     runs-on: ubuntu-24.04
     permissions:

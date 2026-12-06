@@ -661,7 +661,7 @@ pub(crate) fn execute_advanced_sql_stored(
 
 /// Runs a query on a stack that fits the tree of a long one.
 fn on_a_deep_stack(
-    sql: &str,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] sql: &str,
     run: impl FnOnce() -> Result<ResultSet, FerrousDBError> + Send,
 ) -> Result<ResultSet, FerrousDBError> {
     #[cfg(not(target_arch = "wasm32"))]

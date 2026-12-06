@@ -35,3 +35,40 @@ function revealBuildInstructions() {
 
 window.addEventListener('hashchange', revealBuildInstructions);
 revealBuildInstructions();
+
+const latestLink = document.querySelector('#latest-release-link');
+const releaseApi = 'https://api.github.com/repos/cleissonbarbosa/FerrousDB/releases';
+
+async function fetchLatestRelease() {
+  if (!latestLink || typeof fetch !== 'function') return;
+  const headers = { Accept: 'application/vnd.github+json' };
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+  const options = controller ? { headers, signal: controller.signal } : { headers };
+
+  try {
+    let response = await fetch(`${releaseApi}/latest`, options);
+    let release = response.ok ? await response.json() : null;
+
+    if (!release && response.status === 404) {
+      response = await fetch(`${releaseApi}?per_page=1`, options);
+      if (response.ok) {
+        const list = await response.json();
+        release = Array.isArray(list) ? list[0] : null;
+      }
+    }
+
+    if (release?.tag_name && typeof release.tag_name === 'string') {
+      latestLink.textContent = release.tag_name;
+      if (typeof release.html_url === 'string' && release.html_url.startsWith('https://github.com/')) {
+        latestLink.href = release.html_url;
+      }
+    }
+  } catch {
+    // Keep the build-time fallback version and /releases/latest link.
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+fetchLatestRelease();

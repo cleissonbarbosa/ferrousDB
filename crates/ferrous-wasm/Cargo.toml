@@ -5,7 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "WebAssembly (wasm32) runtime and browser OPFS/IndexedDB storage bridge for FerrousDB"
+description = "WebAssembly (wasm32) runtime and browser OPFS/IndexedDB storage bridge for FerrousDB."
+readme = "../../README.md"
+keywords = ["database", "sql", "wasm", "webassembly", "embedded"]
+categories = ["database-implementations", "wasm"]
 
 [lib]
 name = "ferrous_wasm"

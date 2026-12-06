@@ -8,8 +8,9 @@ priority: optional
 maintainer: Cleisson Barbosa <cleissonbarbosa@users.noreply.github.com>
 description: |
   Desktop client for FerrousDB databases
-  FerrousDB is an embedded SQL database written in Rust, inspired by SQLite,
-  for educational purposes. This package has its desktop client.
+  FerrousDB is an embedded SQL database written in Rust with strict column
+  types and a paged B+Tree + WAL storage engine. This package provides the
+  desktop client for browsing tables, editing schemas, and running SQL.
 homepage: https://github.com/cleissonbarbosa/FerrousDB
 license: AGPL-3.0-or-later
 

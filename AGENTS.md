@@ -22,23 +22,25 @@ Rules for any change that touches these:
 
 ## Cargo workspaces
 
-- **Root workspace (`Cargo.toml`)** — 5 crates:
+- **Root workspace (`Cargo.toml`)** — 7 crates:
   - `ferrous_storage` (`crates/ferrous-storage/`) — Format v2 paged storage engine (VFS, 4 KiB slotted pages + CRC-32C, Clock-Sweep Buffer Pool, binary WAL with Snapshot Isolation & frame replication, XChaCha20-Poly1305 `EncryptedVfs`, `AsyncVfs`, `TableBTree`, `IndexBTree`, `SystemCatalog`, physical integrity checker).
   - `ferrous_db` (`src/`) — Core SQL database engine (`Database` / `Connection` / `AsyncDatabase` + `FerrousDB`).
   - `ferrous_cli` (`crates/ferrous-cli/`) — Interactive shell binary `ferrousdb`.
   - `ferrous_ffi` (`crates/ferrous-ffi/`) — Stable C-ABI (`cdylib` / `staticlib`) with `include/ferrousdb.h`.
   - `ferrous_wasm` (`crates/ferrous-wasm/`) — `wasm32-unknown-unknown` runtime and `BrowserStorageBackend` (OPFS/IndexedDB) bridge.
+  - `ferrous_mcp` (`crates/ferrous-mcp/`) — Model Context Protocol (MCP) stdio server.
+  - `ferrous_pgwire` (`crates/ferrous-pgwire/`) — PostgreSQL wire protocol v3 server.
 - **`gui/`** — crate `ferrous_gui`, binary `ferrousdb-gui` (egui/eframe). Separate `[workspace]` with its own `Cargo.lock` and `target/`.
 - **`compat/`** — SQLite 3.54.1 compatibility suite, importer, differential fuzzer, and release benchmarks. Separate `[workspace]` so bundled SQLite never enters the root lock file.
 - **`fuzz/`** — engine fuzz targets and helpers. Helpers are tested on stable Rust; targets use nightly + `cargo-fuzz`.
 
-Cargo commands at the root cover all 5 root workspace crates. After changing the public API in `src/lib.rs`, build and test `gui/`, `compat/`, and `fuzz/`.
+Cargo commands at the root cover all 7 root workspace crates. After changing the public API in `src/lib.rs`, build and test `gui/`, `compat/`, and `fuzz/`.
 
-The `version` in `Cargo.toml` (`[workspace.package]`) and `gui/Cargo.toml` must stay identical. Change it only with `make bump VERSION=0.1.0-rc.4`, which also sets the four lock files and the npm and Python packages; `make version-check` verifies them.
+The `version` in `Cargo.toml` (`[workspace.package]`) and `gui/Cargo.toml` must stay identical. Change it only with `make bump VERSION=0.1.0`, which also sets the four lock files and the npm and Python packages; `make version-check` verifies them.
 
 ## Commands
 
-Root workspace (5 crates):
+Root workspace (7 crates):
 
 ```sh
 cargo build --locked --workspace

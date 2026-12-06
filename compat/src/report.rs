@@ -94,11 +94,7 @@ fn write_hint_coverage(out: &mut String, all: &[&Checked]) {
         (total, with_hint)
     };
     let pct = |with_hint: usize, total: usize| -> usize {
-        if total == 0 {
-            100
-        } else {
-            (with_hint * 100) / total
-        }
+        (with_hint * 100).checked_div(total).unwrap_or(100)
     };
     let (unsup_total, unsup_hint) = count_kind(Kind::Unsupported);
     let (strict_total, strict_hint) = count_kind(Kind::Stricter);

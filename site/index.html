@@ -101,7 +101,7 @@ WHERE active = false;</textarea>
         <div class="actions">
           <a class="button" href="https://github.com/cleissonbarbosa/ferrousDB/releases">Download CLI or desktop app</a>
           <a href="https://github.com/cleissonbarbosa/ferrousDB/blob/main/docs/sql.md">Read the SQL docs</a>
-          <p class="release-note">Pre-release examples use <a href="https://github.com/cleissonbarbosa/ferrousDB/releases/tag/v0.1.0-rc.4">v0.1.0-rc.4</a>. APIs and the file format may change.</p>
+          <p class="release-note">Latest release: <a id="latest-release-link" href="https://github.com/cleissonbarbosa/FerrousDB/releases/latest">latest</a>. While in the <code>0.x</code> series, APIs and the file format may evolve between minor versions.</p>
         </div>
 
         <section class="native-downloads" aria-labelledby="native-title">
@@ -138,7 +138,7 @@ WHERE active = false;</textarea>
               <h4>Cargo install</h4>
               <p>Build the CLI from the <a href="https://crates.io/crates/ferrous_cli">ferrous_cli crate</a>.</p>
               <div class="install-command">
-                <pre><code>cargo install --locked ferrous_cli --version 0.1.0-rc.4</code></pre>
+                <pre><code>cargo install --locked ferrous_cli</code></pre>
                 <button type="button" class="copy-command" aria-label="Copy Cargo install command" hidden>Copy</button>
               </div>
             </article>
@@ -146,7 +146,7 @@ WHERE active = false;</textarea>
               <h4>Cargo Binstall</h4>
               <p>Get a prebuilt binary with <a href="https://github.com/cargo-bins/cargo-binstall">cargo-binstall</a>.</p>
               <div class="install-command">
-                <pre><code>cargo binstall ferrous_cli@0.1.0-rc.4</code></pre>
+                <pre><code>cargo binstall ferrous_cli</code></pre>
                 <button type="button" class="copy-command" aria-label="Copy Cargo Binstall command" hidden>Copy</button>
               </div>
             </article>
@@ -154,7 +154,7 @@ WHERE active = false;</textarea>
               <h4>Docker and GHCR</h4>
               <p>Run the <a href="https://github.com/cleissonbarbosa/ferrousDB/pkgs/container/ferrousdb">CLI image</a> on Linux amd64 or arm64 with a volume for your database.</p>
               <div class="install-command">
-                <pre><code>docker run --rm -it -v ferrousdb:/data ghcr.io/cleissonbarbosa/ferrousdb:0.1.0-rc.4 app.ferrous</code></pre>
+                <pre><code>docker run --rm -it -v ferrousdb:/data ghcr.io/cleissonbarbosa/ferrousdb app.ferrous</code></pre>
                 <button type="button" class="copy-command" aria-label="Copy Docker command" hidden>Copy</button>
               </div>
             </article>
@@ -174,7 +174,7 @@ WHERE active = false;</textarea>
               <h4>Python and PyPI</h4>
               <p>Install the <a href="https://pypi.org/project/ferrousdb/">Python bindings</a>. Build <code>ferrous_ffi</code> and set <code>FERROUS_FFI_LIB</code> to the resulting shared library. <a href="#c-library">Build the C library</a>.</p>
               <div class="install-command">
-                <pre><code>python -m pip install --pre ferrousdb</code></pre>
+                <pre><code>python -m pip install ferrousdb</code></pre>
                 <button type="button" class="copy-command" aria-label="Copy PyPI install command" hidden>Copy</button>
               </div>
             </article>
@@ -182,7 +182,7 @@ WHERE active = false;</textarea>
               <h4>Rust and crates.io</h4>
               <p>Embed the database with the <a href="https://crates.io/crates/ferrous_db">ferrous_db crate</a>.</p>
               <div class="install-command">
-                <pre><code>cargo add ferrous_db@0.1.0-rc.4</code></pre>
+                <pre><code>cargo add ferrous_db</code></pre>
                 <button type="button" class="copy-command" aria-label="Copy Rust library install command" hidden>Copy</button>
               </div>
               <details class="install-details">
@@ -202,11 +202,11 @@ WHERE active = false;</textarea>
         <div class="install-extras">
           <details class="install-details">
             <summary>Homebrew formula</summary>
-            <p>Add the <a href="https://github.com/cleissonbarbosa/ferrousDB/blob/main/packaging/homebrew/ferrousdb.rb">repository formula</a> to a local tap on Linux or macOS.</p>
+            <p>Add the <a href="https://github.com/cleissonbarbosa/FerrousDB/releases/latest/download/ferrousdb.rb">latest release formula</a> to a local tap on Linux or macOS.</p>
             <div class="install-command">
               <pre><code>brew tap-new local/ferrousdb
 mkdir -p "$(brew --repository local/ferrousdb)/Formula"
-curl -fsSL https://raw.githubusercontent.com/cleissonbarbosa/ferrousDB/main/packaging/homebrew/ferrousdb.rb -o "$(brew --repository local/ferrousdb)/Formula/ferrousdb.rb"
+curl -fsSL https://github.com/cleissonbarbosa/FerrousDB/releases/latest/download/ferrousdb.rb -o "$(brew --repository local/ferrousdb)/Formula/ferrousdb.rb"
 brew install local/ferrousdb/ferrousdb</code></pre>
               <button type="button" class="copy-command" aria-label="Copy Homebrew setup commands" hidden>Copy</button>
             </div>

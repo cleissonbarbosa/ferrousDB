@@ -5,7 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Stable C-ABI (FFI) bindings for FerrousDB"
+description = "Stable C-ABI (FFI) bindings for FerrousDB."
+readme = "../../README.md"
+keywords = ["database", "sql", "ffi", "c-api", "embedded"]
+categories = ["api-bindings", "database-implementations"]
 
 [lib]
 name = "ferrous_ffi"

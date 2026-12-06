@@ -6,6 +6,9 @@ rust-version.workspace = true
 description = "Model Context Protocol (MCP) stdio server for FerrousDB."
 license.workspace = true
 repository.workspace = true
+readme = "../../README.md"
+keywords = ["database", "sql", "mcp", "ai-agents", "embedded"]
+categories = ["database-implementations"]
 
 [dependencies]
 ferrous_db.workspace = true

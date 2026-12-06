@@ -52,6 +52,12 @@ jobs:
           restore-keys: core-${{ matrix.os }}-${{ steps.rust.outputs.version }}-
       - run: cargo build --locked
       - run: cargo test --locked
+      - name: Python bindings (ctypes + DB-API + LangGraph)
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          cargo build --locked -p ferrous_ffi
+          FERROUS_FFI_LIB="$PWD/target/debug/libferrous_ffi.so" PYTHONPATH=packaging/python \
+            python3 -m unittest discover -s packaging/python/tests -v
 
   msrv:
     name: Library, REPL and compat (minimum Rust)
@@ -201,7 +207,7 @@ jobs:
       - run: cargo audit --file fuzz/Cargo.lock
 
   fmt:
-    name: Formatting
+    name: Formatting, versions & licenses
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -212,7 +218,13 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
           rustup default stable
-      - run: cargo fmt --all --check
+      - run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path gui/Cargo.toml --check
+          cargo fmt --manifest-path compat/Cargo.toml --check
+          cargo fmt --manifest-path fuzz/Cargo.toml --check
+      - run: packaging/bump-version.sh --check
+      - run: packaging/check-licenses.sh
 
   clippy:
     name: Clippy
@@ -239,9 +251,9 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   wasm:
-    name: WebAssembly (wasm32-unknown-unknown)
+    name: WebAssembly & npm (@ferrousdb/wasm)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6.0.0
         with:
@@ -261,3 +273,6 @@ jobs:
           key: wasm-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: wasm-${{ steps.rust.outputs.version }}-
       - run: cargo build --locked --target wasm32-unknown-unknown -p ferrous_wasm
+      - run: bash packaging/npm/build.sh
+      - run: node packaging/npm/test.mjs
+      - run: node packaging/npm/test_ecosystem.mjs
