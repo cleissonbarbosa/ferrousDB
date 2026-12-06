@@ -32,26 +32,30 @@ nothing.
 - [Parser limits](#parser-limits)
 - [Error messages](#error-messages)
 - [REPL commands and where a statement ends](#repl-commands-and-where-a-statement-ends)
+- [Program output, limits, preview, restore points and branches](#program-output-limits-preview-restore-points-and-branches)
+- [Hybrid full-text and vector search (Reciprocal Rank Fusion)](#hybrid-full-text-and-vector-search-reciprocal-rank-fusion)
 
 ## Statements
 
 | Statement | Form accepted |
 |-----------|---------------|
-| Create a table | `CREATE TABLE [IF NOT EXISTS] name (column definition, ... [, table constraint, ...]) [STRICT]` |
+| Create a table | `CREATE [TEMP \| TEMPORARY] TABLE [IF NOT EXISTS] name (column definition, ... [, table constraint, ...]) [STRICT]`, `CREATE [TEMP \| TEMPORARY] TABLE [IF NOT EXISTS] name AS SELECT ...` |
 | Drop a table | `DROP TABLE [IF EXISTS] name` (`RESTRICT` is accepted; `CASCADE` is not) |
 | Change a table | `ALTER TABLE name change, ...` (see [Changing a table](#changing-a-table)) |
-| Create an index | `CREATE INDEX [IF NOT EXISTS] [name] ON table [USING BTREE \| HASH] (key [ASC \| DESC], ...) [WHERE condition]` |
+| Create an index | `CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table [USING BTREE \| HASH] (key [ASC \| DESC], ...) [WHERE condition]` |
+| Full-text / vector index | `CREATE FULLTEXT INDEX [IF NOT EXISTS] name ON table (column)`, `CREATE VECTOR INDEX [IF NOT EXISTS] name ON table (column) [USING cosine \| l2]` |
 | Drop an index | `DROP INDEX [IF EXISTS] name` |
 | Create a view | `CREATE VIEW [IF NOT EXISTS] name [(column, ...)] AS SELECT ...` (see [Views](#views)) |
 | Drop a view | `DROP VIEW [IF EXISTS] name` |
 | Create a trigger | `CREATE TRIGGER [IF NOT EXISTS] name AFTER event ON table [FOR EACH ROW] [WHEN condition] BEGIN statement; ... END` (see [Triggers](#triggers)) |
 | Drop a trigger | `DROP TRIGGER [IF EXISTS] name` |
-| Insert | `INSERT INTO table [(column, ...)] VALUES (expression, ...), (expression, ...), ...`, `INSERT INTO table DEFAULT VALUES`, `INSERT INTO table [(column, ...)] SELECT ...` |
-| Select | `SELECT [DISTINCT] item, ... [FROM table-or-view [[AS] alias] [JOIN ...]] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` |
-| Update | `UPDATE table SET column = expression, ... [WHERE ...]` |
-| Delete | `DELETE FROM table [WHERE ...]` (`DELETE table WHERE ...` is also read) |
+| Insert | `INSERT [OR IGNORE \| OR REPLACE] INTO table [(column, ...)] VALUES (...) [ON CONFLICT (...) DO NOTHING \| DO UPDATE SET ...] [RETURNING ...]`, `REPLACE INTO ...`, `INSERT INTO table DEFAULT VALUES [RETURNING ...]`, `[WITH ...] INSERT INTO table [(column, ...)] SELECT ... [RETURNING ...]` |
+| Select | `[WITH [RECURSIVE] ...] SELECT [DISTINCT] item, ... [FROM table-or-view [[AS] alias] [JOIN ...]] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` (plus `UNION` / `INTERSECT` / `EXCEPT` and `VALUES`) |
+| Update | `UPDATE table SET column = expression, ... [FROM ...] [WHERE ...] [RETURNING ...]` |
+| Delete | `DELETE FROM table [WHERE ...] [RETURNING ...]` (`DELETE table WHERE ...` is also read) |
 | Explain | `EXPLAIN QUERY PLAN SELECT ...` (see [EXPLAIN QUERY PLAN](#explain-query-plan)) |
-| Transaction | `BEGIN`, `BEGIN WORK`, `BEGIN TRANSACTION`, `START TRANSACTION`, `COMMIT`, `COMMIT WORK`, `END` (same as `COMMIT`), `ROLLBACK`, `ROLLBACK WORK`, `ROLLBACK TRANSACTION`, `SAVEPOINT name`, `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`, `RELEASE [SAVEPOINT] name` |
+| Maintenance & introspection | `ANALYZE [table]`, `VACUUM`, `SELECT * FROM sqlite_schema` (`sqlite_master`), `PRAGMA foreign_keys [= ON]`, `PRAGMA table_info(table)`, `PRAGMA index_list(table)`, `PRAGMA user_version [= n]`, `PRAGMA journal_mode`, `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, `PRAGMA audit_log` |
+| Transaction | `BEGIN [CONCURRENT \| WORK \| TRANSACTION]`, `START TRANSACTION`, `COMMIT [WORK]`, `END` (same as `COMMIT`), `ROLLBACK [WORK \| TRANSACTION]`, `SAVEPOINT name`, `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`, `RELEASE [SAVEPOINT] name` |
 
 `STRICT` is what always happens here: no column takes values of another type.
 `PRAGMA foreign_keys = ON` is accepted for the same reason, and `PRAGMA foreign_keys`
@@ -67,15 +71,12 @@ Refused, with the message in brackets:
 - `EXPLAIN` without `QUERY PLAN` (`EXPLAIN is supported only as EXPLAIN QUERY PLAN, of a
   SELECT`), and `EXPLAIN QUERY PLAN` of anything but a `SELECT` (`EXPLAIN QUERY PLAN is
   supported only of a SELECT`).
-- `PRAGMA` of anything else, and `PRAGMA foreign_keys = OFF`
+- Unsupported `PRAGMA` names, and `PRAGMA foreign_keys = OFF`
   (`PRAGMA foreign_keys = OFF, as foreign keys are always enforced, is not supported`).
 - `CREATE VIEW` with `OR REPLACE`, `MATERIALIZED`, `TEMPORARY` or `WITH CHECK OPTION`.
-- `INSERT OR IGNORE`, `INSERT OR REPLACE`, `INSERT ... ON CONFLICT` and `INSERT ... RETURNING`.
-- `CREATE TABLE ... AS SELECT`, `CREATE TABLE ... LIKE`, `OR REPLACE`, `TEMPORARY`,
-  `WITHOUT ROWID`.
+- `CREATE TABLE ... LIKE`, `CREATE OR REPLACE TABLE`, and `WITHOUT ROWID`.
 - `DROP TABLE a, b` (`DROP with several names is not supported`) and `DROP ... CASCADE`.
-- `CREATE UNIQUE INDEX` (`UNIQUE in CREATE INDEX is not supported`), `USING GIST` and
-  other index methods, and `NULLS FIRST` or `LAST` in an index.
+- `USING GIST` and other unsupported index methods, and `NULLS FIRST` or `LAST` in an index.
 - `COMMIT AND CHAIN`, `ROLLBACK AND CHAIN`.
 - Schema-qualified names (`A schema before the name of a table, as in other.x, is not
   supported`). See [Names and quotes](#names-and-quotes).
@@ -2251,12 +2252,21 @@ Dot commands (also `exit` and `quit` without the dot):
 
 | Command | Does |
 |---------|------|
-| `.help` | Prints the list of commands and the rule below. |
-| `.tables` | Lists the tables and the views, one per line. |
-| `.schema [TABLE]` | Prints the statement that creates every table, view and trigger, or one table with its triggers, or one view. |
-| `.indexes [TABLE]` | Lists the indexes as `name on table (column)`, with all their keys and their `WHERE`. |
-| `.read FILE` | Runs the statements in the file. Errors name the file and the lines. |
+| `.analyze [TABLE]` | Collects table and column statistics for the cost-based query planner. |
+| `.branch ACTION` | Manages branches: `create NAME \| list \| switch NAME \| merge NAME [--strategy fail\|ours\|theirs] [--preview] \| delete NAME`. |
+| `.checkpoint` | Flushes committed WAL frames back into the main database file. |
+| `.diff A B` | Shows schema SQL and row-level differences from branch `A` to `B`. |
 | `.exit`, `.quit`, `exit`, `quit` | Leaves the REPL. |
+| `.help` | Prints the list of commands and statement-ending rules. |
+| `.history [N]` | Shows the last `N` audited write/DDL steps (default: 20). |
+| `.import-sqlite FILE` | Imports tables, rows, indexes, views, and triggers from a SQLite 3 file. |
+| `.indexes [TABLE]` | Lists the indexes as `name on table (column)`, with all their keys and their `WHERE`. |
+| `.preview SQL` | Dry-runs `SQL` inside a savepoint and shows changes without keeping them. |
+| `.read FILE` | Runs the statements in the file. Errors name the file and the lines. |
+| `.restore ACTION` | Manages named restore points: `save NAME \| list \| undo NAME \| delete NAME`. |
+| `.schema [TABLE]` | Prints the statement that creates every table, view and trigger, or one table with its triggers, or one view. |
+| `.tables` | Lists the tables and the views, one per line. |
+| `.undo [N \| --to ID]` | Undoes the last `N` audited steps (default: 1) or rolls back before step `ID`. |
 
 ```text
 Error: unknown command '.nothing': type .help for the list
@@ -2288,8 +2298,10 @@ A statement ends with `;`. Several statements on one line are run in order.
 
 - `--json` — emits one compact JSON object per statement, dot command, or error on `stdout` in order (`kind`: `"query"`, `"affected"`, `"done"`, `"command"`, `"error"`). Every error carries a structured `Diagnostic` (`code`, `numeric_code`, `variant`, `message`, optional `location`, `hint`, and `suggestions`).
 - `--read-only` — opens the database with `OpenOptions::read_only`; the engine itself refuses mutations with `FERROUS_ERR_READONLY` (`7`).
-- `--mcp` — starts a Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdin`/`stdout` (supporting MCP revision `2026-07-28` stateless calls and legacy `initialize` handshakes) exposing `schema`, `query`, `execute`, `explain`, `preview`, `undo`, `branch`, and `diff`.
+- `--mcp` — starts a Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdin`/`stdout` (supporting MCP revision `2026-07-28` stateless calls and legacy `initialize` handshakes) exposing `schema`, `query`, `execute`, `explain`, `preview`, `history`, `undo`, `branch`, `diff`, and `merge_branch`. See [docs/agents.md](agents.md).
 - `--mcp-config <claude|codex|cursor|gemini|all>` — prints client setup snippets to `stdout` without editing external files.
+- `--pgwire <ADDR>` — serves the database over the PostgreSQL wire protocol v3 (e.g. `127.0.0.1:5432`), enforcing the same connection `ExecutionLimits`.
+- `--from-sqlite <FILE>` — imports tables, rows, indexes, views, and triggers from a SQLite 3 file directly in pure Rust before running (or exits).
 - Exit statuses: `0` success, `1` SQL/database/command/I/O error, `2` invalid CLI arguments, `101` internal panic.
 
 ### Engine-enforced execution limits
@@ -2307,8 +2319,9 @@ Any violation fails with `FerrousDBError::LimitExceeded` (`FERROUS_ERR_LIMIT`, c
 ### Preview, restore points and branches
 
 - `.preview <SQL>` (or `Connection::preview` / MCP `preview`): runs the statement inside a savepoint, records all row changes (`insert`/`update`/`delete` with old/new values) and schema changes as SQL, flags volatile functions (`RANDOM`, `CURRENT_TIMESTAMP`, etc.) via `may_differ`, and rolls back without persisting.
+- `.history [N]` and `.undo [N | --to ID]` (or `Connection::audit_history` / `undo_steps` / `undo_to` / `PRAGMA audit_log` / MCP `history` & `undo`): inspects the step-level audit trail and surgically undoes recent writes or DDL.
 - `.restore save NAME | list | undo NAME | delete NAME` (or `Connection::create_restore_point` / `restore_to` / MCP `undo`): saves and atomically restores Format v2 snapshots kept in `<db>.restore/` (or in RAM for `:memory:`). Writable MCP sessions automatically save `session_start`.
-- `.branch create|list|switch|delete NAME` and `.diff A B` (or `Connection::branch_*` / MCP `branch` & `diff`): manages isolated branches in `<db>.branches/` (recording the git commit when inside a git work tree) and diffs schema SQL + row changes by `rowid`.
+- `.branch create|list|switch|merge|delete NAME` and `.diff A B` (or `Connection::branch_*` / MCP `branch`, `diff`, `merge_branch`): manages isolated branches in `<db>.branches/` (recording the git commit when inside a git work tree), diffs schema SQL + row changes by `rowid`, and performs three-way merges with conflict strategies (`fail`, `ours`, `theirs`) and dry-run `--preview`.
 
 ## Hybrid full-text and vector search (Reciprocal Rank Fusion)
 

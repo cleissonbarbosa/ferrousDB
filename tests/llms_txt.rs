@@ -83,6 +83,9 @@ fn render_llms_txt(sql_md: &str, compat_md: &str) -> String {
 
     out.push_str("## Documentation & packaging\n\n");
     out.push_str("- [SQL Reference](docs/sql.md)\n");
+    out.push_str("- [AI Coding Agents & MCP Guide](docs/agents.md)\n");
+    out.push_str("- [Language Bindings & Clients](docs/bindings.md)\n");
+    out.push_str("- [Storage & Engine Architecture](docs/architecture.md)\n");
     out.push_str("- [SQLite Compatibility Matrix](docs/compat.md)\n");
     out.push_str("- [Agent Skill](skills/ferrousdb/SKILL.md)\n");
     out.push_str("- [C API Header](crates/ferrous-ffi/include/ferrousdb.h)\n");

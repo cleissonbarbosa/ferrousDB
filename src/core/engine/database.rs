@@ -342,7 +342,7 @@ impl Database {
         }
     }
 
-    /// Creates a [`Connection`] configured with engine-enforced [`ExecutionLimits`].
+    /// Creates a [`Connection`] configured with engine-enforced [`crate::ExecutionLimits`].
     pub fn connect_with_limits(&self, limits: crate::ExecutionLimits) -> Connection {
         Connection {
             db: Arc::clone(&self.inner),
@@ -554,17 +554,17 @@ impl Connection {
         }
     }
 
-    /// Returns the active [`ExecutionLimits`] on this connection.
+    /// Returns the active [`crate::ExecutionLimits`] on this connection.
     pub fn limits(&self) -> &crate::ExecutionLimits {
         &self.limits
     }
 
-    /// Updates the engine-enforced [`ExecutionLimits`] for subsequent statements.
+    /// Updates the engine-enforced [`crate::ExecutionLimits`] for subsequent statements.
     pub fn set_limits(&mut self, limits: crate::ExecutionLimits) {
         self.limits = limits;
     }
 
-    /// Builder-style helper to set [`ExecutionLimits`] on this connection.
+    /// Builder-style helper to set [`crate::ExecutionLimits`] on this connection.
     pub fn with_limits(mut self, limits: crate::ExecutionLimits) -> Self {
         self.limits = limits;
         self
@@ -1244,7 +1244,7 @@ impl Connection {
         Ok(cat.snapshot())
     }
 
-    /// Builds a structured [`Diagnostic`] for `err`, enriched with source
+    /// Builds a structured [`crate::Diagnostic`] for `err`, enriched with source
     /// location, actionable hint, and closest schema names.
     pub fn diagnose(&self, err: &FerrousDBError, sql: Option<&str>) -> crate::Diagnostic {
         let snap = self.schema_snapshot().ok();

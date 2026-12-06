@@ -1,7 +1,7 @@
 //! Pager, Clock-Sweep Buffer Pool, and Write Transactions with O(dirty) Savepoints.
 //!
 //! Architecture:
-//! - Clean pages are cached in [`BufferPool`] keyed by `(wal_generation, page_id, wal_frame)`.
+//! - Clean pages are cached in `BufferPool` keyed by `(wal_generation, page_id, wal_frame)`.
 //!   Because cache keys include the exact WAL generation and frame version, concurrent
 //!   readers at different snapshots share the same pool safely without ever observing
 //!   stale or future page images.

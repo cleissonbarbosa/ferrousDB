@@ -75,6 +75,9 @@
 ## Documentation & packaging
 
 - [SQL Reference](docs/sql.md)
+- [AI Coding Agents & MCP Guide](docs/agents.md)
+- [Language Bindings & Clients](docs/bindings.md)
+- [Storage & Engine Architecture](docs/architecture.md)
 - [SQLite Compatibility Matrix](docs/compat.md)
 - [Agent Skill](skills/ferrousdb/SKILL.md)
 - [C API Header](crates/ferrous-ffi/include/ferrousdb.h)

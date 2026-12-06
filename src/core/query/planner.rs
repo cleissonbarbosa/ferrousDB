@@ -127,7 +127,7 @@ impl Then {
     }
 }
 
-/// Concrete physical execution plan selected by [`CostBasedPlanner`].
+/// Concrete physical execution plan selected by `CostBasedPlanner`.
 #[derive(Debug, Clone)]
 pub enum PhysicalPlan {
     /// $O(1)$ metadata count: `SELECT COUNT(*) FROM t`.

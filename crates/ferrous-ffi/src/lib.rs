@@ -445,7 +445,7 @@ pub unsafe extern "C" fn ferrous_conn_set_limits(
     FERROUS_OK
 }
 
-/// Previews `sql` inside a savepoint and returns the JSON [`PreviewResult`], or
+/// Previews `sql` inside a savepoint and returns the JSON [`ferrous_db::PreviewResult`], or
 /// null on error (free with `ferrous_string_free`).
 ///
 /// # Safety

@@ -1,4 +1,24 @@
-//! Paged B+Tree and WAL storage engine for FerrousDB (format v2).
+//! Format v2 paged B+Tree and Write-Ahead Log (WAL) storage engine for FerrousDB.
+//!
+//! This crate implements the low-level storage primitives backing `ferrous_db`:
+//!
+//! - **[`page`] & [`checksum`]:** Fixed 4 KiB slotted pages, overflow chains,
+//!   freelist trunks, and page-ID-bound CRC-32C checksums (with optional x86
+//!   SSE4.2 acceleration).
+//! - **[`pager`] & [`wal`]:** Clock-Sweep buffer pool, binary `<db>.wal` with
+//!   chained 64-bit CRC-32C frames, multi-reader Snapshot Isolation, crash
+//!   recovery ignoring torn tails, optimistic MVCC conflict tracking,
+//!   $O(\text{dirty pages})$ savepoints, checkpointing ([`CheckpointMode`]), and
+//!   physical WAL frame export/apply ([`WalFrameRecord`]).
+//! - **[`btree`], [`record`] & [`catalog`]:** Iterative on-disk [`TableBTree`]
+//!   and [`IndexBTree`] with bidirectional cursors, zero-copy lent-row scans
+//!   ([`TableScan`], [`IndexScan`]), leaf coalescing on sparse deletes, Page 1
+//!   [`SystemCatalog`], and [`verify_physical_integrity`].
+//! - **[`vfs`], [`crypto`], [`cow`] & [`async_io`]:** Pluggable [`Vfs`]
+//!   abstraction (`OsVfs`, `MemoryVfs`, `FaultInjectVfs` for Deterministic
+//!   Simulation Testing, object-safe [`DynVfsBackend`]), transparent RFC 8439
+//!   XChaCha20-Poly1305 encryption ([`EncryptedVfs`]), Copy-on-Write branch
+//!   overlays ([`CowOverlayVfs`]), and runtime-agnostic [`AsyncVfs`].
 
 pub mod async_io;
 pub mod btree;

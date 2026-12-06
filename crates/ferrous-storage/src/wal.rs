@@ -1,7 +1,7 @@
 //! Write-Ahead Log (WAL) with multi-reader Snapshot Isolation and checkpointing.
 //!
 //! File layout (`<db>.wal`):
-//! - 32-byte [`WalHeader`]: magic, version, page_size, checkpoint_seq, salt1,
+//! - 32-byte `WalHeader`: magic, version, page_size, checkpoint_seq, salt1,
 //!   salt2, CRC-32C.
 //! - Sequential frames (`1..=N`), each `24 + page_size` bytes:
 //!   - `page_id: u32`

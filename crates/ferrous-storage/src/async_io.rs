@@ -2,7 +2,7 @@
 //! external runtime dependencies — compatible with `tokio`, `smol`, `futures`,
 //! and custom executors).
 //!
-//! [`AsyncVfs`] models non-blocking page I/O futures, and [`AsyncTaskPool`]
+//! [`AsyncVfs`] models non-blocking page I/O futures, and [`ThreadedAsyncVfs`]
 //! executes blocking storage/VFS operations on a dedicated background worker
 //! pool with genuine `Waker` notification so async tasks never stall the
 //! caller's executor thread.

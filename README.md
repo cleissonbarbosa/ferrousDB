@@ -189,10 +189,12 @@ cd gui && cargo build --release --locked      # gui/target/release/ferrousdb-gui
 
 ## Documentation
 
-- [SQL reference](docs/sql.md)
+- [SQL reference](docs/sql.md) — accepted statements, strict types, expressions, indexes, views, triggers, CLI & dot commands
+- [AI coding agents guide](docs/agents.md) — MCP server tools, `--json` NDJSON contract, `ExecutionLimits`, preview, undo, branching, and structured diagnostics
+- [Language bindings & clients](docs/bindings.md) — Rust, JavaScript/TypeScript (`@ferrousdb/wasm` & Drizzle), Python (DB-API 2.0 & LangGraph), C/C++, and PostgreSQL wire clients (`--pgwire`)
+- [Architecture](docs/architecture.md) — Format v2 storage engine, B+Trees, WAL, MVCC, encryption-at-rest, cost-based planner, FTS/HNSW search, and DST/fuzzing
 - [FerrousDB and SQLite, statement by statement](docs/compat.md)
-- [Changelog](CHANGELOG.md)
-- [Making a release](packaging/README.md)
+- [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Making a release](packaging/README.md)
 
 ## License
 
