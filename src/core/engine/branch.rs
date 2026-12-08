@@ -13,19 +13,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{
-    core::{
-        engine::{
-            database::{Connection, Database},
-            safety::{
-                datatype_to_json, now_epoch_ms, schema_diff_sql, validate_safe_name, RowChange,
-            },
-        },
-        expr::{names::sql_name, params::Param},
-        runtime::error_handling::FerrousDBError,
-        schema::{row::DataType, table::Constraint},
+use crate::core::{
+    engine::{
+        database::Connection,
+        safety::{datatype_to_json, now_epoch_ms, schema_diff_sql, validate_safe_name, RowChange},
     },
-    OpenOptions,
+    expr::{names::sql_name, params::Param},
+    runtime::error_handling::FerrousDBError,
+    schema::{row::DataType, table::Constraint},
 };
 
 /// Default name of the primary branch.
@@ -439,7 +434,7 @@ pub(crate) fn switch_branch(
     let len = if live_fp.is_some() && live_fp == target_fp {
         fs::metadata(&target_file)?.len()
     } else {
-        let target_bytes = fs::read(&target_file)?;
+        let target_bytes = conn.read_beside(&target_file)?;
         let len = target_bytes.len() as u64;
         conn.replace_database_bytes(&target_bytes)?;
         len
@@ -586,17 +581,13 @@ fn load_branch_state(
             "Branch '{name}' not found"
         )));
     }
-    load_file_state(&path)
+    load_file_state(live_conn, &path)
 }
 
-fn load_file_state(path: &Path) -> Result<LoadedBranch, FerrousDBError> {
-    let db = Database::open_with(
-        path,
-        OpenOptions {
-            read_only: true,
-            ..OpenOptions::default()
-        },
-    )?;
+/// What the branch file at `path` holds, opened as `live_conn`'s database is
+/// opened: with its key when it is encrypted.
+fn load_file_state(live_conn: &Connection, path: &Path) -> Result<LoadedBranch, FerrousDBError> {
+    let db = live_conn.open_beside(path)?;
     let conn = db.connect();
     read_connection_state(&conn)
 }
@@ -721,7 +712,7 @@ pub(crate) fn merge_branch(
     let target_state = read_connection_state(conn)?;
     let base_file = branch_base_file(&dir, source);
     let base_state = if base_file.exists() {
-        load_file_state(&base_file)?
+        load_file_state(conn, &base_file)?
     } else {
         // Fallback when merging a legacy branch created without a `.base.ferrous` ancestor.
         read_connection_state(conn)?

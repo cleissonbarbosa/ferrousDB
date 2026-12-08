@@ -849,9 +849,13 @@ impl Shell {
                             self.out.line("(no audit history)")?;
                         } else {
                             for e in entries {
+                                let transaction = match e.transaction {
+                                    Some(first) => format!(" tx=#{first}"),
+                                    None => String::new(),
+                                };
                                 self.out.line(&format!(
-                                    "#{} [{}] ({}) rows={} {}",
-                                    e.id, e.status, e.actor, e.rows_affected, e.sql
+                                    "#{} [{}] ({}) rows={}{} {}",
+                                    e.id, e.status, e.actor, e.rows_affected, transaction, e.sql
                                 ))?;
                             }
                         }

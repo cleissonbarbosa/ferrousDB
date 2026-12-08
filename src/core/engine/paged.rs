@@ -18,9 +18,9 @@ use ferrous_storage::{
     record::{get_uvarint, put_uvarint, zigzag_decode, zigzag_encode},
     verify_physical_integrity, verify_physical_integrity_of, CatalogEntry, CatalogKind,
     CheckpointMode, CheckpointStats, DbHeader, DynVfs, DynVfsBackend, EncryptedVfs, FaultInjectVfs,
-    IndexBTree, IndexScan, MemoryVfs, OpenOptions, OsVfs, PageId, PageReader, Pager,
+    IndexBTree, IndexScan, MemoryVfs, OpenFlags, OpenOptions, OsVfs, PageId, PageReader, Pager,
     PhysicalIntegrityReport, ReadView, RowId, StackKeyBuf, StorageError, StorageValue,
-    SystemCatalog, TableBTree, TableScan, WriteTx, NO_PAGE,
+    SystemCatalog, TableBTree, TableScan, Vfs, VfsFile, WriteTx, NO_PAGE,
 };
 
 use crate::core::{
@@ -322,6 +322,93 @@ impl PagedBackend {
         dump_view_bytes(&view)
     }
 
+    // -----------------------------------------------------------------------
+    // Files beside the database
+    // -----------------------------------------------------------------------
+    //
+    // A database keeps files of its own beside it: restore points, branches
+    // and the audit log. They are read and written as the database is, through
+    // its VFS, so that those of an encrypted database are encrypted with its
+    // key and can be read back with it. (`copy_to` already writes them so.)
+
+    /// Whether the database is encrypted at rest.
+    pub(crate) fn is_encrypted(&self) -> bool {
+        matches!(self, Self::OsEncrypted(_) | Self::FaultEncrypted { .. })
+    }
+
+    /// The whole of a file beside the database, as the database reads its
+    /// own file: decrypted when it is encrypted.
+    pub(crate) fn read_beside(&self, path: &Path) -> Result<Vec<u8>, FerrousDBError> {
+        let read = match self {
+            Self::OsEncrypted(p) => read_through(&**p.vfs(), path),
+            Self::Fault { pager, .. } => read_through(&**pager.vfs(), path),
+            Self::FaultEncrypted { pager, .. } => read_through(&**pager.vfs(), path),
+            Self::Os(_) | Self::Memory { .. } | Self::Custom(_) => std::fs::read(path),
+        };
+        read.map_err(|err| beside_error(err, path))
+    }
+
+    /// Writes `bytes` as the whole of a file beside the database, encrypted
+    /// when the database is.
+    pub(crate) fn write_beside(&self, path: &Path, bytes: &[u8]) -> Result<(), FerrousDBError> {
+        let written = match self {
+            Self::OsEncrypted(p) => write_through(&**p.vfs(), path, bytes),
+            Self::Fault { pager, .. } => write_through(&**pager.vfs(), path, bytes),
+            Self::FaultEncrypted { pager, .. } => write_through(&**pager.vfs(), path, bytes),
+            Self::Os(_) | Self::Memory { .. } | Self::Custom(_) => std::fs::write(path, bytes),
+        };
+        written.map_err(|err| beside_error(err, path))
+    }
+
+    /// Adds `bytes` at the end of a file beside the database, which is made
+    /// if there is none, encrypted when the database is.
+    pub(crate) fn append_beside(&self, path: &Path, bytes: &[u8]) -> Result<(), FerrousDBError> {
+        let appended = match self {
+            Self::OsEncrypted(p) => append_through(&**p.vfs(), path, bytes),
+            Self::Fault { pager, .. } => append_through(&**pager.vfs(), path, bytes),
+            Self::FaultEncrypted { pager, .. } => append_through(&**pager.vfs(), path, bytes),
+            Self::Os(_) | Self::Memory { .. } | Self::Custom(_) => {
+                use std::io::Write;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .and_then(|mut file| file.write_all(bytes))
+            }
+        };
+        appended.map_err(|err| beside_error(err, path))
+    }
+
+    /// Opens another database file beside this one, such as a branch, through
+    /// the same VFS: with the same key when this one is encrypted.
+    pub(crate) fn open_beside(
+        &self,
+        path: &Path,
+        options: OpenOptions,
+    ) -> Result<Self, FerrousDBError> {
+        let failed = |e| FerrousDBError::from_storage(e, path.display());
+        match self {
+            Self::OsEncrypted(p) => Pager::open(Arc::clone(p.vfs()), path, options)
+                .map(Self::OsEncrypted)
+                .map_err(failed),
+            Self::Fault { vfs, .. } => Pager::open(Arc::clone(vfs), path, options)
+                .map(|pager| Self::Fault {
+                    vfs: Arc::clone(vfs),
+                    pager,
+                })
+                .map_err(failed),
+            Self::FaultEncrypted { vfs, pager } => {
+                Pager::open(Arc::clone(pager.vfs()), path, options)
+                    .map(|pager| Self::FaultEncrypted {
+                        vfs: Arc::clone(vfs),
+                        pager,
+                    })
+                    .map_err(failed)
+            }
+            Self::Os(_) | Self::Memory { .. } | Self::Custom(_) => Self::open_os(path, options),
+        }
+    }
+
     pub(crate) fn cached_pages(&self) -> usize {
         match self {
             Self::Os(p) => p.cached_pages(),
@@ -401,6 +488,43 @@ impl PagedBackend {
             Self::Fault { vfs, .. } | Self::FaultEncrypted { vfs, .. } => Some(vfs),
             _ => None,
         }
+    }
+}
+
+/// The whole of the file at `path`, as `vfs` presents it.
+fn read_through<V: Vfs>(vfs: &V, path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = vfs.open(path, OpenFlags::READ_ONLY)?;
+    let len = usize::try_from(file.file_size()?).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "the file is too large")
+    })?;
+    let mut bytes = vec![0u8; len];
+    file.read_exact_at(0, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// Writes `bytes` as the whole of the file at `path` through `vfs`.
+fn write_through<V: Vfs>(vfs: &V, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let file = vfs.open(path, OpenFlags::READ_WRITE_CREATE)?;
+    file.set_len(0)?;
+    file.write_all_at(0, bytes)?;
+    file.sync_all()
+}
+
+/// Adds `bytes` at the end of the file at `path` through `vfs`.
+fn append_through<V: Vfs>(vfs: &V, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let file = vfs.open(path, OpenFlags::READ_WRITE_CREATE)?;
+    let end = file.file_size()?;
+    file.write_all_at(end, bytes)
+}
+
+/// An error reading or writing a file beside the database, which names it.
+fn beside_error(err: std::io::Error, path: &Path) -> FerrousDBError {
+    match err.kind() {
+        std::io::ErrorKind::InvalidData => FerrousDBError::CorruptDatabase {
+            path: path.display().to_string(),
+            reason: err.to_string(),
+        },
+        _ => FerrousDBError::IoError(err),
     }
 }
 

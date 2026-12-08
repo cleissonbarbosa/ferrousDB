@@ -153,6 +153,27 @@ a
 (1 row)
 ```
 
+`key`, `fulltext` and `spatial` are names of columns without quotes, as in SQLite. Followed by
+a name and a list in parentheses, they are a MySQL index inside `CREATE TABLE`, which is refused:
+an index is made with `CREATE INDEX`.
+
+```sql
+CREATE TABLE setting (key TEXT PRIMARY KEY, fulltext TEXT, spatial INT);
+INSERT INTO setting VALUES ('theme', 'dark mode', 1);
+SELECT key, fulltext, spatial FROM setting;
+CREATE TABLE m (a INT, KEY idx (a));
+```
+
+```text
+Table 'setting' created successfully
+Data inserted into table 'setting' successfully
+key   | fulltext  | spatial
+------+-----------+--------
+theme | dark mode |       1
+(1 row)
+Error: Parse error: KEY idx (a) is not supported
+```
+
 ## Types and literals
 
 | Declared type | Stored as | Notes |
@@ -2320,8 +2341,13 @@ Any violation fails with `FerrousDBError::LimitExceeded` (`FERROUS_ERR_LIMIT`, c
 
 - `.preview <SQL>` (or `Connection::preview` / MCP `preview`): runs the statement inside a savepoint, records all row changes (`insert`/`update`/`delete` with old/new values) and schema changes as SQL, flags volatile functions (`RANDOM`, `CURRENT_TIMESTAMP`, etc.) via `may_differ`, and rolls back without persisting.
 - `.history [N]` and `.undo [N | --to ID]` (or `Connection::audit_history` / `undo_steps` / `undo_to` / `PRAGMA audit_log` / MCP `history` & `undo`): inspects the step-level audit trail and surgically undoes recent writes or DDL.
+  - Prepared statements are recorded like the others.
+  - A statement inside a transaction is recorded when the transaction ends, not when it runs. Each such entry names the transaction by the id of its first step (`AuditEntry::transaction`, the last column of `PRAGMA audit_log`, ` tx=#N` in `.history`).
+  - If the transaction is committed, its statements are `ok`. If it is rolled back, or a connection closes with it open, they are `rolled_back`. A statement undone by `ROLLBACK TO` a savepoint is `rolled_back` too.
+  - A committed transaction has one restore point, on its first step, and is undone whole. `.undo --to` a later step of it fails and names the step to undo instead: `Audit step #10 ran in the transaction that begins at step #8, which is undone whole: undo step #8`.
 - `.restore save NAME | list | undo NAME | delete NAME` (or `Connection::create_restore_point` / `restore_to` / MCP `undo`): saves and atomically restores Format v2 snapshots kept in `<db>.restore/` (or in RAM for `:memory:`). Writable MCP sessions automatically save `session_start`.
 - `.branch create|list|switch|merge|delete NAME` and `.diff A B` (or `Connection::branch_*` / MCP `branch`, `diff`, `merge_branch`): manages isolated branches in `<db>.branches/` (recording the git commit when inside a git work tree), diffs schema SQL + row changes by `rowid`, and performs three-way merges with conflict strategies (`fail`, `ours`, `theirs`) and dry-run `--preview`.
+- On an encrypted database (`Database::open_encrypted`), the restore points, the branches and the audit log (`<db>.audit.jsonl`) are encrypted with the key of the database, like its WAL. An audit log written in plain text by an earlier version is read, and encrypted the next time it is written.
 
 ## Hybrid full-text and vector search (Reciprocal Rank Fusion)
 

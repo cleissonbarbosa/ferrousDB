@@ -91,6 +91,7 @@ pub use ferrous_storage::{
     PhysicalIntegrityReport, SyncMode, ThreadedAsyncVfs, Vfs, VfsFile, WalFrameRecord,
 };
 
+pub use core::engine::async_connection::AsyncConnection;
 pub use core::engine::branch::{
     BranchDiff, BranchInfo, MergeConflict, MergeReport, MergeStrategy, DEFAULT_BRANCH,
 };

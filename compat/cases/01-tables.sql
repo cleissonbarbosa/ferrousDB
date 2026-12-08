@@ -126,6 +126,12 @@ CREATE TABLE [Old Style] ([qty] INTEGER);
 INSERT INTO [Old Style] VALUES (2);
 SELECT [qty] FROM [Old Style];
 
+-- # Columns named key, fulltext and spatial
+
+CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL, fulltext TEXT, spatial INTEGER);
+INSERT INTO setting (key, value, fulltext, spatial) VALUES ('theme', 'dark', 'words', 1);
+SELECT key, value, fulltext, spatial FROM setting WHERE key = 'theme';
+
 -- # The case of names
 
 CREATE TABLE Mixed (Value INTEGER);

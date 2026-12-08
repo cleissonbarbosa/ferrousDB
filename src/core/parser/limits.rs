@@ -17,7 +17,7 @@ use sqlparser::{
     tokenizer::{Token, TokenWithLocation, Tokenizer, Word},
 };
 
-use super::dialect::{FerrousDialect, GLOB};
+use super::dialect::{column_names_not_constraints, FerrousDialect, GLOB};
 use crate::{
     core::{error_handling::FerrousDBError, params},
     DataType,
@@ -93,9 +93,10 @@ pub(crate) fn parse_tokens<T: Send>(
         )));
     }
     let dialect = FerrousDialect;
-    let tokens = Tokenizer::new(&dialect, sql)
+    let mut tokens = Tokenizer::new(&dialect, sql)
         .tokenize_with_location()
         .map_err(|err| parser_error(err.into()))?;
+    column_names_not_constraints(&mut tokens);
     let mut tokens = change(tokens)?;
     params::fill_marks(sql, &mut tokens);
     let size = measure(&tokens)?;

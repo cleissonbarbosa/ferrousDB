@@ -32,7 +32,7 @@ use sqlparser::{
     dialect::{Dialect, GenericDialect, Precedence},
     keywords::Keyword,
     parser::{Parser, ParserError},
-    tokenizer::{Token, Word},
+    tokenizer::{Token, TokenWithLocation, Word},
 };
 
 use crate::core::condition::is_condition;
@@ -301,6 +301,100 @@ impl Infix {
             Infix::IsNull { negated: false } => "ISNULL",
             Infix::IsNull { negated: true } => "NOTNULL",
         }
+    }
+}
+
+/// `KEY`, `FULLTEXT` and `SPATIAL` begin a constraint of a table in MySQL,
+/// and the parser reads them so wherever a constraint can begin: where a
+/// column begins in `CREATE TABLE`, and after `ADD` in `ALTER TABLE`. SQLite
+/// takes them for names of columns there, as in `key TEXT PRIMARY KEY`.
+///
+/// Such a word where a column can begin stops being a keyword, and so is read
+/// as a name, unless what follows it is written as MySQL writes the
+/// constraint: `KEY [name] [USING type] (columns)`, or `FULLTEXT` or `SPATIAL`
+/// followed by `KEY` or `INDEX`. That is still read as a constraint, which
+/// FerrousDB refuses. Elsewhere none of the three means anything to the parser
+/// after `(`, `,` or `ADD`, so they are read as names there anyway.
+pub(crate) fn column_names_not_constraints(tokens: &mut [TokenWithLocation]) {
+    let written: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| !matches!(token.token, Token::Whitespace(_)))
+        .map(|(at, _)| at)
+        .collect();
+    for (n, &at) in written.iter().enumerate() {
+        let keyword = match &tokens[at].token {
+            Token::Word(word)
+                if word.quote_style.is_none()
+                    && matches!(
+                        word.keyword,
+                        Keyword::KEY | Keyword::FULLTEXT | Keyword::SPATIAL
+                    ) =>
+            {
+                word.keyword
+            }
+            _ => continue,
+        };
+        let begins = match n
+            .checked_sub(1)
+            .map(|before| &tokens[written[before]].token)
+        {
+            Some(Token::LParen | Token::Comma) => true,
+            Some(Token::Word(word)) => word.keyword == Keyword::ADD,
+            _ => false,
+        };
+        let after = |k: usize| written.get(n + k).map(|&i| &tokens[i].token);
+        if !begins || is_written_as_constraint(keyword, after) {
+            continue;
+        }
+        if let Token::Word(word) = &mut tokens[at].token {
+            word.keyword = Keyword::NoKeyword;
+        }
+    }
+}
+
+/// Whether what follows `KEY`, `FULLTEXT` or `SPATIAL` (`after(1)` and on) is
+/// written as MySQL writes a constraint of a table.
+fn is_written_as_constraint<'a>(
+    keyword: Keyword,
+    after: impl Fn(usize) -> Option<&'a Token>,
+) -> bool {
+    let word = |k: usize| match after(k) {
+        Some(Token::Word(word)) => Some(word),
+        _ => None,
+    };
+    match after(1) {
+        Some(Token::LParen) => return true,
+        Some(Token::Word(_)) => {}
+        _ => return false,
+    }
+    let next = word(1).map_or(Keyword::NoKeyword, |word| word.keyword);
+    match next {
+        Keyword::USING => return true,
+        Keyword::KEY | Keyword::INDEX if keyword != Keyword::KEY => return true,
+        // What begins a constraint of the column, which then has no type.
+        Keyword::PRIMARY
+        | Keyword::NOT
+        | Keyword::NULL
+        | Keyword::UNIQUE
+        | Keyword::CHECK
+        | Keyword::DEFAULT
+        | Keyword::REFERENCES
+        | Keyword::COLLATE
+        | Keyword::GENERATED
+        | Keyword::AS
+        | Keyword::CONSTRAINT => return false,
+        _ => {}
+    }
+    // A type, or the name of the constraint. A type is followed by its size
+    // in brackets, `VARCHAR(10)`, and the name by the columns, `idx (a)`.
+    match after(2) {
+        Some(Token::LParen) => !matches!(
+            after(3),
+            Some(Token::Number(..) | Token::Minus | Token::Plus)
+        ),
+        Some(Token::Word(word)) => word.keyword == Keyword::USING,
+        _ => false,
     }
 }
 

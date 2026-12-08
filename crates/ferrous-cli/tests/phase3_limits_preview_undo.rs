@@ -352,3 +352,62 @@ fn cli_and_mcp_step_audit_history_and_surgical_undo() {
     assert!(mcp.wait().unwrap().success());
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// What runs between `BEGIN` and `COMMIT` in the shell is in its history, as
+/// one transaction, and `.undo 1` undoes the whole of it.
+#[test]
+fn a_transaction_in_the_shell_is_audited_and_undone_whole() {
+    let (_dir, db) = temp_db("audit_transaction");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
+        .arg("--json")
+        .arg(&db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for line in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT);",
+            "BEGIN;",
+            "INSERT INTO t VALUES (1, 'a');",
+            "INSERT INTO t VALUES (2, 'b');",
+            "COMMIT;",
+            ".history",
+            ".undo 1",
+            "SELECT COUNT(*) FROM t;",
+        ] {
+            writeln!(stdin, "{line}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[5]["command"], ".history");
+    let entries = lines[5]["entries"].as_array().unwrap();
+    let steps: Vec<(i64, &str, Option<i64>)> = entries
+        .iter()
+        .map(|e| {
+            (
+                e["id"].as_i64().unwrap(),
+                e["status"].as_str().unwrap(),
+                e["transaction"].as_i64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [(1, "ok", None), (2, "ok", Some(2)), (3, "ok", Some(2))]
+    );
+    assert_eq!(lines[6]["undone_step"]["id"], 2);
+    assert_eq!(lines[7]["rows"], json!([[0]]));
+}

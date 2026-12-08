@@ -259,9 +259,17 @@ pub struct AuditEntry {
     pub actor: String,
     pub sql: String,
     pub rows_affected: usize,
+    /// `"ok"`, `"error"`, `"rolled_back"` (it ran in a transaction that was
+    /// rolled back, or before a savepoint that was rolled back to), or
+    /// `"undone"`.
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore_point: Option<String>,
+    /// For a statement run in a transaction, the id of the first step of that
+    /// transaction. A transaction is undone whole, from its first step, which
+    /// holds its restore point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction: Option<u64>,
 }
 
 /// Metadata describing a saved restore point.

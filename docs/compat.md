@@ -8,14 +8,14 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Kind | Statements | What it means |
 |---|---:|---|
-| Same | 604 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
+| Same | 607 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
 | Other names | 12 | The same values, under other column names. SQLite promises names only for columns with `AS`. |
 | Not supported | 38 | SQLite runs it; FerrousDB refuses it as something it does not support. |
 | Stricter | 58 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
 | Different | 37 | Both run it, and the rows, the count or the tables after it differ. |
 | Looser | 7 | FerrousDB runs what SQLite refuses. |
 | Crashed | 0 | FerrousDB panicked. |
-| **All** | **756** | |
+| **All** | **759** | |
 
 | Refusals (SQLite ran) | Total | With hint | Coverage |
 |---|---:|---:|---:|
@@ -25,7 +25,7 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Case | Statements | Same | Not the same |
 |---|---:|---:|---:|
-| [Tables and columns](#tables-and-columns) | 69 | 50 | 19 |
+| [Tables and columns](#tables-and-columns) | 72 | 53 | 19 |
 | [Values and types](#values-and-types) | 30 | 12 | 18 |
 | [Constraints](#constraints) | 69 | 60 | 9 |
 | [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 50 | 47 | 3 |
@@ -66,6 +66,7 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | DROP TABLE | Same | 4 | 0 |
 | Names in quotes | Same | 3 | 0 |
 | Names in brackets | Not supported | 0 | 3 |
+| Columns named key, fulltext and spatial | Same | 3 | 0 |
 | The case of names | Stricter | 1 | 2 |
 
 | Line | Statement | SQLite | FerrousDB |
@@ -87,8 +88,8 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | [125](../compat/cases/01-tables.sql#L125) | `CREATE TABLE [Old Style] ([qty] INTEGER);` | `ran` | **Not supported** `Parse error: sql parser error: Expected: identifier, found: [ at Line: 1, Column: 14` |
 | [126](../compat/cases/01-tables.sql#L126) | `INSERT INTO [Old Style] VALUES (2);` | `ran, 1 row changed` | **Not supported**, after one above `Parse error: sql parser error: Expected: identifier, found: [ at Line: 1, Column: 13` |
 | [127](../compat/cases/01-tables.sql#L127) | `SELECT [qty] FROM [Old Style];` | `[qty] (2)` | **Not supported**, after one above `Parse error: sql parser error: Expected: identifier, found: [ at Line: 1, Column: 19` |
-| [133](../compat/cases/01-tables.sql#L133) | `INSERT INTO mixed VALUES (1);` | `ran, 1 row changed` | **Stricter** `Table 'mixed' not found`<br>*SQLite reads names without regard to case.* |
-| [134](../compat/cases/01-tables.sql#L134) | `SELECT VALUE FROM MIXED;` | `[Value] (1)` | **Stricter**, after one above `Table 'MIXED' not found` |
+| [139](../compat/cases/01-tables.sql#L139) | `INSERT INTO mixed VALUES (1);` | `ran, 1 row changed` | **Stricter** `Table 'mixed' not found`<br>*SQLite reads names without regard to case.* |
+| [140](../compat/cases/01-tables.sql#L140) | `SELECT VALUE FROM MIXED;` | `[Value] (1)` | **Stricter**, after one above `Table 'MIXED' not found` |
 
 ## Values and types
 

@@ -25,7 +25,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1-alpha.1"
 edition = "2021"
 # The only line of this file that starts with `rust-version = "`: the CI job
 # `msrv` reads the version from it, and a second one gives it two.
@@ -34,10 +34,10 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/cleissonbarbosa/FerrousDB"
 
 [workspace.dependencies]
-ferrous_storage = { path = "crates/ferrous-storage", version = "0.1.0" }
-ferrous_db = { path = ".", version = "0.1.0" }
-ferrous_mcp = { path = "crates/ferrous-mcp", version = "0.1.0" }
-ferrous_pgwire = { path = "crates/ferrous-pgwire", version = "0.1.0" }
+ferrous_storage = { path = "crates/ferrous-storage", version = "0.1.1-alpha.1" }
+ferrous_db = { path = ".", version = "0.1.1-alpha.1" }
+ferrous_mcp = { path = "crates/ferrous-mcp", version = "0.1.1-alpha.1" }
+ferrous_pgwire = { path = "crates/ferrous-pgwire", version = "0.1.1-alpha.1" }
 serde = { version = "1.0.204", features = ["derive"] }
 sqlparser = "0.51.0"
 thiserror = "1.0"

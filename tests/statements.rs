@@ -292,6 +292,92 @@ fn the_word_trigger_is_a_name_like_any_other() {
     }
 }
 
+/// `key`, `fulltext` and `spatial` begin a table constraint in MySQL, and the
+/// parser once read them so wherever a column could begin. SQLite takes them
+/// for names there, and so does FerrousDB, unless what follows is written as
+/// MySQL writes such a constraint, which is refused as before.
+#[test]
+fn key_fulltext_and_spatial_are_names_of_columns() {
+    let db = ferrous_db::Database::in_memory();
+    let mut conn = db.connect();
+    for sql in [
+        "CREATE TABLE setting (\n    key TEXT PRIMARY KEY,\n    value TEXT NOT NULL\n)",
+        "CREATE TABLE other (id INTEGER PRIMARY KEY, fulltext TEXT, spatial INTEGER, \
+         key VARCHAR(10) NOT NULL DEFAULT 'k' CHECK (key <> ''))",
+        "CREATE TABLE more (key INTEGER, fulltext REAL, spatial TEXT UNIQUE)",
+        "ALTER TABLE more ADD key2 TEXT",
+        "CREATE TABLE last (id INTEGER PRIMARY KEY)",
+        "ALTER TABLE last ADD key TEXT",
+        "ALTER TABLE last ADD COLUMN fulltext TEXT",
+        "INSERT INTO setting (key, value) VALUES ('a', '1'), ('b', '2')",
+        "UPDATE setting SET key = 'c' WHERE key = 'b'",
+        "CREATE INDEX setting_by_key ON setting (key)",
+        "INSERT INTO other (id, key, fulltext, spatial) VALUES (1, 'x', 'words', 7)",
+    ] {
+        conn.execute(sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+    let read = |conn: &ferrous_db::Connection| {
+        conn.query("SELECT key, value FROM setting WHERE key > 'a' OR key = 'a' ORDER BY key")
+            .unwrap()
+            .rows
+    };
+    let expected = vec![
+        vec![
+            Some(DataType::Text("a".into())),
+            Some(DataType::Text("1".into())),
+        ],
+        vec![
+            Some(DataType::Text("c".into())),
+            Some(DataType::Text("2".into())),
+        ],
+    ];
+    assert_eq!(read(&conn), expected);
+    // What the schema was saved as reads back.
+    let again = ferrous_db::Database::from_bytes(&db.to_bytes().unwrap()).unwrap();
+    assert_eq!(read(&again.connect()), expected);
+    let names = again.connect().table_schema("other").unwrap().unwrap();
+    let names: Vec<&str> = names.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "fulltext", "spatial", "key"]);
+
+    // Written as MySQL writes an index in a table, it is still refused.
+    for (sql, refusal) in [
+        (
+            "CREATE TABLE t (a INT, KEY (a))",
+            "KEY (a) is not supported",
+        ),
+        (
+            "CREATE TABLE t (a INT, KEY idx (a))",
+            "KEY idx (a) is not supported",
+        ),
+        (
+            "CREATE TABLE t (a INT, key idx USING BTREE (a))",
+            "is not supported",
+        ),
+        (
+            "CREATE TABLE t (a INT, FULLTEXT (a))",
+            "FULLTEXT (a) is not supported",
+        ),
+        (
+            "CREATE TABLE t (a INT, FULLTEXT KEY f (a))",
+            "is not supported",
+        ),
+        (
+            "CREATE TABLE t (a INT, SPATIAL INDEX s (a))",
+            "is not supported",
+        ),
+        ("ALTER TABLE setting ADD KEY k (value)", "is not supported"),
+        // A column, with a type that FerrousDB does not have.
+        (
+            "CREATE TABLE t (key DECIMAL(10, 2))",
+            "Unsupported column type 'DECIMAL(10,2)'",
+        ),
+    ] {
+        let err = conn.execute(sql).unwrap_err().to_string();
+        assert!(err.contains(refusal), "{sql}: {err}");
+    }
+}
+
 /// Each of these was once carried out as if the clause were not there.
 #[test]
 fn clauses_that_cannot_be_honoured_are_refused() {

@@ -280,3 +280,213 @@ fn restore_points_work_on_disk_and_in_memory() {
     conn.drop_restore_point("checkpoint_1").unwrap();
     assert!(conn.list_restore_points().unwrap().is_empty());
 }
+
+/// The statements of a transaction are in the audit log once it ends: as
+/// they ran when it is committed, as `rolled_back` when it is not. A
+/// transaction is undone whole, to where it began.
+#[test]
+fn the_audit_log_records_what_runs_in_transactions() {
+    let dir = TempDir::new();
+    for db in [
+        Database::in_memory(),
+        Database::open(dir.db_file()).unwrap(),
+    ] {
+        let mut conn = db.connect();
+        conn.enable_audit("agent", 10);
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        for sql in [
+            "BEGIN",
+            "INSERT INTO t VALUES (1, 'a')",
+            "INSERT INTO t VALUES (2, 'b')",
+            "COMMIT",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        conn.transaction(|tx| tx.execute("INSERT INTO t VALUES (3, 'c')"))
+            .unwrap();
+        let insert = conn.prepare("INSERT INTO t VALUES (?, ?)").unwrap();
+        conn.transaction(|tx| insert.execute_on(tx, ferrous_db::params![4, "d"]))
+            .unwrap();
+        for sql in ["BEGIN", "INSERT INTO t VALUES (9, 'z')", "ROLLBACK"] {
+            conn.execute(sql).unwrap();
+        }
+        let failed: Result<(), FerrousDBError> = conn.transaction(|tx| {
+            tx.execute("INSERT INTO t VALUES (8, 'w')")?;
+            Err(FerrousDBError::Conflict("given up".into()))
+        });
+        assert!(failed.is_err());
+        for sql in [
+            "BEGIN",
+            "INSERT INTO t VALUES (10, 'x')",
+            "SAVEPOINT s",
+            "INSERT INTO t VALUES (11, 'y')",
+            "ROLLBACK TO s",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        conn.execute("INSERT INTO t VALUES (1, 'taken')")
+            .unwrap_err();
+        conn.execute("COMMIT").unwrap();
+        insert
+            .execute_on(&mut conn, ferrous_db::params![5, "e"])
+            .unwrap();
+
+        let log: Vec<(u64, String, &str, Option<u64>, bool)> = conn
+            .audit_history(None)
+            .unwrap()
+            .iter()
+            .map(|e| {
+                let status = match e.status.as_str() {
+                    "ok" => "ok",
+                    "error" => "error",
+                    "rolled_back" => "rolled_back",
+                    other => panic!("status {other}"),
+                };
+                (
+                    e.id,
+                    e.sql.clone(),
+                    status,
+                    e.transaction,
+                    e.restore_point.is_some(),
+                )
+            })
+            .collect();
+        let expected: Vec<(u64, &str, &str, Option<u64>, bool)> = vec![
+            (
+                1,
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)",
+                "ok",
+                None,
+                true,
+            ),
+            (2, "INSERT INTO t VALUES (1, 'a')", "ok", Some(2), true),
+            (3, "INSERT INTO t VALUES (2, 'b')", "ok", Some(2), false),
+            (4, "INSERT INTO t VALUES (3, 'c')", "ok", Some(4), true),
+            (5, "INSERT INTO t VALUES (?, ?)", "ok", Some(5), true),
+            (
+                6,
+                "INSERT INTO t VALUES (9, 'z')",
+                "rolled_back",
+                Some(6),
+                false,
+            ),
+            (
+                7,
+                "INSERT INTO t VALUES (8, 'w')",
+                "rolled_back",
+                Some(7),
+                false,
+            ),
+            (8, "INSERT INTO t VALUES (10, 'x')", "ok", Some(8), true),
+            (
+                9,
+                "INSERT INTO t VALUES (11, 'y')",
+                "rolled_back",
+                Some(8),
+                false,
+            ),
+            (
+                10,
+                "INSERT INTO t VALUES (1, 'taken')",
+                "error",
+                Some(8),
+                false,
+            ),
+            (11, "INSERT INTO t VALUES (?, ?)", "ok", None, true),
+        ];
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(id, sql, status, tx, rp)| (id, sql.to_string(), status, tx, rp))
+            .collect();
+        assert_eq!(log, expected);
+
+        let ids = |conn: &ferrous_db::Connection| -> Vec<i64> {
+            conn.query("SELECT id FROM t ORDER BY id")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|row| match row[0] {
+                    Some(DataType::Integer(id)) => id,
+                    _ => panic!("{row:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(ids(&conn), [1, 2, 3, 4, 5, 10]);
+
+        // A step in the middle of a transaction is not undone alone.
+        let err = conn.undo_to(9).unwrap_err().to_string();
+        assert!(err.contains("was rolled back"), "{err}");
+        let err = conn.undo_to(10).unwrap_err().to_string();
+        assert!(err.contains("undo step #8"), "{err}");
+        let err = conn.undo_to(3).unwrap_err().to_string();
+        assert!(err.contains("step #2"), "{err}");
+        assert_eq!(ids(&conn), [1, 2, 3, 4, 5, 10]);
+
+        // The last two steps that can be undone: a statement, then a transaction.
+        assert_eq!(conn.undo_steps(1).unwrap().id, 11);
+        assert_eq!(ids(&conn), [1, 2, 3, 4, 10]);
+        assert_eq!(conn.undo_steps(1).unwrap().id, 8);
+        assert_eq!(ids(&conn), [1, 2, 3, 4]);
+        assert_eq!(conn.undo_to(2).unwrap().id, 2);
+        assert_eq!(ids(&conn), Vec::<i64>::new());
+        let statuses: Vec<String> = conn
+            .audit_history(None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.status)
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                "ok",
+                "undone",
+                "undone",
+                "undone",
+                "undone",
+                "rolled_back",
+                "rolled_back",
+                "undone",
+                "rolled_back",
+                "error",
+                "undone"
+            ]
+        );
+    }
+}
+
+/// A connection closed with a transaction open rolls it back, and the log
+/// says so: its statements are `rolled_back`, with no restore point.
+#[test]
+fn a_transaction_left_open_is_recorded_as_rolled_back() {
+    let dir = TempDir::new();
+    let db = Database::open(dir.db_file()).unwrap();
+    let mut conn = db.connect();
+    conn.enable_audit("agent", 10);
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    conn.execute("INSERT INTO t VALUES (2)").unwrap();
+    drop(conn);
+
+    let mut conn = db.connect();
+    conn.enable_audit("agent", 10);
+    let log: Vec<(u64, String, Option<u64>, bool)> = conn
+        .audit_history(None)
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.id, e.status, e.transaction, e.restore_point.is_some()))
+        .collect();
+    assert_eq!(
+        log,
+        [
+            (1, "ok".to_string(), None, true),
+            (2, "rolled_back".to_string(), Some(2), false),
+            (3, "rolled_back".to_string(), Some(2), false),
+        ]
+    );
+    let rows = conn.query("SELECT COUNT(*) FROM t").unwrap().rows;
+    assert_eq!(rows, vec![vec![Some(DataType::Integer(0))]]);
+    assert_eq!(conn.undo_steps(1).unwrap().id, 1);
+}

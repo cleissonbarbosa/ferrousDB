@@ -4,6 +4,43 @@ All notable changes to FerrousDB are documented in this file.
 
 ## Unreleased
 
+### Breaking changes
+
+- `AuditEntry` has a new public field, `transaction: Option<u64>`: code that builds one with a
+  struct literal must set it (`None` outside a transaction). It is left out of the JSON of the
+  audit log when `None`, and logs written before it read back with `None`.
+- `PRAGMA audit_log` has one more column, `transaction`, after the others.
+
+### Added
+
+- `AsyncDatabase::connect` and `connect_with_limits` give an `AsyncConnection`: one connection,
+  on a thread of its own, whose futures are `Send`. It keeps a transaction across statements
+  (`begin`, `commit`, `rollback`, `transaction`), its `ExecutionLimits` (`set_limits`), and runs
+  statements with parameters (`execute_with`, `query_with`) or any method of `Connection`
+  (`run`). A transaction left open is rolled back when it is dropped. ([#8])
+- `AsyncDatabase::execute_with` and `query_with`, for one statement with parameters. ([#8])
+- `.history` shows ` tx=#N` for a step that ran in a transaction.
+
+### Fixed
+
+- `restore_to`, `branch_switch`, `branch_diff` and `branch_merge` failed on a database opened
+  with `Database::open_encrypted`: they read the snapshots, which are encrypted, as plain bytes.
+  They now read them through the key of the database. ([#5])
+- A column named `key`, `fulltext` or `spatial` without quotes, as in
+  `CREATE TABLE t (key TEXT PRIMARY KEY)`, was read as a MySQL index and refused. It is a column
+  now, as in SQLite; `KEY name (a)` inside `CREATE TABLE` is still refused. ([#6])
+- The audit log of an encrypted database was written in plain text, statements in
+  `BEGIN ... COMMIT` were not recorded, and prepared statements were not recorded. The log is now
+  encrypted with the key of the database (a log in plain text is encrypted the next time it is
+  written). A statement in a transaction is recorded when the transaction ends: `ok` if it is
+  committed, `rolled_back` if not, or if `ROLLBACK TO` undid it. A committed transaction has one
+  restore point and is undone whole. ([#7])
+
+[#5]: https://github.com/cleissonbarbosa/ferrousDB/issues/5
+[#6]: https://github.com/cleissonbarbosa/ferrousDB/issues/6
+[#7]: https://github.com/cleissonbarbosa/ferrousDB/issues/7
+[#8]: https://github.com/cleissonbarbosa/ferrousDB/issues/8
+
 ## 0.1.0 — 2026-12-06
 
 First public release of FerrousDB, following pre-releases `0.1.0-rc.1` through `0.1.0-rc.5`.

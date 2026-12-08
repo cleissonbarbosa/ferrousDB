@@ -120,8 +120,8 @@ python3 tools/bench_gif.py target/bench.md --note "DATE, commit COMMIT, MACHINE.
 
 <!-- compat-summary:start -->
 The compatibility suite runs each of its statements in SQLite and in FerrousDB and
-compares the rows, the counts and the tables after each. It currently covers 756
-statements: 604 gave the same result and 12 more differed only in column names. 96 were
+compares the rows, the counts and the tables after each. It currently covers 759
+statements: 607 gave the same result and 12 more differed only in column names. 96 were
 refused: 38 used something FerrousDB does not support (100% with an actionable hint), and
 58 broke a rule FerrousDB is stricter about, such as storing text in an `INTEGER` column.
 37 gave another result, 7 ran in FerrousDB where SQLite refuses them, and 0 crashed.

@@ -166,8 +166,24 @@ impl Statement {
     ) -> Result<Output, FerrousDBError> {
         let values = params::values_of(params)?;
         let Some(command) = &self.command else {
-            return conn.run_command(parse_sql_with(&self.sql, &values)?);
+            return conn.run_audited(&self.sql, parse_sql_with(&self.sql, &values)?);
         };
+        if conn.audits(command) {
+            let refused = conn.limits().check_command(command).err();
+            return conn.audited(&self.sql, refused, |conn| {
+                self.run_on(conn, command, values)
+            });
+        }
+        self.run_on(conn, command, values)
+    }
+
+    /// Runs this statement, read once, with `values`.
+    fn run_on(
+        &self,
+        conn: &mut Connection,
+        command: &Arc<SQLCommand>,
+        values: Vec<Option<DataType>>,
+    ) -> Result<Output, FerrousDBError> {
         self.shape.check(values.len())?;
         if let (Some(spec), SQLCommand::SelectFrom(_)) = (&self.fast_point, command.as_ref()) {
             if let Some(rs) = conn.try_fast_point_select(spec, &values)? {

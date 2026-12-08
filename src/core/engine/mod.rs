@@ -2,6 +2,7 @@
 //! MVCC, Change Data Capture (CDC), transactions, undo, batch edits, and
 //! integrity verification.
 
+pub(crate) mod async_connection;
 pub(crate) mod branch;
 pub(crate) mod cdc;
 pub(crate) mod changes;

@@ -99,6 +99,38 @@ fn audit_log_path_for(db_path: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(os)
 }
 
+/// How many rows a statement that ran changed, or gave back.
+fn rows_of(output: &Output) -> usize {
+    match output {
+        Output::Affected { rows, .. } => *rows,
+        Output::Rows(rs) => rs.rows.len(),
+        Output::Done(_) => 0,
+    }
+}
+
+/// Whether the audit log at `path` was written in plaintext beside an
+/// encrypted database, as it was before it was encrypted: its lines are JSON,
+/// and an encrypted file begins with the mark of one.
+fn is_plaintext_audit_log(path: &Path) -> bool {
+    use std::io::Read;
+    let mut first = [0u8; 1];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut first))
+        .is_ok_and(|()| first[0] == b'{')
+}
+
+/// The lines of the audit log that hold `entries`.
+fn audit_lines(entries: &[crate::AuditEntry]) -> String {
+    let mut text = String::new();
+    for entry in entries {
+        if let Ok(line) = serde_json::to_string(entry) {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    text
+}
+
 fn is_mutating_command(command: &SQLCommand) -> bool {
     matches!(
         command,
@@ -464,11 +496,42 @@ impl AsyncDatabase {
         }
     }
 
-    /// Executes a SQL statement asynchronously on a background I/O worker.
+    /// Opens an [`AsyncConnection`](crate::AsyncConnection): a session that
+    /// lasts across `.await`s, for transactions that span statements, on a
+    /// thread of its own.
+    pub fn connect(&self) -> Result<crate::AsyncConnection, FerrousDBError> {
+        crate::AsyncConnection::open(self.db.clone(), crate::ExecutionLimits::default())
+    }
+
+    /// Opens an [`AsyncConnection`](crate::AsyncConnection) whose statements
+    /// the engine holds to `limits`.
+    pub fn connect_with_limits(
+        &self,
+        limits: crate::ExecutionLimits,
+    ) -> Result<crate::AsyncConnection, FerrousDBError> {
+        crate::AsyncConnection::open(self.db.clone(), limits)
+    }
+
+    /// Executes a SQL statement asynchronously on a background I/O worker,
+    /// on a connection of its own: a transaction cannot span two calls (use
+    /// [`AsyncDatabase::connect`] for that).
     pub async fn execute(&self, sql: impl Into<String>) -> Result<Output, FerrousDBError> {
         let db = self.db.clone();
         let sql = sql.into();
         ferrous_storage::spawn_blocking_future(move || db.connect().execute(&sql)).await
+    }
+
+    /// [`AsyncDatabase::execute`] with values for the parameters of `sql`,
+    /// `?` and `?1`.
+    pub fn execute_with<P: Into<Param>>(
+        &self,
+        sql: impl Into<String>,
+        values: impl IntoIterator<Item = P>,
+    ) -> impl std::future::Future<Output = Result<Output, FerrousDBError>> + Send + 'static {
+        let db = self.db.clone();
+        let sql = sql.into();
+        let values: Vec<Param> = values.into_iter().map(Into::into).collect();
+        ferrous_storage::spawn_blocking_future(move || db.connect().execute_with(&sql, values))
     }
 
     /// Runs a read-only `SELECT` query asynchronously without blocking writers.
@@ -476,6 +539,18 @@ impl AsyncDatabase {
         let db = self.db.clone();
         let sql = sql.into();
         ferrous_storage::spawn_blocking_future(move || db.connect().query(&sql)).await
+    }
+
+    /// [`AsyncDatabase::query`] with values for the parameters of `sql`.
+    pub fn query_with<P: Into<Param>>(
+        &self,
+        sql: impl Into<String>,
+        values: impl IntoIterator<Item = P>,
+    ) -> impl std::future::Future<Output = Result<ResultSet, FerrousDBError>> + Send + 'static {
+        let db = self.db.clone();
+        let sql = sql.into();
+        let values: Vec<Param> = values.into_iter().map(Into::into).collect();
+        ferrous_storage::spawn_blocking_future(move || db.connect().query_with(&sql, values))
     }
 
     /// Checkpoints WAL frames asynchronously.
@@ -504,11 +579,35 @@ enum TxOrigin {
     Savepoint,
 }
 
+/// How a statement that is audited in a transaction went, as far as it is
+/// known before the transaction ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingStatus {
+    Ok,
+    Error,
+    /// Undone by a `ROLLBACK TO` a savepoint made before it.
+    RolledBack,
+}
+
+/// A statement audited in a transaction, which is written to the audit log
+/// when the transaction ends: with what it did if it is committed.
+struct PendingAudit {
+    actor: String,
+    sql: String,
+    rows_affected: usize,
+    status: PendingStatus,
+    timestamp_ms: u64,
+}
+
 struct ActiveTx {
     tx: PagedWriteTx,
     catalog: CatalogState,
     origin: TxOrigin,
-    savepoints: Vec<(String, CatalogState, usize)>,
+    /// Each savepoint with the catalog, the number of CDC events and the
+    /// number of audited statements there were when it was made.
+    savepoints: Vec<(String, CatalogState, usize, usize)>,
+    /// The statements audited so far in this transaction.
+    audit: Vec<PendingAudit>,
     pending_cdc: Vec<CdcEvent>,
     schema_changed: bool,
     stmt_rows_changed: usize,
@@ -538,7 +637,7 @@ pub struct Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.active_tx = None;
+        self.rollback_active_tx();
         let temps = std::mem::take(&mut self.temp_tables);
         for name in temps {
             let _ = self.exec_drop_table(name, true);
@@ -606,9 +705,10 @@ impl Connection {
             ));
         }
         let entries = self.read_audit_entries()?;
+        // A step that holds a restore point: a statement, or a transaction.
         let undoable: Vec<&crate::AuditEntry> = entries
             .iter()
-            .filter(|e| e.status == "ok" && e.restore_point.is_some())
+            .filter(|e| e.restore_point.is_some())
             .collect();
         if undoable.len() < steps {
             return Err(FerrousDBError::ParseError(format!(
@@ -622,6 +722,9 @@ impl Connection {
 
     /// Restores the database to the state immediately before audited step `step_id`,
     /// marking `step_id` and any subsequent steps as `"undone"`.
+    ///
+    /// A transaction is undone whole: `step_id` is then its first step, the
+    /// one that holds its restore point.
     pub fn undo_to(&mut self, step_id: u64) -> Result<crate::AuditEntry, FerrousDBError> {
         let mut entries = self.read_audit_entries()?;
         let Some(pos) = entries.iter().position(|e| e.id == step_id) else {
@@ -631,8 +734,17 @@ impl Connection {
         };
         let target = entries[pos].clone();
         let Some(rp_name) = target.restore_point.clone() else {
+            let why = match (target.status.as_str(), target.transaction) {
+                ("undone", _) => "is undone already".to_string(),
+                ("rolled_back", _) => "was rolled back and changed nothing".to_string(),
+                (_, Some(first)) if first != step_id => format!(
+                    "ran in the transaction that begins at step #{first}, which is undone \
+                     whole: undo step #{first}"
+                ),
+                _ => "has no restore point snapshot".to_string(),
+            };
             return Err(FerrousDBError::ParseError(format!(
-                "Audit step #{step_id} has no restore point snapshot"
+                "Audit step #{step_id} {why}"
             )));
         };
         self.restore_to(&rp_name)?;
@@ -640,9 +752,9 @@ impl Connection {
         for entry in entries.iter_mut().skip(pos) {
             if entry.status == "ok" {
                 entry.status = "undone".to_string();
-                if let Some(rp) = entry.restore_point.take() {
-                    let _ = self.drop_restore_point(&rp);
-                }
+            }
+            if let Some(rp) = entry.restore_point.take() {
+                let _ = self.drop_restore_point(&rp);
             }
         }
         self.write_audit_entries(&entries)?;
@@ -650,61 +762,78 @@ impl Connection {
     }
 
     fn read_audit_entries(&self) -> Result<Vec<crate::AuditEntry>, FerrousDBError> {
-        if let Some(db_path) = self.path() {
-            let log_path = audit_log_path_for(db_path);
-            if !log_path.exists() {
-                return Ok(Vec::new());
-            }
-            let text = std::fs::read_to_string(&log_path)?;
-            let mut out = Vec::new();
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                if let Ok(entry) = serde_json::from_str::<crate::AuditEntry>(line) {
-                    out.push(entry);
-                }
-            }
-            Ok(out)
-        } else {
-            Ok(self.db.memory_audit_log.read().unwrap().clone())
+        let Some(db_path) = self.path() else {
+            return Ok(self.db.memory_audit_log.read().unwrap().clone());
+        };
+        let log_path = audit_log_path_for(db_path);
+        if !log_path.exists() {
+            return Ok(Vec::new());
         }
+        // The log of an encrypted database is encrypted with it, unless it
+        // was written before it was, in plaintext: that is read as it is, and
+        // encrypted the next time the log is written.
+        let bytes = if self.db.backend.is_encrypted() && is_plaintext_audit_log(&log_path) {
+            std::fs::read(&log_path)?
+        } else {
+            self.db.backend.read_beside(&log_path)?
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<crate::AuditEntry>(line) {
+                out.push(entry);
+            }
+        }
+        Ok(out)
     }
 
     fn write_audit_entries(&self, entries: &[crate::AuditEntry]) -> Result<(), FerrousDBError> {
-        if let Some(db_path) = self.path() {
-            let log_path = audit_log_path_for(db_path);
-            let mut buf = String::new();
-            for entry in entries {
-                if let Ok(line) = serde_json::to_string(entry) {
-                    buf.push_str(&line);
-                    buf.push('\n');
-                }
-            }
-            std::fs::write(&log_path, buf)?;
-        } else {
+        let Some(db_path) = self.path() else {
             *self.db.memory_audit_log.write().unwrap() = entries.to_vec();
+            return Ok(());
+        };
+        let log_path = audit_log_path_for(db_path);
+        let text = audit_lines(entries);
+        if self.db.backend.is_encrypted() && is_plaintext_audit_log(&log_path) {
+            // Encrypted beside the plaintext one, which it then replaces.
+            let mut fresh = log_path.as_os_str().to_os_string();
+            fresh.push(".new");
+            let fresh = std::path::PathBuf::from(fresh);
+            let _ = std::fs::remove_file(&fresh);
+            self.db.backend.write_beside(&fresh, text.as_bytes())?;
+            std::fs::rename(&fresh, &log_path)?;
+            return Ok(());
         }
-        Ok(())
+        self.db.backend.write_beside(&log_path, text.as_bytes())
     }
 
-    fn append_audit_entry(&self, entry: crate::AuditEntry) {
-        if let Some(db_path) = self.path() {
-            let log_path = audit_log_path_for(db_path);
-            if let Ok(line) = serde_json::to_string(&entry) {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&log_path)
-                {
-                    let _ = writeln!(f, "{line}");
-                }
+    /// Adds `entries` at the end of the audit log. A log that cannot be
+    /// written does not fail the statement that was recorded.
+    fn append_audit_entries(&self, entries: &[crate::AuditEntry]) {
+        let Some(db_path) = self.path() else {
+            self.db
+                .memory_audit_log
+                .write()
+                .unwrap()
+                .extend_from_slice(entries);
+            return;
+        };
+        let log_path = audit_log_path_for(db_path);
+        if self.db.backend.is_encrypted() && is_plaintext_audit_log(&log_path) {
+            if let Ok(mut all) = self.read_audit_entries() {
+                all.extend_from_slice(entries);
+                let _ = self.write_audit_entries(&all);
             }
-        } else {
-            self.db.memory_audit_log.write().unwrap().push(entry);
+            return;
         }
+        let _ = self
+            .db
+            .backend
+            .append_beside(&log_path, audit_lines(entries).as_bytes());
     }
 
     fn prune_step_snapshots(&self) {
@@ -717,7 +846,7 @@ impl Connection {
         let with_rp: Vec<usize> = entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.status == "ok" && e.restore_point.is_some())
+            .filter(|(_, e)| e.restore_point.is_some())
             .map(|(i, _)| i)
             .collect();
         if with_rp.len() <= self.audit_max_steps {
@@ -732,38 +861,84 @@ impl Connection {
         let _ = self.write_audit_entries(&entries);
     }
 
-    fn run_audited(&mut self, sql: &str, command: SQLCommand) -> Result<Output, FerrousDBError> {
-        let Some(actor) = self.audit_actor.clone() else {
-            return self.run_command(command);
-        };
-        if self.capture_events || self.active_tx.is_some() || !is_mutating_command(&command) {
+    /// Runs `command`, the statement `sql`, and records it in the audit log
+    /// when the connection audits it.
+    pub(crate) fn run_audited(
+        &mut self,
+        sql: &str,
+        command: SQLCommand,
+    ) -> Result<Output, FerrousDBError> {
+        if !self.audits(&command) {
             return self.run_command(command);
         }
+        let refused = self.limits.check_command(&command).err();
+        self.audited(sql, refused, move |conn| conn.run_command(command))
+    }
 
-        // Check connection limits up front so refused statements never take a snapshot.
-        if let Err(err) = self.limits.check_command(&command) {
-            let next_id = self
-                .read_audit_entries()
-                .ok()
-                .and_then(|v| v.last().map(|e| e.id + 1))
-                .unwrap_or(1);
-            self.append_audit_entry(crate::AuditEntry {
-                id: next_id,
-                timestamp_ms: crate::core::engine::safety::now_epoch_ms(),
-                actor,
-                sql: sql.to_string(),
-                rows_affected: 0,
-                status: "error".to_string(),
-                restore_point: None,
-            });
+    /// Whether running `command` is recorded in the audit log: when the
+    /// audit is on, it changes the database, and it is not a preview.
+    pub(crate) fn audits(&self, command: &SQLCommand) -> bool {
+        self.audit_actor.is_some() && !self.capture_events && is_mutating_command(command)
+    }
+
+    /// Records the statement `sql`, which [`Connection::audits`], in the
+    /// audit log, around `run`, which runs it. `refused` is the error of the
+    /// connection's limits, if they refuse it: then it is not run.
+    ///
+    /// Outside a transaction it is recorded at once, with a restore point of
+    /// the state before it. In a transaction it is kept until the
+    /// transaction ends ([`Connection::commit_active_tx`]).
+    pub(crate) fn audited(
+        &mut self,
+        sql: &str,
+        refused: Option<FerrousDBError>,
+        run: impl FnOnce(&mut Connection) -> Result<Output, FerrousDBError>,
+    ) -> Result<Output, FerrousDBError> {
+        let Some(actor) = self.audit_actor.clone() else {
+            return match refused {
+                Some(err) => Err(err),
+                None => run(self),
+            };
+        };
+        if self.active_tx.is_some() {
+            let timestamp_ms = crate::core::engine::safety::now_epoch_ms();
+            let result = match refused {
+                Some(err) => Err(err),
+                None => run(self),
+            };
+            if let Some(active) = self.active_tx.as_mut() {
+                let (rows_affected, status) = match &result {
+                    Ok(out) => (rows_of(out), PendingStatus::Ok),
+                    Err(_) => (0, PendingStatus::Error),
+                };
+                active.audit.push(PendingAudit {
+                    actor,
+                    sql: sql.to_string(),
+                    rows_affected,
+                    status,
+                    timestamp_ms,
+                });
+            }
+            return result;
+        }
+
+        let next_id = self.next_audit_id();
+        let entry = |rows_affected, status: &str, restore_point| crate::AuditEntry {
+            id: next_id,
+            timestamp_ms: crate::core::engine::safety::now_epoch_ms(),
+            actor: actor.clone(),
+            sql: sql.to_string(),
+            rows_affected,
+            status: status.to_string(),
+            restore_point,
+            transaction: None,
+        };
+        // A statement that the limits refuse never takes a snapshot.
+        if let Some(err) = refused {
+            self.append_audit_entries(&[entry(0, "error", None)]);
             return Err(err);
         }
 
-        let next_id = self
-            .read_audit_entries()
-            .ok()
-            .and_then(|v| v.last().map(|e| e.id + 1))
-            .unwrap_or(1);
         let rp_name = if self.audit_max_steps > 0 {
             let name = format!("_step_{next_id}");
             if self.create_restore_point(&name).is_ok() {
@@ -775,41 +950,28 @@ impl Connection {
             None
         };
 
-        let result = self.run_command(command);
+        let result = run(self);
         match &result {
             Ok(out) => {
-                let rows_affected = match out {
-                    Output::Affected { rows, .. } => *rows,
-                    Output::Rows(rs) => rs.rows.len(),
-                    Output::Done(_) => 0,
-                };
-                self.append_audit_entry(crate::AuditEntry {
-                    id: next_id,
-                    timestamp_ms: crate::core::engine::safety::now_epoch_ms(),
-                    actor,
-                    sql: sql.to_string(),
-                    rows_affected,
-                    status: "ok".to_string(),
-                    restore_point: rp_name,
-                });
+                self.append_audit_entries(&[entry(rows_of(out), "ok", rp_name)]);
                 self.prune_step_snapshots();
             }
             Err(_) => {
                 if let Some(rp) = rp_name {
                     let _ = self.drop_restore_point(&rp);
                 }
-                self.append_audit_entry(crate::AuditEntry {
-                    id: next_id,
-                    timestamp_ms: crate::core::engine::safety::now_epoch_ms(),
-                    actor,
-                    sql: sql.to_string(),
-                    rows_affected: 0,
-                    status: "error".to_string(),
-                    restore_point: None,
-                });
+                self.append_audit_entries(&[entry(0, "error", None)]);
             }
         }
         result
+    }
+
+    /// The id that the next step recorded in the audit log is given.
+    fn next_audit_id(&self) -> u64 {
+        self.read_audit_entries()
+            .ok()
+            .and_then(|v| v.last().map(|e| e.id + 1))
+            .unwrap_or(1)
     }
 
     fn should_record_events(&self) -> bool {
@@ -911,6 +1073,7 @@ impl Connection {
             catalog,
             origin: TxOrigin::Begin,
             savepoints: Vec::new(),
+            audit: Vec::new(),
             pending_cdc: Vec::new(),
             schema_changed: false,
             stmt_rows_changed: 0,
@@ -962,7 +1125,7 @@ impl Connection {
         let cdc_len = active.pending_cdc.len();
         active
             .savepoints
-            .push((name, active.catalog.clone(), cdc_len));
+            .push((name, active.catalog.clone(), cdc_len, active.audit.len()));
         Ok(())
     }
 
@@ -975,12 +1138,17 @@ impl Connection {
         let pos = active
             .savepoints
             .iter()
-            .rposition(|(n, _, _)| n.eq_ignore_ascii_case(name))
+            .rposition(|(n, _, _, _)| n.eq_ignore_ascii_case(name))
             .ok_or_else(|| FerrousDBError::ParseError(format!("No savepoint named '{name}'")))?;
         active.tx.rollback_to(name)?;
         active.savepoints.truncate(pos + 1);
         active.catalog = active.savepoints[pos].1.clone();
         active.pending_cdc.truncate(active.savepoints[pos].2);
+        for undone in active.audit.iter_mut().skip(active.savepoints[pos].3) {
+            if undone.status == PendingStatus::Ok {
+                undone.status = PendingStatus::RolledBack;
+            }
+        }
         Ok(())
     }
 
@@ -993,7 +1161,7 @@ impl Connection {
         let pos = active
             .savepoints
             .iter()
-            .rposition(|(n, _, _)| n.eq_ignore_ascii_case(name))
+            .rposition(|(n, _, _, _)| n.eq_ignore_ascii_case(name))
             .ok_or_else(|| FerrousDBError::ParseError(format!("No savepoint named '{name}'")))?;
         active.tx.release(name)?;
         active.savepoints.truncate(pos);
@@ -1016,6 +1184,7 @@ impl Connection {
             catalog,
             origin,
             savepoints: Vec::new(),
+            audit: Vec::new(),
             pending_cdc: Vec::new(),
             schema_changed: false,
             stmt_rows_changed: 0,
@@ -1036,7 +1205,100 @@ impl Connection {
         }
     }
 
+    /// Commits the open transaction, and writes the statements audited in it
+    /// to the audit log: as they ran when it is committed, with the restore
+    /// point of the state before it on the first, and as rolled back when it
+    /// cannot be.
     fn commit_active_tx(&mut self) -> Result<(), FerrousDBError> {
+        let audit = match self.active_tx.as_mut() {
+            Some(active) => std::mem::take(&mut active.audit),
+            None => Vec::new(),
+        };
+        if audit.is_empty() {
+            return self.commit_tx_pages();
+        }
+        let first_id = self.next_audit_id();
+        // What is committed now is the state before the transaction: what
+        // it changed is seen only by itself until it is committed.
+        let restore_point = (self.audit_max_steps > 0
+            && audit.iter().any(|step| step.status == PendingStatus::Ok))
+        .then(|| format!("_step_{first_id}"))
+        .filter(|name| self.save_committed_state(name).is_ok());
+        let committed = self.commit_tx_pages();
+        match (&committed, self.active_tx.as_mut()) {
+            // Still open: it can be committed or rolled back later.
+            (Err(_), Some(active)) => {
+                active.audit = audit;
+                if let Some(name) = restore_point {
+                    let _ = self.drop_restore_point(&name);
+                }
+            }
+            (Err(_), None) => {
+                if let Some(name) = restore_point {
+                    let _ = self.drop_restore_point(&name);
+                }
+                self.record_transaction(first_id, audit, false, None);
+            }
+            (Ok(()), _) => self.record_transaction(first_id, audit, true, restore_point),
+        }
+        committed
+    }
+
+    /// Writes the statements audited in a transaction that has ended to the
+    /// audit log, from `first_id` on.
+    fn record_transaction(
+        &self,
+        first_id: u64,
+        audit: Vec<PendingAudit>,
+        committed: bool,
+        restore_point: Option<String>,
+    ) {
+        let mut restore_point = restore_point;
+        let entries = audit.into_iter().zip(first_id..).map(|(step, id)| {
+            let status = match step.status {
+                PendingStatus::Ok if committed => "ok",
+                PendingStatus::Ok | PendingStatus::RolledBack => "rolled_back",
+                PendingStatus::Error => "error",
+            };
+            crate::AuditEntry {
+                id,
+                timestamp_ms: step.timestamp_ms,
+                actor: step.actor,
+                sql: step.sql,
+                rows_affected: step.rows_affected,
+                status: status.to_string(),
+                restore_point: restore_point.take(),
+                transaction: Some(first_id),
+            }
+        });
+        let entries: Vec<crate::AuditEntry> = entries.collect();
+        self.append_audit_entries(&entries);
+        self.prune_step_snapshots();
+    }
+
+    /// Keeps the state that is committed now as the restore point `name`,
+    /// from a snapshot that a reader would see, so that it can be made while
+    /// this connection's transaction is open.
+    fn save_committed_state(&self, name: &str) -> Result<(), FerrousDBError> {
+        let bytes = self.db.backend.to_bytes()?;
+        if let Some(db_path) = self.path() {
+            let dir = restore_dir_for(db_path);
+            std::fs::create_dir_all(&dir)?;
+            self.db
+                .backend
+                .write_beside(&dir.join(format!("{name}.ferrous")), &bytes)
+        } else {
+            let created_at_ms = crate::core::engine::safety::now_epoch_ms();
+            self.db
+                .memory_restore_points
+                .write()
+                .unwrap()
+                .insert(name.to_string(), (created_at_ms, bytes));
+            Ok(())
+        }
+    }
+
+    fn commit_tx_pages(&mut self) -> Result<(), FerrousDBError> {
         let mut active = self.active_tx.take().ok_or_else(|| {
             FerrousDBError::ParseError("There is no transaction to COMMIT".to_string())
         })?;
@@ -1135,7 +1397,12 @@ impl Connection {
 
     fn rollback_active_tx(&mut self) {
         if let Some(active) = self.active_tx.take() {
-            active.tx.rollback();
+            let ActiveTx { tx, audit, .. } = active;
+            tx.rollback();
+            if !audit.is_empty() {
+                let first_id = self.next_audit_id();
+                self.record_transaction(first_id, audit, false, None);
+            }
         }
     }
 
@@ -1212,6 +1479,7 @@ impl Connection {
                 catalog,
                 origin: TxOrigin::Scoped,
                 savepoints: Vec::new(),
+                audit: Vec::new(),
                 pending_cdc: Vec::new(),
                 schema_changed: false,
                 stmt_rows_changed: 0,
@@ -1321,6 +1589,7 @@ impl Connection {
                 catalog,
                 origin: TxOrigin::Scoped,
                 savepoints: Vec::new(),
+                audit: Vec::new(),
                 pending_cdc: Vec::new(),
                 schema_changed: false,
                 stmt_rows_changed: 0,
@@ -1423,7 +1692,7 @@ impl Connection {
                     "Restore point '{name}' not found"
                 )));
             }
-            std::fs::read(&snap_path)?
+            self.db.backend.read_beside(&snap_path)?
         } else {
             self.db
                 .memory_restore_points
@@ -1519,6 +1788,22 @@ impl Connection {
         self.db.backend.replace_from_bytes(bytes)?;
         self.db.invalidate_catalog_cache();
         Ok(())
+    }
+
+    /// The bytes of a database file kept beside this one (a branch), as this
+    /// database reads its own: decrypted when it is encrypted.
+    pub(crate) fn read_beside(&self, path: &Path) -> Result<Vec<u8>, FerrousDBError> {
+        self.db.backend.read_beside(path)
+    }
+
+    /// Opens a database file kept beside this one (a branch) to be read, with
+    /// this database's key when it is encrypted.
+    pub(crate) fn open_beside(&self, path: &Path) -> Result<Database, FerrousDBError> {
+        let options = OpenOptions {
+            read_only: true,
+            ..OpenOptions::default()
+        };
+        Database::from_backend(self.db.backend.open_beside(path, options)?)
     }
 
     // -----------------------------------------------------------------------
@@ -3793,6 +4078,7 @@ impl Connection {
                             Some(DataType::Integer(e.rows_affected as i64)),
                             Some(DataType::Text(e.status)),
                             e.restore_point.map(DataType::Text),
+                            e.transaction.map(|first| DataType::Integer(first as i64)),
                         ]
                     })
                     .collect();
@@ -3805,6 +4091,7 @@ impl Connection {
                         "rows_affected".into(),
                         "status".into(),
                         "restore_point".into(),
+                        "transaction".into(),
                     ],
                     rows,
                 }))

@@ -88,7 +88,15 @@ conn.branch_delete("exp")?;
 - **Optimistic MVCC:** Call `conn.begin_concurrent()?` (or execute `BEGIN CONCURRENT`) for concurrent writers using First-Committer-Wins page and table-version conflict detection (`FerrousDBError::Conflict`).
 - **Change Data Capture (CDC):** Call `db.subscribe_cdc()` or `db.subscribe_cdc_bounded(1024)` to stream committed `CdcEvent`s (`Insert`, `Update`, `Delete`, `Ddl`, `Commit`).
 - **WAL Frame Replication:** Export committed frames with `db.export_wal_frames_since(seq)` and apply them to a replica with `replica.apply_wal_frames(&frames)`.
-- **Async API:** Convert any `Database` via `let async_db = db.into_async();` (runtime-agnostic futures powered by a bounded I/O worker pool).
+- **Async API:** Convert any `Database` via `let async_db = db.into_async();` (runtime-agnostic futures powered by a bounded I/O worker pool). `async_db.execute(sql)`, `execute_with(sql, params)`, `query(sql)` and `query_with(sql, params)` each run on a connection of their own, so a transaction does not outlive one call. For a transaction, limits or several statements on one connection, take an `AsyncConnection`:
+  ```rust
+  let conn = async_db.connect_with_limits(ExecutionLimits::default())?; // or async_db.connect()?
+  conn.begin().await?;
+  conn.execute_with("INSERT INTO t (id, name) VALUES (?, ?)", [Param::from(1), Param::from("a")]).await?;
+  conn.commit().await?;
+  let n = conn.run(|c| c.query("SELECT COUNT(*) FROM t")).await?;
+  ```
+  An `AsyncConnection` runs its statements in order on a thread of its own; its futures are `Send`, and a transaction left open is rolled back when it is dropped.
 - **Hybrid Search (BM25 + HNSW):** See [examples/hybrid_search.rs](../examples/hybrid_search.rs) for `CREATE FULLTEXT INDEX`, `CREATE VECTOR INDEX`, and `Connection::hybrid_search(...)`.
 
 ---
