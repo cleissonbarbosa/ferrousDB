@@ -296,10 +296,20 @@ pub fn open(path: &Path) -> Result<FerrousDB, String> {
     }
     let mut file = File::open(path).map_err(explain)?;
     let mut start = [0; 16];
-    if file.read_exact(&mut start).is_ok() && &start == b"SQLite format 3\0" {
+    let read = file.read_exact(&mut start).is_ok();
+    if read && &start == b"SQLite format 3\0" {
         return Err(tr!(
             "Este arquivo é um banco SQLite. Aqui só abrem bancos criados pelo FerrousDB.",
             "This file is a SQLite database. Only databases created by FerrousDB open here."
+        )
+        .to_string());
+    }
+    // How a file written with `Database::open_encrypted` starts. Without its
+    // key the engine can only call it damaged.
+    if read && start.starts_with(b"FeENC001") {
+        return Err(tr!(
+            "Este banco está criptografado, e este programa ainda não abre bancos criptografados. Ele só abre com a sua chave, pela biblioteca do FerrousDB.",
+            "This database is encrypted, and this program does not open encrypted databases yet. It opens only with its key, through the FerrousDB library."
         )
         .to_string());
     }
@@ -1517,6 +1527,41 @@ mod tests {
         assert!(say(&dir).contains("pasta"));
         #[cfg(unix)]
         assert!(say(Path::new("/dev/null")).contains("não é um arquivo comum"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_encrypted_database_is_called_encrypted_and_left_alone() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrous-gui-encrypted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cofre.ferrous");
+        {
+            let db = ferrous_db::Database::open_encrypted(&path, [0x42; 32]).unwrap();
+            let mut conn = db.connect();
+            conn.execute("CREATE TABLE t (a INTEGER)").unwrap();
+            conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        }
+        // Every file in the directory, with what is in it.
+        let files = || {
+            let mut files: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    let bytes = std::fs::read(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let before = files();
+        let (_, bytes) = before.iter().find(|(file, _)| *file == path).unwrap();
+        assert!(bytes.starts_with(b"FeENC001"));
+
+        let said = open(&path).err().unwrap();
+        assert!(said.contains("está criptografado"), "{said}");
+        assert_eq!(files(), before);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

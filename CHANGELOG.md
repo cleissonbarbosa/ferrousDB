@@ -35,6 +35,8 @@ All notable changes to FerrousDB are documented in this file.
   written). A statement in a transaction is recorded when the transaction ends: `ok` if it is
   committed, `rolled_back` if not, or if `ROLLBACK TO` undid it. A committed transaction has one
   restore point and is undone whole. ([#7])
+- The desktop app called an encrypted database "not a FerrousDB database, or damaged". It now
+  says the database is encrypted and that the app does not open encrypted databases yet.
 
 [#5]: https://github.com/cleissonbarbosa/ferrousDB/issues/5
 [#6]: https://github.com/cleissonbarbosa/ferrousDB/issues/6
