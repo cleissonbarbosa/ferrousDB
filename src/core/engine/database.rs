@@ -3269,8 +3269,12 @@ impl Connection {
                 }
             }
             let old_named: Vec<String> = active.catalog.named_index_names_of(&table_name);
+            let mut unique_indexes = HashSet::new();
             for iname in old_named {
                 if let Some(imeta) = active.catalog.indexes.remove(&iname) {
+                    if imeta.unique {
+                        unique_indexes.insert(iname);
+                    }
                     active.tx.drop_index_tree(imeta.root_page)?;
                     active.catalog.deleted_objects.insert(imeta.object_id);
                 }
@@ -3317,7 +3321,7 @@ impl Connection {
                         condition: idx.condition().map(str::to_string),
                         index_type: *idx.index_type(),
                         is_internal_key: false,
-                        unique: false,
+                        unique: unique_indexes.contains(&iname),
                         key_columns: Vec::new(),
                         entry_count: 0,
                         dirty: true,

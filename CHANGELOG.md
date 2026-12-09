@@ -23,6 +23,7 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Fixed
 
+- `ALTER TABLE` preserves uniqueness on rebuilt indexes, including partial indexes. ([#9])
 - `restore_to`, `branch_switch`, `branch_diff` and `branch_merge` failed on a database opened
   with `Database::open_encrypted`: they read the snapshots, which are encrypted, as plain bytes.
   They now read them through the key of the database. ([#5])
@@ -42,6 +43,7 @@ All notable changes to FerrousDB are documented in this file.
 [#6]: https://github.com/cleissonbarbosa/ferrousDB/issues/6
 [#7]: https://github.com/cleissonbarbosa/ferrousDB/issues/7
 [#8]: https://github.com/cleissonbarbosa/ferrousDB/issues/8
+[#9]: https://github.com/cleissonbarbosa/ferrousDB/issues/9
 
 ## 0.1.0 — 2026-12-06
 

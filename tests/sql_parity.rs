@@ -42,6 +42,49 @@ fn create_unique_index_enforces_uniqueness_and_allows_multiple_nulls() {
 }
 
 #[test]
+fn alter_table_preserves_unique_indexes() {
+    let dir = TempDir::new();
+    let path = dir.path().join("alter-unique.ferrous");
+    let db = Database::open(&path).unwrap();
+    let mut conn = db.connect();
+    for sql in [
+        "CREATE TABLE t (kind TEXT NOT NULL CHECK (kind IN ('x', 'y')), email TEXT, code INT)",
+        "CREATE UNIQUE INDEX emails ON t (kind, email) WHERE email IS NOT NULL",
+        "CREATE UNIQUE INDEX codes ON t (code)",
+        "INSERT INTO t VALUES ('x', 'same', 1)",
+        "ALTER TABLE t ADD COLUMN extra INT",
+        "ALTER TABLE t MODIFY COLUMN kind TEXT NOT NULL CHECK (kind IN ('x', 'y', 'z'))",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    drop(conn);
+    drop(db);
+
+    let db = Database::open(&path).unwrap();
+    let mut conn = db.connect();
+    let Output::Rows(indexes) = conn.execute("PRAGMA index_list(t)").unwrap() else {
+        panic!("expected indexes");
+    };
+    assert_eq!(indexes.rows.len(), 2);
+    assert!(indexes
+        .rows
+        .iter()
+        .all(|row| row[2] == Some(DataType::Integer(1))));
+    for sql in [
+        "INSERT INTO t VALUES ('x', 'same', 2, NULL)",
+        "INSERT INTO t VALUES ('z', 'other', 1, NULL)",
+    ] {
+        assert!(conn
+            .execute(sql)
+            .unwrap_err()
+            .to_string()
+            .contains("UNIQUE constraint failed"));
+    }
+    conn.execute("INSERT INTO t VALUES ('z', NULL, 2, NULL), ('z', NULL, 3, NULL)")
+        .unwrap();
+}
+
+#[test]
 fn upsert_on_conflict_or_ignore_or_replace_and_returning() {
     let db = Database::in_memory();
     let mut conn = db.connect();
