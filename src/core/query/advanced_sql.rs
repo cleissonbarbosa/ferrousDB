@@ -11,6 +11,7 @@
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
+    ops::{Deref, DerefMut},
 };
 
 use sqlparser::ast::{
@@ -52,6 +53,21 @@ pub(crate) fn is_advanced_query(query: &Query) -> bool {
         return true;
     }
     set_expr_is_advanced(&query.body)
+}
+
+pub(crate) fn query_words(sql: &str) -> Vec<String> {
+    use crate::core::parser::dialect::FerrousDialect;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+
+    Tokenizer::new(&FerrousDialect, sql)
+        .tokenize()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|token| match token {
+            Token::Word(word) => Some(word.value),
+            _ => None,
+        })
+        .collect()
 }
 
 fn set_expr_is_advanced(body: &SetExpr) -> bool {
@@ -332,6 +348,10 @@ fn validate_query_depth(query: &Query, depth: usize) -> Result<(), FerrousDBErro
             "FOR UPDATE / FOR SHARE is not supported".to_string(),
         ));
     }
+    refuse(!query.limit_by.is_empty(), "SELECT LIMIT BY")?;
+    refuse(query.for_clause.is_some(), "SELECT FOR")?;
+    refuse(query.settings.is_some(), "SELECT SETTINGS")?;
+    refuse(query.format_clause.is_some(), "SELECT FORMAT")?;
     validate_set_expr(&query.body, depth)
 }
 
@@ -619,7 +639,27 @@ fn validate_table_factor(tf: &TableFactor, depth: usize) -> Result<(), FerrousDB
 /// Executes an advanced SQL query string against an in-memory [`FerrousDB`] snapshot.
 pub(crate) fn execute_advanced_sql(db: &FerrousDB, sql: &str) -> Result<ResultSet, FerrousDBError> {
     on_a_deep_stack(sql, || {
-        execute_advanced_sql_inner(|| Tables::copied(db), sql)
+        execute_advanced_sql_inner(Tables::copied(db), sql).map(|found| found.result)
+    })
+}
+
+pub(crate) fn execute_view_query(
+    db: &FerrousDB,
+    sql: &str,
+    depth: usize,
+) -> Result<ResultSet, FerrousDBError> {
+    on_a_deep_stack(sql, || {
+        execute_advanced_sql_inner(Tables::view(db, depth, false), sql).map(|found| found.result)
+    })
+}
+
+pub(crate) fn describe_view_query(
+    db: &FerrousDB,
+    sql: &str,
+    depth: usize,
+) -> Result<Evaluated, FerrousDBError> {
+    on_a_deep_stack(sql, || {
+        execute_advanced_sql_inner(Tables::view(db, depth, true), sql)
     })
 }
 
@@ -655,15 +695,16 @@ pub(crate) fn execute_advanced_sql_stored(
     sql: &str,
 ) -> Result<ResultSet, FerrousDBError> {
     on_a_deep_stack(sql, move || {
-        execute_advanced_sql_inner(|| Tables::stored(schema, stored, read), sql)
+        execute_advanced_sql_inner(Tables::stored(schema, stored, read), sql)
+            .map(|found| found.result)
     })
 }
 
 /// Runs a query on a stack that fits the tree of a long one.
-fn on_a_deep_stack(
+fn on_a_deep_stack<T: Send>(
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] sql: &str,
-    run: impl FnOnce() -> Result<ResultSet, FerrousDBError> + Send,
-) -> Result<ResultSet, FerrousDBError> {
+    run: impl FnOnce() -> Result<T, FerrousDBError> + Send,
+) -> Result<T, FerrousDBError> {
     #[cfg(not(target_arch = "wasm32"))]
     if sql.len() > 128 {
         return std::thread::scope(|s| {
@@ -956,9 +997,9 @@ fn normalize_bound_values_in_expr(expr: &mut Expr) {
 }
 
 fn execute_advanced_sql_inner<'s>(
-    tables: impl FnOnce() -> Tables<'s>,
+    tables: Tables<'s>,
     sql: &str,
-) -> Result<ResultSet, FerrousDBError> {
+) -> Result<Evaluated, FerrousDBError> {
     let mut stmts = limits::parse_within_limits(sql, |parser| {
         parser
             .parse_statements()
@@ -972,14 +1013,66 @@ fn execute_advanced_sql_inner<'s>(
     normalize_bound_values_in_query(query);
     validate_query(query)?;
     let mut ctx = EvalCtx {
-        tables: tables(),
+        tables,
         temp_seq: 0,
         depth: 0,
         max_recursive_steps: MAX_RECURSIVE_STEPS,
         run_once: true,
         rows_one_by_one: 0,
     };
-    ctx.eval_query(query)
+    let mut found = ctx.eval_query(query)?;
+    found.dependencies = ctx.tables.take_dependencies();
+    Ok(found)
+}
+
+type WindowExpressions = (Vec<Vec<Option<DataType>>>, Vec<Option<String>>);
+
+/// The rows and, when binding a view, the declared types of its columns.
+pub(crate) struct Evaluated {
+    pub(crate) result: ResultSet,
+    pub(crate) kinds: Vec<Option<String>>,
+    pub(crate) dependencies: Vec<String>,
+}
+
+impl Evaluated {
+    fn typed(result: ResultSet, kinds: Vec<Option<String>>) -> Self {
+        Self {
+            result,
+            kinds,
+            dependencies: Vec::new(),
+        }
+    }
+}
+impl Deref for Evaluated {
+    type Target = ResultSet;
+
+    fn deref(&self) -> &ResultSet {
+        &self.result
+    }
+}
+
+impl DerefMut for Evaluated {
+    fn deref_mut(&mut self) -> &mut ResultSet {
+        &mut self.result
+    }
+}
+
+fn merge_view_kinds(
+    left: &mut [Option<String>],
+    right: Vec<Option<String>>,
+) -> Result<(), FerrousDBError> {
+    for (left, right) in left.iter_mut().zip(right) {
+        match (left.as_ref(), right.as_ref()) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(FerrousDBError::TypeMismatch(format!(
+                "View query combines {a} and {b} in one column: use CAST to give both the same type"
+            )))
+            }
+            (None, _) => *left = right,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 struct EvalCtx<'s> {
@@ -1006,7 +1099,7 @@ impl EvalCtx<'_> {
     fn insert_temp_table(
         &mut self,
         name: &str,
-        rs: &ResultSet,
+        rs: &Evaluated,
         col_aliases: Option<&[String]>,
     ) -> Result<(), FerrousDBError> {
         let cols: Vec<String> = match col_aliases {
@@ -1026,7 +1119,11 @@ impl EvalCtx<'_> {
             .iter()
             .enumerate()
             .map(|(i, cname)| {
-                let dtype = infer_col_type(&rs.rows, i);
+                let dtype = rs
+                    .kinds
+                    .get(i)
+                    .and_then(Option::as_deref)
+                    .unwrap_or_else(|| infer_col_type(&rs.rows, i));
                 ColumnSchema::new(cname.clone(), dtype.to_string())
             })
             .collect();
@@ -1038,11 +1135,14 @@ impl EvalCtx<'_> {
         Ok(())
     }
 
-    fn eval_query(&mut self, query: &Query) -> Result<ResultSet, FerrousDBError> {
+    fn eval_query(&mut self, query: &Query) -> Result<Evaluated, FerrousDBError> {
         if self.depth > MAX_QUERY_DEPTH {
             return Err(FerrousDBError::ParseError(
                 "Query nesting depth limit exceeded".to_string(),
             ));
+        }
+        if self.tables.schema_only() {
+            validate_query_depth(query, self.depth)?;
         }
         self.depth += 1;
         let res = self.eval_query_inner(query);
@@ -1050,7 +1150,7 @@ impl EvalCtx<'_> {
         res
     }
 
-    fn eval_query_inner(&mut self, query: &Query) -> Result<ResultSet, FerrousDBError> {
+    fn eval_query_inner(&mut self, query: &Query) -> Result<Evaluated, FerrousDBError> {
         // What a WITH of an outer query made with the same name is put back
         // when this one ends, and a table of the database is seen again.
         let mut saved_tables: Vec<(String, Option<Table>)> = Vec::new();
@@ -1099,7 +1199,7 @@ impl EvalCtx<'_> {
 
     /// Evaluates an arbitrarily long left-associative chain of set operations
     /// (`UNION`, `INTERSECT`, `EXCEPT`) iteratively in $O(1)$ stack frames.
-    fn eval_set_operation_chain(&mut self, root: &SetExpr) -> Result<ResultSet, FerrousDBError> {
+    fn eval_set_operation_chain(&mut self, root: &SetExpr) -> Result<Evaluated, FerrousDBError> {
         let mut ops: Vec<(SetOperator, SetQuantifier, &SetExpr)> = Vec::new();
         let mut cur = root;
         while let SetExpr::SetOperation {
@@ -1115,12 +1215,13 @@ impl EvalCtx<'_> {
         let mut acc = self.eval_set_expr(cur)?;
         for (op, quantifier, rhs) in ops.into_iter().rev() {
             let rrs = self.eval_set_expr(rhs)?;
-            acc = combine_set_op(op, quantifier, acc, rrs)?;
+            merge_view_kinds(&mut acc.kinds, rrs.kinds)?;
+            acc.result = combine_set_op(op, quantifier, acc.result, rrs.result)?;
         }
         Ok(acc)
     }
 
-    fn eval_set_expr(&mut self, expr: &SetExpr) -> Result<ResultSet, FerrousDBError> {
+    fn eval_set_expr(&mut self, expr: &SetExpr) -> Result<Evaluated, FerrousDBError> {
         let q = Query {
             with: None,
             body: Box::new(expr.clone()),
@@ -1138,7 +1239,7 @@ impl EvalCtx<'_> {
     }
 
     /// The rows of a VALUES, each computed as a SELECT without FROM.
-    fn eval_values(&mut self, values: &ast::Values) -> Result<ResultSet, FerrousDBError> {
+    fn eval_values(&mut self, values: &ast::Values) -> Result<Evaluated, FerrousDBError> {
         let mut rows = values.rows.iter();
         let first = rows.next().ok_or_else(|| {
             FerrousDBError::ParseError("VALUES needs at least one row".to_string())
@@ -1148,7 +1249,9 @@ impl EvalCtx<'_> {
         )))))?;
         for row in rows {
             let select = SetExpr::Select(Box::new(select_of_values(row)));
-            out.rows.extend(self.eval_query(&query_of(select))?.rows);
+            let found = self.eval_query(&query_of(select))?;
+            merge_view_kinds(&mut out.kinds, found.kinds)?;
+            out.rows.extend(found.result.rows);
         }
         Ok(out)
     }
@@ -1161,7 +1264,7 @@ impl EvalCtx<'_> {
         name: &str,
         aliases: &[String],
         cte_query: &Query,
-    ) -> Result<ResultSet, FerrousDBError> {
+    ) -> Result<Evaluated, FerrousDBError> {
         let (set_quantifier, left, right) = match cte_query.body.as_ref() {
             SetExpr::SetOperation {
                 op: SetOperator::Union,
@@ -1190,7 +1293,8 @@ impl EvalCtx<'_> {
         } else {
             accumulated.iter().cloned().collect()
         };
-        let mut working = anchor.rows;
+        let mut working = anchor.result.rows;
+        let mut kinds = anchor.kinds;
 
         // A LIMIT ends the recursion, as in SQLite, and is the usual way to
         // end one that has no WHERE. With an ORDER BY the rows it keeps are
@@ -1216,7 +1320,9 @@ impl EvalCtx<'_> {
         };
 
         let mut steps = 0usize;
-        while !working.is_empty() && enough.is_none_or(|enough| accumulated.len() < enough) {
+        while (self.tables.schema_only() && steps == 0)
+            || (!working.is_empty() && enough.is_none_or(|enough| accumulated.len() < enough))
+        {
             steps += 1;
             if steps > self.max_recursive_steps {
                 return Err(FerrousDBError::ParseError(format!(
@@ -1224,13 +1330,16 @@ impl EvalCtx<'_> {
                     self.max_recursive_steps
                 )));
             }
-            let work_rs = ResultSet {
-                columns: cols.clone(),
-                rows: working,
-            };
+            let work_rs = Evaluated::typed(
+                ResultSet {
+                    columns: cols.clone(),
+                    rows: working,
+                },
+                kinds.clone(),
+            );
             self.insert_temp_table(name, &work_rs, Some(aliases))?;
             let next_rs = match &step {
-                Some(step) => self.tables.select(step)?,
+                Some(step) => self.tables.evaluate(step)?,
                 None => self.eval_set_expr(right)?,
             };
             if next_rs.columns.len() != cols.len() {
@@ -1241,7 +1350,8 @@ impl EvalCtx<'_> {
                 )));
             }
             let mut next_working = Vec::new();
-            for row in next_rs.rows {
+            merge_view_kinds(&mut kinds, next_rs.kinds)?;
+            for row in next_rs.result.rows {
                 if union_all || seen.insert(row.clone()) {
                     accumulated.push(row.clone());
                     next_working.push(row);
@@ -1262,14 +1372,14 @@ impl EvalCtx<'_> {
             cte_query.limit.as_ref(),
             cte_query.offset.as_ref(),
         )?;
-        Ok(out)
+        Ok(Evaluated::typed(out, kinds))
     }
 
     fn eval_select_block(
         &mut self,
         sel: &ast::Select,
         outer_query: &Query,
-    ) -> Result<ResultSet, FerrousDBError> {
+    ) -> Result<Evaluated, FerrousDBError> {
         let mut sel = sel.clone();
 
         // 1. Materialize derived tables (`FROM (SELECT ...)`) into temp tables.
@@ -1308,12 +1418,7 @@ impl EvalCtx<'_> {
             self.rewrite_subqueries_in_expr(h)?;
         }
         for item in &mut sel.projection {
-            match item {
-                AstSelectItem::UnnamedExpr(e) | AstSelectItem::ExprWithAlias { expr: e, .. } => {
-                    self.rewrite_subqueries_in_expr(e)?;
-                }
-                _ => {}
-            }
+            self.rewrite_projection(item)?;
         }
 
         // 3. Handle RIGHT JOIN / FULL OUTER JOIN by materializing the joined relation
@@ -1345,7 +1450,26 @@ impl EvalCtx<'_> {
             format_clause: None,
         };
         let parsed = Select::from_ast(&plain_q)?;
-        self.tables.select(&parsed)
+        self.tables.evaluate(&parsed)
+    }
+
+    fn rewrite_projection(&mut self, item: &mut AstSelectItem) -> Result<(), FerrousDBError> {
+        match item {
+            AstSelectItem::UnnamedExpr(expr) => {
+                let name =
+                    (self.tables.view_mode() && expr_has_advanced(expr)).then(|| expr.to_string());
+                self.rewrite_subqueries_in_expr(expr)?;
+                if let Some(name) = name {
+                    *item = AstSelectItem::ExprWithAlias {
+                        expr: expr.clone(),
+                        alias: ast::Ident::with_quote('"', name),
+                    };
+                }
+            }
+            AstSelectItem::ExprWithAlias { expr, .. } => self.rewrite_subqueries_in_expr(expr)?,
+            _ => {}
+        }
+        Ok(())
     }
 
     fn rewrite_table_factor(&mut self, tf: &mut TableFactor) -> Result<(), FerrousDBError> {
@@ -1400,11 +1524,18 @@ impl EvalCtx<'_> {
                         "IN subquery must return exactly 1 column".to_string(),
                     ));
                 }
-                if rs.rows.is_empty() {
+                if self.tables.schema_only() {
+                    *expr = Expr::InList {
+                        expr: lhs.clone(),
+                        list: vec![typed_null(rs.kinds.first().and_then(Option::as_deref))],
+                        negated: *negated,
+                    };
+                } else if rs.rows.is_empty() {
                     // SQL: `x IN ()` is FALSE; `x NOT IN ()` is TRUE.
                     *expr = Expr::Value(Value::Boolean(*negated));
                 } else {
                     let list: Vec<Expr> = rs
+                        .result
                         .rows
                         .into_iter()
                         .map(|mut r| datum_to_ast_expr(r.pop().flatten()))
@@ -1428,13 +1559,18 @@ impl EvalCtx<'_> {
                         "Scalar subquery returned more than one row".to_string(),
                     ));
                 }
+                let kind = rs.kinds.first().and_then(Option::as_deref);
                 let val = rs
+                    .result
                     .rows
                     .into_iter()
                     .next()
                     .and_then(|mut r| r.pop())
                     .flatten();
-                *expr = datum_to_ast_expr(val);
+                *expr = match val {
+                    Some(val) => datum_to_ast_expr(Some(val)),
+                    None => typed_null(kind),
+                };
             }
             Expr::BinaryOp { left, right, .. }
             | Expr::IsDistinctFrom(left, right)
@@ -1731,7 +1867,7 @@ impl EvalCtx<'_> {
         &mut self,
         sel: &ast::Select,
         outer_query: &Query,
-    ) -> Result<ResultSet, FerrousDBError> {
+    ) -> Result<Evaluated, FerrousDBError> {
         let mut plan = WindowPlan::default();
         if let ast::GroupByExpr::Expressions(grouped, _) = &sel.group_by {
             plan.grouped = grouped.iter().map(ToString::to_string).collect();
@@ -1790,8 +1926,8 @@ impl EvalCtx<'_> {
                 _ => None,
             })
             .collect();
-        let around = match around.is_empty() {
-            true => Vec::new(),
+        let (around, around_kinds) = match around.is_empty() {
+            true => (Vec::new(), Vec::new()),
             false => self.eval_around(&plan, &around, &first, &kinds, &places, &windows)?,
         };
 
@@ -1803,12 +1939,15 @@ impl EvalCtx<'_> {
         let mut columns: Vec<String> = Vec::new();
         let mut values: Vec<Values> = Vec::new();
         let mut computed = around.iter();
+        let mut computed_kinds = around_kinds.into_iter();
+        let mut output_kinds = Vec::new();
         for one in &given {
             match one {
                 WindowColPlan::Star(item) => {
                     for column in places[*item].clone() {
                         columns.push(first.columns[column].clone());
                         values.push(Values::First(column));
+                        output_kinds.push(kinds[column].clone());
                     }
                 }
                 WindowColPlan::Item(name, item) => {
@@ -1818,14 +1957,17 @@ impl EvalCtx<'_> {
                             .unwrap_or_else(|| first.columns[column].clone()),
                     );
                     values.push(Values::First(column));
+                    output_kinds.push(kinds[column].clone());
                 }
                 WindowColPlan::Window(name, window) => {
                     columns.push(name.clone());
                     values.push(Values::Computed(&windows[*window]));
+                    output_kinds.push(plan.windows[*window].gives(&kinds));
                 }
                 WindowColPlan::Around(name, _) => {
                     columns.push(name.clone());
                     values.push(Values::Computed(computed.next().ok_or_else(lost_columns)?));
+                    output_kinds.push(computed_kinds.next().flatten());
                 }
             }
         }
@@ -1854,7 +1996,10 @@ impl EvalCtx<'_> {
             outer_query.limit.as_ref(),
             outer_query.offset.as_ref(),
         )?;
-        Ok(out)
+        if !self.tables.view_mode() {
+            output_kinds.clear();
+        }
+        Ok(Evaluated::typed(out, output_kinds))
     }
 
     /// Computes the expressions that are around window functions, for each row
@@ -1870,7 +2015,7 @@ impl EvalCtx<'_> {
         kinds: &[Option<String>],
         places: &[std::ops::Range<usize>],
         windows: &[Vec<Option<DataType>>],
-    ) -> Result<Vec<Vec<Option<DataType>>>, FerrousDBError> {
+    ) -> Result<WindowExpressions, FerrousDBError> {
         const ROW: &str = "__ferrous_row";
         let count = first.rows.len();
         let value = |read: Read, row: usize| -> &Option<DataType> {
@@ -1927,13 +2072,13 @@ impl EvalCtx<'_> {
         }];
         self.tables.put(name.clone(), table);
         let computed = Select::from_ast(&query_of(SetExpr::Select(Box::new(select))))
-            .and_then(|select| self.tables.select(&select));
+            .and_then(|select| self.tables.evaluate(&select));
         self.tables.take(&name);
         let computed = computed?;
 
         let mut out: Vec<Vec<Option<DataType>>> = vec![vec![None; count]; around.len()];
         let mut seen = vec![false; count];
-        for values in computed.rows {
+        for values in computed.result.rows {
             let mut values = values.into_iter();
             let row = match values.next() {
                 Some(Some(DataType::Integer(row))) => usize::try_from(row).ok(),
@@ -1947,7 +2092,7 @@ impl EvalCtx<'_> {
             }
         }
         match seen.into_iter().all(|seen| seen) {
-            true => Ok(out),
+            true => Ok((out, computed.kinds.into_iter().skip(1).collect())),
             false => Err(lost_columns()),
         }
     }
@@ -2145,6 +2290,19 @@ fn kind_name(value: &DataType) -> &'static str {
         DataType::Text(_) => "TEXT",
         DataType::Boolean(_) => "BOOLEAN",
         DataType::Blob(_) => "BLOB",
+    }
+}
+
+fn typed_null(kind: Option<&str>) -> Expr {
+    let null = Expr::Value(Value::Null);
+    match kind {
+        Some(kind) => Expr::Cast {
+            kind: ast::CastKind::Cast,
+            expr: Box::new(null),
+            data_type: ast::DataType::Custom(ObjectName(vec![ast::Ident::new(kind)]), Vec::new()),
+            format: None,
+        },
+        None => null,
     }
 }
 
@@ -3676,11 +3834,7 @@ fn expr_references_qual(expr: &Expr, outer_qual: &str) -> bool {
     }
 }
 
-fn subst_outer_in_query(
-    q: &mut Query,
-    outer_qual: &str,
-    row_map: &HashMap<String, Option<DataType>>,
-) {
+fn subst_outer_in_query(q: &mut Query, outer_qual: &str, row_map: &HashMap<String, Expr>) {
     if let SetExpr::Select(sel) = q.body.as_mut() {
         for twj in &sel.from {
             if table_factor_qual(&twj.relation).as_deref() == Some(outer_qual) {
@@ -3709,15 +3863,11 @@ fn subst_outer_in_query(
     }
 }
 
-fn subst_outer_in_expr(
-    expr: &mut Expr,
-    outer_qual: &str,
-    row_map: &HashMap<String, Option<DataType>>,
-) {
+fn subst_outer_in_expr(expr: &mut Expr, outer_qual: &str, row_map: &HashMap<String, Expr>) {
     match expr {
         Expr::CompoundIdentifier(parts) if parts.len() == 2 && parts[0].value == outer_qual => {
             if let Some(val) = row_map.get(&parts[1].value) {
-                *expr = datum_to_ast_expr(val.clone());
+                *expr = val.clone();
             }
         }
         Expr::BinaryOp { left, right, .. }
@@ -3808,17 +3958,27 @@ impl EvalCtx<'_> {
         &mut self,
         sel: &ast::Select,
         outer_query: &Query,
-    ) -> Result<ResultSet, FerrousDBError> {
+    ) -> Result<Evaluated, FerrousDBError> {
         let (outer_table, outer_alias) = single_from_target(sel).ok_or_else(|| {
             FerrousDBError::ParseError("Correlated subquery requires a table in FROM".to_string())
         })?;
         let outer_qual = outer_alias.as_deref().unwrap_or(&outer_table).to_string();
 
         // Read all rows of the outer table (or view).
-        let outer_rs = if let Some(tbl) = self.tables.table(&outer_table)? {
+        let view_table = if self.tables.view_mode() && self.tables.is_view(&outer_table) {
+            self.tables.view_table(&outer_table).map(Some)?
+        } else {
+            None
+        };
+        let schema_only = self.tables.schema_only();
+        let outer_rs = if let Some(tbl) = self.tables.table(&outer_table)?.or(view_table.as_ref()) {
             ResultSet {
                 columns: tbl.schema.iter().map(|c| c.name.clone()).collect(),
-                rows: tbl.rows.iter().map(|r| r.values.clone()).collect(),
+                rows: if schema_only {
+                    Vec::new()
+                } else {
+                    tbl.rows.iter().map(|r| r.values.clone()).collect()
+                },
             }
         } else {
             let scan_q = format!(
@@ -3838,18 +3998,53 @@ impl EvalCtx<'_> {
         let single_row_table = self.next_temp_name("corr");
 
         // Build column schema for the single-row ephemeral table.
-        let schema: Vec<ColumnSchema> = if let Some(tbl) = self.tables.table(&outer_table)? {
-            tbl.schema.clone()
-        } else {
-            outer_rs
-                .columns
+        let schema: Vec<ColumnSchema> =
+            if let Some(tbl) = self.tables.table(&outer_table)?.or(view_table.as_ref()) {
+                tbl.schema.clone()
+            } else {
+                outer_rs
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        ColumnSchema::new(c.clone(), infer_col_type(&outer_rs.rows, i).to_string())
+                    })
+                    .collect()
+            };
+
+        let mut kinds = Vec::new();
+        if self.tables.view_mode() {
+            let nulls = schema
                 .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    ColumnSchema::new(c.clone(), infer_col_type(&outer_rs.rows, i).to_string())
+                .map(|col| {
+                    let kind = crate::core::table::canonical_type(&col.data_type);
+                    (col.name.clone(), typed_null(kind))
                 })
-                .collect()
-        };
+                .collect();
+            let only = self.tables.replace_schema_only(true);
+            self.tables.put(
+                single_row_table.clone(),
+                Table::new(single_row_table.clone(), schema.clone()),
+            );
+            let result = self
+                .lower_correlated_row(sel, &outer_qual, &single_row_table, &nulls)
+                .and_then(|select| self.tables.evaluate(&select));
+            self.tables.take(&single_row_table);
+            self.tables.replace_schema_only(only);
+            let mut described = result?;
+            if let Some(ob) = &outer_query.order_by {
+                apply_result_order_by(&mut described, &ob.exprs)?;
+            }
+            apply_limit_offset(
+                &mut described,
+                outer_query.limit.as_ref(),
+                outer_query.offset.as_ref(),
+            )?;
+            if only || outer_rs.rows.is_empty() {
+                return Ok(described);
+            }
+            kinds = described.kinds;
+        }
 
         // Determine output column names from projection if zero outer rows exist.
         if outer_rs.rows.is_empty() {
@@ -3863,10 +4058,13 @@ impl EvalCtx<'_> {
                     AstSelectItem::ExprWithAlias { alias, .. } => cols.push(alias.value.clone()),
                 }
             }
-            return Ok(ResultSet {
-                columns: cols,
-                rows: Vec::new(),
-            });
+            return Ok(Evaluated::typed(
+                ResultSet {
+                    columns: cols,
+                    rows: Vec::new(),
+                },
+                kinds,
+            ));
         }
 
         // Where each subquery can be run once for all the rows, it is: there
@@ -3884,61 +4082,17 @@ impl EvalCtx<'_> {
 
         for row_vals in left {
             self.rows_one_by_one += 1;
-            let mut row_map: HashMap<String, Option<DataType>> = HashMap::new();
+            let mut row_map = HashMap::new();
             for (cname, val) in outer_rs.columns.iter().zip(row_vals.iter()) {
-                row_map.insert(cname.clone(), val.clone());
+                row_map.insert(cname.clone(), datum_to_ast_expr(val.clone()));
             }
 
-            let mut row_sel = sel.clone();
-            // Point outer FROM to our 1-row temp table while keeping its alias!
-            row_sel.from[0].relation = TableFactor::Table {
-                name: ObjectName(vec![ast::Ident::new(single_row_table.clone())]),
-                alias: Some(TableAlias {
-                    name: ast::Ident::new(outer_qual.clone()),
-                    columns: Vec::new(),
-                }),
-                args: None,
-                with_hints: Vec::new(),
-                version: None,
-                with_ordinality: false,
-                partitions: Vec::new(),
-            };
-
-            // Substitute outer references inside every subquery in WHERE and projection,
-            // then evaluate those subqueries!
-            if let Some(w) = &mut row_sel.selection {
-                subst_subqueries_outer(w, &outer_qual, &row_map);
-                self.rewrite_subqueries_in_expr(w)?;
-            }
-            for item in &mut row_sel.projection {
-                match item {
-                    AstSelectItem::UnnamedExpr(e)
-                    | AstSelectItem::ExprWithAlias { expr: e, .. } => {
-                        subst_subqueries_outer(e, &outer_qual, &row_map);
-                        self.rewrite_subqueries_in_expr(e)?;
-                    }
-                    _ => {}
-                }
-            }
-
+            let parsed =
+                self.lower_correlated_row(sel, &outer_qual, &single_row_table, &row_map)?;
             let mut tmp_tbl = Table::new(single_row_table.clone(), schema.clone());
             tmp_tbl.add_row(row_vals.clone())?;
             self.tables.put(single_row_table.clone(), tmp_tbl);
 
-            let plain_q = Query {
-                with: None,
-                body: Box::new(SetExpr::Select(Box::new(row_sel))),
-                order_by: None,
-                limit: None,
-                limit_by: Vec::new(),
-                offset: None,
-                fetch: None,
-                locks: Vec::new(),
-                for_clause: None,
-                settings: None,
-                format_clause: None,
-            };
-            let parsed = Select::from_ast(&plain_q)?;
             let row_rs = self.tables.select(&parsed)?;
             if out_cols.is_none() {
                 // Use original SQL text for unnamed subquery columns for SQLite compatibility.
@@ -3986,7 +4140,71 @@ impl EvalCtx<'_> {
             outer_query.limit.as_ref(),
             outer_query.offset.as_ref(),
         )?;
-        Ok(out)
+        Ok(Evaluated::typed(out, kinds))
+    }
+
+    fn lower_correlated_row(
+        &mut self,
+        sel: &ast::Select,
+        outer_qual: &str,
+        single_row_table: &str,
+        row_map: &HashMap<String, Expr>,
+    ) -> Result<Select, FerrousDBError> {
+        let mut row_sel = sel.clone();
+        // Point outer FROM to our 1-row temp table while keeping its alias!
+        row_sel.from[0].relation = TableFactor::Table {
+            name: ObjectName(vec![ast::Ident::new(single_row_table)]),
+            alias: Some(TableAlias {
+                name: ast::Ident::new(outer_qual),
+                columns: Vec::new(),
+            }),
+            args: None,
+            with_hints: Vec::new(),
+            version: None,
+            with_ordinality: false,
+            partitions: Vec::new(),
+        };
+
+        // Substitute outer references inside every subquery in WHERE and projection,
+        // then evaluate those subqueries!
+        if let Some(w) = &mut row_sel.selection {
+            subst_subqueries_outer(w, outer_qual, row_map);
+            self.rewrite_subqueries_in_expr(w)?;
+        }
+        for item in &mut row_sel.projection {
+            if self.tables.view_mode() {
+                if let AstSelectItem::UnnamedExpr(expr) = item {
+                    if expr_has_advanced(expr) {
+                        *item = AstSelectItem::ExprWithAlias {
+                            alias: ast::Ident::with_quote('"', expr.to_string()),
+                            expr: expr.clone(),
+                        };
+                    }
+                }
+            }
+            match item {
+                AstSelectItem::UnnamedExpr(e) | AstSelectItem::ExprWithAlias { expr: e, .. } => {
+                    subst_subqueries_outer(e, outer_qual, row_map);
+                    self.rewrite_subqueries_in_expr(e)?;
+                }
+                _ => {}
+            }
+        }
+
+        let plain_q = Query {
+            with: None,
+            body: Box::new(SetExpr::Select(Box::new(row_sel))),
+            order_by: None,
+            limit: None,
+            limit_by: Vec::new(),
+            offset: None,
+            fetch: None,
+            locks: Vec::new(),
+            for_clause: None,
+            settings: None,
+            format_clause: None,
+        };
+        Select::from_ast(&plain_q)
     }
 }
 
@@ -4387,13 +4605,14 @@ impl EvalCtx<'_> {
         // and it has no row, unless it has one whatever the rows are.
         if !self
             .eval_query(&without_outer(subquery, lifted))?
+            .result
             .rows
             .is_empty()
         {
             return Ok(None);
         }
         let mut found: HashSet<Vec<i64>> = HashSet::new();
-        for row in self.eval_query(&by.grouped(None))?.rows {
+        for row in self.eval_query(&by.grouped(None))?.result.rows {
             match integers(row.iter()) {
                 Ok(Some(key)) => found.insert(key),
                 Ok(None) => continue,
@@ -4444,7 +4663,7 @@ impl EvalCtx<'_> {
             return Ok(None);
         };
         let mut found: HashMap<Vec<i64>, Option<DataType>> = HashMap::new();
-        for mut row in self.eval_query(&by.grouped(Some(value)))?.rows {
+        for mut row in self.eval_query(&by.grouped(Some(value)))?.result.rows {
             let Some(value) = row.pop() else {
                 return Ok(None);
             };
@@ -4471,7 +4690,7 @@ impl EvalCtx<'_> {
 /// column.
 fn without_outer(subquery: &Query, lifted: &Lifted) -> Query {
     let nulls = (lifted.outer.columns.iter())
-        .map(|column| (column.clone(), None))
+        .map(|column| (column.clone(), Expr::Value(Value::Null)))
         .collect();
     let mut without = subquery.clone();
     subst_outer_in_query(&mut without, lifted.qualifier, &nulls);
@@ -4480,11 +4699,7 @@ fn without_outer(subquery: &Query, lifted: &Lifted) -> Query {
 
 /// Substitutes outer-row references ONLY inside nested subqueries within `expr`
 /// (leaving references in the outer expression itself intact for normal binding).
-fn subst_subqueries_outer(
-    expr: &mut Expr,
-    outer_qual: &str,
-    row_map: &HashMap<String, Option<DataType>>,
-) {
+fn subst_subqueries_outer(expr: &mut Expr, outer_qual: &str, row_map: &HashMap<String, Expr>) {
     match expr {
         Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => {
             subst_outer_in_query(subquery, outer_qual, row_map);
@@ -4579,7 +4794,7 @@ mod tests {
             run_once: true,
             rows_one_by_one: 0,
         };
-        ctx.eval_query(query)
+        ctx.eval_query(query).map(|found| found.result)
     }
 
     /// Customers, their orders and the payments of those. Some customers have
@@ -4655,7 +4870,10 @@ mod tests {
             run_once: once,
             rows_one_by_one: 0,
         };
-        let found = ctx.eval_query(query).map_err(|error| error.to_string());
+        let found = ctx
+            .eval_query(query)
+            .map(|found| found.result)
+            .map_err(|error| error.to_string());
         (found, ctx.rows_one_by_one)
     }
 

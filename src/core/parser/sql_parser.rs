@@ -235,6 +235,10 @@ fn without_marks_in_extended(
         | SQLCommand::InsertSelect {
             query: SourceQuery::Extended(text),
             ..
+        }
+        | SQLCommand::CreateView {
+            query: SourceQuery::Extended(text),
+            ..
         } => text,
         _ => return Ok(command),
     };
@@ -604,7 +608,9 @@ fn read_command(
         | Statement::Rollback { .. }
         | Statement::Savepoint { .. }
         | Statement::ReleaseSavepoint { .. }) => statements::transaction(statement, &words),
-        statement @ Statement::CreateView { .. } => statements::create_view(statement, sql),
+        statement @ Statement::CreateView { .. } => {
+            without_marks_in_extended(statements::create_view(statement, sql)?, marked)
+        }
         Statement::Explain { .. }
         | Statement::ExplainTable {
             describe_alias: DescribeAlias::Explain,

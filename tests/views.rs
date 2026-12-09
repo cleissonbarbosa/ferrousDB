@@ -3,7 +3,7 @@
 mod common;
 
 use common::{run_all, TempDir};
-use ferrous_db::{DataType, Fault, FerrousDB, FerrousDBError, Output, View};
+use ferrous_db::{DataType, Database, Fault, FerrousDB, FerrousDBError, Output, View};
 
 fn db(statements: &[&str]) -> FerrousDB {
     let mut db = FerrousDB::in_memory();
@@ -43,6 +43,87 @@ fn refused(db: &mut FerrousDB, statements: &[(&str, &str)]) {
         assert!(err.contains(words), "{sql}: {err}");
         assert!(*db == before, "{sql}");
     }
+}
+
+#[test]
+fn advanced_views_bind_empty_tables_and_work_after_reopening() {
+    let dir = TempDir::new();
+    let path = dir.db_file();
+    {
+        let db = Database::open(&path).unwrap();
+        let mut conn = db.connect();
+        for sql in [
+            "CREATE TABLE price (asset_id INTEGER, day INTEGER, amount REAL)",
+            "CREATE VIEW latest AS SELECT p.* FROM price p \
+             WHERE p.day = (SELECT MAX(p2.day) FROM price p2 WHERE p2.asset_id = p.asset_id)",
+            "CREATE VIEW report (id, total) AS WITH recent AS (SELECT * FROM latest) \
+             SELECT d.asset_id, d.amount + 1 FROM (SELECT asset_id, amount FROM recent) d",
+            "CREATE VIEW totals AS SELECT asset_id, (SELECT SUM(i.amount) FROM price i \
+             WHERE i.asset_id = p.asset_id) AS total FROM price p",
+        ] {
+            conn.execute(sql)
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+        assert!(conn.query("SELECT * FROM report").unwrap().rows.is_empty());
+        let columns = conn.view_columns("report").unwrap();
+        assert_eq!(
+            columns
+                .iter()
+                .map(|col| col.data_type.as_str())
+                .collect::<Vec<_>>(),
+            ["INTEGER", "REAL"]
+        );
+        assert_eq!(conn.sources_of_view("report").unwrap(), ["latest"]);
+        assert!(conn.execute("ALTER TABLE price DROP COLUMN day").is_err());
+        assert!(conn.execute("DROP VIEW latest").is_err());
+        assert!(conn.execute(
+            "CREATE VIEW invalid_join AS WITH cte AS (SELECT amount FROM price) SELECT p.asset_id FROM price p JOIN cte ON cte.missing = p.amount"
+        ).unwrap_err().to_string().contains("missing"));
+        assert!(conn
+            .execute(
+                "CREATE VIEW broken AS SELECT * FROM price p WHERE p.day = \
+            (SELECT MAX(p2.missing) FROM price p2 WHERE p2.asset_id = p.asset_id)"
+            )
+            .is_err());
+        conn.execute("INSERT INTO price VALUES (1, 1, 5.0), (1, 2, 8.0), (2, 1, 11.0)")
+            .unwrap();
+    }
+
+    let db = Database::open(&path).unwrap();
+    let conn = db.connect();
+    for sql in [
+        "SELECT total FROM report ORDER BY id",
+        "WITH data AS (SELECT * FROM report) SELECT total FROM data ORDER BY id",
+        "WITH price(asset_id, day, amount) AS (VALUES (1, 0, 100.0)), data AS (SELECT * FROM report) SELECT total FROM data ORDER BY id",
+    ] {
+        let found = conn.query(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert_eq!(
+            found.rows,
+            [
+                [Some(DataType::Real(9.0.try_into().unwrap()))],
+                [Some(DataType::Real(12.0.try_into().unwrap()))]
+            ]
+        );
+    }
+    assert_eq!(
+        conn.query("SELECT COUNT(*) FROM totals WHERE total = 13.0")
+            .unwrap()
+            .rows,
+        [[Some(DataType::Integer(2))]]
+    );
+}
+
+#[test]
+fn view_types_do_not_depend_on_scalar_subquery_results() {
+    let mut db = db(&[
+        "CREATE TABLE t (n INTEGER)",
+        "CREATE VIEW v AS SELECT (SELECT n FROM t LIMIT 1) AS n",
+        "CREATE VIEW nested AS WITH cte AS (SELECT n FROM v) SELECT n + 1 AS next_n FROM cte",
+    ]);
+    assert_eq!(rows(&db, "SELECT * FROM nested"), ["NULL"]);
+    assert_eq!(db.view_columns("nested").unwrap()[0].data_type, "INTEGER");
+    db.execute("INSERT INTO t VALUES (41)").unwrap();
+    assert_eq!(rows(&db, "SELECT * FROM nested"), ["42"]);
 }
 
 #[test]

@@ -8,12 +8,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::Stored;
+use super::{Evaluated, Stored};
 use crate::core::{
     db::FerrousDB,
     error_handling::FerrousDBError,
     index::Index,
-    parser::{command::SQLCommand, sql_parser::parse_sql},
     query::{ResultSet, Select},
     table::Table,
 };
@@ -45,6 +44,9 @@ pub(super) struct Tables<'s> {
     /// with its indexes, which are not of the rows of the one that hides it.
     hidden: HashMap<String, (Table, Vec<(String, Index)>)>,
     paged: Option<Paged<'s>>,
+    view_depth: usize,
+    schema_only: bool,
+    dependencies: Vec<String>,
 }
 
 /// A database that is kept in pages, and what was read of it.
@@ -67,11 +69,56 @@ struct Paged<'s> {
 impl<'s> Tables<'s> {
     /// The tables of a database that is in memory, which are copied.
     pub(super) fn copied(db: &FerrousDB) -> Self {
-        Tables {
-            db: db.clone(),
+        Self::new(db.clone())
+    }
+
+    pub(super) fn view(db: &FerrousDB, depth: usize, schema_only: bool) -> Self {
+        let db = if schema_only {
+            db.schema_for_query()
+        } else {
+            db.clone()
+        };
+        Self {
+            view_depth: depth,
+            schema_only,
+            ..Self::new(db)
+        }
+    }
+
+    fn new(db: FerrousDB) -> Self {
+        Self {
+            db,
             made: HashSet::new(),
             hidden: HashMap::new(),
             paged: None,
+            view_depth: 0,
+            schema_only: false,
+            dependencies: Vec::new(),
+        }
+    }
+
+    pub(super) fn schema_only(&self) -> bool {
+        self.schema_only
+    }
+
+    pub(super) fn view_mode(&self) -> bool {
+        self.view_depth != 0
+    }
+
+    pub(super) fn replace_schema_only(&mut self, only: bool) -> bool {
+        std::mem::replace(&mut self.schema_only, only)
+    }
+
+    pub(super) fn take_dependencies(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.dependencies)
+    }
+
+    fn record(&mut self, name: &str) {
+        if self.schema_only
+            && !self.made.contains(name)
+            && !self.dependencies.iter().any(|seen| seen == name)
+        {
+            self.dependencies.push(name.to_string());
         }
     }
 
@@ -105,6 +152,9 @@ impl<'s> Tables<'s> {
                 views: HashMap::new(),
                 passed: HashSet::new(),
             }),
+            view_depth: 0,
+            schema_only: false,
+            dependencies: Vec::new(),
         }
     }
 
@@ -143,19 +193,25 @@ impl<'s> Tables<'s> {
     /// The table of this name with its rows: the one made for the query, or
     /// else that of the database.
     pub(super) fn table(&mut self, name: &str) -> Result<Option<&Table>, FerrousDBError> {
+        self.record(name);
         self.read(name)?;
         Ok(self.db.tables.get(name))
     }
 
     pub(super) fn is_view(&self, name: &str) -> bool {
-        self.db.views.contains_key(name)
+        !self.made.contains(name) && self.db.views.contains_key(name)
     }
 
     /// The rows that a view shows, as [`FerrousDB::view_table`] gives them.
     pub(super) fn view_table(&mut self, name: &str) -> Result<Table, FerrousDBError> {
         let read = self.read_by(vec![name.to_string()]);
         self.read_for_a_select(&read)?;
-        self.db.view_table(name)
+        let views = self.view_database(vec![name.to_string()])?;
+        views.as_ref().unwrap_or(&self.db).view_table_at_depth(
+            name,
+            !self.schema_only,
+            self.view_depth,
+        )
     }
 
     /// Runs a `SELECT` of tables and views.
@@ -171,7 +227,31 @@ impl<'s> Tables<'s> {
             }
             self.read_for_a_select(&read)?;
         }
-        self.db.select(select)
+        let views = self.views_read_by(select)?;
+        if self.view_depth == 0 && views.is_none() {
+            return self.db.select(select);
+        }
+        self.db
+            .select_at_depth(
+                select,
+                !self.schema_only,
+                self.view_depth,
+                views.as_ref().unwrap_or(&self.db),
+            )
+            .map(|(result, _)| result)
+    }
+
+    pub(super) fn evaluate(&mut self, select: &Select) -> Result<Evaluated, FerrousDBError> {
+        let (result, kinds) = if self.view_mode() {
+            self.select_with_kinds(select)?
+        } else {
+            (self.select(select)?, Vec::new())
+        };
+        Ok(Evaluated {
+            result,
+            kinds,
+            dependencies: Vec::new(),
+        })
     }
 
     /// What a `SELECT` of tables of the database gives, where it is not run
@@ -211,7 +291,72 @@ impl<'s> Tables<'s> {
             let read = self.read_by(relations(select));
             self.read_for_a_select(&read)?;
         }
-        self.db.select_with_kinds(select)
+        for relation in select.relations() {
+            self.record(&relation.table);
+        }
+        let views = self.views_read_by(select)?;
+        self.db.select_at_depth(
+            select,
+            !self.schema_only,
+            self.view_depth,
+            views.as_ref().unwrap_or(&self.db),
+        )
+    }
+
+    fn views_read_by(&self, select: &Select) -> Result<Option<FerrousDB>, FerrousDBError> {
+        if self.made.is_empty() || self.db.views.is_empty() {
+            return Ok(None);
+        }
+        let views = relations(select)
+            .into_iter()
+            .filter(|name| self.is_view(name))
+            .collect();
+        self.view_database(views)
+    }
+
+    /// A stored view resolves its own names against the database, outside
+    /// the scope of any CTEs in the query that reads the view.
+    fn view_database(&self, mut names: Vec<String>) -> Result<Option<FerrousDB>, FerrousDBError> {
+        if names.is_empty()
+            || !self.made.iter().any(|name| {
+                self.hidden.contains_key(name)
+                    || self.db.views.contains_key(name)
+                    || self
+                        .paged
+                        .as_ref()
+                        .is_some_and(|paged| paged.names.contains(name))
+            })
+        {
+            return Ok(None);
+        }
+
+        let mut db = FerrousDB::in_memory();
+        let mut seen = HashSet::new();
+        while let Some(name) = names.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let table = if self.made.contains(&name) {
+                self.hidden.get(&name).map(|(table, _)| table)
+            } else {
+                self.db.tables.get(&name)
+            };
+            if let Some(table) = table {
+                db.tables.insert(name, table.clone());
+            } else if let Some(paged) = self
+                .paged
+                .as_ref()
+                .filter(|paged| paged.names.contains(&name))
+            {
+                if let Some(table) = paged.stored.table(&name)? {
+                    db.tables.insert(name, table);
+                }
+            } else if let Some(view) = self.db.views.get(&name) {
+                names.extend(view.referenced_names());
+                db.views.insert(name, view.clone());
+            }
+        }
+        Ok(Some(db))
     }
 
     /// Hides the table of the database called `name`, over which one is made
@@ -275,11 +420,7 @@ impl<'s> Tables<'s> {
                 || (self.paged.as_ref()).is_some_and(|paged| paged.names.contains(&name));
             if !is_table {
                 if let Some(view) = self.db.views.get(&name) {
-                    let query = &view.query;
-                    let of_view = || match parse_sql(query) {
-                        Ok(SQLCommand::SelectFrom(select)) => relations(&select),
-                        _ => Vec::new(),
-                    };
+                    let of_view = || view.referenced_names();
                     match &mut self.paged {
                         Some(paged) => {
                             let known = paged.views.entry(name.clone()).or_insert_with(of_view);

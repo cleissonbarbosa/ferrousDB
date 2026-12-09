@@ -3661,7 +3661,7 @@ impl Connection {
         &mut self,
         name: String,
         columns: Vec<String>,
-        query: Select,
+        query: SourceQuery,
         if_not_exists: bool,
     ) -> Result<Output, FerrousDBError> {
         let existed = self.with_atomic_write(|conn| {
@@ -4933,9 +4933,7 @@ fn referenced_tables(catalog: &CatalogState, select: &Select) -> HashSet<String>
             out.insert(name);
         } else if let Some(vmeta) = catalog.views.get(&name) {
             if seen_views.insert(name) {
-                if let Ok(SQLCommand::SelectFrom(vsel)) = parse_sql(&vmeta.view.query) {
-                    queue.extend(vsel.relations().map(|r| r.table.clone()));
-                }
+                queue.extend(vmeta.view.referenced_names());
             }
         }
     }
@@ -4973,9 +4971,7 @@ fn referenced_tables_in_sql(catalog: &CatalogState, sql: &str) -> HashSet<String
             out.insert(name);
         } else if let Some(vmeta) = catalog.views.get(&name) {
             if seen_views.insert(name) {
-                if let Ok(SQLCommand::SelectFrom(vsel)) = parse_sql(&vmeta.view.query) {
-                    queue.extend(vsel.relations().map(|r| r.table.clone()));
-                }
+                queue.extend(vmeta.view.referenced_names());
             }
         }
     }

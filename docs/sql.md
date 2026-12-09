@@ -2146,6 +2146,8 @@ CREATE VIEW cheap (what, cost) AS SELECT "name", price FROM p WHERE price < 9.8;
 ```
 
 - What it shows is worked out each time it is read, from the rows there are.
+- The defining query can use CTEs, derived tables and subqueries, including correlated
+  subqueries wherever the same query is supported outside a view.
 - It makes no more rows than the statement that reads it wants, where it can tell. The parts of a
   `WHERE` or an `ON` that name only its columns are tested on the rows it is made of, before they
   are joined, sorted or grouped: `SELECT * FROM cheap WHERE what = 'pen'` computes nothing of

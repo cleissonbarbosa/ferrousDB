@@ -46,7 +46,7 @@ pub enum Inserted {
     Default,
 }
 
-/// The query whose rows an `INSERT ... SELECT` adds.
+/// The query for a view or for `INSERT ... SELECT`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SourceQuery {
     /// One `SELECT`, bound to what it reads before any row is looked at.
@@ -110,7 +110,7 @@ pub enum SQLCommand {
         name: String,
         /// The names of its columns, or none for those of the query.
         columns: Vec<String>,
-        query: Select,
+        query: SourceQuery,
         if_not_exists: bool,
     },
     DropView {

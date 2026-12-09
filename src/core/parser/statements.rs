@@ -887,10 +887,18 @@ pub(super) fn create_view(statement: &Statement, sql: &str) -> Result<SQLCommand
         let statements = parser.parse_statements()?;
         Ok(statements.iter().map(Statement::to_string).collect())
     })?;
+    let query = if crate::core::advanced_sql::is_advanced_query(query) {
+        crate::core::advanced_sql::validate_query(query)?;
+        let mut normalized = (**query).clone();
+        crate::core::advanced_sql::normalize_bound_values_in_query(&mut normalized);
+        SourceQuery::Extended(normalized.to_string())
+    } else {
+        SourceQuery::Select(Select::from_ast(query)?)
+    };
     Ok(SQLCommand::CreateView {
         name: names::plain(name, "a view")?,
         columns,
-        query: Select::from_ast(query)?,
+        query,
         if_not_exists: *if_not_exists,
     })
 }

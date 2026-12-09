@@ -7,13 +7,17 @@
 use std::{borrow::Cow, collections::HashMap};
 
 use crate::core::{
+    advanced_sql::{describe_view_query, execute_view_query},
     clock,
     db::FerrousDB,
     error_handling::FerrousDBError,
     explain::{self, Step, Told, Words},
     join::{Source, Sources},
     names::sql_name,
-    parser::{command::SQLCommand, sql_parser::parse_sql},
+    parser::{
+        command::{SQLCommand, SourceQuery},
+        sql_parser::parse_sql,
+    },
     query::{Prepared, ResultSet, Select},
     table::{ColumnSchema, Table},
     undo::Scope,
@@ -45,6 +49,19 @@ impl View {
         let name = sql_name(&self.name);
         format!("CREATE VIEW {name}{columns} AS {}", self.query)
     }
+
+    /// Relations that may need to be loaded for this view. The advanced
+    /// evaluator resolves its own aliases and CTEs when it binds the query.
+    pub(crate) fn referenced_names(&self) -> Vec<String> {
+        match parse_view_query(&self.query) {
+            Ok(SourceQuery::Select(select)) => select
+                .relations()
+                .map(|relation| relation.table.clone())
+                .collect(),
+            Ok(SourceQuery::Extended(sql)) => crate::core::advanced_sql::query_words(&sql),
+            _ => Vec::new(),
+        }
+    }
 }
 
 impl FerrousDB {
@@ -56,29 +73,37 @@ impl FerrousDB {
         columns: Vec<String>,
         query: &str,
     ) -> Result<(), FerrousDBError> {
-        let select = read(query)?;
-        self.add_view(name, columns, &select)
+        self.add_view(name, columns, &parse_view_query(query)?)
     }
 
     pub(crate) fn add_view(
         &mut self,
         name: &str,
         columns: Vec<String>,
-        select: &Select,
+        source: &SourceQuery,
     ) -> Result<(), FerrousDBError> {
+        let (query, sources) = match source {
+            SourceQuery::Select(select) => {
+                let query = select.to_string();
+                if !matches!(parse_view_query(&query), Ok(SourceQuery::Select(read)) if &read == select)
+                {
+                    return Err(error("The SELECT cannot be written as text"));
+                }
+                let sources: Vec<_> = select
+                    .relations()
+                    .map(|relation| relation.table.clone())
+                    .collect();
+                (query, sources)
+            }
+            SourceQuery::Extended(query) => (query.clone(), Vec::new()),
+        };
         self.apply(Scope::Views, |db| {
             if name.is_empty() || columns.iter().any(String::is_empty) {
                 return Err(error("A view and its columns need a name"));
             }
             db.check_free(name)?;
-            // It cannot be made of itself.
-            for relation in select.relations() {
-                db.relation(&relation.table, false, 0)?;
-            }
-            let query = select.to_string();
-            // It is this text that is kept.
-            if !read(&query).is_ok_and(|read| read == *select) {
-                return Err(error("The SELECT cannot be written as text"));
+            for source in sources {
+                db.relation(&source, false, 0)?;
             }
             let view = View {
                 name: name.to_string(),
@@ -109,8 +134,17 @@ impl FerrousDB {
 
     /// The rows of a view, as a table.
     pub fn view_table(&self, name: &str) -> Result<Table, FerrousDBError> {
+        self.view_table_at_depth(name, true, 0)
+    }
+
+    pub(crate) fn view_table_at_depth(
+        &self,
+        name: &str,
+        rows: bool,
+        depth: usize,
+    ) -> Result<Table, FerrousDBError> {
         match self.views.contains_key(name) {
-            true => Ok(self.relation(name, true, 0)?.into_owned()),
+            true => Ok(self.relation(name, rows, depth)?.into_owned()),
             false => Err(FerrousDBError::ViewNotFound(name.to_string())),
         }
     }
@@ -125,9 +159,19 @@ impl FerrousDB {
 
     /// The tables and views that a view is made of.
     pub fn sources_of_view(&self, name: &str) -> Vec<String> {
-        let view = self.views.get(name);
-        let Some(Ok(select)) = view.map(|view| read(&view.query)) else {
+        let Some(Ok(query)) = self
+            .views
+            .get(name)
+            .map(|view| parse_view_query(&view.query))
+        else {
             return Vec::new();
+        };
+        let select = match query {
+            SourceQuery::Select(select) => select,
+            SourceQuery::Extended(sql) => {
+                return describe_view_query(self, &sql, 1)
+                    .map_or_else(|_| Vec::new(), |found| found.dependencies)
+            }
         };
         let mut sources = Vec::new();
         for relation in select.relations() {
@@ -146,16 +190,37 @@ impl FerrousDB {
 
     /// Runs a `SELECT` as [`FerrousDB::select`] does, and gives with its rows
     /// the type of each of their columns, where it has one.
-    pub(crate) fn select_with_kinds(
+    pub(crate) fn select_at_depth(
         &self,
         select: &Select,
+        rows: bool,
+        depth: usize,
+        view_db: &Self,
     ) -> Result<(ResultSet, Vec<Option<String>>), FerrousDBError> {
         let _running = clock::start();
-        let reading = self.reading(select, true, 0)?;
-        let kinds = (reading.prepared.columns(&reading.sources))
-            .map(|(_, kind)| kind.map(str::to_string))
-            .collect();
-        Ok((reading.run()?, kinds))
+        let reading = self.reading_with_views(select, rows, depth, view_db)?;
+        let (columns, kinds) = reading.column_types();
+        let result = if rows {
+            reading.run()?
+        } else {
+            reading.check_joins()?;
+            ResultSet {
+                columns,
+                rows: Vec::new(),
+            }
+        };
+        Ok((result, kinds))
+    }
+
+    pub(crate) fn schema_for_query(&self) -> FerrousDB {
+        let mut schema = FerrousDB::in_memory();
+        schema.views.clone_from(&self.views);
+        schema.tables.extend(
+            self.tables
+                .iter()
+                .map(|(name, table)| (name.clone(), without_rows(table))),
+        );
+        schema
     }
 
     /// The steps that a `SELECT` takes to read what it reads, as the rows of
@@ -188,6 +253,16 @@ impl FerrousDB {
         rows: bool,
         depth: usize,
     ) -> Result<Reading<'_>, FerrousDBError> {
+        self.reading_with_views(select, rows, depth, self)
+    }
+
+    fn reading_with_views<'a>(
+        &'a self,
+        select: &Select,
+        rows: bool,
+        depth: usize,
+        view_db: &'a Self,
+    ) -> Result<Reading<'a>, FerrousDBError> {
         let mut sources = Vec::new();
         let mut views = Vec::new();
         for (at, relation) in select.relations().enumerate() {
@@ -202,7 +277,7 @@ impl FerrousDB {
                 }
                 Some(table) => Cow::Owned(without_rows(table)),
                 None => {
-                    let (table, reading) = self.reading_of_view(name, rows, depth)?;
+                    let (table, reading) = view_db.reading_of_view(name, rows, depth)?;
                     views.push((at, reading));
                     Cow::Owned(table)
                 }
@@ -229,7 +304,7 @@ impl FerrousDB {
         name: &str,
         rows: bool,
         depth: usize,
-    ) -> Result<(Table, Reading<'_>), FerrousDBError> {
+    ) -> Result<(Table, ViewReading<'_>), FerrousDBError> {
         let view = (self.views.get(name))
             .ok_or_else(|| FerrousDBError::TableNotFound(name.to_string()))?;
         if depth == MAX_DEPTH {
@@ -237,20 +312,37 @@ impl FerrousDB {
                 "View '{name}' is read through more than {MAX_DEPTH} others"
             )));
         }
-        let reading = self.reading(&read(&view.query)?, rows, depth + 1)?;
-
-        let given = reading.prepared.columns(&reading.sources);
-        if !view.columns.is_empty() && view.columns.len() != given.len() {
+        let (names, kinds, reading) = match parse_view_query(&view.query)? {
+            SourceQuery::Select(select) => {
+                let reading = self.reading(&select, rows, depth + 1)?;
+                let (names, kinds) = reading.column_types();
+                (names, kinds, ViewReading::Plain(Box::new(reading)))
+            }
+            SourceQuery::Extended(sql) => {
+                let found = describe_view_query(self, &sql, depth + 1)?;
+                (
+                    found.result.columns,
+                    found.kinds,
+                    ViewReading::Advanced {
+                        db: self,
+                        sql,
+                        depth: depth + 1,
+                        rows,
+                    },
+                )
+            }
+        };
+        if !view.columns.is_empty() && view.columns.len() != names.len() {
             return Err(error(&format!(
                 "View '{name}' names {} columns and its SELECT gives {}",
                 view.columns.len(),
-                given.len()
+                names.len()
             )));
         }
         let mut table = Table::new(name.to_string(), Vec::new());
         table.is_view = true;
-        for (at, (column, data_type)) in given.enumerate() {
-            let column = view.columns.get(at).map_or(column, String::as_str);
+        for (at, (column, data_type)) in names.into_iter().zip(kinds).enumerate() {
+            let column = view.columns.get(at).map_or(column.as_str(), String::as_str);
             if table.position(column).is_some() {
                 return Err(error(&format!(
                     "Column {column} is listed more than once in view '{name}'"
@@ -261,7 +353,7 @@ impl FerrousDB {
                     "Column {column} of view '{name}' has no type: give it one with CAST"
                 ))
             })?;
-            let column = ColumnSchema::new(column.to_string(), data_type.to_string());
+            let column = ColumnSchema::new(column.to_string(), data_type);
             table.schema.push(column);
         }
         Ok((table, reading))
@@ -335,10 +427,58 @@ pub(crate) struct Reading<'a> {
     /// Those that are views have no rows yet.
     sources: Sources<'a>,
     /// What gives the rows of those, by their places.
-    views: Vec<(usize, Reading<'a>)>,
+    views: Vec<(usize, ViewReading<'a>)>,
+}
+
+enum ViewReading<'a> {
+    Plain(Box<Reading<'a>>),
+    Advanced {
+        db: &'a FerrousDB,
+        sql: String,
+        depth: usize,
+        rows: bool,
+    },
+}
+
+impl ViewReading<'_> {
+    fn run(self) -> Result<ResultSet, FerrousDBError> {
+        match self {
+            Self::Plain(reading) => reading.run(),
+            Self::Advanced {
+                db,
+                sql,
+                depth,
+                rows: true,
+            } => execute_view_query(db, &sql, depth),
+            Self::Advanced { rows: false, .. } => Ok(ResultSet {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            }),
+        }
+    }
 }
 
 impl Reading<'_> {
+    /// A schema check never runs the joins, which normally report invalid ON
+    /// clauses when they execute in query order.
+    fn check_joins(self) -> Result<(), FerrousDBError> {
+        for (_, view) in self.views {
+            if let ViewReading::Plain(view) = view {
+                view.check_joins()?;
+            }
+        }
+        for join in self.prepared.joins {
+            join.on.transpose()?;
+        }
+        Ok(())
+    }
+
+    fn column_types(&self) -> (Vec<String>, Vec<Option<String>>) {
+        self.prepared
+            .columns(&self.sources)
+            .map(|(name, kind)| (name.to_string(), kind.map(str::to_string)))
+            .unzip()
+    }
     /// The width of the result, including expansions of `*`.
     pub(crate) fn width(&self) -> usize {
         self.prepared.columns(&self.sources).len()
@@ -353,7 +493,9 @@ impl Reading<'_> {
             views,
         } = self;
         for (at, mut view) in views {
-            view.give_only(&prepared, &sources, at);
+            if let ViewReading::Plain(view) = &mut view {
+                view.give_only(&prepared, &sources, at);
+            }
             sources.fill(at, view.run()?.rows)?;
         }
         prepared.run(sources)
@@ -369,9 +511,15 @@ impl Reading<'_> {
             views,
         } = self;
         let mut steps = HashMap::new();
-        for (at, mut view) in views {
-            view.give_only(&prepared, &sources, at);
-            steps.insert(at, view.explain(words, None)?);
+        for (at, view) in views {
+            let parts = match view {
+                ViewReading::Plain(mut view) => {
+                    view.give_only(&prepared, &sources, at);
+                    view.explain(words, None)?
+                }
+                ViewReading::Advanced { .. } => vec![Step::new("EVALUATE VIEW QUERY".to_string())],
+            };
+            steps.insert(at, parts);
         }
         prepared.explain(&sources, words, steps, told)
     }
@@ -392,7 +540,10 @@ impl Reading<'_> {
 
     /// How many rows of tables it reads, if it reads them all.
     fn rows_read(&self) -> usize {
-        let views = self.views.iter().map(|(_, view)| view.rows_read());
+        let views = self.views.iter().filter_map(|(_, view)| match view {
+            ViewReading::Plain(view) => Some(view.rows_read()),
+            ViewReading::Advanced { .. } => None,
+        });
         self.sources.rows() + views.sum::<usize>()
     }
 }
@@ -405,9 +556,10 @@ fn without_rows(table: &Table) -> Table {
     }
 }
 
-fn read(query: &str) -> Result<Select, FerrousDBError> {
+fn parse_view_query(query: &str) -> Result<SourceQuery, FerrousDBError> {
     match parse_sql(query)? {
-        SQLCommand::SelectFrom(select) => Ok(select),
+        SQLCommand::SelectFrom(select) => Ok(SourceQuery::Select(select)),
+        SQLCommand::ExtendedQuery(sql) => Ok(SourceQuery::Extended(sql)),
         _ => Err(error("A view is made of a SELECT")),
     }
 }
@@ -421,6 +573,13 @@ mod tests {
     use super::*;
     use crate::core::scalar::Column;
 
+    fn read(query: &str) -> Result<Select, FerrousDBError> {
+        match parse_view_query(query)? {
+            SourceQuery::Select(select) => Ok(select),
+            _ => Err(error("Expected a plain SELECT")),
+        }
+    }
+
     /// What the view that is last in the `FROM` of a `SELECT` tests its rows
     /// for besides what it says itself, in terms of what it is made of.
     fn wanted(db: &FerrousDB, sql: &str) -> Vec<String> {
@@ -431,7 +590,10 @@ mod tests {
             views,
         } = reading;
         let mut found = Vec::new();
-        for (at, mut view) in views {
+        for (at, view) in views {
+            let ViewReading::Plain(mut view) = view else {
+                unreachable!()
+            };
             view.give_only(&prepared, &sources, at);
             let wanted = view.prepared.wanted.iter();
             let text = wanted.map(|one| one.condition.to_sql_with_names(&Column::plain));
@@ -724,7 +886,7 @@ mod tests {
         } = reading.unwrap();
         let mut reader = prepared;
         let mut lengths = Vec::new();
-        while let Some((at, mut view)) = views.pop() {
+        while let Some((at, ViewReading::Plain(mut view))) = views.pop() {
             view.give_only(&reader, &sources, at);
             let wanted = view.prepared.wanted.iter();
             let text = wanted.map(|one| one.condition.to_sql_with_names(&Column::plain));

@@ -6,6 +6,9 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Breaking changes
 
+- The Rust parser's `SQLCommand::CreateView::query` field is now a `SourceQuery`.
+  Match `SourceQuery::Select` for a plain `SELECT` or `SourceQuery::Extended` for SQL
+  handled by the advanced query engine. ([#10])
 - `AuditEntry` has a new public field, `transaction: Option<u64>`: code that builds one with a
   struct literal must set it (`None` outside a transaction). It is left out of the JSON of the
   audit log when `None`, and logs written before it read back with `None`.
@@ -25,6 +28,8 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Fixed
 
+- `CREATE VIEW` accepts CTEs, derived tables and scalar or correlated subqueries. It
+  validates output types and dependencies against the schema, including empty tables. ([#10])
 - New reads see commits from other processes even while earlier local snapshots are active.
   Earlier snapshots retain their original view. ([#13])
 - Full-text search folds Unicode diacritics in documents and queries. Existing full-text
@@ -50,6 +55,7 @@ All notable changes to FerrousDB are documented in this file.
 [#7]: https://github.com/cleissonbarbosa/ferrousDB/issues/7
 [#8]: https://github.com/cleissonbarbosa/ferrousDB/issues/8
 [#9]: https://github.com/cleissonbarbosa/ferrousDB/issues/9
+[#10]: https://github.com/cleissonbarbosa/ferrousDB/issues/10
 [#11]: https://github.com/cleissonbarbosa/ferrousDB/issues/11
 [#12]: https://github.com/cleissonbarbosa/ferrousDB/issues/12
 [#13]: https://github.com/cleissonbarbosa/ferrousDB/issues/13
