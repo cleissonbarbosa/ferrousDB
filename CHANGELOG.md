@@ -23,6 +23,8 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Fixed
 
+- New reads see commits from other processes even while earlier local snapshots are active.
+  Earlier snapshots retain their original view. ([#13])
 - Full-text search folds Unicode diacritics in documents and queries. Existing full-text
   indexes use a text scan until rebuilt by `VACUUM`. ([#11])
 - `ALTER TABLE` preserves uniqueness on rebuilt indexes, including partial indexes. ([#9])
@@ -47,6 +49,7 @@ All notable changes to FerrousDB are documented in this file.
 [#8]: https://github.com/cleissonbarbosa/ferrousDB/issues/8
 [#9]: https://github.com/cleissonbarbosa/ferrousDB/issues/9
 [#11]: https://github.com/cleissonbarbosa/ferrousDB/issues/11
+[#13]: https://github.com/cleissonbarbosa/ferrousDB/issues/13
 
 ## 0.1.0 — 2026-12-06
 

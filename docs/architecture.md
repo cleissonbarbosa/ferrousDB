@@ -69,7 +69,7 @@ flowchart LR
 ### WAL, Snapshot Isolation & MVCC
 - **Clock-Sweep Buffer Pool (`pager.rs`):** Bounded memory cache evicting cold pages while tracking dirty pages per write transaction and $O(\text{dirty pages})$ savepoints.
 - **Binary Write-Ahead Log (`<db>.wal`, `wal.rs`):** Append-only frames protected by chained 64-bit CRC-32C checksums. Readers capture an immutable WAL snapshot index so concurrent reads never block writes; torn tails after power loss are ignored on recovery.
-- **Cross-Process Safety:** `Pager` coordinates opens, checkpoints, copies, and WAL frame application with OS file locks (respecting Windows mandatory locking semantics via `VfsFile::locks_are_mandatory`).
+- **Cross-Process Safety:** `Pager` coordinates opens, checkpoints, copies, and WAL frame application with OS file locks (respecting Windows mandatory locking semantics via `VfsFile::locks_are_mandatory`). A new snapshot checks for external commits even while other snapshots remain active. Appending committed frames keeps earlier read marks valid.
 - **Optimistic MVCC (`BEGIN CONCURRENT`):** Tracks read/write page sets and table versions directly on the `Pager`/`WriteTx` and enforces First-Committer-Wins (`FerrousDBError::Conflict`).
 - **Replication & CDC:** Committed WAL frames can be exported and replayed on replicas (`export_wal_frames_since` / `apply_wal_frames`); `CdcHub` broadcasts committed row/DDL events over bounded channels with zero overhead when unused.
 

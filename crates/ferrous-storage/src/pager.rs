@@ -293,6 +293,8 @@ pub struct Pager<V: Vfs> {
     pool: Mutex<BufferPool>,
     cached_header: RwLock<Option<(u64, u32, DbHeader)>>,
     write_busy: Mutex<bool>,
+    /// Serializes snapshot acquisition with local WAL and database-file changes.
+    snapshot_gate: Mutex<()>,
     write_cv: Condvar,
     options: OpenOptions,
     page_size: usize,
@@ -411,6 +413,7 @@ impl<V: Vfs> Pager<V> {
             pool: Mutex::new(BufferPool::new(max_frames)),
             cached_header: RwLock::new(None),
             write_busy: Mutex::new(false),
+            snapshot_gate: Mutex::new(()),
             write_cv: Condvar::new(),
             options,
             page_size,
@@ -453,17 +456,22 @@ impl<V: Vfs> Pager<V> {
         Ok(header)
     }
 
+    fn refresh_wal(&self) -> Result<()> {
+        if self.wal.refresh_if_changed()? {
+            self.clear_caches();
+        }
+        Ok(())
+    }
+
+    fn read_snapshot(&self) -> Result<ReadSnapshot<V>> {
+        let _gate = self.snapshot_gate.lock().unwrap();
+        self.refresh_wal()?;
+        Ok(self.wal.begin_read())
+    }
+
     /// Acquires a point-in-time read snapshot. Multiple readers run concurrently.
     pub fn begin_read(self: &Arc<Self>) -> Result<ReadView<V>> {
-        // Check for external-process WAL commits ONLY when no in-process writer
-        // or checkpoint holds the write slot and no active readers exist,
-        // avoiding any race with concurrent in-process commits or checkpoints.
-        if let Ok(busy) = self.write_busy.try_lock() {
-            if !*busy && self.wal.refresh_if_changed_idle()? {
-                self.clear_caches();
-            }
-        }
-        let snapshot = self.wal.begin_read();
+        let snapshot = self.read_snapshot()?;
         let header = self.read_header_under_snapshot(&snapshot)?;
         Ok(ReadView {
             pager: Arc::clone(self),
@@ -536,22 +544,13 @@ impl<V: Vfs> Pager<V> {
             }
         }
 
-        // Refresh WAL index only if another process appended/reset frames since our last write.
-        match self.wal.refresh_if_changed() {
-            Ok(true) => self.clear_caches(),
-            Ok(false) => {}
+        let snapshot_and_header = self.read_snapshot().and_then(|snapshot| {
+            let header = self.read_header_under_snapshot(&snapshot)?;
+            Ok((snapshot, header))
+        });
+        let (snapshot, header) = match snapshot_and_header {
+            Ok(found) => found,
             Err(err) => {
-                let _ = self.db_file.unlock();
-                self.release_write_slot();
-                return Err(err);
-            }
-        }
-
-        let snapshot = self.wal.begin_read();
-        let header = match self.read_header_under_snapshot(&snapshot) {
-            Ok(h) => h,
-            Err(err) => {
-                drop(snapshot);
                 let _ = self.db_file.unlock();
                 self.release_write_slot();
                 return Err(err);
@@ -592,10 +591,7 @@ impl<V: Vfs> Pager<V> {
         if self.options.read_only {
             return Err(StorageError::ReadOnly);
         }
-        if self.wal.refresh_if_changed()? {
-            self.clear_caches();
-        }
-        let snapshot = self.wal.begin_read();
+        let snapshot = self.read_snapshot()?;
         let header = self.read_header_under_snapshot(&snapshot)?;
         let begin_generation = snapshot.generation();
         let begin_frame = snapshot.max_frame();
@@ -645,9 +641,8 @@ impl<V: Vfs> Pager<V> {
             return Err(err);
         }
         let result = (|| {
-            if self.wal.refresh_if_changed()? {
-                self.clear_caches();
-            }
+            let _gate = self.snapshot_gate.lock().unwrap();
+            self.refresh_wal()?;
             let mut applied_batches = 0u32;
             let mut pending: Vec<(PageId, &[u8])> = Vec::new();
             for frame in frames {
@@ -693,9 +688,8 @@ impl<V: Vfs> Pager<V> {
             return Err(err);
         }
         let res = (|| {
-            if self.wal.refresh_if_changed()? {
-                self.clear_caches();
-            }
+            let _gate = self.snapshot_gate.lock().unwrap();
+            self.refresh_wal()?;
             let stats = self.wal.checkpoint(&self.db_file, mode)?;
             if stats.truncated {
                 self.clear_caches();
@@ -749,6 +743,7 @@ impl<V: Vfs> Pager<V> {
         }
 
         let result = (|| {
+            let _gate = self.snapshot_gate.lock().unwrap();
             // Ensure no active readers before overwriting the main DB file & resetting WAL.
             self.wal.reset_empty()?;
             self.db_file.write_all_at(0, compacted)?;
@@ -769,12 +764,7 @@ impl<V: Vfs> Pager<V> {
     /// Copies a consistent database image to `dest`.
     pub fn copy_to(&self, dest: &Path) -> Result<()> {
         if self.options.read_only {
-            if let Ok(busy) = self.write_busy.try_lock() {
-                if !*busy && self.wal.refresh_if_changed_idle()? {
-                    self.clear_caches();
-                }
-            }
-            let snapshot = self.wal.begin_read();
+            let snapshot = self.read_snapshot()?;
             let page0 = self.read_page_under_snapshot(&snapshot, 0)?;
             let header = DbHeader::decode(&page0)?;
 
@@ -795,13 +785,13 @@ impl<V: Vfs> Pager<V> {
             return Err(err);
         }
         let result = (|| {
-            if self.wal.refresh_if_changed()? {
-                self.clear_caches();
-            }
-            let _ = self
-                .wal
-                .checkpoint(&self.db_file, CheckpointMode::Passive)?;
-            let snapshot = self.wal.begin_read();
+            let snapshot = {
+                let _gate = self.snapshot_gate.lock().unwrap();
+                self.refresh_wal()?;
+                self.wal
+                    .checkpoint(&self.db_file, CheckpointMode::Passive)?;
+                self.wal.begin_read()
+            };
             let page0 = self.read_page_under_snapshot(&snapshot, 0)?;
             let header = DbHeader::decode(&page0)?;
 
@@ -1208,9 +1198,7 @@ impl<V: Vfs> WriteTx<V> {
             }
         }
         self.holds_write_lock = true;
-        if self.pager.wal.refresh_if_changed()? {
-            self.pager.clear_caches();
-        }
+        let latest_snap = self.pager.read_snapshot()?;
 
         // Validate First-Committer-Wins page conflict detection!
         let Some(modified) = self
@@ -1223,7 +1211,6 @@ impl<V: Vfs> WriteTx<V> {
             ));
         };
         if !modified.is_empty() {
-            let latest_snap = self.pager.wal.begin_read();
             let latest_p0 = self.pager.read_page_under_snapshot(&latest_snap, 0)?;
             let latest_hdr = DbHeader::decode(&latest_p0)?;
 
@@ -1298,6 +1285,7 @@ impl<V: Vfs> WriteTx<V> {
         batch.push((0, page0.as_slice()));
 
         let total_pages = self.header.total_pages;
+        let _gate = self.pager.snapshot_gate.lock().unwrap();
         let frames = self.pager.wal.append_commit(&batch, total_pages)?;
         let committed_hdr = self.header.clone();
 
@@ -1516,8 +1504,8 @@ mod tests {
         let p1 = Pager::open(Arc::clone(&vfs), "shared.ferrous", OpenOptions::default()).unwrap();
         let p2 = Pager::open(Arc::clone(&vfs), "shared.ferrous", OpenOptions::default()).unwrap();
 
-        let initial_pages = p2.begin_read().unwrap().header().total_pages;
-        assert_eq!(initial_pages, 2);
+        let old = p2.begin_read().unwrap();
+        assert_eq!(old.header().total_pages, 2);
 
         // Writer on p1 allocates a new page and commits to WAL.
         {
@@ -1531,5 +1519,14 @@ mod tests {
         // Independent pager handle p2 refreshes WAL automatically on begin_read().
         let view2 = p2.begin_read().unwrap();
         assert_eq!(view2.header().total_pages, 3);
+        assert_eq!(old.header().total_pages, 2);
+
+        let mut tx = p1.begin_write().unwrap();
+        let buf = tx.page_mut(2).unwrap();
+        buf[100] = 42;
+        tx.commit().unwrap();
+
+        assert_eq!(p2.begin_read().unwrap().read_page(2).unwrap()[100], 42);
+        assert_eq!(view2.read_page(2).unwrap()[100], 0);
     }
 }

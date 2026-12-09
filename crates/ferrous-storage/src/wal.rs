@@ -503,28 +503,38 @@ impl<V: Vfs> Wal<V> {
         if header_matches {
             return Ok(false);
         }
-        self.recover()?;
-        Ok(true)
+        self.scan_commits(true)
     }
 
     /// Scans the WAL file from the beginning and rebuilds `WalIndex` up to the
     /// last valid committed transaction. Uncommitted or torn trailing frames
     /// are safely ignored.
     pub fn recover(&self) -> Result<()> {
+        self.scan_commits(false).map(|_| ())
+    }
+
+    /// Refreshes from the last committed frame when the WAL is still in the same
+    /// cycle. Appended frames keep the same generation and existing read marks.
+    fn scan_commits(&self, incremental: bool) -> Result<bool> {
         let guard = self.file.read().unwrap();
         let Some(file) = guard.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
         let reset_empty_index = || {
             let mut idx = self.index.write().unwrap();
             if idx.committed_frame > 0 || !idx.page_frames.is_empty() {
+                if !idx.active_readers.is_empty() {
+                    return Err(StorageError::Busy);
+                }
                 idx.generation = idx.generation.wrapping_add(1).max(1);
                 idx.committed_frame = 0;
                 idx.committed_crc = idx.header.initial_chain_crc();
                 idx.committed_db_pages = 0;
                 idx.checkpointed_frame = 0;
                 idx.page_frames.clear();
+                return Ok(true);
             }
+            Ok(false)
         };
         let len = match file.file_size() {
             Ok(len) => len,
@@ -533,15 +543,13 @@ impl<V: Vfs> Wal<V> {
                     || err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
                 // Torn/uninitialized encrypted WAL header from a crash before first sync.
-                reset_empty_index();
-                return Ok(());
+                return reset_empty_index();
             }
             Err(err) => return Err(err.into()),
         };
         if len < WAL_HEADER_SIZE as u64 {
             // Empty or truncated before header: fresh WAL.
-            reset_empty_index();
-            return Ok(());
+            return reset_empty_index();
         }
         let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
         if let Err(err) = file.read_exact_at(0, &mut hdr_buf) {
@@ -549,15 +557,13 @@ impl<V: Vfs> Wal<V> {
                 || err.kind() == std::io::ErrorKind::UnexpectedEof
             {
                 // Torn WAL header block -> 0 committed frames.
-                reset_empty_index();
-                return Ok(());
+                return reset_empty_index();
             }
             return Err(err.into());
         }
         let Some(header) = WalHeader::decode(&hdr_buf) else {
             // Corrupt/uninitialized header -> treat WAL as having 0 valid commits.
-            reset_empty_index();
-            return Ok(());
+            return reset_empty_index();
         };
         if header.page_size as usize != self.page_size {
             return Err(StorageError::Corrupt(format!(
@@ -569,17 +575,34 @@ impl<V: Vfs> Wal<V> {
         let frame_stride = WAL_FRAME_HEADER_SIZE + self.page_size;
         let max_possible = ((len as usize) - WAL_HEADER_SIZE) / frame_stride;
 
-        let mut chain_crc = header.initial_chain_crc();
-        let mut committed_frame = 0u32;
+        let (continuing, start_frame, mut chain_crc, mut committed_db_pages) = {
+            let idx = self.index.read().unwrap();
+            let same_cycle = idx.header == header
+                || (idx.committed_frame == 0
+                    && idx.header.salt1 == 0
+                    && idx.header.checkpoint_seq == header.checkpoint_seq);
+            let continuing =
+                incremental && same_cycle && max_possible >= idx.committed_frame as usize;
+            if continuing && idx.committed_frame > 0 {
+                (
+                    true,
+                    idx.committed_frame,
+                    idx.committed_crc,
+                    idx.committed_db_pages,
+                )
+            } else {
+                (continuing, 0, header.initial_chain_crc(), 0)
+            }
+        };
+        let mut committed_frame = start_frame;
         let mut committed_crc = chain_crc;
-        let mut committed_db_pages = 0u32;
         let mut page_frames: HashMap<PageId, Vec<u32>> = HashMap::new();
 
         // Pending frames of the transaction currently being scanned.
         let mut pending: Vec<(PageId, u32)> = Vec::new();
         let mut frame_buf = vec![0u8; frame_stride];
 
-        for i in 0..max_possible {
+        for i in start_frame as usize..max_possible {
             let frame_no = (i + 1) as u32;
             let offset = (WAL_HEADER_SIZE + i * frame_stride) as u64;
             if file.read_exact_at(offset, &mut frame_buf).is_err() {
@@ -618,16 +641,25 @@ impl<V: Vfs> Wal<V> {
 
         let mut idx = self.index.write().unwrap();
         let changed = idx.header != header || idx.committed_frame != committed_frame;
-        if changed {
+        if !continuing && changed {
+            if idx.committed_frame > 0 && !idx.active_readers.is_empty() {
+                return Err(StorageError::Busy);
+            }
             idx.generation = idx.generation.wrapping_add(1).max(1);
         }
         idx.header = header;
         idx.committed_frame = committed_frame;
         idx.committed_crc = committed_crc;
         idx.committed_db_pages = committed_db_pages;
-        idx.checkpointed_frame = 0;
-        idx.page_frames = page_frames;
-        Ok(())
+        if continuing {
+            for (page_id, frames) in page_frames {
+                idx.page_frames.entry(page_id).or_default().extend(frames);
+            }
+        } else {
+            idx.checkpointed_frame = 0;
+            idx.page_frames = page_frames;
+        }
+        Ok(changed)
     }
 
     /// Acquires a point-in-time read snapshot. Does not block writers or other

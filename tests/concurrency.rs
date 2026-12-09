@@ -13,6 +13,57 @@ use std::{
 
 use ferrous_db::{params, CheckpointMode, DataType, Database};
 
+#[cfg(unix)]
+#[test]
+fn a_new_read_sees_another_process_commit_while_an_old_snapshot_is_open() {
+    const CHILD_PATH: &str = "FERROUS_TEST_WAL_WRITER_PATH";
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        Database::open(path)
+            .unwrap()
+            .connect()
+            .execute("UPDATE sessions SET revoked = TRUE WHERE id = 1")
+            .unwrap();
+        return;
+    }
+
+    let dir = common::TempDir::new();
+    let db = Database::open(dir.db_file()).unwrap();
+    let mut old = db.connect();
+    old.execute("CREATE TABLE sessions (id INT PRIMARY KEY, revoked BOOLEAN)")
+        .unwrap();
+    old.execute("INSERT INTO sessions VALUES (1, FALSE)")
+        .unwrap();
+    old.begin_concurrent().unwrap();
+    let query = "SELECT revoked FROM sessions WHERE id = 1";
+    assert_eq!(
+        old.query(query).unwrap().rows,
+        [[Some(DataType::Boolean(false))]]
+    );
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_new_read_sees_another_process_commit_while_an_old_snapshot_is_open",
+        ])
+        .env(CHILD_PATH, dir.db_file())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        db.connect().query(query).unwrap().rows,
+        [[Some(DataType::Boolean(true))]]
+    );
+    assert_eq!(
+        old.query(query).unwrap().rows,
+        [[Some(DataType::Boolean(false))]]
+    );
+    old.rollback().unwrap();
+}
+
 #[test]
 fn concurrent_readers_see_consistent_snapshots_during_writes_and_checkpoints() {
     let dir = common::TempDir::new();
