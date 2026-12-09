@@ -5,10 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ferrous_storage::{btree::IndexBTree, pager::PageReader, PageId, RowId};
 use serde::{Deserialize, Serialize};
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 use crate::core::{
     error_handling::FerrousDBError,
-    paged::{PagedWriteTx, TableMeta},
+    paged::{table_scan_all, PagedWriteTx, TableMeta},
+    row::DataType,
 };
 
 /// Okapi BM25 tuning constants (Lucene / Tantivy standard defaults).
@@ -23,6 +25,8 @@ pub(crate) struct FullTextIndexMeta {
     pub(crate) table: String,
     pub(crate) column: String,
     pub(crate) root_page: PageId,
+    #[serde(default)]
+    pub(crate) folded: bool,
     #[serde(skip)]
     pub(crate) dirty: bool,
 }
@@ -31,6 +35,8 @@ pub(crate) struct FullTextIndexMeta {
 struct FullTextSqlPayload {
     table: String,
     column: String,
+    #[serde(default)]
+    folded: bool,
 }
 
 impl FullTextIndexMeta {
@@ -38,6 +44,7 @@ impl FullTextIndexMeta {
         serde_json::to_vec(&FullTextSqlPayload {
             table: self.table.clone(),
             column: self.column.clone(),
+            folded: self.folded,
         })
         .unwrap_or_default()
     }
@@ -58,16 +65,25 @@ impl FullTextIndexMeta {
             table: payload.table,
             column: payload.column,
             root_page: entry.root_page,
+            folded: payload.folded,
             dirty: false,
         })
     }
 }
 
-/// Splits `text` into lowercase alphanumeric tokens.
+/// Splits `text` into lowercase alphanumeric tokens with diacritics folded.
 pub fn tokenize(text: &str) -> Vec<String> {
+    if text.is_ascii() {
+        return alphanumeric_tokens(text.chars());
+    }
+    let normalized = text.nfd().filter(|&ch| !is_combining_mark(ch));
+    alphanumeric_tokens(normalized.nfc())
+}
+
+fn alphanumeric_tokens(chars: impl Iterator<Item = char>) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
-    for ch in text.chars() {
+    for ch in chars {
         if ch.is_alphanumeric() {
             for lc in ch.to_lowercase() {
                 current.push(lc);
@@ -84,7 +100,18 @@ pub fn tokenize(text: &str) -> Vec<String> {
 
 /// Returns per-term frequencies and total token length for `text`.
 pub(crate) fn term_frequencies(text: &str) -> (BTreeMap<String, u32>, usize) {
-    let tokens = tokenize(text);
+    frequencies(tokenize(text))
+}
+
+fn index_frequencies(text: &str, folded: bool) -> (BTreeMap<String, u32>, usize) {
+    if folded {
+        term_frequencies(text)
+    } else {
+        frequencies(alphanumeric_tokens(text.chars()))
+    }
+}
+
+fn frequencies(tokens: Vec<String>) -> (BTreeMap<String, u32>, usize) {
     let len = tokens.len();
     let mut freq = BTreeMap::new();
     for tok in tokens {
@@ -283,8 +310,9 @@ pub(crate) fn index_document(
     root: &mut PageId,
     row_id: RowId,
     text: &str,
+    folded: bool,
 ) -> Result<(), FerrousDBError> {
-    let (tf_map, doc_len) = term_frequencies(text);
+    let (tf_map, doc_len) = index_frequencies(text, folded);
     let dl_key = doc_len_key(row_id, doc_len.min(u32::MAX as usize) as u32);
     let _ = tx.index_insert(root, &dl_key)?;
     for (term, tf) in tf_map {
@@ -301,8 +329,9 @@ pub(crate) fn remove_document(
     root: &mut PageId,
     row_id: RowId,
     text: &str,
+    folded: bool,
 ) -> Result<(), FerrousDBError> {
-    let (tf_map, doc_len) = term_frequencies(text);
+    let (tf_map, doc_len) = index_frequencies(text, folded);
     let dl_key = doc_len_key(row_id, doc_len.min(u32::MAX as usize) as u32);
     let _ = tx.index_delete(root, &dl_key)?;
     for (term, tf) in tf_map {
@@ -394,9 +423,9 @@ pub(crate) fn match_fts_index_row_ids<R: PageReader>(
 /// `doc_len`) without fetching or re-tokenizing table rows!**
 pub(crate) fn search_fts_index<R: PageReader>(
     reader: &R,
-    fts_root: PageId,
+    index: &FullTextIndexMeta,
     table: &TableMeta,
-    _col_idx: usize,
+    col_idx: usize,
     query: &str,
     limit: usize,
 ) -> Result<Vec<(RowId, f64)>, FerrousDBError> {
@@ -404,6 +433,12 @@ pub(crate) fn search_fts_index<R: PageReader>(
     if (required.is_empty() && prefixes.is_empty()) || limit == 0 {
         return Ok(Vec::new());
     }
+    if !index.folded {
+        return search_legacy_index(
+            reader, table, col_idx, &required, &prefixes, &excluded, limit,
+        );
+    }
+    let fts_root = index.root_page;
 
     // 1. Probe persisted inverted B+Tree for each term/prefix to collect exact
     //    `(row_id -> term -> tf)` and `df` directly from index keys!
@@ -486,20 +521,89 @@ pub(crate) fn search_fts_index<R: PageReader>(
     //    entries in the FTS B+Tree (zero TableBTree reads or re-tokenization!).
     let mut doc_lens: Vec<(RowId, BTreeMap<String, u32>, usize)> =
         Vec::with_capacity(per_doc_tf.len());
-    let mut total_len = 0usize;
     for (row_id, tf_map) in per_doc_tf {
         let dl = lookup_doc_len(reader, fts_root, row_id)?.unwrap_or(1);
-        total_len += dl;
         doc_lens.push((row_id, tf_map, dl));
     }
 
+    Ok(rank_documents(
+        doc_lens,
+        &query_keys,
+        &df_map,
+        total_docs,
+        limit,
+    ))
+}
+
+/// Legacy postings cannot represent folding across combining marks. Read the
+/// original text until the index is rebuilt with the current tokenizer.
+fn search_legacy_index<R: PageReader>(
+    reader: &R,
+    table: &TableMeta,
+    col_idx: usize,
+    required: &[String],
+    prefixes: &[String],
+    excluded: &[String],
+    limit: usize,
+) -> Result<Vec<(RowId, f64)>, FerrousDBError> {
+    let query_keys: Vec<_> = required.iter().chain(prefixes).cloned().collect();
+    let mut docs = Vec::new();
+    let mut df = BTreeMap::new();
+    let mut prefix_df = BTreeMap::new();
+    for row in table_scan_all(reader, table)? {
+        let Some(DataType::Text(text)) = &row.values[col_idx] else {
+            continue;
+        };
+        let (terms, len) = term_frequencies(text);
+        let mut matches = BTreeMap::new();
+        for term in required {
+            if let Some(tf) = terms.get(term) {
+                *matches.entry(term.clone()).or_insert(0) += tf;
+                *df.entry(term.clone()).or_insert(0) += 1;
+            }
+        }
+        for prefix in prefixes {
+            let tf = terms
+                .range(prefix.clone()..)
+                .take_while(|(term, _)| term.starts_with(prefix))
+                .map(|(_, tf)| tf)
+                .sum::<u32>();
+            if tf > 0 {
+                *matches.entry(prefix.clone()).or_insert(0) += tf;
+                *prefix_df.entry(prefix.clone()).or_insert(0) += 1;
+            }
+        }
+        if !matches.is_empty() && !excluded.iter().any(|term| terms.contains_key(term)) {
+            docs.push((row.id, matches, len));
+        }
+    }
+    df.extend(prefix_df);
+    Ok(rank_documents(
+        docs,
+        &query_keys,
+        &df,
+        table.row_count as usize,
+        limit,
+    ))
+}
+
+type DocumentTerms = (RowId, BTreeMap<String, u32>, usize);
+
+fn rank_documents(
+    doc_lens: Vec<DocumentTerms>,
+    query_keys: &[String],
+    df_map: &BTreeMap<String, usize>,
+    total_docs: usize,
+    limit: usize,
+) -> Vec<(RowId, f64)> {
+    let total_len: usize = doc_lens.iter().map(|(_, _, len)| len).sum();
     let avg_dl = (total_len as f64) / (doc_lens.len().max(1) as f64);
 
     // 3. Score each candidate with Okapi BM25 and return top-limit.
     let mut scored: Vec<(RowId, f64)> = doc_lens
         .into_iter()
         .map(|(row_id, tf, len)| {
-            let score = bm25_score_doc(&query_keys, &tf, len, avg_dl, total_docs, &df_map);
+            let score = bm25_score_doc(query_keys, &tf, len, avg_dl, total_docs, df_map);
             (row_id, score)
         })
         .filter(|(_, s)| *s > 0.0)
@@ -511,7 +615,7 @@ pub(crate) fn search_fts_index<R: PageReader>(
             .then_with(|| a.0.cmp(&b.0))
     });
     scored.truncate(limit);
-    Ok(scored)
+    scored
 }
 
 #[cfg(test)]

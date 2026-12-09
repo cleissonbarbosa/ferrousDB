@@ -728,7 +728,7 @@ fn maintain_special_indexes_insert(
         };
         for row in rows {
             if let Some(Some(DataType::Text(text))) = row.values.get(col_idx) {
-                crate::core::fts::index_document(tx, &mut fts.root_page, row.id, text)?;
+                crate::core::fts::index_document(tx, &mut fts.root_page, row.id, text, fts.folded)?;
                 fts.dirty = true;
             }
         }
@@ -781,11 +781,17 @@ fn maintain_special_indexes_update(
             continue;
         }
         if let Some(Some(DataType::Text(old_text))) = old_val {
-            crate::core::fts::remove_document(tx, &mut fts.root_page, row_id, old_text)?;
+            crate::core::fts::remove_document(
+                tx,
+                &mut fts.root_page,
+                row_id,
+                old_text,
+                fts.folded,
+            )?;
             fts.dirty = true;
         }
         if let Some(Some(DataType::Text(new_text))) = new_val {
-            crate::core::fts::index_document(tx, &mut fts.root_page, row_id, new_text)?;
+            crate::core::fts::index_document(tx, &mut fts.root_page, row_id, new_text, fts.folded)?;
             fts.dirty = true;
         }
     }
@@ -830,7 +836,7 @@ fn maintain_special_indexes_delete(
             continue;
         };
         if let Some(Some(DataType::Text(text))) = row.values.get(col_idx) {
-            crate::core::fts::remove_document(tx, &mut fts.root_page, row_id, text)?;
+            crate::core::fts::remove_document(tx, &mut fts.root_page, row_id, text, fts.folded)?;
             fts.dirty = true;
         }
     }

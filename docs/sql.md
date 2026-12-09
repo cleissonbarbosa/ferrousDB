@@ -2351,6 +2351,10 @@ Any violation fails with `FerrousDBError::LimitExceeded` (`FERROUS_ERR_LIMIT`, c
 
 ## Hybrid full-text and vector search (Reciprocal Rank Fusion)
 
+Full-text search folds Unicode accents in both documents and queries, including search prefixes
+and exclusions. For example, `acao` matches `ação`. Indexes built before accent folding use
+the original document text for searches. Run `VACUUM` to rebuild their postings for indexed search.
+
 Full-text BM25 (`FTS_MATCH` / `FTS_SCORE`) and vector similarity (`VEC_COSINE_DISTANCE` / `VEC_L2_DISTANCE`) can be fused in one SQL query using Reciprocal Rank Fusion (`1.0 / (60.0 + rank)`):
 
 ```sql

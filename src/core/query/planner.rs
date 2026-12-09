@@ -1314,7 +1314,7 @@ fn plan_fts_where(
         if let Some(fts) = catalog
             .fts_indexes
             .values()
-            .find(|f| f.table == tmeta.name && f.column == *col_name)
+            .find(|f| f.folded && f.table == tmeta.name && f.column == *col_name)
         {
             let est_rows = ((tmeta.row_count as f64) * 0.1).max(1.0);
             return Some(PhysicalPlan::FullTextIndexScan {

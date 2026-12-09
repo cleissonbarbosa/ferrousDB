@@ -2099,12 +2099,7 @@ impl Connection {
                 .position(|c| c.name == fts.column)
                 .ok_or_else(|| FerrousDBError::ColumnNotFound(fts.column.clone()))?;
             return crate::core::fts::search_fts_index(
-                &active.tx,
-                fts.root_page,
-                table,
-                col_idx,
-                query,
-                limit,
+                &active.tx, fts, table, col_idx, query, limit,
             );
         }
         let view = self.db.backend.begin_read()?;
@@ -2122,7 +2117,7 @@ impl Connection {
             .iter()
             .position(|c| c.name == fts.column)
             .ok_or_else(|| FerrousDBError::ColumnNotFound(fts.column.clone()))?;
-        crate::core::fts::search_fts_index(&view, fts.root_page, table, col_idx, query, limit)
+        crate::core::fts::search_fts_index(&view, fts, table, col_idx, query, limit)
     }
 
     /// Queries a persisted HNSW vector index (`CREATE VECTOR INDEX`) and
@@ -3478,7 +3473,13 @@ impl Connection {
             let rows = crate::core::paged::table_scan_all(&active.tx, &tmeta)?;
             for row in rows {
                 if let Some(Some(DataType::Text(text))) = row.values.get(col_idx) {
-                    crate::core::fts::index_document(&mut active.tx, &mut root, row.id, text)?;
+                    crate::core::fts::index_document(
+                        &mut active.tx,
+                        &mut root,
+                        row.id,
+                        text,
+                        true,
+                    )?;
                 }
             }
             let oid = active.tx.next_object_id();
@@ -3490,6 +3491,7 @@ impl Connection {
                     table: table_name.clone(),
                     column: column.clone(),
                     root_page: root,
+                    folded: true,
                     dirty: true,
                 },
             );
@@ -3848,7 +3850,9 @@ impl Connection {
                     let mut root = tx.create_index_tree()?;
                     for row in table_scan_all(&tx, tmeta)? {
                         if let Some(Some(DataType::Text(text))) = row.values.get(col_idx) {
-                            crate::core::fts::index_document(&mut tx, &mut root, row.id, text)?;
+                            crate::core::fts::index_document(
+                                &mut tx, &mut root, row.id, text, true,
+                            )?;
                         }
                     }
                     let oid = tx.next_object_id();
@@ -3860,6 +3864,7 @@ impl Connection {
                             table: fmeta.table.clone(),
                             column: fmeta.column.clone(),
                             root_page: root,
+                            folded: true,
                             dirty: true,
                         },
                     );
@@ -5263,6 +5268,56 @@ fn exec_fast_point_select<R: PageReader>(
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn fulltext_folds_accents_with_legacy_and_rebuilt_postings() {
+        let db = Database::in_memory();
+        let mut conn = db.connect();
+        conn.execute("CREATE TABLE doc (id INT PRIMARY KEY, body TEXT)")
+            .unwrap();
+        conn.execute("CREATE FULLTEXT INDEX doc_body ON doc (body)")
+            .unwrap();
+        conn.with_atomic_write(|conn| {
+            let transaction = conn.active_tx.as_mut().unwrap();
+            let index = transaction.catalog.fts_indexes.get_mut("doc_body").unwrap();
+            index.folded = false;
+            index.dirty = true;
+            Ok(())
+        })
+        .unwrap();
+        conn.execute("INSERT INTO doc VALUES (1, 'Relatório ação'), (2, 'relatorio acao ignorável'), (3, 'relato\u{301}rio')").unwrap();
+        let query = "SELECT id FROM doc WHERE FTS_MATCH(body, 'relató* -ignoravel') ORDER BY id";
+        let expected = vec![
+            vec![Some(DataType::Integer(1))],
+            vec![Some(DataType::Integer(3))],
+        ];
+        assert_eq!(conn.query(query).unwrap().rows, expected);
+        let legacy = conn
+            .fts_search("doc_body", "relató* -ignoravel", 10)
+            .unwrap();
+        assert_eq!(legacy.len(), 2);
+
+        conn.execute("VACUUM").unwrap();
+        assert_eq!(conn.query(query).unwrap().rows, expected);
+        assert_eq!(
+            conn.fts_search("doc_body", "relató* -ignoravel", 10)
+                .unwrap(),
+            legacy
+        );
+        conn.execute("UPDATE doc SET body = 'ação' WHERE id = 3")
+            .unwrap();
+        conn.execute("DELETE FROM doc WHERE id = 1").unwrap();
+        assert!(conn.query(query).unwrap().rows.is_empty());
+        assert_eq!(
+            conn.query("SELECT id FROM doc WHERE FTS_MATCH(body, 'acao') ORDER BY id")
+                .unwrap()
+                .rows,
+            vec![
+                vec![Some(DataType::Integer(2))],
+                vec![Some(DataType::Integer(3))]
+            ]
+        );
+    }
 
     #[test]
     fn database_connection_crud_savepoints_and_concurrent_readers() {

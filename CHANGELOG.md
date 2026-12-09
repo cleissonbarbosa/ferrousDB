@@ -23,6 +23,8 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Fixed
 
+- Full-text search folds Unicode diacritics in documents and queries. Existing full-text
+  indexes use a text scan until rebuilt by `VACUUM`. ([#11])
 - `ALTER TABLE` preserves uniqueness on rebuilt indexes, including partial indexes. ([#9])
 - `restore_to`, `branch_switch`, `branch_diff` and `branch_merge` failed on a database opened
   with `Database::open_encrypted`: they read the snapshots, which are encrypted, as plain bytes.
@@ -44,6 +46,7 @@ All notable changes to FerrousDB are documented in this file.
 [#7]: https://github.com/cleissonbarbosa/ferrousDB/issues/7
 [#8]: https://github.com/cleissonbarbosa/ferrousDB/issues/8
 [#9]: https://github.com/cleissonbarbosa/ferrousDB/issues/9
+[#11]: https://github.com/cleissonbarbosa/ferrousDB/issues/11
 
 ## 0.1.0 — 2026-12-06
 
