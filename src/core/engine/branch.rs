@@ -10,16 +10,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ferrous_storage::pager::PageReader;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::core::{
     engine::{
-        database::Connection,
+        database::{Connection, Database},
+        paged::{table_scan_all, CatalogState},
         safety::{datatype_to_json, now_epoch_ms, schema_diff_sql, validate_safe_name, RowChange},
     },
     expr::{names::sql_name, params::Param},
-    runtime::error_handling::FerrousDBError,
+    runtime::{error_handling::FerrousDBError, lock::DatabaseLock},
     schema::{row::DataType, table::Constraint},
 };
 
@@ -232,14 +234,6 @@ fn require_file_path(conn: &Connection) -> Result<PathBuf, FerrousDBError> {
     })
 }
 
-fn read_header_fingerprint(path: &Path) -> Option<[u8; 48]> {
-    use std::io::Read;
-    let mut f = fs::File::open(path).ok()?;
-    let mut buf = [0u8; 48];
-    f.read_exact(&mut buf).ok()?;
-    Some(buf)
-}
-
 /// Fast copy of the live database to `dest`: checkpoints the WAL so `db_path`
 /// is self-contained, then uses `std::fs::copy` (kernel `copy_file_range` /
 /// `clonefile` on Linux/macOS) when the WAL is empty, falling back to
@@ -291,6 +285,8 @@ pub(crate) fn create_branch(conn: &Connection, name: &str) -> Result<BranchInfo,
     validate_safe_name("branch", name)?;
     let db_path = require_file_path(conn)?;
     let dir = branches_dir_for(&db_path);
+    fs::create_dir_all(&dir)?;
+    let _metadata = DatabaseLock::acquire(&head_file(&dir))?;
     let current = ensure_current_recorded(conn, &db_path, &dir)?;
 
     let target_file = branch_db_file(&dir, name);
@@ -326,6 +322,55 @@ pub(crate) fn create_branch(conn: &Connection, name: &str) -> Result<BranchInfo,
         git_commit: meta.git_commit,
         bytes,
     })
+}
+
+pub(crate) fn open_branch(conn: &Connection, name: &str) -> Result<Database, FerrousDBError> {
+    validate_safe_name("branch", name)?;
+    let dir = branches_dir_for(&require_file_path(conn)?);
+    let missing = || FerrousDBError::ParseError(format!("Branch '{name}' not found"));
+    if !dir.is_dir() {
+        return Err(missing());
+    }
+    let _metadata = DatabaseLock::acquire(&head_file(&dir))?;
+    if name == read_head(&dir) {
+        return Err(FerrousDBError::ParseError(format!(
+            "Branch '{name}' is the active branch; use Database::connect to open another connection to it"
+        )));
+    }
+    let target = branch_db_file(&dir, name);
+    if !target.is_file() || (name.ends_with(".base") && read_meta(&dir, name).is_none()) {
+        return Err(missing());
+    }
+    let lock = DatabaseLock::acquire(&target)?;
+    if !conn.is_read_only() {
+        detach_merge_base(&branch_base_file(&dir, name))?;
+    }
+    conn.open_branch_file(&target, lock)
+}
+
+/// The original merge base can share an inode with the initially inactive
+/// branch. A writable branch pager can checkpoint in place, so preserve
+/// that merge base as its own file before opening the pager.
+fn detach_merge_base(base: &Path) -> Result<(), FerrousDBError> {
+    let metadata = match fs::metadata(base) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() == 1 {
+            return Ok(());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = metadata;
+
+    let copy = base.with_extension("copying");
+    fs::copy(base, &copy)?;
+    fs::rename(&copy, base)?;
+    Ok(())
 }
 
 pub(crate) fn list_branches(conn: &Connection) -> Result<Vec<BranchInfo>, FerrousDBError> {
@@ -386,6 +431,8 @@ pub(crate) fn switch_branch(
     validate_safe_name("branch", name)?;
     let db_path = require_file_path(conn)?;
     let dir = branches_dir_for(&db_path);
+    fs::create_dir_all(&dir)?;
+    let _metadata = DatabaseLock::acquire(&head_file(&dir))?;
     let current = ensure_current_recorded(conn, &db_path, &dir)?;
 
     if current == name {
@@ -407,38 +454,26 @@ pub(crate) fn switch_branch(
             "Branch '{name}' not found"
         )));
     }
-
-    // Save current live working copy back to the outgoing branch file unless
-    // its checkpointed header fingerprint already matches the stored snapshot.
-    let current_file = branch_db_file(&dir, &current);
-    let clean_wal = conn
-        .checkpoint(crate::CheckpointMode::Truncate)
-        .map(|s| s.wal_frames == 0 || s.truncated)
-        .unwrap_or(false);
-    let live_fp = if clean_wal {
-        read_header_fingerprint(&db_path)
-    } else {
-        None
-    };
-    let current_fp = read_header_fingerprint(&current_file);
-    if live_fp.is_none() || live_fp != current_fp {
-        // Unlink first so any hard-linked `.base.ferrous` ancestor stays immutable.
-        let _ = fs::remove_file(&current_file);
-        copy_live_to(conn, &db_path, &current_file)?;
+    if conn.is_read_only() {
+        return Err(FerrousDBError::ReadOnly);
+    }
+    let target = conn.open_branch_file(&target_file, DatabaseLock::acquire(&target_file)?)?;
+    // A standalone connection may have left committed WAL frames behind,
+    // for example if its process stopped abruptly. Fold them into the stored
+    // branch before it becomes the live working copy.
+    let stats = target.checkpoint(crate::CheckpointMode::Truncate)?;
+    if stats.wal_frames > 0 && !stats.truncated {
+        return Err(FerrousDBError::Busy);
     }
 
-    // Load target branch bytes atomically into the live database unless the
-    // live file already holds the exact same image (e.g. switching right after
-    // creating a branch from the current branch).
-    let target_fp = read_header_fingerprint(&target_file);
-    let len = if live_fp.is_some() && live_fp == target_fp {
-        fs::metadata(&target_file)?.len()
-    } else {
-        let target_bytes = conn.read_beside(&target_file)?;
-        let len = target_bytes.len() as u64;
-        conn.replace_database_bytes(&target_bytes)?;
-        len
-    };
+    let target_bytes = target.to_bytes()?;
+    // Two branches can have identical headers and different page contents.
+    // Replace the stored outgoing image as a file to keep its ancestor intact.
+    let current_file = branch_db_file(&dir, &current);
+    let staged = current_file.with_extension("switching");
+    conn.save_copy(&staged)?;
+    fs::rename(&staged, &current_file)?;
+    conn.replace_database_bytes(&target_bytes)?;
     write_head(&dir, name)?;
 
     let meta = read_meta(&dir, name);
@@ -448,7 +483,7 @@ pub(crate) fn switch_branch(
         parent: meta.as_ref().and_then(|m| m.parent.clone()),
         created_at_ms: meta.as_ref().map(|m| m.created_at_ms).unwrap_or(0),
         git_commit: meta.and_then(|m| m.git_commit),
-        bytes: len,
+        bytes: target_bytes.len() as u64,
     })
 }
 
@@ -456,6 +491,10 @@ pub(crate) fn delete_branch(conn: &Connection, name: &str) -> Result<(), Ferrous
     validate_safe_name("branch", name)?;
     let db_path = require_file_path(conn)?;
     let dir = branches_dir_for(&db_path);
+    let _metadata = dir
+        .is_dir()
+        .then(|| DatabaseLock::acquire(&head_file(&dir)))
+        .transpose()?;
     let current = read_head(&dir);
     if name == current {
         return Err(FerrousDBError::ParseError(format!(
@@ -468,6 +507,7 @@ pub(crate) fn delete_branch(conn: &Connection, name: &str) -> Result<(), Ferrous
             "Branch '{name}' not found"
         )));
     }
+    let _branch = DatabaseLock::acquire(&file)?;
     fs::remove_file(&file)?;
     let _ = fs::remove_file(branch_base_file(&dir, name));
     let _ = fs::remove_file(branch_meta_file(&dir, name));
@@ -486,6 +526,10 @@ pub(crate) fn diff_branches(
     validate_safe_name("branch", to)?;
     let db_path = require_file_path(conn)?;
     let dir = branches_dir_for(&db_path);
+    let _metadata = dir
+        .is_dir()
+        .then(|| DatabaseLock::acquire(&head_file(&dir)))
+        .transpose()?;
     let current = read_head(&dir);
 
     let from_state = load_branch_state(conn, &dir, &current, from)?;
@@ -560,7 +604,7 @@ pub(crate) fn diff_branches(
     })
 }
 
-struct LoadedBranch {
+pub(crate) struct LoadedBranch {
     schema: crate::SchemaSnapshot,
     tables: BTreeMap<String, BTreeMap<i64, Vec<Value>>>,
     raw_tables: BTreeMap<String, BTreeMap<i64, Vec<Option<DataType>>>>,
@@ -573,7 +617,7 @@ fn load_branch_state(
     name: &str,
 ) -> Result<LoadedBranch, FerrousDBError> {
     if name == current {
-        return read_connection_state(live_conn);
+        return live_conn.branch_state();
     }
     let path = branch_db_file(dir, name);
     if !path.exists() {
@@ -588,45 +632,34 @@ fn load_branch_state(
 /// opened: with its key when it is encrypted.
 fn load_file_state(live_conn: &Connection, path: &Path) -> Result<LoadedBranch, FerrousDBError> {
     let db = live_conn.open_beside(path)?;
-    let conn = db.connect();
-    read_connection_state(&conn)
+    db.connect().branch_state()
 }
 
-fn read_connection_state(conn: &Connection) -> Result<LoadedBranch, FerrousDBError> {
-    let schema = conn.schema_snapshot()?;
-    let mut tables = BTreeMap::new();
-    let mut raw_tables = BTreeMap::new();
-    let mut table_names: Vec<&String> = schema.tables.keys().collect();
-    table_names.sort_unstable();
-    for table_name in table_names {
-        let mut rows_map = BTreeMap::new();
-        let mut raw_map = BTreeMap::new();
-        let mut offset = 0u64;
-        const CHUNK: usize = 4096;
-        loop {
-            let chunk = conn.scan_table_window(table_name, offset, CHUNK)?;
-            let got = chunk.len();
-            if got == 0 {
-                break;
-            }
-            offset += got as u64;
-            for row in chunk {
+impl LoadedBranch {
+    pub(crate) fn read<R: PageReader>(
+        reader: &R,
+        catalog: &CatalogState,
+    ) -> Result<Self, FerrousDBError> {
+        let schema = catalog.snapshot();
+        let mut tables = BTreeMap::new();
+        let mut raw_tables = BTreeMap::new();
+        for (table_name, meta) in &catalog.tables {
+            let mut rows_map = BTreeMap::new();
+            let mut raw_map = BTreeMap::new();
+            for row in table_scan_all(reader, meta)? {
                 let vals = row.values.iter().map(datatype_to_json).collect();
                 rows_map.insert(row.id, vals);
                 raw_map.insert(row.id, row.values);
             }
-            if got < CHUNK {
-                break;
-            }
+            tables.insert(table_name.clone(), rows_map);
+            raw_tables.insert(table_name.clone(), raw_map);
         }
-        tables.insert(table_name.clone(), rows_map);
-        raw_tables.insert(table_name.clone(), raw_map);
+        Ok(Self {
+            schema,
+            tables,
+            raw_tables,
+        })
     }
-    Ok(LoadedBranch {
-        schema,
-        tables,
-        raw_tables,
-    })
 }
 
 fn rows_logically_equal(
@@ -700,6 +733,8 @@ pub(crate) fn merge_branch(
     validate_safe_name("branch", source)?;
     let db_path = require_file_path(conn)?;
     let dir = branches_dir_for(&db_path);
+    fs::create_dir_all(&dir)?;
+    let _metadata = DatabaseLock::acquire(&head_file(&dir))?;
     let target = ensure_current_recorded(conn, &db_path, &dir)?;
 
     if source == target {
@@ -709,13 +744,13 @@ pub(crate) fn merge_branch(
     }
 
     let source_state = load_branch_state(conn, &dir, &target, source)?;
-    let target_state = read_connection_state(conn)?;
+    let target_state = conn.branch_state()?;
     let base_file = branch_base_file(&dir, source);
     let base_state = if base_file.exists() {
         load_file_state(conn, &base_file)?
     } else {
         // Fallback when merging a legacy branch created without a `.base.ferrous` ancestor.
-        read_connection_state(conn)?
+        conn.branch_state()?
     };
 
     let mut conflicts = Vec::new();

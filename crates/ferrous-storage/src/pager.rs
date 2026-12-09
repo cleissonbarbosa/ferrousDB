@@ -429,6 +429,10 @@ impl<V: Vfs> Pager<V> {
         &self.db_path
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.options.read_only
+    }
+
     pub fn vfs(&self) -> &Arc<V> {
         &self.vfs
     }

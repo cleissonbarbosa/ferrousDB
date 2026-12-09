@@ -13,6 +13,8 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Added
 
+- `Connection::branch_connection` opens an inactive branch independently while the live database
+  stays on its current branch. It supports encrypted and read-only connections. ([#12])
 - `AsyncDatabase::connect` and `connect_with_limits` give an `AsyncConnection`: one connection,
   on a thread of its own, whose futures are `Send`. It keeps a transaction across statements
   (`begin`, `commit`, `rollback`, `transaction`), its `ExecutionLimits` (`set_limits`), and runs
@@ -49,6 +51,7 @@ All notable changes to FerrousDB are documented in this file.
 [#8]: https://github.com/cleissonbarbosa/ferrousDB/issues/8
 [#9]: https://github.com/cleissonbarbosa/ferrousDB/issues/9
 [#11]: https://github.com/cleissonbarbosa/ferrousDB/issues/11
+[#12]: https://github.com/cleissonbarbosa/ferrousDB/issues/12
 [#13]: https://github.com/cleissonbarbosa/ferrousDB/issues/13
 
 ## 0.1.0 — 2026-12-06

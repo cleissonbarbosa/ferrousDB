@@ -66,14 +66,14 @@ conn.enable_audit("agent", 50);
 let preview = conn.preview("UPDATE users SET role = 'guest' WHERE id = 2")?;
 println!("Would touch {} row(s)", preview.rows_affected);
 
-// Branch, modify, diff, and three-way merge:
+// Work on a branch while the other connections stay on main.
 conn.branch_create("exp")?;
-conn.branch_switch("exp")?;
-conn.execute("UPDATE users SET role = 'guest' WHERE id = 2")?;
+let mut scenario = conn.branch_connection("exp")?;
+scenario.execute("UPDATE users SET role = 'guest' WHERE id = 2")?;
 let diff = conn.branch_diff("main", "exp")?;
 println!("Row diffs: {}", diff.row_changes.len());
 
-conn.branch_switch("main")?;
+drop(scenario);
 conn.branch_merge("exp", MergeStrategy::Fail, false)?;
 conn.branch_delete("exp")?;
 ```

@@ -131,6 +131,17 @@ impl PagedBackend {
         }
     }
 
+    pub(crate) fn is_read_only(&self) -> bool {
+        match self {
+            Self::Os(p) => p.is_read_only(),
+            Self::OsEncrypted(p) => p.is_read_only(),
+            Self::Memory { pager, .. } => pager.is_read_only(),
+            Self::Fault { pager, .. } => pager.is_read_only(),
+            Self::FaultEncrypted { pager, .. } => pager.is_read_only(),
+            Self::Custom(p) => p.is_read_only(),
+        }
+    }
+
     pub(crate) fn display_name(&self) -> PathBuf {
         match self {
             Self::Os(p) => p.db_path().to_path_buf(),

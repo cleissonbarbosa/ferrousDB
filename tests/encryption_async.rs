@@ -6,7 +6,10 @@ mod common;
 
 use std::{fs, path::Path};
 
-use ferrous_db::{block_on, AsyncDatabase, CheckpointMode, DataType, Database, MergeStrategy};
+use ferrous_db::{
+    block_on, AsyncDatabase, CheckpointMode, DataType, Database, FerrousDBError, MergeStrategy,
+    OpenOptions,
+};
 
 /// Every file under `dir`, at any depth.
 fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
@@ -44,6 +47,93 @@ fn ids(conn: &ferrous_db::Connection) -> Vec<i64> {
             other => panic!("not an id: {other:?}"),
         })
         .collect()
+}
+
+#[test]
+fn a_branch_connection_leaves_main_open_and_keeps_its_merge_base() {
+    for key in [None, Some([0x42; 32])] {
+        let dir = common::TempDir::new();
+        let path = dir.db_file();
+        let db = Database::open_with(
+            &path,
+            OpenOptions {
+                encryption_key: key,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        let mut main = db.connect();
+        main.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)")
+            .unwrap();
+        main.execute("INSERT INTO t VALUES (1, 'original'), (3, 'live')")
+            .unwrap();
+        main.branch_create("scenario").unwrap();
+
+        let mut branch = main.branch_connection("scenario").unwrap();
+        branch
+            .execute("UPDATE t SET note = 'BRANCH_SECRET_NOTE' WHERE id = 1")
+            .unwrap();
+        branch
+            .execute("INSERT INTO t VALUES (2, 'alternative')")
+            .unwrap();
+        assert_eq!(ids(&main), [1, 3]);
+        assert_eq!(ids(&branch), [1, 2, 3]);
+        assert_eq!(
+            main.branch_diff("main", "scenario")
+                .unwrap()
+                .row_changes
+                .len(),
+            2
+        );
+        assert!(matches!(
+            main.branch_delete("scenario"),
+            Err(FerrousDBError::DatabaseLocked { .. })
+        ));
+        assert!(matches!(
+            main.branch_switch("scenario"),
+            Err(FerrousDBError::DatabaseLocked { .. })
+        ));
+        branch.checkpoint(CheckpointMode::Truncate).unwrap();
+        drop(branch);
+
+        let db_ro = Database::open_with(
+            &path,
+            OpenOptions {
+                encryption_key: key,
+                read_only: true,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        let mut branch = db_ro.connect().branch_connection("scenario").unwrap();
+        assert_eq!(ids(&branch), [1, 2, 3]);
+        assert!(matches!(
+            branch.execute("DELETE FROM t WHERE id = 2"),
+            Err(FerrousDBError::ReadOnly)
+        ));
+        drop(branch);
+        drop(db_ro);
+
+        main.execute("UPDATE t SET note = 'changed on main' WHERE id = 3")
+            .unwrap();
+        assert!(
+            main.branch_merge("scenario", MergeStrategy::Fail, false)
+                .unwrap()
+                .applied
+        );
+        assert_eq!(ids(&main), [1, 2, 3]);
+        assert_eq!(
+            main.query("SELECT note FROM t WHERE id = 1").unwrap().rows,
+            [[Some(DataType::Text("BRANCH_SECRET_NOTE".into()))]]
+        );
+        main.branch_switch("scenario").unwrap();
+        assert_eq!(ids(&main), [1, 2, 3]);
+        main.branch_switch("main").unwrap();
+        main.branch_delete("scenario").unwrap();
+        if key.is_some() {
+            assert_no_plaintext(dir.path(), b"BRANCH_SECRET_NOTE");
+        }
+    }
 }
 
 #[test]

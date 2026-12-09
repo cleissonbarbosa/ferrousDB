@@ -176,6 +176,8 @@ struct DatabaseInner {
     memory_restore_points: RwLock<HashMap<String, (u64, Vec<u8>)>>,
     /// In-memory audit log (used when the database has no OS file path).
     memory_audit_log: RwLock<Vec<crate::AuditEntry>>,
+    /// Held until the branch pager is closed, including its final checkpoint.
+    _branch_lock: crate::core::lock::DatabaseLock,
 }
 
 impl Drop for DatabaseInner {
@@ -345,6 +347,13 @@ impl Database {
     }
 
     fn from_backend(backend: PagedBackend) -> Result<Self, FerrousDBError> {
+        Self::from_backend_with_lock(backend, Default::default())
+    }
+
+    fn from_backend_with_lock(
+        backend: PagedBackend,
+        branch_lock: crate::core::lock::DatabaseLock,
+    ) -> Result<Self, FerrousDBError> {
         let inner = Arc::new(DatabaseInner {
             backend,
             catalog_cache: RwLock::new(None),
@@ -353,6 +362,7 @@ impl Database {
             cdc: CdcHub::default(),
             memory_restore_points: RwLock::new(HashMap::new()),
             memory_audit_log: RwLock::new(Vec::new()),
+            _branch_lock: branch_lock,
         });
         // Eagerly read Page 0 + Page 1 catalog to validate the database on open (O(schema), 0 rows).
         let view = inner.backend.begin_read()?;
@@ -1790,12 +1800,6 @@ impl Connection {
         Ok(())
     }
 
-    /// The bytes of a database file kept beside this one (a branch), as this
-    /// database reads its own: decrypted when it is encrypted.
-    pub(crate) fn read_beside(&self, path: &Path) -> Result<Vec<u8>, FerrousDBError> {
-        self.db.backend.read_beside(path)
-    }
-
     /// Opens a database file kept beside this one (a branch) to be read, with
     /// this database's key when it is encrypted.
     pub(crate) fn open_beside(&self, path: &Path) -> Result<Database, FerrousDBError> {
@@ -1806,6 +1810,22 @@ impl Connection {
         Database::from_backend(self.db.backend.open_beside(path, options)?)
     }
 
+    pub(crate) fn open_branch_file(
+        &self,
+        path: &Path,
+        lock: crate::core::lock::DatabaseLock,
+    ) -> Result<Database, FerrousDBError> {
+        let options = OpenOptions {
+            read_only: self.db.backend.is_read_only(),
+            ..OpenOptions::default()
+        };
+        Database::from_backend_with_lock(self.db.backend.open_beside(path, options)?, lock)
+    }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.db.backend.is_read_only()
+    }
+
     // -----------------------------------------------------------------------
     // Branches & Diff (Phase 4)
     // -----------------------------------------------------------------------
@@ -1813,6 +1833,28 @@ impl Connection {
     /// Creates a new database branch from the current live state.
     pub fn branch_create(&self, name: &str) -> Result<crate::BranchInfo, FerrousDBError> {
         crate::core::engine::branch::create_branch(self, name)
+    }
+
+    /// Opens an inactive, file-backed branch as an independent connection.
+    /// Its commits stay on that branch and can be compared using
+    /// [`Connection::branch_diff`] on the original database. It inherits this
+    /// connection's execution limits and the database's key and read-only mode.
+    /// Drop it before switching to or deleting the branch.
+    pub fn branch_connection(&self, name: &str) -> Result<Self, FerrousDBError> {
+        let db = crate::core::engine::branch::open_branch(self, name)?;
+        Ok(db.connect_with_limits(self.limits.clone()))
+    }
+
+    pub(crate) fn branch_state(
+        &self,
+    ) -> Result<crate::core::engine::branch::LoadedBranch, FerrousDBError> {
+        use crate::core::engine::branch::LoadedBranch;
+        if let Some(active) = &self.active_tx {
+            return LoadedBranch::read(&active.tx, &active.catalog);
+        }
+        let view = self.db.backend.begin_read()?;
+        let catalog = self.db.load_catalog_shared(&view)?;
+        LoadedBranch::read(&view, &catalog)
     }
 
     /// Lists all branches for this database, marking the active branch.
