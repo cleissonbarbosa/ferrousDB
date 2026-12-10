@@ -22,7 +22,7 @@ use super::{
     App, Command, Content, Dialog, Session, TableTab, Then, Work, NOTICE, RECENT_IN_MENU,
 };
 use crate::{
-    files,
+    engine, files,
     format::{count, fraction, signed, thousands},
     grid::{CellPos, RowSource as _},
     library,
@@ -749,6 +749,32 @@ impl App {
             return;
         };
         match dialog {
+            Dialog::Key {
+                path,
+                mut key,
+                mut error,
+            } => {
+                let before = key.len();
+                let name = files::name(&path);
+                let answer = dialogs::key(ui, &name, &mut key, error.as_deref(), fresh);
+                if key.len() != before {
+                    error = None;
+                }
+                match answer {
+                    Some(false) => self.close_dialog(&ctx),
+                    Some(true) => match engine::parse_key(&key) {
+                        Ok(bytes) => {
+                            self.close_dialog(&ctx);
+                            self.begin_open_encrypted(&ctx, path, bytes);
+                        }
+                        Err(text) => {
+                            let error = Some(text);
+                            self.dialog = Some(Dialog::Key { path, key, error });
+                        }
+                    },
+                    None => self.dialog = Some(Dialog::Key { path, key, error }),
+                }
+            }
             Dialog::Shortcuts => {
                 if dialogs::shortcuts(ui, fresh) {
                     self.close_dialog(&ctx);

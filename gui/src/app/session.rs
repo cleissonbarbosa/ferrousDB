@@ -46,6 +46,9 @@ pub struct Session {
     pub tabs: Vec<Tab>,
     /// Where the person put the tables in the diagram.
     pub places: Places,
+    /// Whether its file is encrypted. Then nothing of it is kept outside the
+    /// file: neither its tabs nor its queries.
+    pub encrypted: bool,
     active: usize,
     /// What closed tabs held, the last one at the end.
     closed: Vec<SavedTab>,
@@ -196,6 +199,7 @@ impl Session {
             catalog: Catalog::default(),
             tabs: Vec::new(),
             places: Places::new(),
+            encrypted: db.is_encrypted(),
             active: 0,
             closed: Vec::new(),
             next_query: 1,

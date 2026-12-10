@@ -376,6 +376,75 @@ pub fn name(
     answer
 }
 
+/// Asks for the key of the encrypted database `name`. `None` while it is being
+/// written; `Some(true)` when it is to be tried, `Some(false)` when opening
+/// was given up. What is typed is hidden.
+pub fn key(
+    ui: &Ui,
+    name: &str,
+    key: &mut String,
+    error: Option<&str>,
+    fresh: bool,
+) -> Option<bool> {
+    let t = Tokens::of(ui);
+    let mut answer = None;
+    let modal = modal(ui, "key").show(ui.ctx(), |ui| {
+        ui.set_width(WIDTH);
+        ui.spacing_mut().item_spacing.y = 10.0;
+        let title = tr!(
+            format!("{name} está criptografado"),
+            format!("{name} is encrypted")
+        );
+        ui.label(RichText::new(title).font(theme::strong()));
+        ui.label(tr!(
+            "Ele abre com a sua chave: 64 algarismos hexadecimais, os 32 bytes com que foi criptografado. O que for gravado nele continua criptografado com ela, e nada dele fica fora do arquivo: as abas, as consultas salvas e o histórico duram só enquanto ele está aberto.",
+            "It opens with its key: 64 hexadecimal digits, the 32 bytes it was encrypted with. What is written to it stays encrypted with that key, and nothing of it is kept outside the file: its tabs, saved queries and history last only while it is open."
+        ));
+        let field = egui::TextEdit::singleline(key)
+            .password(true)
+            .font(theme::mono())
+            .desired_width(f32::INFINITY)
+            .align(egui::Align2::LEFT_CENTER)
+            .show(ui)
+            .response;
+        field.widget_info(|| {
+            let label = tr!("Chave", "Key");
+            egui::WidgetInfo::labeled(egui::accesskit::Role::PasswordInput, true, label)
+        });
+        let field = field.response;
+        if fresh {
+            field.request_focus();
+        }
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if let Some(error) = error {
+            let label = ui.label(RichText::new(error).color(t.danger));
+            label.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::accesskit::Role::Alert, true, error)
+            });
+        }
+        ui.horizontal(|ui| {
+            let some = !key.trim().is_empty();
+            let open = primary(ui, t, tr!("Abrir", "Open"), some);
+            let cancel = ui.button(tr!("Cancelar", "Cancel"));
+            arrows(ui, &[&open, &cancel]);
+            if (open.clicked() || entered) && some {
+                answer = Some(true);
+            }
+            if entered {
+                // The key may not be accepted.
+                field.request_focus();
+            }
+            if cancel.clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if answer.is_none() && modal.should_close() {
+        answer = Some(false);
+    }
+    answer
+}
+
 /// Asks to confirm something. `None` while there is no answer.
 pub fn confirm(ui: &Ui, title: &str, what: &str, yes: &str, fresh: bool) -> Option<bool> {
     let mut answer = None;

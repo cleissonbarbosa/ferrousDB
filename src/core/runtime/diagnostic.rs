@@ -106,6 +106,7 @@ impl Diagnostic {
             FerrousDBError::IoError(_)
             | FerrousDBError::CorruptDatabase { .. }
             | FerrousDBError::NewerDatabase { .. }
+            | FerrousDBError::WrongKey { .. }
             | FerrousDBError::RecoveryError(_) => ErrorCode::Io,
         }
     }
@@ -132,6 +133,7 @@ impl Diagnostic {
             FerrousDBError::ReadOnly => "ReadOnly",
             FerrousDBError::Conflict(_) => "Conflict",
             FerrousDBError::LimitExceeded(_) => "LimitExceeded",
+            FerrousDBError::WrongKey { .. } => "WrongKey",
         }
     }
 
@@ -401,6 +403,9 @@ fn build_hint(err: &FerrousDBError, sql: Option<&str>, suggestions: &[String]) -
         ),
         FerrousDBError::NewerDatabase { .. } => Some(
             "Upgrade FerrousDB to a version that supports this file format.".to_string(),
+        ),
+        FerrousDBError::WrongKey { .. } => Some(
+            "Open it again with the 32-byte key it was written with (Database::open_encrypted or FerrousDB::open_encrypted); nothing was changed.".to_string(),
         ),
         FerrousDBError::IoError(_) => Some(
             "Check file path, parent directory existence, disk space, and permissions.".to_string(),

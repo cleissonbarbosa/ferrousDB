@@ -572,6 +572,105 @@ fn a_file_of_sql_is_run_whole_or_not_at_all() {
     assert_eq!(rows(&mut window, "SELECT id FROM a"), [["1"]]);
 }
 
+/// Every file in `dir` that has `secret` in it.
+fn files_with(dir: &Path, secret: &[u8]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = fs::read(&path).unwrap_or_default();
+        if bytes.windows(secret.len()).any(|w| w == secret) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[test]
+fn an_encrypted_database_opens_with_its_key_and_stays_encrypted() {
+    let dir = TempDir::new("cofre");
+    let file = dir.join("cofre.ferrous");
+    {
+        let db = ferrous_db::Database::open_encrypted(&file, [0x42; 32]).unwrap();
+        let mut conn = db.connect();
+        conn.execute("CREATE TABLE pessoas (id INTEGER PRIMARY KEY, nome TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO pessoas VALUES (1, 'SEGREDO_DA_MARINA')")
+            .unwrap();
+    }
+    let settings = dir.join("gui.json");
+    let list = answers(&[]);
+    let app = App::new(Some(settings.clone())).with_picker(picker(&list));
+    let mut window = show(app, Theme::Light);
+    let ctx = window.ctx.clone();
+    let title = "cofre.ferrous está criptografado";
+
+    // Given up, nothing is opened, and nothing is said.
+    window.state_mut().open(&ctx, &file);
+    wait(&mut window);
+    assert!(window.query_by_label(title).is_some());
+    click(&mut window, "Cancelar");
+    assert!(window.query_by_label(title).is_none());
+    assert!(window.state().session().is_none());
+    assert_eq!(told(&window), "");
+
+    window.state_mut().open(&ctx, &file);
+    wait(&mut window);
+    // What is not a key is told without trying it.
+    type_text(&mut window, "abc");
+    press(&mut window, Key::Enter);
+    wait(&mut window);
+    window.get_by_label_contains("esta tem 3");
+    // A key that does not open it is told, and the field is empty again.
+    ctrl(&mut window, Key::A);
+    type_text(&mut window, &"99".repeat(32));
+    press(&mut window, Key::Enter);
+    wait(&mut window);
+    window.get_by_label_contains("Esta chave não abre o banco");
+    assert!(window.state().session().is_none());
+    type_text(&mut window, &"42".repeat(32));
+    press(&mut window, Key::Enter);
+    wait(&mut window);
+    assert!(window.query_by_label(title).is_none());
+    assert_eq!(
+        rows(&mut window, "SELECT nome FROM pessoas"),
+        [["SEGREDO_DA_MARINA"]]
+    );
+
+    // What is written, and its copy, stay encrypted.
+    run_sql(
+        &mut window,
+        "INSERT INTO pessoas VALUES (2, 'OUTRO_SEGREDO')",
+    );
+    wait(&mut window);
+    assert_eq!(rows(&mut window, "SELECT id FROM pessoas"), [["1"], ["2"]]);
+    pick_file(&list, &dir.join("copia"));
+    run(&mut window, Command::SaveCopy);
+    assert!(
+        told(&window).starts_with("Cópia salva em "),
+        "{}",
+        told(&window)
+    );
+    for written in [&file, &dir.join("copia.ferrous")] {
+        assert!(
+            fs::read(written).unwrap().starts_with(b"FeENC001"),
+            "{written:?}"
+        );
+    }
+    // Nothing of it is kept outside the file, also when the window closes,
+    // and the key is kept nowhere.
+    window.state_mut().remember(None);
+    let kept = fs::read_to_string(&settings).unwrap();
+    assert!(kept.contains("cofre.ferrous"), "{kept}");
+    let key = "42".repeat(32);
+    for secret in [b"SEGREDO".as_slice(), b"pessoas", key.as_bytes()] {
+        assert_eq!(files_with(&dir.join(""), secret), Vec::<PathBuf>::new());
+    }
+    drop(window);
+    let db = ferrous_db::Database::open_encrypted(dir.join("copia.ferrous"), [0x42; 32]).unwrap();
+    let rows = db.connect().query("SELECT id FROM pessoas").unwrap().rows;
+    assert_eq!(rows.len(), 2);
+}
+
 #[test]
 fn a_copy_is_kept_and_never_over_the_database() {
     let dir = TempDir::new("copia");

@@ -18,7 +18,7 @@ pub(crate) mod search;
 
 // Internal crate-wide module aliases so sibling domains resolve cleanly via `crate::core::<mod>`.
 pub(crate) use engine::{
-    cdc, changes, database, db, edits, integrity, paged, paged_dml, transaction, undo,
+    cdc, changes, database, db, edits, encrypted, integrity, paged, paged_dml, transaction, undo,
 };
 pub(crate) use expr::{condition, dates, format, json, like, names, params, scalar};
 pub(crate) use query::{

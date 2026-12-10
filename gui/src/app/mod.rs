@@ -94,6 +94,13 @@ enum Dialog {
         tabs: Vec<u64>,
         then: Then,
     },
+    /// The key of the encrypted database at `path`, as it is being typed. It
+    /// is kept nowhere else, and goes when the dialog closes.
+    Key {
+        path: PathBuf,
+        key: String,
+        error: Option<String>,
+    },
     Shortcuts,
     /// A saved query that changed is being closed.
     UnsavedQuery {
@@ -1436,11 +1443,30 @@ impl App {
         self.notice = None;
         let file = path.clone();
         let job = Job::start(ctx, move || match pick {
-            Pick::Create => engine::create(&file),
+            Pick::Create => Ok(engine::create(&file)?),
             _ => engine::open(&file),
         });
         self.work = Some(Work::Open { path, job });
         self.poll(ctx);
+    }
+
+    /// Opens the encrypted database at `path` with `key`.
+    fn begin_open_encrypted(&mut self, ctx: &Context, path: PathBuf, key: [u8; 32]) {
+        if self.busy() {
+            return;
+        }
+        self.notice = None;
+        let file = path.clone();
+        let job = Job::start(ctx, move || engine::open_encrypted(&file, key));
+        self.work = Some(Work::Open { path, job });
+        self.poll(ctx);
+    }
+
+    /// Asks for the key of the encrypted database at `path`, telling `error`
+    /// about the one given before, if there was one.
+    fn ask_key(&mut self, ctx: &Context, path: PathBuf, error: Option<String>) {
+        let key = String::new();
+        self.ask(ctx, Dialog::Key { path, key, error });
     }
 
     fn start_session(&mut self, path: PathBuf, db: FerrousDB) {
@@ -1454,6 +1480,9 @@ impl App {
         }
         let recent = self.settings.opened(&path);
         let mut session = Session::new(path, db);
+        if session.encrypted {
+            self.library.keep_only_here(&session.path);
+        }
         session.places.clone_from(&recent.diagram);
         for tab in &recent.tabs {
             session.open_saved(tab);
@@ -1471,7 +1500,8 @@ impl App {
 
     /// Remembers the tabs of the open database.
     fn keep_tabs(&mut self) {
-        if let Some(session) = &self.session {
+        // What the tabs of an encrypted database have would be in plain text.
+        if let Some(session) = self.session.as_ref().filter(|session| !session.encrypted) {
             let (tabs, active) = session.saved_tabs();
             self.settings.keep_tabs(&session.path, tabs, active);
             (self.settings).keep_diagram(&session.path, &session.places);
@@ -2249,7 +2279,7 @@ mod tests {
             path: PathBuf::from("/dados/outro.ferrous"),
             job: Job::start(&ctx, move || {
                 let _ = wait.recv();
-                Err(String::new())
+                Err(String::new().into())
             }),
         });
         for command in [

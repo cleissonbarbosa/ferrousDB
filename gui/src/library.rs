@@ -1,6 +1,7 @@
 //! The queries a person saved, and the ones that were run, of each database.
 
 use std::{
+    collections::HashSet,
     io,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -25,6 +26,10 @@ pub struct Library {
     changes: Vec<Change>,
     #[serde(skip)]
     changed: bool,
+    /// Databases whose queries are kept only in this window, and never
+    /// written: those whose file is encrypted.
+    #[serde(skip)]
+    only_here: HashSet<PathBuf>,
 }
 
 /// Something done to what there is of one database.
@@ -85,11 +90,19 @@ impl Library {
     pub fn save(&mut self, path: &Path) -> io::Result<()> {
         let mut all = self.shelves.clone();
         store::update(path, |file: Option<Library>| {
+            // What the file has of a database kept only here stays as it is.
+            let mut untouched = Vec::new();
             if let Some(file) = file {
+                let not_kept = file
+                    .shelves
+                    .iter()
+                    .filter(|shelf| !self.is_kept(&shelf.path));
+                untouched = not_kept.cloned().collect();
                 all = self.with(file);
             }
             let mut kept = all.clone();
-            kept.retain(|shelf| is_kept(&shelf.path));
+            kept.retain(|shelf| self.is_kept(&shelf.path));
+            kept.extend(untouched);
             Library {
                 shelves: kept,
                 ..Default::default()
@@ -110,12 +123,27 @@ impl Library {
     /// What the file has, with what was done here.
     fn with(&self, file: Library) -> Vec<Shelf> {
         let mut shelves = file.shelves;
-        for change in self.changes.iter().filter(|one| is_kept(&one.path)) {
+        shelves.retain(|shelf| self.is_kept(&shelf.path));
+        for change in self.changes.iter().filter(|one| self.is_kept(&one.path)) {
             apply(&mut shelves, change);
         }
-        let only_here = self.shelves.iter().filter(|shelf| !is_kept(&shelf.path));
+        let only_here = self
+            .shelves
+            .iter()
+            .filter(|shelf| !self.is_kept(&shelf.path));
         shelves.extend(only_here.cloned());
         shelves
+    }
+
+    /// Keeps the queries of the database at `path` only in this window, from
+    /// now on: they are never written. What there was of it stays.
+    pub fn keep_only_here(&mut self, path: &Path) {
+        self.only_here.insert(path.to_path_buf());
+    }
+
+    /// Whether what there is of the database at `path` is written.
+    fn is_kept(&self, path: &Path) -> bool {
+        is_unicode(path) && !self.only_here.contains(path)
     }
 
     pub fn shelf(&self, path: &Path) -> Option<&Shelf> {
@@ -179,7 +207,7 @@ impl Library {
 }
 
 /// A path that is not Unicode cannot be written in JSON.
-fn is_kept(path: &Path) -> bool {
+fn is_unicode(path: &Path) -> bool {
     path.to_str().is_some()
 }
 
@@ -360,6 +388,42 @@ mod tests {
         one.note(a, run("SELECT 7", 9));
         one.save(&path).unwrap();
         assert!(Library::load(&path).find(b, "Cedo").is_some());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn what_is_kept_only_here_is_never_written() {
+        let folder = std::env::temp_dir().join(format!("ferrous-gui-here-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let path = beside(&folder.join("gui.json"));
+        let (a, b) = (Path::new(A), Path::new(B));
+        // What the file had of it before stays as it was.
+        let mut before = Library::default();
+        before.keep(a, "Antes", "SELECT 0");
+        before.save(&path).unwrap();
+
+        let mut library = Library::load(&path);
+        library.keep_only_here(a);
+        library.keep(a, "Cofre", "SELECT 'segredo'");
+        library.note(a, run("SELECT 'outro segredo'", 7));
+        library.note(b, run("SELECT 1", 8));
+        library.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("segredo"), "{text}");
+        assert_eq!(Library::load(&path).saved(a), before.saved(a));
+        assert_eq!(Library::load(&path).runs(b).len(), 1);
+        // In the window it is all there, and stays after taking the file again.
+        library.refresh(&path);
+        assert!(library.find(a, "Cofre").is_some() && library.find(a, "Antes").is_some());
+        assert_eq!(library.runs(a).len(), 1);
+        assert_eq!(
+            library
+                .shelves
+                .iter()
+                .filter(|shelf| shelf.path == a)
+                .count(),
+            1
+        );
         fs::remove_dir_all(folder).unwrap();
     }
 

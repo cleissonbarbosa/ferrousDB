@@ -10,6 +10,7 @@ pub(crate) mod copies;
 pub(crate) mod database;
 pub(crate) mod db;
 pub(crate) mod edits;
+pub(crate) mod encrypted;
 pub(crate) mod integrity;
 pub(crate) mod paged;
 pub(crate) mod paged_dml;

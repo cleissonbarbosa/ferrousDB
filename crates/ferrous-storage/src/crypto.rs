@@ -16,7 +16,7 @@ use std::{
     },
 };
 
-use crate::vfs::{OpenFlags, Vfs, VfsFile};
+use crate::vfs::{MemoryVfs, OpenFlags, Vfs, VfsFile};
 
 // ===========================================================================
 // RFC 8439 ChaCha20 + HChaCha20 + Poly1305 + XChaCha20-Poly1305
@@ -502,6 +502,68 @@ impl BlockGeometry {
     }
 }
 
+/// A block of an encrypted file that the key does not open: the key is not the
+/// one it was written with, or the block was changed. The two cannot be told
+/// apart. It is the inner error of the [`io::Error`] a read gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthenticationFailed {
+    pub block: u64,
+}
+
+impl std::fmt::Display for AuthenticationFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "encrypted page {} failed AEAD authentication (wrong key or tampered data)",
+            self.block
+        )
+    }
+}
+
+impl std::error::Error for AuthenticationFailed {}
+
+/// Whether `err` is a block that the key does not open ([`AuthenticationFailed`]).
+pub fn is_authentication_failure(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<AuthenticationFailed>())
+}
+
+/// Whether `bytes` start as a file written through [`EncryptedVfs`].
+pub fn is_encrypted(bytes: &[u8]) -> bool {
+    bytes.starts_with(&ENC_MAGIC)
+}
+
+/// The name a whole file is encrypted under in memory. It is not a `.wal`, so
+/// its blocks are those of a main database file.
+const WHOLE_FILE: &str = "database.ferrous";
+
+/// The bytes of a main database file whose contents are `plain`, encrypted with
+/// `key` as [`EncryptedVfs`] writes it: what `Database::open_encrypted` reads.
+pub fn encrypt_file(plain: &[u8], key: [u8; 32]) -> io::Result<Vec<u8>> {
+    let memory = Arc::new(MemoryVfs::new());
+    let vfs = EncryptedVfs::new(Arc::clone(&memory), key);
+    let path = Path::new(WHOLE_FILE);
+    let file = vfs.open(path, OpenFlags::READ_WRITE_CREATE)?;
+    file.write_all_at(0, plain)?;
+    drop(file);
+    Ok(memory.snapshot_bytes(path).unwrap_or_default())
+}
+
+/// The contents of a main database file that [`EncryptedVfs`] wrote with `key`.
+/// A key that does not open it is an error that
+/// [`is_authentication_failure`] recognizes.
+pub fn decrypt_file(bytes: &[u8], key: [u8; 32]) -> io::Result<Vec<u8>> {
+    let memory = Arc::new(MemoryVfs::new());
+    memory.seed_bytes(WHOLE_FILE, bytes.to_vec());
+    let vfs = EncryptedVfs::new(memory, key);
+    let file = vfs.open(Path::new(WHOLE_FILE), OpenFlags::READ_ONLY)?;
+    let len = usize::try_from(file.file_size()?)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "encrypted file is too large"))?;
+    let mut plain = vec![0; len];
+    file.read_exact_at(0, &mut plain)?;
+    Ok(plain)
+}
+
 /// Wraps any [`Vfs`] with transparent block-level **XChaCha20-Poly1305**
 /// encryption at rest. Both main `.ferrous` files and `.wal` files are
 /// encrypted on disk while presenting a standard unencrypted byte stream to the
@@ -537,15 +599,20 @@ pub struct EncryptedFile<F: VfsFile> {
 }
 
 impl<F: VfsFile> EncryptedFile<F> {
-    fn next_nonce(&self) -> [u8; 24] {
+    /// A nonce that is not used again with the key: 16 random bytes and a
+    /// counter. The counter starts again with each [`EncryptedVfs`], so without
+    /// the random bytes nonces would repeat, and nothing is written then.
+    fn next_nonce(&self) -> io::Result<[u8; 24]> {
         let mut nonce = [0u8; 24];
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = getrandom::fill(&mut nonce[..16]);
+            getrandom::fill(&mut nonce[..16]).map_err(|err| {
+                io::Error::other(format!("no random bytes for an encryption nonce: {err}"))
+            })?;
         }
         let seq = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
         nonce[16..24].copy_from_slice(&seq.to_le_bytes());
-        nonce
+        Ok(nonce)
     }
 
     fn block_aad(block_idx: u64) -> [u8; 12] {
@@ -610,14 +677,14 @@ impl<F: VfsFile> EncryptedFile<F> {
         if !xchacha20_poly1305_decrypt(&self.key, &nonce, &aad, &mut plain, &tag) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("encrypted page {block_idx} failed AEAD authentication (wrong key or tampered data)"),
+                AuthenticationFailed { block: block_idx },
             ));
         }
         Ok(plain)
     }
 
     fn write_block(&self, block_idx: u64, plain: &[u8]) -> io::Result<()> {
-        let nonce = self.next_nonce();
+        let nonce = self.next_nonce()?;
         let mut cipher = plain.to_vec();
         let aad = Self::block_aad(block_idx);
         let tag = xchacha20_poly1305_encrypt(&self.key, &nonce, &aad, &mut cipher);
@@ -848,5 +915,49 @@ mod tests {
         let view = pager.begin_read().unwrap();
         let found = TableBTree::get(&view, 2, 1).unwrap();
         assert_eq!(found.as_deref(), Some(&b"TOP_SECRET_FINANCIAL_RECORD"[..]));
+    }
+
+    #[test]
+    fn a_whole_file_is_encrypted_and_decrypted_as_the_pager_writes_and_reads_it() {
+        let key = [0x42u8; 32];
+        let written = Arc::new(MemoryVfs::new());
+        {
+            let vfs = Arc::new(EncryptedVfs::new(Arc::clone(&written), key));
+            let pager = Pager::open(vfs, "secret.ferrous", OpenOptions::default()).unwrap();
+            let mut tx = pager.begin_write().unwrap();
+            let mut root = TableBTree::create(&mut tx).unwrap();
+            TableBTree::put(&mut tx, &mut root, 1, b"TOP_SECRET_FINANCIAL_RECORD").unwrap();
+            tx.commit().unwrap();
+            pager
+                .checkpoint(crate::wal::CheckpointMode::Truncate)
+                .unwrap();
+        }
+        let raw = written.snapshot_bytes(Path::new("secret.ferrous")).unwrap();
+        assert!(is_encrypted(&raw));
+
+        let plain = decrypt_file(&raw, key).unwrap();
+        assert!(!is_encrypted(&plain));
+        assert!(plain.windows(10).any(|w| w == b"TOP_SECRET"));
+        let wrong = decrypt_file(&raw, [0x99u8; 32]).unwrap_err();
+        assert!(is_authentication_failure(&wrong), "{wrong}");
+        assert!(!is_authentication_failure(&io::Error::other("other")));
+
+        // Encrypted again, the pager reads it with the key.
+        let sealed = encrypt_file(&plain, key).unwrap();
+        assert!(is_encrypted(&sealed));
+        assert!(!sealed.windows(10).any(|w| w == b"TOP_SECRET"));
+        assert_eq!(decrypt_file(&sealed, key).unwrap(), plain);
+        let read = Arc::new(MemoryVfs::new());
+        read.seed_bytes("again.ferrous", sealed);
+        let vfs = Arc::new(EncryptedVfs::new(read, key));
+        let pager = Pager::open(vfs, "again.ferrous", OpenOptions::default()).unwrap();
+        let view = pager.begin_read().unwrap();
+        let found = TableBTree::get(&view, 2, 1).unwrap();
+        assert_eq!(found.as_deref(), Some(&b"TOP_SECRET_FINANCIAL_RECORD"[..]));
+
+        assert_eq!(
+            decrypt_file(&encrypt_file(b"", key).unwrap(), key).unwrap(),
+            b""
+        );
     }
 }

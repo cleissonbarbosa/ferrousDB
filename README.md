@@ -155,7 +155,8 @@ local time (`'localtime'`), `ATTACH` and schema names (`main.t`).
 
 `ferrousdb-gui app.ferrous` opens a window for browsing and editing tables, running SQL,
 changing the schema, and importing or exporting CSV, JSON and SQL. Edits in the grid are
-shown as SQL and written only when confirmed. The interface is in English and Portuguese: it
+shown as SQL and written only when confirmed. An encrypted database opens with its key, and
+nothing of it is kept outside its file. The interface is in English and Portuguese: it
 follows the language of the system, and the View menu chooses the other.
 
 <img src="docs/images/gui-promo.gif" width="800" alt="A tour of the desktop app in 20 seconds. A city is edited, a row deleted and one added in a table of customers; each waits as the SQL it stands for, and the three are saved together. A query is typed, the name of a table taken from what the editor offers, and its rows shown. An error is circled under the word it is about. The diagram shows the four tables and how they connect. The window is shown light and in English, and dark and in Portuguese. The icon assembles in 3D, with the name, what FerrousDB is, and where to download the app for Linux, macOS and Windows.">

@@ -85,6 +85,11 @@ conn.branch_delete("exp")?;
   let key = [0x42u8; 32]; // load from a KMS or secret manager in production
   let db = Database::open_encrypted("vault.ferrous", key)?;
   ```
+  `FerrousDB::open_encrypted("vault.ferrous", key)` opens the same file (with or without its
+  WAL) as a `FerrousDB`, and writes it, the temporary file of each save and copies made with
+  `save_copy` encrypted with the same key; it keeps no statement log. A key that does not open
+  the file is `FerrousDBError::WrongKey`, and nothing is changed. The desktop app opens these
+  files too: it asks for the key as 64 hexadecimal digits, the 32 bytes in order.
 - **Optimistic MVCC:** Call `conn.begin_concurrent()?` (or execute `BEGIN CONCURRENT`) for concurrent writers using First-Committer-Wins page and table-version conflict detection (`FerrousDBError::Conflict`).
 - **Change Data Capture (CDC):** Call `db.subscribe_cdc()` or `db.subscribe_cdc_bounded(1024)` to stream committed `CdcEvent`s (`Insert`, `Update`, `Delete`, `Ddl`, `Commit`).
 - **WAL Frame Replication:** Export committed frames with `db.export_wal_frames_since(seq)` and apply them to a replica with `replica.apply_wal_frames(&frames)`.

@@ -63,11 +63,22 @@ pub enum FerrousDBError {
 
     #[error("Execution limit exceeded: {0}")]
     LimitExceeded(String),
+
+    /// The file is encrypted, and the key given does not open it: it is not
+    /// the key the file was written with, or the file was changed after. The
+    /// two cannot be told apart.
+    #[error("The key does not open the encrypted database '{path}': it is not the key it was written with, or the file was changed")]
+    WrongKey { path: String },
 }
 
 impl FerrousDBError {
     pub(crate) fn from_storage(err: StorageError, path: impl std::fmt::Display) -> Self {
         match err {
+            StorageError::Io(io) if ferrous_storage::is_authentication_failure(&io) => {
+                FerrousDBError::WrongKey {
+                    path: path.to_string(),
+                }
+            }
             StorageError::Io(io) => FerrousDBError::IoError(io),
             StorageError::NotADatabase => FerrousDBError::CorruptDatabase {
                 path: path.to_string(),

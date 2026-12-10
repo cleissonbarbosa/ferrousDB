@@ -17,7 +17,7 @@ use super::{
     App, Content, Then,
 };
 use crate::{
-    engine::{self, Answer, Arrangement, SaveError, Script, Statement, TableEdits},
+    engine::{self, Answer, Arrangement, NotOpened, SaveError, Script, Statement, TableEdits},
     exchange::import::ImportError,
     files::{self, Pick},
     format::{count, count as plural},
@@ -32,7 +32,7 @@ use crate::{
 pub(super) enum Work {
     Open {
         path: PathBuf,
-        job: Job<Result<FerrousDB, String>>,
+        job: Job<Result<FerrousDB, NotOpened>>,
     },
     Save {
         /// The tabs whose changes are being written, and how many each has.
@@ -193,7 +193,11 @@ impl App {
                             );
                     }
                 }
-                Poll::Done(Err(error)) => {
+                Poll::Done(Err(NotOpened::Encrypted)) => self.ask_key(ctx, path, None),
+                Poll::Done(Err(NotOpened::WrongKey(error))) => {
+                    self.ask_key(ctx, path, Some(error));
+                }
+                Poll::Done(Err(NotOpened::Said(error))) => {
                     let name = files::name(&path);
                     self.start.look_again();
                     let told = tr!(

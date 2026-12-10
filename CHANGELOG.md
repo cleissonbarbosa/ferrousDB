@@ -13,6 +13,10 @@ All notable changes to FerrousDB are documented in this file.
   struct literal must set it (`None` outside a transaction). It is left out of the JSON of the
   audit log when `None`, and logs written before it read back with `None`.
 - `PRAGMA audit_log` has one more column, `transaction`, after the others.
+- `FerrousDBError` has a new variant, `WrongKey { path }`: the key given does not open an
+  encrypted file (it is not the key it was written with, or the file was changed). A `match` on
+  `FerrousDBError` without `_` must handle it. `Database::open_encrypted` with a wrong key gives
+  it in the place of an `IoError`; its `ErrorCode` is still `Io`.
 
 ### Added
 
@@ -25,6 +29,18 @@ All notable changes to FerrousDB are documented in this file.
   (`run`). A transaction left open is rolled back when it is dropped. ([#8])
 - `AsyncDatabase::execute_with` and `query_with`, for one statement with parameters. ([#8])
 - `.history` shows ` tx=#N` for a step that ran in a transaction.
+- `FerrousDB::open_encrypted(path, key)` opens a file encrypted as `Database::open_encrypted`
+  writes it, with or without its WAL, and `FerrousDB::is_encrypted` tells one. Whatever it
+  writes is encrypted with the key: the file, the temporary file of each save, and copies made
+  with `save_copy`. It keeps no statement log. A file that is not encrypted is refused.
+- `ferrous_storage::encrypt_file` and `decrypt_file` encrypt and decrypt a whole database file;
+  `is_encrypted` and `is_authentication_failure` tell an encrypted file and a block a key does
+  not open.
+- The desktop app opens encrypted databases. It asks for the key, 64 hexadecimal digits (the
+  32 bytes the library takes), and keeps it only while the database is open. A key that does
+  not open the file is told in the dialog, and nothing is changed. Nothing of an encrypted
+  database is kept outside its file: its tabs, saved queries and history last only while it is
+  open.
 
 ### Fixed
 
@@ -35,6 +51,9 @@ All notable changes to FerrousDB are documented in this file.
 - Full-text search folds Unicode diacritics in documents and queries. Existing full-text
   indexes use a text scan until rebuilt by `VACUUM`. ([#11])
 - `ALTER TABLE` preserves uniqueness on rebuilt indexes, including partial indexes. ([#9])
+- An encrypted file was still written when there were no random bytes for the nonce of a
+  block: the nonce was then only a counter, which starts again with each opening, so it could
+  repeat with the same key. Nothing is written then; the write fails.
 - `restore_to`, `branch_switch`, `branch_diff` and `branch_merge` failed on a database opened
   with `Database::open_encrypted`: they read the snapshots, which are encrypted, as plain bytes.
   They now read them through the key of the database. ([#5])
@@ -47,8 +66,6 @@ All notable changes to FerrousDB are documented in this file.
   written). A statement in a transaction is recorded when the transaction ends: `ok` if it is
   committed, `rolled_back` if not, or if `ROLLBACK TO` undid it. A committed transaction has one
   restore point and is undone whole. ([#7])
-- The desktop app called an encrypted database "not a FerrousDB database, or damaged". It now
-  says the database is encrypted and that the app does not open encrypted databases yet.
 
 [#5]: https://github.com/cleissonbarbosa/ferrousDB/issues/5
 [#6]: https://github.com/cleissonbarbosa/ferrousDB/issues/6

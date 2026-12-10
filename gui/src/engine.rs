@@ -270,8 +270,37 @@ impl RowSource for ResultRows {
     }
 }
 
+/// Why a database was not opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotOpened {
+    /// Its file is encrypted, and opens only with its key ([`open_encrypted`]).
+    Encrypted,
+    /// The key given does not open it. It is said where the key is asked for.
+    WrongKey(String),
+    /// Anything else, in words the person can act on.
+    Said(String),
+}
+
+impl std::fmt::Display for NotOpened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotOpened::Encrypted => f.write_str(tr!(
+                "Este banco está criptografado: ele só abre com a sua chave.",
+                "This database is encrypted: it opens only with its key."
+            )),
+            NotOpened::WrongKey(text) | NotOpened::Said(text) => f.write_str(text),
+        }
+    }
+}
+
+impl From<String> for NotOpened {
+    fn from(text: String) -> Self {
+        NotOpened::Said(text)
+    }
+}
+
 /// Opens an existing database.
-pub fn open(path: &Path) -> Result<FerrousDB, String> {
+pub fn open(path: &Path) -> Result<FerrousDB, NotOpened> {
     // The engine takes a missing file for a new database, and locks a file
     // before it looks inside.
     let explain = |err: io::Error| match err.kind() {
@@ -284,7 +313,7 @@ pub fn open(path: &Path) -> Result<FerrousDB, String> {
     };
     let kind = path.metadata().map_err(explain)?;
     if kind.is_dir() {
-        return Err(io_message(&io::ErrorKind::IsADirectory.into()));
+        return Err(io_message(&io::ErrorKind::IsADirectory.into()).into());
     }
     if !kind.is_file() {
         // Reading a pipe or a device could wait forever.
@@ -292,7 +321,8 @@ pub fn open(path: &Path) -> Result<FerrousDB, String> {
             "Isto não é um arquivo comum.",
             "This is not a regular file."
         )
-        .to_string());
+        .to_string()
+        .into());
     }
     let mut file = File::open(path).map_err(explain)?;
     let mut start = [0; 16];
@@ -302,19 +332,57 @@ pub fn open(path: &Path) -> Result<FerrousDB, String> {
             "Este arquivo é um banco SQLite. Aqui só abrem bancos criados pelo FerrousDB.",
             "This file is a SQLite database. Only databases created by FerrousDB open here."
         )
-        .to_string());
+        .to_string()
+        .into());
     }
-    // How a file written with `Database::open_encrypted` starts. Without its
-    // key the engine can only call it damaged.
+    // How a file written encrypted starts. Without its key the engine can
+    // only call it damaged.
     if read && start.starts_with(b"FeENC001") {
-        return Err(tr!(
-            "Este banco está criptografado, e este programa ainda não abre bancos criptografados. Ele só abre com a sua chave, pela biblioteca do FerrousDB.",
-            "This database is encrypted, and this program does not open encrypted databases yet. It opens only with its key, through the FerrousDB library."
-        )
-        .to_string());
+        return Err(NotOpened::Encrypted);
     }
     drop(file);
-    open_with_engine(path)
+    Ok(open_with_engine(path)?)
+}
+
+/// Opens an existing database whose file is encrypted with `key`.
+pub fn open_encrypted(path: &Path, key: [u8; 32]) -> Result<FerrousDB, NotOpened> {
+    match guard(|| FerrousDB::open_encrypted(path, key))? {
+        Ok(db) => Ok(db),
+        Err(err @ FerrousDBError::WrongKey { .. }) => Err(NotOpened::WrongKey(message(&err))),
+        Err(err) => Err(NotOpened::Said(message(&err))),
+    }
+}
+
+/// How many hexadecimal digits a key has: two for each of its 32 bytes.
+const KEY_DIGITS: usize = 64;
+
+/// The key written in `text`: 64 hexadecimal digits, the 32 bytes the library
+/// takes, in order. Spaces and a `0x` before it are left out.
+pub fn parse_key(text: &str) -> Result<[u8; 32], String> {
+    let digits: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let digits = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+        .unwrap_or(&digits);
+    if let Some(wrong) = digits.chars().find(|c| !c.is_ascii_hexdigit()) {
+        return Err(tr!(
+            format!("A chave só tem algarismos hexadecimais, de 0 a 9 e de a a f; “{wrong}” não é um deles."),
+            format!("A key has only hexadecimal digits, 0 to 9 and a to f; “{wrong}” is not one of them.")
+        ));
+    }
+    let count = digits.len();
+    if count != KEY_DIGITS {
+        return Err(tr!(
+            format!("A chave tem {KEY_DIGITS} algarismos hexadecimais, os 32 bytes dela; esta tem {count}."),
+            format!("A key has {KEY_DIGITS} hexadecimal digits, its 32 bytes; this one has {count}.")
+        ));
+    }
+    let mut key = [0; 32];
+    for (byte, pair) in key.iter_mut().zip(digits.as_bytes().chunks(2)) {
+        let pair = std::str::from_utf8(pair).unwrap_or_default();
+        *byte = u8::from_str_radix(pair, 16).unwrap_or_default();
+    }
+    Ok(key)
 }
 
 /// Starts a new database. Its file is written by the first change.
@@ -1471,7 +1539,7 @@ mod tests {
 
             let missing = std::env::temp_dir().join("ferrous-gui-gone-in-english.ferrous");
             assert_eq!(
-                open(&missing).err().unwrap(),
+                open(&missing).err().unwrap().to_string(),
                 "The file does not exist. It may have been moved, renamed or deleted."
             );
         });
@@ -1507,7 +1575,12 @@ mod tests {
     fn files_that_are_not_databases_are_refused_and_left_alone() {
         let dir = std::env::temp_dir().join(format!("ferrous-gui-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let say = |path: &Path| open(path).err().unwrap_or_default();
+        let say = |path: &Path| {
+            open(path)
+                .err()
+                .map(|err| err.to_string())
+                .unwrap_or_default()
+        };
 
         let missing = dir.join("sumiu.ferrous");
         assert!(say(&missing).contains("não existe"));
@@ -1531,7 +1604,7 @@ mod tests {
     }
 
     #[test]
-    fn an_encrypted_database_is_called_encrypted_and_left_alone() {
+    fn an_encrypted_database_asks_for_its_key_and_opens_only_with_it() {
         let dir =
             std::env::temp_dir().join(format!("ferrous-gui-encrypted-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1559,10 +1632,62 @@ mod tests {
         let (_, bytes) = before.iter().find(|(file, _)| *file == path).unwrap();
         assert!(bytes.starts_with(b"FeENC001"));
 
-        let said = open(&path).err().unwrap();
-        assert!(said.contains("está criptografado"), "{said}");
+        assert_eq!(open(&path).err(), Some(NotOpened::Encrypted));
         assert_eq!(files(), before);
+
+        // Opening locks it: the lock, empty, is all that is new.
+        let other = |files: Vec<(std::path::PathBuf, Vec<u8>)>| {
+            let lock = |file: &Path| file.extension().is_some_and(|e| e == "lock");
+            let rest = files
+                .into_iter()
+                .filter(|(file, bytes)| !(lock(file) && bytes.is_empty()));
+            rest.collect::<Vec<_>>()
+        };
+        let Err(NotOpened::WrongKey(said)) = open_encrypted(&path, [0x99; 32]) else {
+            panic!("a wrong key opened it");
+        };
+        assert!(said.contains("Esta chave não abre o banco"), "{said}");
+        assert_eq!(other(files()), before);
+
+        let mut db = open_encrypted(&path, [0x42; 32]).unwrap();
+        assert!(db.is_encrypted());
+        db.execute("INSERT INTO t VALUES (2)").unwrap();
+        db.execute("CREATE TABLE s (note TEXT)").unwrap();
+        db.execute("INSERT INTO s VALUES ('SEGREDO_DO_COFRE')")
+            .unwrap();
+        let (_, bytes) = files().into_iter().find(|(file, _)| *file == path).unwrap();
+        assert!(bytes.starts_with(b"FeENC001"));
+        for (file, bytes) in files() {
+            assert!(!bytes.windows(7).any(|w| w == b"SEGREDO"), "{file:?}");
+        }
+        drop(db);
+        let db = ferrous_db::Database::open_encrypted(&path, [0x42; 32]).unwrap();
+        let rows = db
+            .connect()
+            .query("SELECT a FROM t ORDER BY a")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 2);
+        drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_is_64_hexadecimal_digits() {
+        let digits = "00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF";
+        let key = parse_key(digits).unwrap();
+        assert_eq!(key[..4], [0x00, 0x11, 0x22, 0x33]);
+        assert_eq!(key[31], 0xff);
+        // Spaces, line breaks and a `0x` before it are left out.
+        let spaced = format!("0x{} \n {}", &digits[..32], &digits[32..]);
+        assert_eq!(parse_key(&spaced).unwrap(), key);
+
+        let short = parse_key("abcd").unwrap_err();
+        assert!(short.contains("64") && short.contains("tem 4"), "{short}");
+        let wrong = parse_key(&digits.replace('9', "g")).unwrap_err();
+        assert!(wrong.contains("“g”"), "{wrong}");
+        assert!(parse_key("").is_err());
+        assert!(parse_key("ç").unwrap_err().contains("“ç”"));
     }
 
     #[test]
@@ -1572,7 +1697,11 @@ mod tests {
         let path = dir.join("a.ferrous");
         let mut first = create(&path).unwrap();
         first.execute("CREATE TABLE t (a INTEGER)").unwrap();
-        assert!(open(&path).err().unwrap().contains("já está aberto"));
+        assert!(open(&path)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("já está aberto"));
         drop(first);
         assert!(open(&path).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();

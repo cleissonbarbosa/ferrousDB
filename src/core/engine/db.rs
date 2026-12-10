@@ -14,6 +14,7 @@ use crate::core::{
     constraints,
     database::Database,
     defaults::Defaults,
+    encrypted::Key,
     error_handling::FerrousDBError,
     filter,
     generated::{self, Changed, Generated},
@@ -73,6 +74,9 @@ pub struct FerrousDB {
     /// The transaction that is open, if there is one. It is not part of the
     /// saved data.
     pub(crate) transaction: Option<Transaction>,
+    /// The key the file is encrypted with, if it is
+    /// ([`FerrousDB::open_encrypted`]). It is not part of the saved data.
+    key: Option<Key>,
 }
 
 impl Default for FerrousDB {
@@ -105,27 +109,42 @@ impl FerrousDB {
     /// [`FerrousDBError::DatabaseLocked`]. The lock is on a file beside it,
     /// `<path>.lock`, which is not removed.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, FerrousDBError> {
-        let path = lock::resolve(path.as_ref())?;
+        Self::open_keyed(path.as_ref(), None)
+    }
+
+    /// [`FerrousDB::open`], for a file encrypted with `key`, if there is one.
+    pub(crate) fn open_keyed(path: &Path, key: Option<Key>) -> Result<Self, FerrousDBError> {
+        let path = lock::resolve(path)?;
         if path.is_dir() {
             // Locking it first would leave a lock file beside the directory.
             return Err(io::Error::from(io::ErrorKind::IsADirectory).into());
         }
         // Locked before it is read, or another session could still change it.
         let lock = DatabaseLock::acquire(&path)?;
+        if let Some(key) = &key {
+            key.fits(&path)?;
+        }
         let wal = wal_path(&path);
         let has_wal = fs::metadata(&wal).map(|m| m.len() > 0).unwrap_or(false);
         let mut db = if has_wal {
-            let paged = Database::open(&path)?;
+            let paged = match &key {
+                Some(key) => Database::open_encrypted(&path, key.bytes())?,
+                None => Database::open(&path)?,
+            };
             paged.materialize_all()?
         } else {
             match fs::read(&path) {
-                Ok(bytes) => Self::decode(&bytes, path.display())?,
+                Ok(bytes) => match &key {
+                    Some(key) => Self::decode(&key.open(&bytes, &path)?, path.display())?,
+                    None => Self::decode(&bytes, path.display())?,
+                },
                 Err(err) if err.kind() == io::ErrorKind::NotFound => Self::in_memory(),
                 Err(err) => return Err(err.into()),
             }
         };
         db.path = Some(path);
         db.lock = lock;
+        db.key = key;
         Ok(db)
     }
 
@@ -140,6 +159,7 @@ impl FerrousDB {
             path: None,
             lock: DatabaseLock::default(),
             transaction: None,
+            key: None,
         }
     }
 
@@ -1001,7 +1021,8 @@ impl FerrousDB {
     }
 
     /// Appends `command` to the statement log kept beside the database file.
-    /// A database that lives only in memory has no log.
+    /// A database that lives only in memory, or whose file is encrypted, has no
+    /// log.
     ///
     /// A change is refused if it cannot be logged, but nothing is ever read
     /// back from the log, so a `SELECT` goes on without it. Committing or
@@ -1010,6 +1031,10 @@ impl FerrousDB {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        if self.key.is_some() {
+            // It would have in plain text what the file has encrypted.
+            return Ok(());
+        }
         let logged = WriteAheadLog::new(&log_path(path), path).and_then(|mut wal| wal.log(command));
         match command {
             SQLCommand::SelectFrom { .. }
@@ -1038,7 +1063,7 @@ impl FerrousDB {
             return Ok(());
         };
         self.lock.check()?;
-        replace_file(path, &self.to_bytes()?, path)?;
+        replace_file(path, &self.file_bytes()?, path)?;
         let _ = fs::remove_file(wal_path(path));
         Ok(())
     }
@@ -1063,6 +1088,11 @@ impl FerrousDB {
     /// The file of the database, if it has one.
     pub(crate) fn path(&self) -> Option<&PathBuf> {
         self.path.as_ref()
+    }
+
+    /// The key the file is encrypted with, if it is.
+    pub(crate) fn key(&self) -> Option<&Key> {
+        self.key.as_ref()
     }
 }
 

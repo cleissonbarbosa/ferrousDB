@@ -1,6 +1,6 @@
 {
   "name": "@ferrousdb/wasm",
-  "version": "0.1.1-alpha.2",
+  "version": "0.1.1-alpha.3",
   "description": "FerrousDB embedded SQL database compiled to WebAssembly (Format v2 paged B+Tree + WAL engine).",
   "license": "AGPL-3.0-or-later",
   "type": "module",

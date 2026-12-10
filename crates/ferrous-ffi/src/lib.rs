@@ -60,6 +60,7 @@ fn error_code(err: &FerrousDBError) -> i32 {
         FerrousDBError::IoError(_)
         | FerrousDBError::CorruptDatabase { .. }
         | FerrousDBError::NewerDatabase { .. }
+        | FerrousDBError::WrongKey { .. }
         | FerrousDBError::RecoveryError(_) => FERROUS_ERR_IO,
     }
 }

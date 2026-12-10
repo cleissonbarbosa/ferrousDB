@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous_db"
-version = "0.1.1-alpha.2"
+version = "0.1.1-alpha.3"
 dependencies = [
  "ferrous_storage",
  "getrandom",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "ferrous_storage"
-version = "0.1.1-alpha.2"
+version = "0.1.1-alpha.3"
 dependencies = [
  "getrandom",
  "thiserror 1.0.69",

@@ -44,8 +44,9 @@ pub use catalog::{
 };
 pub use cow::CowOverlayVfs;
 pub use crypto::{
-    chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, xchacha20_poly1305_decrypt,
-    xchacha20_poly1305_encrypt, EncryptedVfs,
+    chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, decrypt_file, encrypt_file,
+    is_authentication_failure, is_encrypted, xchacha20_poly1305_decrypt,
+    xchacha20_poly1305_encrypt, AuthenticationFailed, EncryptedVfs,
 };
 pub use error::{Result, StorageError};
 pub use page::{DbHeader, PageId, PageKind, DEFAULT_PAGE_SIZE, FORMAT_VERSION, MAGIC, NO_PAGE};

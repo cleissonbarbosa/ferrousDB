@@ -40,6 +40,11 @@ pub fn message(err: &FerrousDBError) -> String {
             format!("Este arquivo não é um banco do FerrousDB, ou está danificado ({reason})."),
             format!("This file is not a FerrousDB database, or it is damaged ({reason}).")
         ),
+        FerrousDBError::WrongKey { .. } => tr!(
+            "Esta chave não abre o banco: não é a chave com que ele foi gravado, ou o arquivo foi alterado depois. Nada foi mudado.",
+            "This key does not open the database: it is not the key it was written with, or the file was changed after. Nothing was changed."
+        )
+        .to_string(),
         FerrousDBError::NewerDatabase { .. } => tr!(
             "Este banco foi feito por uma versão mais nova do FerrousDB. Atualize o programa para abri-lo.",
             "This database was made by a newer version of FerrousDB. Update the program to open it."
