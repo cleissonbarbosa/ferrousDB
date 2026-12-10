@@ -572,12 +572,17 @@ fn a_file_of_sql_is_run_whole_or_not_at_all() {
     assert_eq!(rows(&mut window, "SELECT id FROM a"), [["1"]]);
 }
 
-/// Every file in `dir` that has `secret` in it.
+/// Every file in `dir` that has `secret` in it, but the lock file: on Windows,
+/// where locks are mandatory, it cannot be read while the database is open.
+/// Locking writes nothing in it.
 fn files_with(dir: &Path, secret: &[u8]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
-        let bytes = fs::read(&path).unwrap_or_default();
+        if path.extension().is_some_and(|ext| ext == "lock") {
+            continue;
+        }
+        let bytes = fs::read(&path).unwrap();
         if bytes.windows(secret.len()).any(|w| w == secret) {
             found.push(path);
         }

@@ -1615,12 +1615,15 @@ mod tests {
             conn.execute("CREATE TABLE t (a INTEGER)").unwrap();
             conn.execute("INSERT INTO t VALUES (1)").unwrap();
         }
-        // Every file in the directory, with what is in it.
+        // Every file in the directory, with what is in it, but the lock file:
+        // on Windows, where locks are mandatory, it cannot be read while the
+        // database is open. Locking writes nothing in it.
         let files = || {
             let mut files: Vec<_> = std::fs::read_dir(&dir)
                 .unwrap()
-                .map(|entry| {
-                    let path = entry.unwrap().path();
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_none_or(|ext| ext != "lock"))
+                .map(|path| {
                     let bytes = std::fs::read(&path).unwrap();
                     (path, bytes)
                 })
@@ -1635,19 +1638,11 @@ mod tests {
         assert_eq!(open(&path).err(), Some(NotOpened::Encrypted));
         assert_eq!(files(), before);
 
-        // Opening locks it: the lock, empty, is all that is new.
-        let other = |files: Vec<(std::path::PathBuf, Vec<u8>)>| {
-            let lock = |file: &Path| file.extension().is_some_and(|e| e == "lock");
-            let rest = files
-                .into_iter()
-                .filter(|(file, bytes)| !(lock(file) && bytes.is_empty()));
-            rest.collect::<Vec<_>>()
-        };
         let Err(NotOpened::WrongKey(said)) = open_encrypted(&path, [0x99; 32]) else {
             panic!("a wrong key opened it");
         };
         assert!(said.contains("Esta chave não abre o banco"), "{said}");
-        assert_eq!(other(files()), before);
+        assert_eq!(files(), before);
 
         let mut db = open_encrypted(&path, [0x42; 32]).unwrap();
         assert!(db.is_encrypted());

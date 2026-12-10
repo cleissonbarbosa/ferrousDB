@@ -13,18 +13,28 @@ const WRONG: [u8; 32] = [0x99; 32];
 /// How an encrypted file starts.
 const MAGIC: &[u8] = b"FeENC001";
 
-/// Every file in `dir`, with what is in it, in order of name.
+/// Every file in `dir`, with what is in it, in order of name, but the lock
+/// file: on Windows, where locks are mandatory, it cannot be read while the
+/// database is open. Locking writes nothing in it ([`assert_lock_is_empty`]).
 fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut files: Vec<_> = fs::read_dir(dir)
         .unwrap()
-        .map(|entry| {
-            let path = entry.unwrap().path();
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_none_or(|ext| ext != "lock"))
+        .map(|path| {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             (name, fs::read(&path).unwrap())
         })
         .collect();
     files.sort();
     files
+}
+
+/// The lock file of the database at `path`, read once it is closed, is empty.
+fn assert_lock_is_empty(path: &Path) {
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    assert_eq!(fs::read(lock).unwrap(), b"");
 }
 
 /// No file in `dir` has `secret` in it.
@@ -127,6 +137,7 @@ fn a_new_encrypted_database_is_written_encrypted_from_its_first_change() {
     assert_no_plaintext(dir.path(), b"TOP_SECRET");
     assert_no_plaintext(dir.path(), b"IN_A_TRANSACTION");
     drop(db);
+    assert_lock_is_empty(&path);
     assert_eq!(ids_in_database(&path), [1, 2]);
 }
 
@@ -157,17 +168,16 @@ fn a_wrong_key_is_told_and_changes_nothing() {
     assert!(FerrousDB::open(&path).is_err());
     assert_eq!(files(dir.path()), before);
 
-    // And with the WAL of `Database`. Its lock file, empty, is left beside it,
-    // as by `FerrousDB::open`.
+    // And with the WAL of `Database`. The lock file, which `FerrousDB::open`
+    // leaves beside it too, is all that is new.
     let dir = TempDir::new();
     let path = dir.db_file();
     written_by_database(&path, false);
     let before = files(dir.path());
     let err = FerrousDB::open_encrypted(&path, WRONG).unwrap_err();
     assert!(matches!(err, FerrousDBError::WrongKey { .. }), "{err:?}");
-    let mut after = files(dir.path());
-    after.retain(|(name, bytes)| !(name.ends_with(".lock") && bytes.is_empty()));
-    assert_eq!(after, before);
+    assert_eq!(files(dir.path()), before);
+    assert_lock_is_empty(&path);
 }
 
 #[test]
