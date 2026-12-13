@@ -32,6 +32,7 @@ use crate::core::{
     db::{check_fits, fit_insert_rows, fitted_at, FerrousDB},
     defaults::Defaults,
     edits::{EditError, RowEdits},
+    engine::bound_insert::BoundInserts,
     error_handling::FerrousDBError,
     generated::Generated,
     index::{Index, IndexKey, IndexType, IndexedValue, Reader as IndexReader},
@@ -621,6 +622,8 @@ struct ActiveTx {
     pending_cdc: Vec<CdcEvent>,
     schema_changed: bool,
     stmt_rows_changed: usize,
+    /// What is known of the prepared `INSERT`s that ran in it.
+    bound_inserts: BoundInserts,
     /// Present for `BEGIN CONCURRENT` optimistic MVCC transactions: captures
     /// `(base_table_versions, base_schema_version)` at snapshot start so commit
     /// validates First-Committer-Wins directly over paged `WriteTx::dirty`.
@@ -1091,6 +1094,7 @@ impl Connection {
             pending_cdc: Vec::new(),
             schema_changed: false,
             stmt_rows_changed: 0,
+            bound_inserts: BoundInserts::default(),
             concurrent_base: Some((base_table_versions, base_schema_version)),
         });
         Ok(())
@@ -1157,6 +1161,7 @@ impl Connection {
         active.tx.rollback_to(name)?;
         active.savepoints.truncate(pos + 1);
         active.catalog = active.savepoints[pos].1.clone();
+        active.bound_inserts.clear();
         active.pending_cdc.truncate(active.savepoints[pos].2);
         for undone in active.audit.iter_mut().skip(active.savepoints[pos].3) {
             if undone.status == PendingStatus::Ok {
@@ -1202,6 +1207,7 @@ impl Connection {
             pending_cdc: Vec::new(),
             schema_changed: false,
             stmt_rows_changed: 0,
+            bound_inserts: BoundInserts::default(),
             concurrent_base: None,
         });
         Ok(())
@@ -1457,6 +1463,9 @@ impl Connection {
             let (saved, saved_cdc_len) = {
                 let active = self.active_tx.as_mut().unwrap();
                 active.tx.savepoint_static(STMT_SAVEPOINT);
+                if !only_rows {
+                    active.bound_inserts.clear();
+                }
                 let marks = only_rows.then(|| active.catalog.marks()).flatten();
                 let saved = match marks {
                     Some(marks) => Saved::Marks(marks),
@@ -1478,7 +1487,10 @@ impl Connection {
                         let _ = active.tx.release(STMT_SAVEPOINT);
                         match saved {
                             Saved::Marks(marks) => active.catalog.put_back(&marks),
-                            Saved::Whole(catalog) => active.catalog = *catalog,
+                            Saved::Whole(catalog) => {
+                                active.catalog = *catalog;
+                                active.bound_inserts.clear();
+                            }
                         }
                         active.pending_cdc.truncate(saved_cdc_len);
                     }
@@ -1497,6 +1509,7 @@ impl Connection {
                 pending_cdc: Vec::new(),
                 schema_changed: false,
                 stmt_rows_changed: 0,
+                bound_inserts: BoundInserts::default(),
                 concurrent_base: None,
             });
             let res = op(self);
@@ -1591,6 +1604,7 @@ impl Connection {
                 let _ = active.tx.rollback_to(PREVIEW_SAVEPOINT);
                 let _ = active.tx.release(PREVIEW_SAVEPOINT);
                 active.catalog = saved_cat;
+                active.bound_inserts.clear();
                 active.pending_cdc.truncate(saved_cdc_len);
                 active.stmt_rows_changed = saved_rows;
             }
@@ -1607,6 +1621,7 @@ impl Connection {
                 pending_cdc: Vec::new(),
                 schema_changed: false,
                 stmt_rows_changed: 0,
+                bound_inserts: BoundInserts::default(),
                 concurrent_base: None,
             });
             let outcome = self.run_command(command);
@@ -2538,24 +2553,37 @@ impl Connection {
     /// moved into the write transaction without reconstructing INSERT syntax.
     pub(crate) fn try_insert_bound(
         &mut self,
-        command: &SQLCommand,
+        command: &Arc<SQLCommand>,
         name: &str,
         columns: Option<&[String]>,
         values: &mut Vec<Option<DataType>>,
     ) -> Result<Option<Output>, FerrousDBError> {
-        let Some(active) = &self.active_tx else {
-            return Ok(None);
-        };
-        if self.should_record_events()
+        if self.active_tx.is_none()
+            || self.should_record_events()
             || !self.firing_triggers.is_empty()
-            || !paged_dml::accepts_bound_row(&active.catalog, name, columns, values)
         {
             return Ok(None);
         }
         self.limits.check_command(command)?;
+        let active = self.active_tx.as_mut().unwrap();
+        active.stmt_rows_changed = 0;
+        // Most rows only need their cells written, which cannot fail.
+        let insert = active
+            .bound_inserts
+            .of(command, &active.catalog, name, columns);
+        if let Some(insert) = insert {
+            if insert.add(&mut active.tx, &mut active.catalog, values) {
+                return Ok(Some(Output::Affected {
+                    rows: 1,
+                    message: insert.message(|table| insert_message(table, 1)),
+                }));
+            }
+        }
+        if !paged_dml::accepts_bound_row(&active.catalog, name, columns, values) {
+            return Ok(None);
+        }
         self.with_atomic_rows(|conn| {
             let active = conn.active_tx.as_mut().unwrap();
-            active.stmt_rows_changed = 0;
             paged_dml::insert_bound_row(
                 &mut active.tx,
                 &mut active.catalog,
@@ -3203,7 +3231,7 @@ impl Connection {
             }
 
             // Check FK references from other tables.
-            for (other_name, other) in &active.catalog.tables {
+            for (other_name, other) in active.catalog.tables.iter() {
                 if other_name == &name {
                     continue;
                 }
@@ -4758,7 +4786,7 @@ fn build_virtual_sqlite_schema(catalog: &CatalogState, table_name: &str) -> Tabl
     ];
     let mut table = Table::new(table_name.to_string(), schema);
     let mut entries: Vec<(String, String, String, i64, String)> = Vec::new();
-    for (name, tmeta) in &catalog.tables {
+    for (name, tmeta) in catalog.tables.iter() {
         entries.push((
             "table".to_string(),
             name.clone(),
@@ -4767,7 +4795,7 @@ fn build_virtual_sqlite_schema(catalog: &CatalogState, table_name: &str) -> Tabl
             tmeta.empty_table().to_sql(),
         ));
     }
-    for (name, imeta) in &catalog.indexes {
+    for (name, imeta) in catalog.indexes.iter() {
         entries.push((
             "index".to_string(),
             name.clone(),
@@ -5027,10 +5055,10 @@ fn empty_tables_map(catalog: &CatalogState) -> HashMap<String, Table> {
 
 fn materialize_schema_only(catalog: &CatalogState) -> FerrousDB {
     let mut db = FerrousDB::in_memory();
-    for (name, tmeta) in &catalog.tables {
+    for (name, tmeta) in catalog.tables.iter() {
         db.tables.insert(name.clone(), tmeta.empty_table());
     }
-    for (name, imeta) in &catalog.indexes {
+    for (name, imeta) in catalog.indexes.iter() {
         db.indexes.insert(name.clone(), imeta.empty_index());
     }
     for (name, vmeta) in &catalog.views {
@@ -5066,7 +5094,7 @@ fn materialize_subset<R: PageReader>(
     }
     db.indexes
         .retain(|_, idx| tables_indexed.contains(idx.table_name()));
-    for (iname, imeta) in &catalog.indexes {
+    for (iname, imeta) in catalog.indexes.iter() {
         if tables_indexed.contains(&imeta.table_name) {
             if let Some(table) = db.tables.get(&imeta.table_name) {
                 let mut idx = imeta.empty_index();
@@ -5091,7 +5119,7 @@ fn materialize_tables_for_alter<R: PageReader>(
             needed.insert(fk.table);
         }
     }
-    for (other_name, other) in &catalog.tables {
+    for (other_name, other) in catalog.tables.iter() {
         if other
             .to_schema()
             .foreign_keys()

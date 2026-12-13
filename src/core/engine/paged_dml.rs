@@ -25,7 +25,7 @@ use crate::core::{
         TableMeta,
     },
     row::{DataType, Row},
-    table::{Action, Constraint, Table, TableRule},
+    table::{Action, ColumnSchema, Constraint, Table, TableRule},
     trigger::Event,
 };
 
@@ -317,8 +317,27 @@ pub(crate) fn accepts_bound_row(
     let Some(table) = catalog.tables.get(name) else {
         return false;
     };
-    if values.len() != table.schema.len()
-        || !table.constraints.is_empty()
+    let fitted = |(column, value): (&ColumnSchema, &Option<DataType>)| {
+        value.as_ref().is_some_and(|value| {
+            column.data_type == value.get_type()
+                || crate::core::table::canonical_type(&column.data_type) == Some(value.get_type())
+        })
+    };
+    values.len() == table.schema.len()
+        && table.schema.iter().zip(values).all(fitted)
+        && takes_bound_rows(catalog, name, columns)
+}
+
+/// What [`accepts_bound_row`] asks of the schema, whatever the values are.
+pub(crate) fn takes_bound_rows(
+    catalog: &CatalogState,
+    name: &str,
+    columns: Option<&[String]>,
+) -> bool {
+    let Some(table) = catalog.tables.get(name) else {
+        return false;
+    };
+    if !table.constraints.is_empty()
         || !catalog.fts_indexes.is_empty()
         || !catalog.vector_indexes.is_empty()
         || has_triggers_on_insert(catalog, name)
@@ -326,13 +345,7 @@ pub(crate) fn accepts_bound_row(
     {
         return false;
     }
-    for (at, (column, value)) in table.schema.iter().zip(values).enumerate() {
-        let Some(value) = value else { return false };
-        if column.data_type != value.get_type()
-            && crate::core::table::canonical_type(&column.data_type) != Some(value.get_type())
-        {
-            return false;
-        }
+    for (at, column) in table.schema.iter().enumerate() {
         for constraint in &column.constraints {
             match constraint {
                 Constraint::NotNull | Constraint::PrimaryKey | Constraint::Unique => {}

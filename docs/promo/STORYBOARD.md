@@ -46,3 +46,35 @@ It sits at the top of a README, where most people see it once, small, without so
 | 5 | 11.5–13.3 s | The diagram of the four tables, close enough to read the columns | **Schema** · See how your tables connect. |
 | 6 | 12.9–14.9 s | The same window twice, light and in English, dark and in Portuguese | Light or dark. English or Português. |
 | 7 | 14.5–19.8 s | The tile comes forward from the dark, the horse, its blanket, the stripes and the dot land on it; the words come, and it holds | as 1 |
+
+# The benchmark, as races
+
+What the README shows as `docs/images/bench-light.gif` and `bench-dark.gif`. `src/bench/` draws them
+and `compat/tools/bench_gif.py` renders them from what `ferrous-compat bench` printed: the times, who
+wins and by how much are never written here.
+
+- The two logos are the runners. They leave the chart to race and come back to it, and are never
+  cut. Both are on a tile of the same size: the mark of the SQLite logo, from `art/sqlite370.svg` of its
+  source tree, and the icon of the app.
+- A runner is as far along as the share of its own time that has passed, and both are slowed down
+  alike, as the corner of the picture says. A mark stays where the slower one was when the other
+  was done: that distance is the result.
+- A lane shows the work, and only what was seen to happen: the orders that fall in their groups, the
+  `fsync`s that are waited for, the pages of an index or the count that is kept, the rows written.
+- The races are four that differ in why, the load among them, which SQLite won until the prepared
+  inserts were made faster. The chart has every operation that was measured, whoever wins it.
+- Blue is SQLite and coral is FerrousDB, from their logos. Words are in the ink of the page, on the
+  page's own background.
+- The first picture is the last one, the chart: it is what shows while the GIF loads and where
+  motion is turned off.
+- On its way back to the start a runner sweeps its lane, the old race before it and the new one
+  behind. It reads better than a fade, and a GIF pays for every step of a fade.
+
+| Time | On screen |
+|------|-----------|
+| 0.0–1.3 s | The chart |
+| 1.3–5.3 s | `GROUP BY`: grey squares, mixed, become four rows of one tint each |
+| 5.3–9.3 s | One `INSERT`: the disks to wait for, and a ring around the tile that waits |
+| 9.3–13.3 s | Open and `count(*)`: the pages of an index, against one number |
+| 13.3–17.3 s | The load: rows laid where there was nothing |
+| 17.3–22.5 s | The chart again: the bars grow from the axis, and it holds |

@@ -64,6 +64,27 @@ pub trait VfsFile: Send + Sync + 'static {
     fn try_lock_exclusive(&self) -> io::Result<bool>;
     fn unlock(&self) -> io::Result<()>;
 
+    /// As [`VfsFile::sync_all`], for what was written and how to find it: it may
+    /// leave out the time of the last change, and the like.
+    fn sync_data(&self) -> io::Result<()> {
+        self.sync_all()
+    }
+
+    /// Whether a sync takes much less where the file already had bytes than
+    /// where it grew, which the file system has to write down as well. Then a
+    /// log is worth making longer than it has to be.
+    fn syncs_faster_in_place(&self) -> bool {
+        false
+    }
+
+    /// Reads the first bytes of the file, as many as there are for `buf`, and
+    /// says how many that is.
+    fn read_start(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let len = self.file_size()?.min(buf.len() as u64) as usize;
+        self.read_exact_at(0, &mut buf[..len])?;
+        Ok(len)
+    }
+
     /// Whether a lock also stops reads and writes, as on Windows (`LockFileEx`),
     /// rather than only other locks, as `flock` does on Unix. Under a mandatory
     /// shared lock nobody can write the file, not even the handle that holds it;
@@ -71,6 +92,17 @@ pub trait VfsFile: Send + Sync + 'static {
     /// locks are mandatory cannot be both locked for as long as it is open and
     /// written, which is what the WAL does with its lock where they are not.
     fn locks_are_mandatory(&self) -> bool {
+        false
+    }
+
+    /// Whether what a crash loses of a file that was never synced is missing
+    /// from it, or reads as zeros, as on a file system. Then a database that was
+    /// being made when the power failed is told from one that is damaged, and a
+    /// new one needs no sync before its first commit.
+    ///
+    /// Not so where the bytes are changed on their way to the disk: zeros that
+    /// do not decrypt may as well be of another key.
+    fn lost_bytes_are_zeros(&self) -> bool {
         false
     }
 }
@@ -96,6 +128,18 @@ impl VfsFile for DynVfsFile {
         self.0.file_size()
     }
 
+    fn sync_data(&self) -> io::Result<()> {
+        self.0.sync_data()
+    }
+
+    fn syncs_faster_in_place(&self) -> bool {
+        self.0.syncs_faster_in_place()
+    }
+
+    fn read_start(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read_start(buf)
+    }
+
     fn set_len(&self, size: u64) -> io::Result<()> {
         self.0.set_len(size)
     }
@@ -118,6 +162,10 @@ impl VfsFile for DynVfsFile {
 
     fn locks_are_mandatory(&self) -> bool {
         self.0.locks_are_mandatory()
+    }
+
+    fn lost_bytes_are_zeros(&self) -> bool {
+        self.0.lost_bytes_are_zeros()
     }
 }
 
@@ -216,6 +264,19 @@ impl Vfs for OsVfs {
 }
 
 impl VfsFile for OsFile {
+    /// In one call to the system: a file gives less than is asked only where it
+    /// ends.
+    #[cfg(unix)]
+    fn read_start(&self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        loop {
+            match self.file.read_at(buf, 0) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                read => return read,
+            }
+        }
+    }
+
     #[cfg(unix)]
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         use std::os::unix::fs::FileExt;
@@ -282,6 +343,15 @@ impl VfsFile for OsFile {
         self.file.sync_all()
     }
 
+    fn sync_data(&self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
+    /// On ext4, half the time.
+    fn syncs_faster_in_place(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
     fn file_size(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
     }
@@ -312,6 +382,10 @@ impl VfsFile for OsFile {
 
     fn locks_are_mandatory(&self) -> bool {
         cfg!(windows)
+    }
+
+    fn lost_bytes_are_zeros(&self) -> bool {
+        true
     }
 }
 
@@ -452,6 +526,10 @@ impl MemoryFile {
 impl VfsFile for MemoryFile {
     fn locks_are_mandatory(&self) -> bool {
         self.mandatory_locks
+    }
+
+    fn lost_bytes_are_zeros(&self) -> bool {
+        true
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -764,6 +842,14 @@ impl Drop for FaultInjectFile {
 }
 
 impl VfsFile for FaultInjectFile {
+    fn syncs_faster_in_place(&self) -> bool {
+        true
+    }
+
+    fn lost_bytes_are_zeros(&self) -> bool {
+        true
+    }
+
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let data = self.inner.volatile.read().unwrap();
         let start = usize::try_from(offset)

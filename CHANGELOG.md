@@ -6,6 +6,10 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Breaking changes
 
+- New database files have shorter cells in the leaves of their trees, and say so in the header
+  (bit 0 of its flags). Versions before this one refuse them with `unsupported header flags
+  0x0001`. Files that they wrote are read and written as they were, and can still be opened
+  with them, until a `VACUUM` with this version writes them again in the new form.
 - The Rust parser's `SQLCommand::CreateView::query` field is now a `SourceQuery`.
   Match `SourceQuery::Select` for a plain `SELECT` or `SourceQuery::Extended` for SQL
   handled by the advanced query engine. ([#10])
@@ -41,6 +45,25 @@ All notable changes to FerrousDB are documented in this file.
   not open the file is told in the dialog, and nothing is changed. Nothing of an encrypted
   database is kept outside its file: its tabs, saved queries and history last only while it is
   open.
+
+### Changed
+
+- A prepared `INSERT` of one row, run in a transaction, looks its keys up and writes the row
+  where it found that it goes, in one pass over each tree. With the shorter cells and what
+  follows, loading 100,000 orders with an index and a foreign key went from 2.1× SQLite's time
+  to 0.6×.
+- A commit that adds more pages than the log keeps before a checkpoint writes the new pages to
+  the database file, once, and only the pages that were there to the log. It is not done while
+  another process has the database open or a snapshot is being read. A program that sends the
+  log to replicas with `export_wal_frames_since` has every page in it with
+  `OpenOptions::wal_autocheckpoint` at 0.
+- The log is made longer than it has to be, from the second commit, so that the next ones are
+  written where the file already has space and only their data is synced. On ext4 a commit
+  waits for half the time. On Linux only; the space left is taken off when the database is
+  closed.
+- Creating a database file does not wait for the disk: the first commit does.
+- Release builds are optimized across crates (`lto = "fat"`, `codegen-units = 1`), and take
+  longer to make.
 
 ### Fixed
 

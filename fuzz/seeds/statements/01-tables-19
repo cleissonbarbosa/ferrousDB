@@ -2,8 +2,8 @@ CREATE TABLE src (a INTEGER, b TEXT)
 ;
 INSERT INTO src VALUES (1, 'x'), (2, 'y')
 ;
-CREATE TABLE Mixed (Value INTEGER)
+CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL, fulltext TEXT, spatial INTEGER)
 ;
-INSERT INTO mixed VALUES (1)
+INSERT INTO setting (key, value, fulltext, spatial) VALUES ('theme', 'dark', 'words', 1)
 ;
-SELECT VALUE FROM MIXED
+SELECT key, value, fulltext, spatial FROM setting WHERE key = 'theme'

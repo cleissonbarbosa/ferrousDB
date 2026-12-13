@@ -166,6 +166,7 @@ The rule: a statement that fails changes nothing, in memory or in the file.
 - `CHANGELOG.md`: add to `Unreleased`, under `Breaking changes`, `Added` or `Fixed`.
 - `README.md` has the list of what is not supported.
 - `llms.txt` is checked against `docs/sql.md` and `docs/compat.md` by `tests/llms_txt.rs` (`UPDATE_SNAPSHOTS=1 cargo test --locked --test llms_txt`).
+- `docs/bench.md`, `docs/images/bench-light.gif` and `bench-dark.gif`, and what the README has between `<!-- bench:start -->` and `<!-- bench:end -->`, are written by the Benchmark workflow (`.github/workflows/bench.yml`) from times measured on five machines of GitHub. Started by hand on a branch, it opens a pull request with them. Do not write those numbers by hand. `compat/tools/bench_page.py` (page and README) and `bench_gif.py` (GIFs) do it from the output of `ferrous-compat bench`, and run on any machine, to try a change.
 - `docs/images/gui-promo.gif`, the video of the desktop app in the README, is made by `docs/promo/make.sh`: it films the real window with `gui/examples/promo.rs`, renders the icon in 3D with Blender (`docs/promo/blender/icon.py`), and composes both with Remotion (`docs/promo/src/`). After a visible change to the GUI, make it again; `docs/promo/STORYBOARD.md` has the scenes.
 
 ## Releases

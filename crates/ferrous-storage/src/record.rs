@@ -159,31 +159,37 @@ pub fn encode_record(values: &[StorageValue]) -> Vec<u8> {
 pub fn encode_record_into(values: &[StorageValue], out: &mut Vec<u8>) {
     out.clear();
     put_uvarint(out, values.len() as u64);
-    for v in values {
-        match v {
-            StorageValue::Null => out.push(REC_NULL),
-            StorageValue::Integer(n) => {
-                out.push(REC_INT);
-                put_uvarint(out, zigzag_encode(*n));
-            }
-            StorageValue::Text(s) => {
-                out.push(REC_TEXT);
-                put_uvarint(out, s.len() as u64);
-                out.extend_from_slice(s.as_bytes());
-            }
-            StorageValue::Boolean(false) => out.push(REC_FALSE),
-            StorageValue::Boolean(true) => out.push(REC_TRUE),
-            StorageValue::Real(r) => {
-                out.push(REC_REAL);
-                // Normalize -0.0 to +0.0 for deterministic representation.
-                let normalized = if *r == 0.0 { 0.0f64 } else { *r };
-                out.extend_from_slice(&normalized.to_le_bytes());
-            }
-            StorageValue::Blob(bytes) => {
-                out.push(REC_BLOB);
-                put_uvarint(out, bytes.len() as u64);
-                out.extend_from_slice(bytes);
-            }
+    for value in values {
+        put_record_value(out, value.into());
+    }
+}
+
+/// Appends one column of a record, which starts with how many there are.
+#[inline]
+pub fn put_record_value(out: &mut Vec<u8>, value: ValueRef<'_>) {
+    match value {
+        ValueRef::Null => out.push(REC_NULL),
+        ValueRef::Integer(n) => {
+            out.push(REC_INT);
+            put_uvarint(out, zigzag_encode(n));
+        }
+        ValueRef::Text(s) => {
+            out.push(REC_TEXT);
+            put_uvarint(out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+        ValueRef::Boolean(false) => out.push(REC_FALSE),
+        ValueRef::Boolean(true) => out.push(REC_TRUE),
+        ValueRef::Real(r) => {
+            out.push(REC_REAL);
+            // Normalize -0.0 to +0.0 for deterministic representation.
+            let normalized = if r == 0.0 { 0.0f64 } else { r };
+            out.extend_from_slice(&normalized.to_le_bytes());
+        }
+        ValueRef::Blob(bytes) => {
+            out.push(REC_BLOB);
+            put_uvarint(out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
         }
     }
 }
@@ -301,36 +307,74 @@ pub fn encode_ordered_f64(v: f64) -> [u8; 8] {
     ordered.to_be_bytes()
 }
 
+/// A [`StorageValue`] that is lent, to be encoded without a copy of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ValueRef<'a> {
+    Null,
+    Text(&'a str),
+    Integer(i64),
+    Boolean(bool),
+    Real(f64),
+    Blob(&'a [u8]),
+}
+
+impl<'a> From<&'a StorageValue> for ValueRef<'a> {
+    fn from(value: &'a StorageValue) -> Self {
+        match value {
+            StorageValue::Null => ValueRef::Null,
+            StorageValue::Text(text) => ValueRef::Text(text),
+            StorageValue::Integer(number) => ValueRef::Integer(*number),
+            StorageValue::Boolean(is) => ValueRef::Boolean(*is),
+            StorageValue::Real(number) => ValueRef::Real(*number),
+            StorageValue::Blob(bytes) => ValueRef::Blob(bytes),
+        }
+    }
+}
+
 /// Encodes one key component in ascending order into `out`, then bitwise-inverts
 /// those bytes when `descending` is true.
 pub fn encode_key_part(out: &mut Vec<u8>, value: &StorageValue, descending: bool) {
     let start = out.len();
-    match value {
-        StorageValue::Null => out.push(KEY_NULL),
-        StorageValue::Text(s) => {
-            out.push(KEY_TEXT);
-            encode_escaped_bytes(out, s.as_bytes());
-        }
-        StorageValue::Integer(n) => {
-            out.push(KEY_INT);
-            out.extend_from_slice(&encode_ordered_i64(*n));
-        }
-        StorageValue::Boolean(b) => {
-            out.push(KEY_BOOL);
-            out.push(u8::from(*b));
-        }
-        StorageValue::Real(r) => {
-            out.push(KEY_REAL);
-            out.extend_from_slice(&encode_ordered_f64(*r));
-        }
-        StorageValue::Blob(bytes) => {
-            out.push(KEY_BLOB);
-            encode_escaped_bytes(out, bytes);
-        }
-    }
+    encode_ascending(out, value.into());
     if descending {
         for b in &mut out[start..] {
             *b = !*b;
+        }
+    }
+}
+
+/// Encodes the entry of the row `row_id` in an ascending index of one value,
+/// in a buffer that is used again: what [`encode_index_entry`] makes of it.
+#[inline]
+pub fn encode_entry_into(out: &mut Vec<u8>, value: ValueRef<'_>, row_id: RowId) {
+    out.clear();
+    encode_ascending(out, value);
+    out.extend_from_slice(&encode_ordered_i64(row_id));
+}
+
+#[inline]
+fn encode_ascending(out: &mut Vec<u8>, value: ValueRef<'_>) {
+    match value {
+        ValueRef::Null => out.push(KEY_NULL),
+        ValueRef::Text(s) => {
+            out.push(KEY_TEXT);
+            encode_escaped_bytes(out, s.as_bytes());
+        }
+        ValueRef::Integer(n) => {
+            out.push(KEY_INT);
+            out.extend_from_slice(&encode_ordered_i64(n));
+        }
+        ValueRef::Boolean(b) => {
+            out.push(KEY_BOOL);
+            out.push(u8::from(b));
+        }
+        ValueRef::Real(r) => {
+            out.push(KEY_REAL);
+            out.extend_from_slice(&encode_ordered_f64(r));
+        }
+        ValueRef::Blob(bytes) => {
+            out.push(KEY_BLOB);
+            encode_escaped_bytes(out, bytes);
         }
     }
 }

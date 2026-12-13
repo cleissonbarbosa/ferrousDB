@@ -643,7 +643,7 @@ impl LoadedBranch {
         let schema = catalog.snapshot();
         let mut tables = BTreeMap::new();
         let mut raw_tables = BTreeMap::new();
-        for (table_name, meta) in &catalog.tables {
+        for (table_name, meta) in catalog.tables.iter() {
             let mut rows_map = BTreeMap::new();
             let mut raw_map = BTreeMap::new();
             for row in table_scan_all(reader, meta)? {

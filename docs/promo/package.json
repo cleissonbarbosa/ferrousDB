@@ -1,7 +1,7 @@
 {
   "name": "ferrousdb-promo",
   "private": true,
-  "description": "The promotional video of the FerrousDB desktop app. make.sh films the app and renders the icon first.",
+  "description": "The promotional video of the FerrousDB desktop app. make.sh films the app and renders the icon first. Also the races of the benchmark GIF, which compat/tools/bench_gif.py renders.",
   "scripts": {
     "studio": "remotion studio src/index.ts",
     "render": "remotion render src/index.ts Promo out/ferrousdb-gui.mp4"

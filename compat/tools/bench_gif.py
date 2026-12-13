@@ -3,94 +3,59 @@
 
     cd compat
     cargo run --release -- bench --full > target/bench.md
-    python3 tools/bench_gif.py target/bench.md --note "2026-12-04, commit 4f871be, Ryzen 5 5600G, NVMe SSD."
+    python3 tools/bench_gif.py target/bench.md
 
-It writes ../docs/images/bench-light.gif and bench-dark.gif. It needs Pillow and numpy.
+.github/workflows/bench.yml does it on machines of GitHub, after bench_page.py has written
+../docs/bench.md, which can be read here too.
 
-Each row is a race that starts with the clock: both bars grow at the same speed and
-stop at their own time, so the side that took less time stops first and the slower
-side fills the row. Rows are scaled one by one, as their times differ by thousands.
+It writes ../docs/images/bench-light.gif and bench-dark.gif. The picture is made with
+Remotion, in docs/promo/src/bench: races between the two logos, each with the work that
+is being done on its lane, and then every operation in one chart. Who wins each race, and
+by how much, comes from the file that is read.
+
+It needs node, ffmpeg and Pillow. CHROME, if set, is the browser Remotion renders with,
+instead of the one it downloads. With --stills it writes only some pictures, as PNG, to
+look at before all of it is rendered.
 """
 
 import argparse
+import json
+import os
 import re
+import shutil
+import subprocess
 import sys
-from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
-FONTS = ROOT / "gui" / "assets" / "fonts"
+PROMO = ROOT / "docs" / "promo"
 OUT = ROOT / "docs" / "images"
 
-# The GUI's colors (gui/src/theme.rs), on GitHub's own backgrounds.
-THEMES = {
-    "light": {
-        "background": (0xFF, 0xFF, 0xFF),
-        "ink": (0x16, 0x1C, 0x20),
-        "muted": (0x50, 0x5D, 0x66),
-        "line": (0xD6, 0xDD, 0xE2),
-        "sqlite": (0xA3, 0xAE, 0xB6),
-        "ferrous": (0x0E, 0x4D, 0x78),
-        "slower": (0x9B, 0x2C, 0x22),
-    },
-    "dark": {
-        "background": (0x0D, 0x11, 0x17),
-        "ink": (0xE6, 0xED, 0xF1),
-        "muted": (0xA3, 0xB1, 0xBA),
-        "line": (0x2D, 0x37, 0x3F),
-        "sqlite": (0x5B, 0x68, 0x72),
-        "ferrous": (0x7C, 0xB7, 0xDE),
-        "slower": (0xF0, 0x99, 0x8E),
-    },
-}
-
-WIDTH = 840
-SCALE = 3
-MARGIN = 32
-ROW = 46
-BAR = 10
-GROW_FRAMES = 40
-FRAME_MS = 40
-START_MS = 800
-END_MS = 5000
-
+GROUNDS = {"light": (0xFF, 0xFF, 0xFF), "dark": (0x0D, 0x11, 0x17)}
+# As `BENCH_FPS` in docs/promo/src/Root.tsx. A GIF counts in hundredths of a second.
+FRAME_RATE = "25"
+COLORS = 128
 UNITS = {"ns": 1e-9, "µs": 1e-6, "us": 1e-6, "ms": 1e-3, "s": 1.0}
-WRITE_MARK = ", outside a transaction"
 # Atkinson Hyperlegible has no micro sign (U+00B5), only the Greek mu it is drawn as.
 MICRO, MU = "µ", "μ"
 
 
-@dataclass
-class Row:
-    label: str
-    sqlite_text: str
-    ferrous_text: str
-    sqlite: float
-    ferrous: float
-    same: bool
-
-    @property
-    def verdict(self) -> str:
-        if self.same:
-            return "same"
-        if self.ferrous < self.sqlite:
-            return f"{self.sqlite / self.ferrous:.1f}× faster"
-        return f"{self.ferrous / self.sqlite:.1f}× slower"
-
-
 def seconds(text: str) -> float:
-    match = re.fullmatch(
-        r"([0-9.,]+)\s*(ns|µs|us|ms|s)", text.strip().replace(MU, MICRO)
-    )
+    match = re.fullmatch(r"([0-9.,]+)\s*(ns|µs|us|ms|s)", text.strip())
     if not match:
         raise ValueError(f"not a time: {text!r}")
     return float(match[1].replace(",", "")) * UNITS[match[2]]
 
 
-def read_rows(path: Path, orders: str | None) -> tuple[str, list[Row]]:
+def measure(text: str) -> dict:
+    return {"text": text.replace(MICRO, MU), "seconds": seconds(text)}
+
+
+def read_table(path: Path) -> list[list[str]]:
+    """The cells of each line: operation, orders, SQLite, FerrousDB, ratio."""
     table = []
     for line in path.read_text(encoding="utf-8").splitlines():
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
@@ -99,194 +64,118 @@ def read_rows(path: Path, orders: str | None) -> tuple[str, list[Row]]:
         table.append(cells)
     if not table:
         sys.exit(f"{path}: no table of `ferrous-compat bench` in it")
-    sizes = sorted({cells[1] for cells in table}, key=lambda s: int(s.replace(",", "")))
+    return table
+
+
+def sizes_of(table: list[list[str]]) -> list[str]:
+    return sorted({cells[1] for cells in table}, key=lambda s: int(s.replace(",", "")))
+
+
+def read_rows(path: Path, orders: str | None) -> tuple[str, list[dict]]:
+    table = read_table(path)
+    sizes = sizes_of(table)
     orders = orders or sizes[-1]
     if orders not in sizes:
         sys.exit(f"{path}: no rows for {orders} orders; there are {', '.join(sizes)}")
-    rows = []
-    for operation, size, sqlite, ferrous, ratio in table:
-        if size != orders:
-            continue
-        label = operation.replace(WRITE_MARK, " *")
-        rows.append(
-            Row(
-                label,
-                sqlite.replace(MICRO, MU),
-                ferrous.replace(MICRO, MU),
-                seconds(sqlite),
-                seconds(ferrous),
-                ratio == "1.0×",
-            )
-        )
-    return orders, rows
-
-
-def font(size: int, weight: str = "Regular") -> ImageFont.FreeTypeFont:
-    loaded = ImageFont.truetype(str(FONTS / "AtkinsonHyperlegibleNext.ttf"), size)
-    try:
-        loaded.set_variation_by_name(weight)
-    except (OSError, ValueError):
-        pass
-    return loaded
-
-
-def frames(orders: str, rows: list[Row], note: str, colors: dict) -> list[Image.Image]:
-    # Drawn at SCALE times the size and shrunk after: at 13 to 16 pixels, glyphs placed
-    # on whole pixels leave uneven gaps between letters.
-    def u(value: float) -> float:
-        return value * SCALE
-
-    title = font(u(24), "Bold")
-    body = font(u(16))
-    small = font(u(13))
-    verdicts = font(u(16), "SemiBold")
-
-    label_w = max(body.getlength(row.label) for row in rows)
-    time_w = max(
-        small.getlength(t) for row in rows for t in (row.sqlite_text, row.ferrous_text)
-    )
-    verdict_w = max(verdicts.getlength(row.verdict) for row in rows)
-    bar_x = u(MARGIN + 24) + label_w
-    bar_w = u(WIDTH - MARGIN - 24 - 8) - verdict_w - time_w - bar_x
-    if bar_w < u(160):
-        sys.exit("the labels leave too little room for the bars")
-
-    notes = [
-        "* Outside a transaction. SQLite ran with its defaults (rollback journal, synchronous = FULL),",
-        "   FerrousDB commits through its write-ahead log.",
-        f"Medians of 21 runs, 3 for the load. {note}".strip(),
+    return orders, [
+        {
+            "operation": operation,
+            "sqlite": measure(sqlite),
+            "ferrous": measure(ferrous),
+            "same": ratio == "1.0×",
+        }
+        for operation, size, sqlite, ferrous, ratio in table
+        if size == orders
     ]
-    top = MARGIN + 104
-    height = top + ROW * len(rows) + 16 + 20 * len(notes) + MARGIN
-    left, right = u(MARGIN), u(WIDTH - MARGIN)
-
-    def draw(t: float) -> Image.Image:
-        image = Image.new("RGB", (u(WIDTH), u(height)), colors["background"])
-        pen = ImageDraw.Draw(image)
-        pen.text(
-            (left, u(MARGIN)),
-            "SQLite and FerrousDB, doing the same work",
-            font=title,
-            fill=colors["ink"],
-        )
-        pen.text(
-            (left, u(MARGIN + 38)),
-            f"{orders} orders, on files. Both bars start together; each row is scaled to its slower side.",
-            font=small,
-            fill=colors["muted"],
-        )
-        x = left
-        for name, key in (("SQLite", "sqlite"), ("FerrousDB", "ferrous")):
-            pen.rectangle(
-                (x, u(MARGIN + 70), x + u(14), u(MARGIN + 80)), fill=colors[key]
-            )
-            pen.text(
-                (x + u(22), u(MARGIN + 75)),
-                name,
-                font=body,
-                fill=colors["ink"],
-                anchor="lm",
-            )
-            x += u(22 + 28) + body.getlength(name)
-
-        for i, row in enumerate(rows):
-            y = top + i * ROW
-            pen.line((left, u(y), right, u(y)), fill=colors["line"], width=SCALE)
-            pen.text(
-                (left, u(y + ROW / 2)),
-                row.label,
-                font=body,
-                fill=colors["ink"],
-                anchor="lm",
-            )
-            slowest = max(row.sqlite, row.ferrous)
-            for j, (key, value, text) in enumerate(
-                (
-                    ("sqlite", row.sqlite, row.sqlite_text),
-                    ("ferrous", row.ferrous, row.ferrous_text),
-                )
-            ):
-                share = value / slowest
-                length = bar_w * min(t, share)
-                bar_y = y + 12 + j * (BAR + 4)
-                if length >= SCALE:
-                    pen.rectangle(
-                        (bar_x, u(bar_y), bar_x + length, u(bar_y + BAR) - 1),
-                        fill=colors[key],
-                    )
-                if t >= share:
-                    pen.text(
-                        (bar_x + length + u(8), u(bar_y + BAR / 2)),
-                        text,
-                        font=small,
-                        fill=colors["muted"],
-                        anchor="lm",
-                    )
-            if t >= 1:
-                fill = (
-                    colors["muted"]
-                    if row.same
-                    else colors["ferrous"]
-                    if row.ferrous < row.sqlite
-                    else colors["slower"]
-                )
-                pen.text(
-                    (right, u(y + ROW / 2)),
-                    row.verdict,
-                    font=verdicts,
-                    fill=fill,
-                    anchor="rm",
-                )
-        y = top + ROW * len(rows)
-        pen.line((left, u(y), right, u(y)), fill=colors["line"], width=SCALE)
-        for k, line in enumerate(notes):
-            pen.text((left, u(y + 16 + 20 * k)), line, font=small, fill=colors["muted"])
-        return image.resize((WIDTH, height), Image.Resampling.LANCZOS)
-
-    return [draw(k / GROW_FRAMES) for k in range(GROW_FRAMES + 1)]
 
 
-def palette_for(colors: dict) -> np.ndarray:
-    # Nothing is drawn over anything but the background, so every pixel is a color of
-    # the theme or a blend of one with the background. A palette of exactly those keeps
-    # the colors and the background as they are, which a computed palette does not.
-    background = np.array(colors["background"], dtype=np.int32)
-    entries = [background]
-    for name, color in colors.items():
-        if name != "background":
-            for step in range(1, 33):
-                entries.append(
-                    np.rint(background + (np.array(color) - background) * step / 32)
-                )
-    return np.array(entries[:256], dtype=np.int32)
+def processor() -> str:
+    try:
+        text = Path("/proc/cpuinfo").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    name = re.search(r"model name\s*:\s*(.+)", text)
+    # "AMD Ryzen 5 5600G with Radeon Graphics" is read up to the "with".
+    return name[1].split(" with ")[0].strip() if name else ""
 
 
-def indexed(image: Image.Image, palette: np.ndarray) -> Image.Image:
-    # Pillow's own conversion to a palette matches colors at a lower precision, which
-    # turns GitHub's white into (251, 252, 252).
-    pixels = np.asarray(image, dtype=np.int32).reshape(-1, 3)
-    unique, inverse = np.unique(pixels, axis=0, return_inverse=True)
-    distance = ((unique[:, None, :] - palette[None, :, :]) ** 2).sum(axis=2)
-    nearest = distance.argmin(axis=1).astype(np.uint8)
-    result = Image.fromarray(
-        nearest[inverse.reshape(-1)].reshape(image.height, image.width)
+def measured(path: Path) -> str:
+    """When and where: what the file says, or else its date and this processor."""
+    said = re.search(r"^Measured .+$", path.read_text(encoding="utf-8"), re.MULTILINE)
+    if said:
+        return said[0]
+    day = date.fromtimestamp(path.stat().st_mtime).isoformat()
+    return ": ".join(part for part in (f"Measured on {day}", processor()) if part) + "."
+
+
+def notes(path: Path, note: str | None) -> list[str]:
+    """How it was measured, as the file says, and when and where."""
+    head = path.read_text(encoding="utf-8").split("|")[0]
+    version = re.search(r"SQLite ([0-9.]+[0-9])", head)
+    runs = re.search(r"median of (\d+) runs; the load is the median of (\d+)", head)
+    if note is None:
+        note = measured(path)
+    medians = f"Medians of {runs[1]} runs, {runs[2]} for the load. " if runs else ""
+    return [
+        f"SQLite {version[1] if version else ''} ran with its defaults: a rollback journal and "
+        "synchronous = FULL. FerrousDB commits through its write-ahead log.".replace("  ", " "),
+        f"{medians}{note}".strip(),
+    ]
+
+
+def run(*command: str) -> None:
+    subprocess.run(command, cwd=PROMO, check=True)
+
+
+def prepare() -> None:
+    """What the pictures are made of, where Remotion looks for it."""
+    files = {
+        "fonts": [
+            ROOT / "gui/assets/fonts/AtkinsonHyperlegibleNext.ttf",
+            ROOT / "gui/assets/fonts/AtkinsonHyperlegibleNext-Tabular.ttf",
+            ROOT / "gui/assets/fonts/AtkinsonHyperlegibleMono.ttf",
+        ],
+        "logos": [
+            ROOT / "gui/assets/icon/ferrousdb-1024.png",
+            PROMO / "logos/sqlite-mark.svg",
+        ],
+    }
+    for folder, paths in files.items():
+        target = PROMO / "public" / folder
+        target.mkdir(parents=True, exist_ok=True)
+        for path in paths:
+            shutil.copy(path, target)
+    if not (PROMO / "node_modules").is_dir():
+        run("npm", "ci", "--no-audit", "--no-fund")
+
+
+def remotion(command: str, output: Path, props: Path, *options: str) -> None:
+    chrome = os.environ.get("CHROME")
+    run(
+        *("npx", "remotion", command, "src/index.ts", "Bench", str(output)),
+        *(f"--props={props}", "--log=error", "--image-format=png", *options),
+        *([f"--browser-executable={chrome}"] if chrome else []),
     )
-    result.putpalette(palette.astype(np.uint8).flatten().tolist())
-    return result
 
 
-def save(images: list[Image.Image], colors: dict, path: Path) -> None:
-    palette = palette_for(colors)
-    indexed_images = [indexed(image, palette) for image in images]
-    durations = [START_MS] + [FRAME_MS] * (len(images) - 2) + [END_MS]
-    indexed_images[0].save(
-        path,
-        save_all=True,
-        append_images=indexed_images[1:],
-        duration=durations,
-        loop=0,
-        optimize=True,
-    )
+def encode(pictures: Path, ground: tuple[int, int, int], path: Path) -> None:
+    """One palette for all of it, with no dithering, which would move."""
+    source = ["-framerate", FRAME_RATE, "-i", str(pictures / "%04d.png")]
+    quiet = ["ffmpeg", "-loglevel", "error", "-y"]
+    palette = pictures / "palette.png"
+    choose = f"palettegen=max_colors={COLORS}:stats_mode=full:reserve_transparent=0"
+    run(*quiet, *source, "-vf", choose, str(palette))
+    # The background has to be the page's own, and ffmpeg gives one that is near it.
+    colors = Image.open(palette).convert("RGB")
+    spots = [(x, y) for y in range(colors.height) for x in range(colors.width)]
+
+    def distance(spot: tuple[int, int]) -> int:
+        return sum((a - b) ** 2 for a, b in zip(colors.getpixel(spot), ground))
+
+    colors.putpixel(min(spots, key=distance), ground)
+    colors.save(palette)
+    use = "paletteuse=dither=none:diff_mode=rectangle"
+    run(*quiet, *source, "-i", str(palette), "-lavfi", use, "-loop", "0", str(path))
 
 
 def main() -> None:
@@ -295,17 +184,56 @@ def main() -> None:
     parser.add_argument(
         "--orders", help="the size to draw, as printed (default: the largest)"
     )
-    parser.add_argument("--note", default="", help="when and where it was measured")
+    parser.add_argument(
+        "--note",
+        help="when and where it was measured (default: what the file says, or else its date "
+        "and this processor)",
+    )
     parser.add_argument(
         "--out", type=Path, default=OUT, help=f"folder for the GIFs (default: {OUT})"
+    )
+    parser.add_argument(
+        "--scale", type=float, default=1.5, help="pixels for each pixel of the README"
+    )
+    parser.add_argument(
+        "--theme", choices=GROUNDS, help="only this one (default: both)"
+    )
+    parser.add_argument(
+        "--stills", help="only these pictures, such as 0,60,120, as PNG"
     )
     args = parser.parse_args()
 
     orders, rows = read_rows(args.bench, args.orders)
-    args.out.mkdir(parents=True, exist_ok=True)
-    for theme, colors in THEMES.items():
-        path = args.out / f"bench-{theme}.gif"
-        save(frames(orders, rows, args.note, colors), colors, path)
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    work = PROMO / "out"
+    work.mkdir(exist_ok=True)
+    prepare()
+    for theme, ground in GROUNDS.items():
+        if args.theme not in (None, theme):
+            continue
+        data = {"theme": theme, "orders": orders, "rows": rows}
+        props = work / f"bench-{theme}.json"
+        data["notes"] = notes(args.bench, args.note)
+        props.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        scale = f"--scale={args.scale}"
+        if args.stills:
+            for frame in args.stills.split(","):
+                path = out / f"bench-{theme}-{int(frame):04}.png"
+                remotion("still", path, props, scale, f"--frame={frame}")
+            continue
+        pictures = work / f"bench-{theme}"
+        shutil.rmtree(pictures, ignore_errors=True)
+        remotion(
+            *("render", pictures, props, scale),
+            *("--sequence", "--image-sequence-pattern=[frame].[ext]"),
+        )
+        # Remotion pads the numbers to as many figures as the last one has.
+        for index, path in enumerate(sorted(pictures.glob("*.png"))):
+            path.rename(pictures / f"{index:04}.png")
+        path = out / f"bench-{theme}.gif"
+        encode(pictures, ground, path)
+        shutil.rmtree(pictures)
         print(f"{path}: {path.stat().st_size // 1024} KiB")
 
 

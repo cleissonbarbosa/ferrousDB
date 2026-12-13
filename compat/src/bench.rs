@@ -376,7 +376,11 @@ fn median(mut times: Vec<Duration>) -> Duration {
 
 fn duration(time: Duration) -> String {
     let micros = time.as_secs_f64() * 1e6;
-    if micros < 1_000.0 {
+    if micros < 9.95 {
+        // How many times faster one is comes from what is printed: "2 µs"
+        // may be 1.5 or 2.4.
+        format!("{micros:.1} µs")
+    } else if micros < 1_000.0 {
         format!("{micros:.0} µs")
     } else if micros < 1_000_000.0 {
         format!("{:.1} ms", micros / 1e3)
@@ -405,6 +409,8 @@ mod tests {
     fn numbers_and_times_are_written_to_be_read() {
         assert_eq!(thousands(1_234_567), "1,234,567");
         assert_eq!(thousands(100), "100");
+        assert_eq!(duration(Duration::from_nanos(1_540)), "1.5 µs");
+        assert_eq!(duration(Duration::from_nanos(9_960)), "10 µs");
         assert_eq!(duration(Duration::from_micros(250)), "250 µs");
         assert_eq!(duration(Duration::from_micros(2_500)), "2.5 ms");
         assert_eq!(duration(Duration::from_millis(1_500)), "1.50 s");

@@ -12,6 +12,10 @@
 //! - Savepoints record only pre-images of pages first dirtied *after* the savepoint,
 //!   making `SAVEPOINT` $O(1)$ and `ROLLBACK TO` $O(\text{dirty pages since savepoint})$.
 
+mod buffers;
+mod creation;
+mod new_pages;
+
 use std::{
     borrow::Cow,
     collections::{hash_map::Entry, HashMap, HashSet},
@@ -75,8 +79,9 @@ use crate::{
         SlottedPageMut, DEFAULT_PAGE_SIZE, NO_PAGE,
     },
     vfs::{OpenFlags, Vfs, VfsFile},
-    wal::{CheckpointMode, CheckpointStats, ReadSnapshot, SyncMode, Wal, WalFrameRecord},
+    wal::{self, CheckpointMode, CheckpointStats, ReadSnapshot, SyncMode, Wal, WalFrameRecord},
 };
+use buffers::{any_page, let_go, zero_page};
 
 /// Configuration for opening a paged database.
 #[derive(Debug, Clone)]
@@ -109,12 +114,13 @@ impl Default for OpenOptions {
 // Hashing of page numbers
 // ---------------------------------------------------------------------------
 
-/// Hashes the keys of the maps of pages: one multiplication for each word,
-/// where the default hasher takes many rounds. The keys are page numbers and
-/// frame numbers, which are dense and below the size of the file, so nobody
-/// picks them to collide.
+/// Hashes the keys of the maps of pages, and of those of a schema: one
+/// multiplication for each word, where the default hasher takes many rounds.
+/// The keys are page numbers and frame numbers, which are dense and below the
+/// size of the file, and the names of the tables, which are few: nobody picks
+/// them to collide.
 #[derive(Default, Clone, Copy)]
-pub(crate) struct PageHasher(u64);
+pub struct PageHasher(u64);
 
 impl PageHasher {
     #[inline]
@@ -156,21 +162,14 @@ impl Hasher for PageHasher {
     }
 }
 
-pub(crate) type PageBuildHasher = BuildHasherDefault<PageHasher>;
+pub type PageBuildHasher = BuildHasherDefault<PageHasher>;
 type PageSet = HashSet<PageId, PageBuildHasher>;
-
-/// A page of zeros, in one allocation.
-fn zero_page(page_size: usize) -> Arc<[u8]> {
-    std::iter::repeat_n(0u8, page_size).collect()
-}
 
 /// The bytes of a page of a write set, to be changed. A reader that still
 /// holds the page keeps what it read: the write set gets a copy of its own.
+#[inline]
 fn unshared(page: &mut Arc<[u8]>) -> &mut [u8] {
-    if Arc::get_mut(page).is_none() {
-        *page = Arc::from(&page[..]);
-    }
-    Arc::get_mut(page).expect("the page was just made the only one")
+    Arc::make_mut(page)
 }
 
 // ---------------------------------------------------------------------------
@@ -203,8 +202,10 @@ impl BufferPool {
         let capacity = capacity.max(32);
         Self {
             capacity,
-            slots: Vec::with_capacity(capacity.min(1024)),
-            index: HashMap::with_capacity_and_hasher(capacity.min(1024), Default::default()),
+            // They grow with what is read: the first pages of a database would
+            // each find a part of a large table that was never written to.
+            slots: Vec::new(),
+            index: HashMap::default(),
             clock_hand: 0,
         }
     }
@@ -238,23 +239,30 @@ impl BufferPool {
             if self.slots[pos].referenced {
                 self.slots[pos].referenced = false;
             } else {
-                let old_key = self.slots[pos].key;
-                self.index.remove(&old_key);
-                self.slots[pos] = PoolSlot {
+                let new = PoolSlot {
                     key,
                     data,
                     referenced: true,
                 };
+                let old = std::mem::replace(&mut self.slots[pos], new);
+                self.index.remove(&old.key);
                 self.index.insert(key, pos);
+                let_go([old.data]);
                 return;
             }
         }
     }
 
     fn clear(&mut self) {
-        self.slots.clear();
+        let_go(self.slots.drain(..).map(|slot| slot.data));
         self.index.clear();
         self.clock_hand = 0;
+    }
+}
+
+impl Drop for BufferPool {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -341,59 +349,12 @@ impl<V: Vfs> Pager<V> {
                 options.read_only,
             )
         };
-        let mut new_wal = None;
-        let init_result = (|| -> Result<usize> {
-            let size = db_file.file_size()?;
-            if size == 0 {
-                if options.read_only {
-                    return Err(StorageError::NotADatabase);
-                }
-                // Brand-new database: initialize Page 0 (header) and Page 1 (empty catalog root).
-                let ps = options.page_size as usize;
-                let header = DbHeader::new(options.page_size);
-                let page0 = header.encode();
-                let mut page1 = vec![0u8; ps];
-                SlottedPageMut::init(&mut page1, PageKind::TableLeaf);
-                stamp_page_checksum(1, &mut page1);
-
-                db_file.write_all_at(0, &page0)?;
-                db_file.write_all_at(ps as u64, &page1)?;
-                if options.sync_mode != SyncMode::Off {
-                    // Create both directory entries before the first sync.
-                    // A journaling filesystem can then persist both in the
-                    // same journal commit. Keep the explicit directory sync.
-                    let wal = open_wal(ps);
-                    db_file.sync_all()?;
-                    vfs.sync_dir(&db_path)?;
-                    let wal = wal?;
-                    wal.mark_dir_synced();
-                    new_wal = Some(wal);
-                }
-                Ok(ps)
-            } else {
-                // Read and validate Page 0 header.
-                let mut probe = [0u8; 48];
-                if size < 48 {
-                    return Err(StorageError::NotADatabase);
-                }
-                db_file.read_exact_at(0, &mut probe)?;
-                let header = DbHeader::decode(&probe)?;
-                let ps = header.page_size as usize;
-                if size < (ps as u64) * 2 {
-                    return Err(StorageError::Corrupt(format!(
-                        "database file truncated ({size} bytes, need at least {})",
-                        ps * 2
-                    )));
-                }
-                Ok(ps)
-            }
-        })();
-
+        let init_result = Self::find_or_make(&*vfs, &db_path, &db_file, &options, open_wal);
         if init_locked {
             let _ = db_file.unlock();
         }
-        let page_size = init_result?;
-        let wal = match new_wal {
+        let (page_size, wal) = init_result?;
+        let wal = match wal {
             Some(wal) => wal,
             None => open_wal(page_size)?,
         };
@@ -569,6 +530,8 @@ impl<V: Vfs> Pager<V> {
             touched_since_sp: PageSet::default(),
             undo_pool: Vec::new(),
             set_pool: Vec::new(),
+            shape: 1,
+            taken: 1,
             concurrent: false,
             holds_write_lock: true,
             begin_generation,
@@ -605,6 +568,8 @@ impl<V: Vfs> Pager<V> {
             touched_since_sp: PageSet::default(),
             undo_pool: Vec::new(),
             set_pool: Vec::new(),
+            shape: 1,
+            taken: 1,
             concurrent: true,
             holds_write_lock: false,
             begin_generation,
@@ -615,6 +580,9 @@ impl<V: Vfs> Pager<V> {
 
     /// Exports all committed WAL frames strictly after `after_frame` for
     /// streaming physical replication.
+    ///
+    /// The log keeps every commit only with `wal_autocheckpoint: 0`. With any
+    /// other value, one that fills it is in the database file alone.
     pub fn export_wal_frames_since(&self, after_frame: u32) -> Result<Vec<WalFrameRecord>> {
         self.wal.export_frames_since(after_frame)
     }
@@ -642,6 +610,7 @@ impl<V: Vfs> Pager<V> {
             let _gate = self.snapshot_gate.lock().unwrap();
             self.refresh_wal()?;
             let mut applied_batches = 0u32;
+            let mut end = 0;
             let mut pending: Vec<(PageId, &[u8])> = Vec::new();
             for frame in frames {
                 if frame.page_bytes.len() != self.page_size {
@@ -658,6 +627,14 @@ impl<V: Vfs> Pager<V> {
                 }
                 pending.push((frame.page_id, frame.page_bytes.as_slice()));
                 if frame.db_size_after_commit > 0 {
+                    if applied_batches == 0 {
+                        let before = self.wal.begin_read();
+                        let before = self.read_header_under_snapshot(&before)?;
+                        self.make_base_durable(&before, &pending)?;
+                        end = before.total_pages;
+                    }
+                    new_pages::all_there(&pending, end, frame.db_size_after_commit)?;
+                    end = frame.db_size_after_commit;
                     self.wal
                         .append_commit(&pending, frame.db_size_after_commit)?;
                     pending.clear();
@@ -831,7 +808,7 @@ impl<V: Vfs> Pager<V> {
 
         // Read into the cache allocation itself. The page remains private
         // until the header or the page-bound checksum has been verified.
-        let mut arc = zero_page(self.page_size);
+        let mut arc = any_page(self.page_size);
         let buf = Arc::get_mut(&mut arc).expect("fresh page");
         if wal_frame > 0 {
             snapshot.read_frame(wal_frame, buf)?;
@@ -918,6 +895,10 @@ pub struct WriteTx<V: Vfs> {
     touched_since_sp: PageSet,
     undo_pool: Vec<Vec<u8>>,
     set_pool: Vec<PageSet>,
+    /// See [`WriteTx::shape`].
+    shape: u64,
+    /// See [`WriteTx::taken`].
+    taken: u64,
     concurrent: bool,
     holds_write_lock: bool,
     begin_generation: u64,
@@ -941,23 +922,14 @@ impl<V: Vfs> PageReader for WriteTx<V> {
         if let Some(local) = self.dirty.get(&page_id) {
             return Ok(Arc::clone(local));
         }
-        let snap = self.snapshot.as_ref().expect("snapshot active");
-        self.pager.read_page_under_snapshot(snap, page_id)
+        self.read_clean(page_id)
     }
 
     fn with_page<T, F: FnOnce(&[u8]) -> Result<T>>(&self, page_id: PageId, f: F) -> Result<T>
     where
         Self: Sized,
     {
-        if page_id >= self.header.total_pages {
-            return Err(StorageError::PageOutOfRange(page_id));
-        }
-        if let Some(local) = self.dirty.get(&page_id) {
-            return f(local);
-        }
-        let snap = self.snapshot.as_ref().expect("snapshot active");
-        let page = self.pager.read_page_under_snapshot(snap, page_id)?;
-        f(&page)
+        self.look(page_id, |page, _| f(page))
     }
 }
 
@@ -966,20 +938,75 @@ impl<V: Vfs> WriteTx<V> {
         &mut self.header
     }
 
+    /// A number that changes whenever a page is made or freed, or changes are
+    /// undone. While it is the same, each page is a page of the tree it was of,
+    /// and the last leaf of each tree is still the last.
+    pub(crate) fn shape(&self) -> u64 {
+        self.shape
+    }
+
+    /// A number, never zero, that changes whenever an entry is taken out of an
+    /// index, or changes are undone. While it is the same, an entry that was
+    /// in an index still is.
+    pub fn taken(&self) -> u64 {
+        self.taken
+    }
+
+    pub(crate) fn entry_taken(&mut self) {
+        self.taken += 1;
+    }
+
+    /// Looks at a page, and tells `f` whether it is in the write set.
+    #[inline]
+    pub(crate) fn look<T>(
+        &self,
+        page_id: PageId,
+        f: impl FnOnce(&[u8], bool) -> Result<T>,
+    ) -> Result<T> {
+        if page_id >= self.header.total_pages {
+            return Err(StorageError::PageOutOfRange(page_id));
+        }
+        if let Some(local) = self.dirty.get(&page_id) {
+            return f(local, true);
+        }
+        f(&self.read_clean(page_id)?, false)
+    }
+
+    /// A page as it was when this transaction began.
+    fn read_clean(&self, page_id: PageId) -> Result<Arc<[u8]>> {
+        let snap = self.snapshot.as_ref().expect("snapshot active");
+        self.pager.read_page_under_snapshot(snap, page_id)
+    }
+
     /// Records the pre-image of `page_id` into the active savepoint's undo log
     /// (at most once per savepoint level).
     fn record_undo(&mut self, page_id: PageId) {
         if !self.savepoints.is_empty() && self.touched_since_sp.insert(page_id) {
             let prior = self.dirty.get(&page_id).map(|src| {
-                let mut buf = self
-                    .undo_pool
-                    .pop()
-                    .unwrap_or_else(|| Vec::with_capacity(src.len()));
+                let mut buf = self.undo_pool.pop().unwrap_or_default();
                 buf.clear();
                 buf.extend_from_slice(src);
                 buf
             });
             self.undo_log.push(PageUndo { page_id, prior });
+        }
+    }
+
+    /// A copy of a page, to change the page while what it had is read. It is
+    /// in a buffer to be given back, so that the next copy needs no memory.
+    pub(crate) fn copy_of(&mut self, page_id: PageId) -> Result<Vec<u8>> {
+        let mut copy = self.undo_pool.pop().unwrap_or_default();
+        copy.clear();
+        self.look(page_id, |page, _| {
+            copy.extend_from_slice(page);
+            Ok(())
+        })?;
+        Ok(copy)
+    }
+
+    pub(crate) fn give_back(&mut self, buffer: Vec<u8>) {
+        if self.undo_pool.len() < 64 {
+            self.undo_pool.push(buffer);
         }
     }
 
@@ -995,7 +1022,9 @@ impl<V: Vfs> WriteTx<V> {
             Entry::Vacant(place) => {
                 let snap = self.snapshot.as_ref().expect("snapshot active");
                 let clean = self.pager.read_page_under_snapshot(snap, page_id)?;
-                place.insert(Arc::from(&clean[..]))
+                let mut copy = any_page(clean.len());
+                unshared(&mut copy).copy_from_slice(&clean);
+                place.insert(copy)
             }
         };
         Ok(unshared(page))
@@ -1004,6 +1033,7 @@ impl<V: Vfs> WriteTx<V> {
     /// Allocates a new page (reusing from the freelist if available, otherwise
     /// extending the database file) and initializes it with zeros.
     pub fn allocate_page(&mut self) -> Result<PageId> {
+        self.shape += 1;
         if self.header.freelist_head != NO_PAGE {
             let trunk_id = self.header.freelist_head;
             // Pop a leaf from the trunk, or reuse the trunk itself if empty.
@@ -1038,6 +1068,8 @@ impl<V: Vfs> WriteTx<V> {
 
     /// Returns `page_id` to the freelist for future reuse.
     pub fn free_page(&mut self, page_id: PageId) -> Result<()> {
+        self.shape += 1;
+        self.taken += 1;
         if page_id <= 1 || page_id >= self.header.total_pages {
             return Err(StorageError::PageOutOfRange(page_id));
         }
@@ -1083,6 +1115,8 @@ impl<V: Vfs> WriteTx<V> {
     /// Rolls back all page and header changes made after the most recent
     /// savepoint matching `name` (case-insensitive), keeping the savepoint alive.
     pub fn rollback_to(&mut self, name: &str) -> Result<()> {
+        self.shape += 1;
+        self.taken += 1;
         let pos = self
             .savepoints
             .iter()
@@ -1114,9 +1148,7 @@ impl<V: Vfs> WriteTx<V> {
                             self.dirty.insert(entry.page_id, Arc::from(&bytes[..]));
                         }
                     }
-                    if self.undo_pool.len() < 64 {
-                        self.undo_pool.push(bytes);
-                    }
+                    self.give_back(bytes);
                 }
                 None => {
                     self.dirty.remove(&entry.page_id);
@@ -1265,6 +1297,7 @@ impl<V: Vfs> WriteTx<V> {
             self.prepare_concurrent_commit()?;
         }
 
+        let before = self.header.clone();
         self.header.change_counter = self.header.change_counter.wrapping_add(1);
         let page0 = self.header.encode();
 
@@ -1285,24 +1318,36 @@ impl<V: Vfs> WriteTx<V> {
         batch.push((0, page0.as_slice()));
 
         let total_pages = self.header.total_pages;
-        let _gate = self.pager.snapshot_gate.lock().unwrap();
-        let frames = self.pager.wal.append_commit(&batch, total_pages)?;
+        let pager = &self.pager;
+        let _gate = pager.snapshot_gate.lock().unwrap();
         let committed_hdr = self.header.clone();
 
         // Drop our own read snapshot before attempting auto-checkpoint so we
         // don't block WAL truncation ourselves (writer lock remains held).
         self.snapshot.take();
-        let threshold = self.pager.options.wal_autocheckpoint;
-        let mut was_truncated = false;
-        if threshold > 0 && frames >= threshold {
-            let stats = self
-                .pager
-                .wal
-                .checkpoint(&self.pager.db_file, CheckpointMode::Truncate)?;
-            if stats.truncated {
-                self.pager.clear_caches();
-                was_truncated = true;
+        // Others may have added pages after the ones that a concurrent
+        // transaction found at its start.
+        let direct = match self.concurrent {
+            true => None,
+            false => {
+                pager.commit_new_pages(&before, self.begin_total_pages, &batch, total_pages)?
             }
+        };
+        let (frames, was_truncated) = match direct {
+            Some(stats) => (stats.wal_frames, stats.truncated),
+            None => {
+                pager.make_base_durable(&before, &batch)?;
+                let frames = pager.wal.append_commit(&batch, total_pages)?;
+                let threshold = pager.options.wal_autocheckpoint;
+                let truncated = threshold > 0 && frames >= threshold && {
+                    let mode = CheckpointMode::Truncate;
+                    pager.wal.checkpoint(&pager.db_file, mode)?.truncated
+                };
+                (frames, truncated)
+            }
+        };
+        if was_truncated {
+            pager.clear_caches();
         }
         let gen = self.pager.wal.generation();
         let cur_frames = if was_truncated { 0 } else { frames };
@@ -1323,6 +1368,7 @@ impl<V: Vfs> WriteTx<V> {
 
 impl<V: Vfs> Drop for WriteTx<V> {
     fn drop(&mut self) {
+        let_go(self.dirty.drain().map(|(_, page)| page));
         self.snapshot.take();
         if self.holds_write_lock {
             let _ = self.pager.db_file.unlock();

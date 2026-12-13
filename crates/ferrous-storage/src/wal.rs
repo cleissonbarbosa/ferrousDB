@@ -9,6 +9,9 @@
 //!   - `salt1: u32`, `salt2: u32`
 //!   - `cumulative_crc: u64` (chained 64-bit CRC-32C across frames)
 //!   - `page_bytes: [u8; page_size]`
+//! - What is after the last frame is not a frame: it has not the salts of the
+//!   header, or not the CRC. There may be zeros, written ahead so that the
+//!   next commits do not make the file longer, or frames from before a reset.
 //!
 //! Concurrency guarantees:
 //! - Any number of concurrent readers can hold [`ReadSnapshot`]s simultaneously
@@ -31,6 +34,7 @@ use crate::{
     checksum::{crc32c, crc32c_update},
     error::{Result, StorageError},
     page::{PageId, NO_PAGE},
+    pager::PageBuildHasher,
     vfs::{OpenFlags, Vfs, VfsFile},
 };
 
@@ -38,6 +42,14 @@ pub const WAL_MAGIC: [u8; 8] = *b"FeWAL\0\0\0";
 pub const WAL_VERSION: u32 = 1;
 pub const WAL_HEADER_SIZE: usize = 32;
 pub const WAL_FRAME_HEADER_SIZE: usize = 24;
+
+/// What a frame has before its CRC: the page, the pages of the database, and
+/// the salts.
+const FRAME_PREFIX_SIZE: usize = 16;
+
+/// The zeros written ahead are as many as the log has bytes, within these.
+const LEAST_ROOM: usize = 256 * 1024;
+const MOST_ROOM: usize = 1024 * 1024;
 
 /// Durability policy on transaction commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,6 +135,13 @@ impl WalHeader {
         })
     }
 
+    /// Whether what starts with `prefix` was written as a frame after this
+    /// header, rather than before it or ahead of any.
+    fn has_frame(&self, prefix: &[u8]) -> bool {
+        let salts = [self.salt1.to_le_bytes(), self.salt2.to_le_bytes()];
+        prefix.get(8..FRAME_PREFIX_SIZE) == Some(salts.as_flattened())
+    }
+
     fn initial_chain_crc(&self) -> (u32, u32) {
         let enc = self.encode();
         let lo = crc32c(&enc);
@@ -173,6 +192,54 @@ pub fn wal_path_for(db_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// The size of the pages in the log beside `db_path`, if there is one that has
+/// any.
+pub(crate) fn page_size_beside<V: Vfs>(vfs: &V, db_path: &Path) -> Option<usize> {
+    let path = wal_path_for(db_path);
+    if !vfs.exists(&path) {
+        return None;
+    }
+    let file = vfs.open(&path, OpenFlags::READ_ONLY).ok()?;
+    let mut header = [0u8; WAL_HEADER_SIZE];
+    file.read_exact_at(0, &mut header).ok()?;
+    let page_size = WalHeader::decode(&header)?.page_size;
+    // As large as the header of a database can say.
+    u16::try_from(page_size).ok().map(usize::from)
+}
+
+/// The frames that have a page, in order. Most pages of a transaction are
+/// written once before the log starts over, and take no more memory than this.
+#[derive(Debug, Default)]
+struct Frames {
+    /// `0` if there is none: the first frame is `1`.
+    first: u32,
+    rest: Vec<u32>,
+}
+
+impl Frames {
+    fn push(&mut self, frame: u32) {
+        match self.first {
+            0 => self.first = frame,
+            _ => self.rest.push(frame),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        let first = Some(self.first).filter(|&frame| frame != 0);
+        first.into_iter().chain(self.rest.iter().copied())
+    }
+
+    /// The last one that is not after `mark`.
+    fn up_to(&self, mark: u32) -> Option<u32> {
+        match self.rest.partition_point(|&frame| frame <= mark) {
+            0 => Some(self.first).filter(|first| (1..=mark).contains(first)),
+            count => Some(self.rest[count - 1]),
+        }
+    }
+}
+
+type PageFrames = HashMap<PageId, Frames, PageBuildHasher>;
+
 /// In-memory index of all committed WAL frames and active reader marks.
 #[derive(Debug)]
 struct WalIndex {
@@ -189,7 +256,7 @@ struct WalIndex {
     /// Highest frame already synced into the main DB file.
     checkpointed_frame: u32,
     /// For each PageId, sorted list of committed frame numbers.
-    page_frames: HashMap<PageId, Vec<u32>>,
+    page_frames: PageFrames,
     /// Active concurrent readers: `(reader_id, max_frame)`.
     active_readers: Vec<(u64, u32)>,
 }
@@ -224,13 +291,7 @@ impl<V: Vfs> ReadSnapshot<V> {
             return None;
         }
         let idx = self.wal.index.read().unwrap();
-        let frames = idx.page_frames.get(&page_id)?;
-        let pos = frames.partition_point(|&f| f <= self.max_frame);
-        if pos == 0 {
-            None
-        } else {
-            Some(frames[pos - 1])
-        }
+        idx.page_frames.get(&page_id)?.up_to(self.max_frame)
     }
 
     /// Reads the raw bytes of a WAL frame (`frame_no >= 1`) into `buf`.
@@ -265,6 +326,12 @@ pub struct Wal<V: Vfs> {
     /// Whether the directory is known to have the file, so that it is not
     /// synced again each time the log starts over.
     dir_synced: AtomicBool,
+    /// Whether a commit made the file longer. From the next one that has to,
+    /// it is made longer than that: a program that commits once does not need
+    /// it.
+    grew: AtomicBool,
+    /// Whether there may be zeros after the last frame, written here.
+    has_room: AtomicBool,
 }
 
 impl<V: Vfs> Drop for Wal<V> {
@@ -272,6 +339,9 @@ impl<V: Vfs> Drop for Wal<V> {
         if let Ok(guard) = self.file.read() {
             if let Some(file) = guard.as_ref() {
                 let _ = file.unlock();
+                if self.has_room.load(Ordering::Relaxed) && !file.locks_are_mandatory() {
+                    self.take_room_off(file);
+                }
             }
         }
     }
@@ -409,11 +479,13 @@ impl<V: Vfs> Wal<V> {
                 committed_crc: initial_crc,
                 committed_db_pages: 0,
                 checkpointed_frame: 0,
-                page_frames: HashMap::new(),
+                page_frames: PageFrames::default(),
                 active_readers: Vec::with_capacity(8),
             }),
             next_reader_id: AtomicU64::new(1),
             dir_synced: AtomicBool::new(false),
+            grew: AtomicBool::new(false),
+            has_room: AtomicBool::new(false),
         });
 
         wal.recover()?;
@@ -442,8 +514,9 @@ impl<V: Vfs> Wal<V> {
     }
 
     /// Fast refresh before a read or write transaction: checks whether another
-    /// process modified `<db>.wal` (by comparing file size and the 32-byte
-    /// header) and only re-scans frames when an external change is detected.
+    /// process modified `<db>.wal` (by comparing the 32-byte header, and what
+    /// comes after the last frame) and only re-scans frames when an external
+    /// change is detected.
     ///
     /// Returns `Ok(true)` if the WAL index was reloaded due to an external change.
     pub fn refresh_if_changed(&self) -> Result<bool> {
@@ -460,13 +533,13 @@ impl<V: Vfs> Wal<V> {
             }
             return Ok(false);
         }
-        let header_matches = {
+        let as_known = {
             let guard = self.file.read().unwrap();
             let Some(file) = guard.as_ref() else {
                 return Ok(false);
             };
-            let len = match file.file_size() {
-                Ok(len) => len,
+            match self.is_as_known(file) {
+                Ok(as_known) => as_known,
                 Err(err)
                     if err.kind() == std::io::ErrorKind::InvalidData
                         || err.kind() == std::io::ErrorKind::UnexpectedEof =>
@@ -476,34 +549,78 @@ impl<V: Vfs> Wal<V> {
                     return Ok(true);
                 }
                 Err(err) => return Err(err.into()),
-            };
-            let (expected_len, expected_header) = {
-                let idx = self.index.read().unwrap();
-                let stride = WAL_FRAME_HEADER_SIZE + self.page_size;
-                let expected = if idx.committed_frame == 0 {
-                    0
-                } else {
-                    (WAL_HEADER_SIZE + (idx.committed_frame as usize) * stride) as u64
-                };
-                (expected, idx.header)
-            };
-            if len == 0 && expected_len == 0 {
-                return Ok(false);
-            }
-            if (len == WAL_HEADER_SIZE as u64 && expected_len == 0)
-                || (len == expected_len && len >= WAL_HEADER_SIZE as u64)
-            {
-                let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
-                file.read_exact_at(0, &mut hdr_buf).is_ok()
-                    && WalHeader::decode(&hdr_buf) == Some(expected_header)
-            } else {
-                false
             }
         };
-        if header_matches {
+        if as_known {
             return Ok(false);
         }
         self.scan_commits(true)
+    }
+
+    /// Whether the file has the header and the frames that the index has, and
+    /// no others.
+    fn is_as_known(&self, file: &V::File) -> std::io::Result<bool> {
+        let (frames, header) = {
+            let idx = self.index.read().unwrap();
+            (idx.committed_frame, idx.header)
+        };
+        // An empty log, as it is most of the time that a database is only
+        // read, is known from this alone.
+        let mut start = [0u8; WAL_HEADER_SIZE + FRAME_PREFIX_SIZE];
+        let read = file.read_start(&mut start)?;
+        if read == 0 && frames == 0 {
+            return Ok(true);
+        }
+        let (found, first) = start[..read].split_at(read.min(WAL_HEADER_SIZE));
+        let found = found.try_into().ok().and_then(WalHeader::decode);
+        if found != Some(header) {
+            return Ok(false);
+        }
+        if frames == 0 {
+            return Ok(!header.has_frame(first));
+        }
+        let end = self.end_of(frames);
+        let len = file.file_size()?;
+        if len < end + FRAME_PREFIX_SIZE as u64 {
+            return Ok(len == end);
+        }
+        let mut next = [0u8; FRAME_PREFIX_SIZE];
+        file.read_exact_at(end, &mut next)?;
+        Ok(!header.has_frame(&next))
+    }
+
+    /// Where the first `frames` of the log end.
+    fn end_of(&self, frames: u32) -> u64 {
+        let frame_stride = (WAL_FRAME_HEADER_SIZE + self.page_size) as u64;
+        WAL_HEADER_SIZE as u64 + u64::from(frames) * frame_stride
+    }
+
+    /// Writes zeros from `end`, where the last frame ends, for the next commits
+    /// to be written in their place. `buffer` is to be used for it.
+    ///
+    /// If they cannot be written, the next commits make the file longer.
+    fn make_room(&self, file: &V::File, end: u64, buffer: &mut Vec<u8>) {
+        self.has_room.store(true, Ordering::Relaxed);
+        buffer.clear();
+        buffer.resize(64 * 1024, 0);
+        let room = (end as usize).clamp(LEAST_ROOM, MOST_ROOM) as u64;
+        for at in (end..end + room).step_by(buffer.len()) {
+            if file.write_all_at(at, buffer).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Takes off what is after the last frame, unless some other process has
+    /// the log open or changed it.
+    fn take_room_off(&self, file: &V::File) {
+        if self.index.is_poisoned() || !matches!(file.try_lock_exclusive(), Ok(true)) {
+            return;
+        }
+        if matches!(self.is_as_known(file), Ok(true)) {
+            let _ = file.set_len(self.end_of(self.committed_frames()));
+        }
+        let _ = file.unlock();
     }
 
     /// Scans the WAL file from the beginning and rebuilds `WalIndex` up to the
@@ -596,7 +713,7 @@ impl<V: Vfs> Wal<V> {
         };
         let mut committed_frame = start_frame;
         let mut committed_crc = chain_crc;
-        let mut page_frames: HashMap<PageId, Vec<u32>> = HashMap::new();
+        let mut page_frames = PageFrames::default();
 
         // Pending frames of the transaction currently being scanned.
         let mut pending: Vec<(PageId, u32)> = Vec::new();
@@ -653,7 +770,8 @@ impl<V: Vfs> Wal<V> {
         idx.committed_db_pages = committed_db_pages;
         if continuing {
             for (page_id, frames) in page_frames {
-                idx.page_frames.entry(page_id).or_default().extend(frames);
+                let known = idx.page_frames.entry(page_id).or_default();
+                frames.iter().for_each(|frame| known.push(frame));
             }
         } else {
             idx.checkpointed_frame = 0;
@@ -706,6 +824,19 @@ impl<V: Vfs> Wal<V> {
         pages: &[(PageId, &[u8])],
         db_size_after_commit: u32,
     ) -> Result<u32> {
+        let file_guard = self.file.read().unwrap();
+        let file = file_guard.as_ref().ok_or(StorageError::ReadOnly)?;
+        self.append_commit_to(file, pages, db_size_after_commit, true)
+    }
+
+    /// `more` says whether others are to come after it in the log.
+    fn append_commit_to(
+        &self,
+        file: &V::File,
+        pages: &[(PageId, &[u8])],
+        db_size_after_commit: u32,
+        more: bool,
+    ) -> Result<u32> {
         if self.read_only {
             return Err(StorageError::ReadOnly);
         }
@@ -723,8 +854,13 @@ impl<V: Vfs> Wal<V> {
             )
         };
 
-        let file_guard = self.file.read().unwrap();
-        let file = file_guard.as_ref().ok_or(StorageError::ReadOnly)?;
+        // How long the file is, if that matters.
+        let in_place = self.sync_mode == SyncMode::Full && file.syncs_faster_in_place();
+        let len = match more && in_place {
+            true => Some(file.file_size()?),
+            false => None,
+        };
+
         if write_header {
             if header.salt1 == 0 {
                 let (s1, s2) = random_salt();
@@ -736,15 +872,18 @@ impl<V: Vfs> Wal<V> {
             chain_crc = header.initial_chain_crc();
         }
 
+        // The frames are written some at a time, so that a large transaction
+        // is not all in memory once more. None counts before the last one,
+        // which is what says that they are a commit.
         let frame_stride = WAL_FRAME_HEADER_SIZE + self.page_size;
-        let mut batch = Vec::with_capacity(pages.len() * frame_stride);
-        let mut appended: Vec<(PageId, u32)> = Vec::with_capacity(pages.len());
+        let at_once = (64 * 1024 / frame_stride).max(1);
+        let mut batch = Vec::with_capacity(pages.len().min(at_once) * frame_stride);
+        let mut offset = self.end_of(start_frame);
 
+        let last = pages.len() - 1;
         for (i, &(page_id, data)) in pages.iter().enumerate() {
             debug_assert_eq!(data.len(), self.page_size);
-            let frame_no = start_frame + (i as u32) + 1;
-            let is_last = i + 1 == pages.len();
-            let commit_pages = if is_last { db_size_after_commit } else { 0 };
+            let commit_pages = if i == last { db_size_after_commit } else { 0 };
 
             let mut prefix = [0u8; 16];
             prefix[0..4].copy_from_slice(&page_id.to_le_bytes());
@@ -756,17 +895,23 @@ impl<V: Vfs> Wal<V> {
             batch.extend_from_slice(&prefix);
             batch.extend_from_slice(&pack_crc(chain_crc).to_le_bytes());
             batch.extend_from_slice(data);
-            appended.push((page_id, frame_no));
+            if (i + 1) % at_once == 0 || i == last {
+                file.write_all_at(offset, &batch)?;
+                offset += batch.len() as u64;
+                batch.clear();
+            }
         }
 
-        let start_offset = (WAL_HEADER_SIZE + (start_frame as usize) * frame_stride) as u64;
-        file.write_all_at(start_offset, &batch)?;
-
         if self.sync_mode == SyncMode::Full {
-            file.sync_all()?;
+            if len.is_some_and(|len| offset > len) && self.grew.swap(true, Ordering::Relaxed) {
+                self.make_room(file, offset, &mut batch);
+            }
             // The file is new to its directory only the first time.
             if write_header && !self.dir_synced.swap(true, Ordering::Relaxed) {
+                file.sync_all()?;
                 let _ = self.vfs.sync_dir(&self.wal_path);
+            } else {
+                file.sync_data()?;
             }
         }
 
@@ -777,8 +922,9 @@ impl<V: Vfs> Wal<V> {
             if write_header {
                 idx.header = header;
             }
-            for (pid, fno) in appended {
-                idx.page_frames.entry(pid).or_default().push(fno);
+            idx.page_frames.reserve(pages.len());
+            for (&(pid, _), frame) in pages.iter().zip(start_frame + 1..) {
+                idx.page_frames.entry(pid).or_default().push(frame);
             }
             idx.committed_frame = final_frame;
             idx.committed_crc = chain_crc;
@@ -819,7 +965,7 @@ impl<V: Vfs> Wal<V> {
         for (&pid, frames) in &idx.page_frames {
             if frames
                 .iter()
-                .any(|&f| f > after_frame && f <= idx.committed_frame)
+                .any(|f| f > after_frame && f <= idx.committed_frame)
             {
                 modified.insert(pid);
             }
@@ -880,7 +1026,43 @@ impl<V: Vfs> Wal<V> {
                 truncated: false,
             });
         };
+        self.checkpoint_alone(file, db_file, mode)
+    }
 
+    /// Commits `pages` as [`Wal::append_commit`] does, once `put_new` has put
+    /// in the database file, for good, the pages that the commit adds after its
+    /// end, and checkpoints it.
+    ///
+    /// `None`, with nothing done, if another process has the database open or
+    /// somebody here is reading it.
+    pub(crate) fn commit_past_the_end(
+        &self,
+        db_file: &V::File,
+        pages: &[(PageId, &[u8])],
+        db_size_after_commit: u32,
+        put_new: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<CheckpointStats>> {
+        let file_guard = self.file.read().unwrap();
+        let file = file_guard.as_ref().ok_or(StorageError::ReadOnly)?;
+        let Some(_exclusive_guard) = WalExclusiveGuard::try_acquire(file)? else {
+            return Ok(None);
+        };
+        if !self.index.read().unwrap().active_readers.is_empty() {
+            return Ok(None);
+        }
+        put_new()?;
+        self.append_commit_to(file, pages, db_size_after_commit, false)?;
+        self.checkpoint_alone(file, db_file, CheckpointMode::Truncate)
+            .map(Some)
+    }
+
+    /// The checkpoint, when no other process has the database open.
+    fn checkpoint_alone(
+        &self,
+        file: &V::File,
+        db_file: &V::File,
+        mode: CheckpointMode,
+    ) -> Result<CheckpointStats> {
         let (wal_frames, safe_frame, already_done, to_copy, can_reset) = {
             let idx = self.index.read().unwrap();
             let wal_frames = idx.committed_frame;
@@ -898,12 +1080,9 @@ impl<V: Vfs> Wal<V> {
             let mut to_copy: Vec<(PageId, u32)> = Vec::new();
             if safe_frame > already_done {
                 for (&page_id, frames) in &idx.page_frames {
-                    let pos = frames.partition_point(|&f| f <= safe_frame);
-                    if pos > 0 {
-                        let latest = frames[pos - 1];
-                        if latest > already_done {
-                            to_copy.push((page_id, latest));
-                        }
+                    let latest = frames.up_to(safe_frame);
+                    if let Some(latest) = latest.filter(|&frame| frame > already_done) {
+                        to_copy.push((page_id, latest));
                     }
                 }
                 to_copy.sort_unstable_by_key(|&(pid, _)| pid);
@@ -1042,7 +1221,7 @@ impl<V: Vfs> Wal<V> {
     /// before starting a new write transaction.
     pub fn latest_frame(&self, page_id: PageId) -> Option<(u64, u32)> {
         let idx = self.index.read().unwrap();
-        let fno = idx.page_frames.get(&page_id)?.last().copied()?;
+        let fno = idx.page_frames.get(&page_id)?.up_to(u32::MAX)?;
         Some((idx.generation, fno))
     }
 
@@ -1218,5 +1397,201 @@ mod tests {
         snap.read_frame(snap.find_frame(1).unwrap(), &mut buf)
             .unwrap();
         assert_eq!(buf[0], 0xAA);
+    }
+
+    const DB: &str = "room.ferrous";
+    const PAGE: usize = 512;
+
+    fn open(vfs: &Arc<FaultInjectVfs>) -> Arc<Wal<FaultInjectVfs>> {
+        Wal::open(Arc::clone(vfs), Path::new(DB), PAGE, SyncMode::Full, false).unwrap()
+    }
+
+    fn len(vfs: &FaultInjectVfs) -> usize {
+        vfs.durable_bytes(&wal_path_for(Path::new(DB)))
+            .unwrap()
+            .len()
+    }
+
+    /// Commits pages 1 to `count`, each full of `mark`.
+    fn commit(wal: &Wal<FaultInjectVfs>, count: u32, mark: u8) -> Result<u32> {
+        let page = [mark; PAGE];
+        let pages: Vec<_> = (1..=count).map(|id| (id, &page[..])).collect();
+        wal.append_commit(&pages, count + 1)
+    }
+
+    /// How many frames there are, and the mark of page 1.
+    fn read(wal: &Arc<Wal<FaultInjectVfs>>) -> (u32, u8) {
+        let snapshot = wal.begin_read();
+        let Some(frame) = snapshot.find_frame(1) else {
+            return (snapshot.max_frame(), 0);
+        };
+        let mut page = [0; PAGE];
+        snapshot.read_frame(frame, &mut page).unwrap();
+        assert_eq!(page, [page[0]; PAGE]);
+        (snapshot.max_frame(), page[0])
+    }
+
+    #[test]
+    fn commits_are_written_where_the_file_has_room() {
+        let vfs = Arc::new(FaultInjectVfs::new());
+        let exact = |frames: usize| WAL_HEADER_SIZE + frames * (WAL_FRAME_HEADER_SIZE + PAGE);
+        let wal = open(&vfs);
+        // A program that commits once does not need any.
+        commit(&wal, 3, 1).unwrap();
+        assert_eq!(len(&vfs), exact(3));
+        commit(&wal, 3, 2).unwrap();
+        let long = len(&vfs);
+        assert!(long >= exact(6) + LEAST_ROOM);
+        for mark in 3..100 {
+            commit(&wal, 3, mark).unwrap();
+            assert_eq!(len(&vfs), long);
+            assert!(!wal.refresh_if_changed().unwrap());
+        }
+        assert_eq!(read(&wal), (297, 99));
+        assert_eq!(read(&open(&vfs)), (297, 99));
+        drop(wal);
+        // What was not used is not left behind.
+        let wal = open(&vfs);
+        assert_eq!(read(&wal), (297, 99));
+        let path = wal_path_for(Path::new(DB));
+        let file = vfs.open(&path, OpenFlags::READ_ONLY).unwrap();
+        assert_eq!(file.file_size().unwrap(), exact(297) as u64);
+    }
+
+    /// Two programs with the same log: each sees what the other commits in the
+    /// room there is, and neither takes it off with what the other put there.
+    #[test]
+    fn the_room_is_of_whoever_commits() {
+        for first_to_close in [0, 1] {
+            let vfs = Arc::new(FaultInjectVfs::new());
+            let mut open_ones = vec![open(&vfs), open(&vfs)];
+            for mark in 1..20u8 {
+                let [one, other] = &open_ones[..] else {
+                    unreachable!()
+                };
+                commit(one, 2, mark).unwrap();
+                assert!(other.refresh_if_changed().unwrap());
+                assert!(!other.refresh_if_changed().unwrap());
+                assert_eq!(read(other), (4 * u32::from(mark) - 2, mark));
+                commit(other, 2, mark + 100).unwrap();
+                if mark < 19 {
+                    assert!(one.refresh_if_changed().unwrap());
+                    assert_eq!(read(one), (4 * u32::from(mark), mark + 100));
+                }
+            }
+            // The first of them does not know of the last commit.
+            let closed = open_ones.remove(first_to_close);
+            drop(closed);
+            let left = open_ones.pop().unwrap();
+            assert_eq!(left.refresh_if_changed().unwrap(), first_to_close == 1);
+            assert_eq!(read(&left), (76, 119));
+            drop(left);
+            assert_eq!(read(&open(&vfs)), (76, 119));
+        }
+    }
+
+    /// One that knows of the header, and of no frame after it, sees the first.
+    #[test]
+    fn the_first_frame_after_a_reset_is_seen() {
+        for mode in [CheckpointMode::Passive, CheckpointMode::Truncate] {
+            let vfs = Arc::new(FaultInjectVfs::new());
+            let db = vfs
+                .open(Path::new(DB), OpenFlags::READ_WRITE_CREATE)
+                .unwrap();
+            let wal = open(&vfs);
+            commit(&wal, 2, 1).unwrap();
+            commit(&wal, 2, 2).unwrap();
+            assert!(wal.checkpoint(&db, mode).unwrap().truncated);
+            let other = open(&vfs);
+            assert!(!other.refresh_if_changed().unwrap());
+            commit(&wal, 1, 3).unwrap();
+            assert!(other.refresh_if_changed().unwrap());
+            assert_eq!(read(&other), (1, 3));
+        }
+    }
+
+    /// Nobody else is there when the last one closes, but somebody was.
+    #[test]
+    fn what_another_committed_is_not_taken_off() {
+        let vfs = Arc::new(FaultInjectVfs::new());
+        let wal = open(&vfs);
+        for mark in 1..4 {
+            commit(&wal, 2, mark).unwrap();
+        }
+        let other = open(&vfs);
+        commit(&other, 2, 9).unwrap();
+        drop(other);
+        drop(wal);
+        assert_eq!(read(&open(&vfs)), (8, 9));
+    }
+
+    /// The frames from before a reset that left the file long are not read as
+    /// new ones, nor taken for a sign that there are.
+    #[test]
+    fn old_frames_are_not_new_ones() {
+        let vfs = Arc::new(FaultInjectVfs::new());
+        let db = vfs
+            .open(Path::new(DB), OpenFlags::READ_WRITE_CREATE)
+            .unwrap();
+        let wal = open(&vfs);
+        for mark in 1..30 {
+            commit(&wal, 3, mark).unwrap();
+            if mark % 4 == 0 {
+                let done = wal.checkpoint(&db, CheckpointMode::Passive).unwrap();
+                assert!(done.truncated);
+                assert!(!wal.refresh_if_changed().unwrap());
+                assert_eq!(read(&open(&vfs)).0, 0);
+            }
+            let frames = u32::from(mark) % 4 * 3;
+            let mark = if frames == 0 { 0 } else { mark };
+            assert_eq!(read(&wal), (frames, mark));
+            assert_eq!(read(&open(&vfs)), (frames, mark));
+        }
+    }
+
+    /// Wherever the power fails, the commits that were told of are there, and
+    /// one that was not is there whole or not at all.
+    #[test]
+    fn commits_in_the_room_outlive_a_crash() {
+        let sizes = [1u32, 3, 2, 1, 4, 2, 1, 3, 1, 2];
+        let mut stopped = 0;
+        for at in 0.. {
+            for torn in [0, 10, 24, 300, 600, 1_500] {
+                for power_goes in [true, false] {
+                    let vfs = Arc::new(FaultInjectVfs::new());
+                    let wal = open(&vfs);
+                    vfs.arm_write_failure(at, torn);
+                    let mut told = (0, 0);
+                    let mut tried = (0, 0);
+                    for (size, mark) in sizes.into_iter().zip(1..) {
+                        tried = (told.0 + size, mark);
+                        match commit(&wal, size, mark) {
+                            Ok(frames) => told = (frames, mark),
+                            Err(_) => break,
+                        }
+                    }
+                    vfs.disarm();
+                    if told == tried && at > 60 {
+                        // Past the last write.
+                        assert!(stopped > 100, "{stopped}");
+                        return;
+                    }
+                    stopped += usize::from(told != tried);
+                    if power_goes {
+                        vfs.power_loss();
+                    }
+                    std::mem::forget(wal);
+                    let wal = open(&vfs);
+                    let found = read(&wal);
+                    assert!(found == told || found == tried, "{at} {torn}: {found:?}");
+                    // And the next ones go after it.
+                    let after = commit(&wal, 2, 77).unwrap();
+                    assert_eq!(after, found.0 + 2);
+                    commit(&wal, 2, 78).unwrap();
+                    vfs.power_loss();
+                    assert_eq!(read(&open(&vfs)), (after + 2, 78));
+                }
+            }
+        }
     }
 }

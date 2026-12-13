@@ -15,7 +15,7 @@ use std::{
 use ferrous_storage::{
     decode_index_entry_rowid, decode_record, encode_index_entry, encode_index_prefix_high,
     encode_index_prefix_low, encode_record,
-    record::{get_uvarint, put_uvarint, zigzag_decode, zigzag_encode},
+    record::{get_uvarint, put_record_value, put_uvarint, zigzag_decode, zigzag_encode, ValueRef},
     verify_physical_integrity, verify_physical_integrity_of, CatalogEntry, CatalogKind,
     CheckpointMode, CheckpointStats, DbHeader, DynVfs, DynVfsBackend, EncryptedVfs, FaultInjectVfs,
     IndexBTree, IndexScan, MemoryVfs, OpenFlags, OpenOptions, OsVfs, PageId, PageReader, Pager,
@@ -26,6 +26,7 @@ use ferrous_storage::{
 use crate::core::{
     condition::Quick,
     db::FerrousDB,
+    engine::places::Places,
     error_handling::FerrousDBError,
     generated::Generated,
     index::{Field, Index, IndexKey, IndexType, IndexedValue, Place, Reader as IndexReader},
@@ -651,6 +652,8 @@ macro_rules! dispatch_tx {
     };
 }
 
+pub(crate) use dispatch_tx;
+
 impl PagedWriteTx {
     pub(crate) fn savepoint(&mut self, name: impl Into<String>) {
         let name = name.into();
@@ -1058,11 +1061,11 @@ pub(crate) struct TriggerMeta {
 /// Complete lightweight in-memory schema catalog (zero table rows!).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct CatalogState {
-    pub(crate) tables: HashMap<String, TableMeta>,
+    pub(crate) tables: Places<String, TableMeta>,
     /// User-created named indexes (`CREATE INDEX`).
-    pub(crate) indexes: HashMap<String, IndexMeta>,
+    pub(crate) indexes: Places<String, IndexMeta>,
     /// Derived internal key indexes (`PRIMARY KEY` and `UNIQUE`) keyed by `object_id`.
-    pub(crate) key_indexes: HashMap<u64, IndexMeta>,
+    pub(crate) key_indexes: Places<u64, IndexMeta>,
     pub(crate) views: HashMap<String, ViewMeta>,
     pub(crate) triggers: HashMap<String, TriggerMeta>,
     /// Persisted column/table statistics populated by `ANALYZE`.
@@ -1458,16 +1461,45 @@ pub(crate) fn from_storage_value(value: StorageValue) -> Result<Option<DataType>
     }
 }
 
+/// A value as it is given to the storage, without a copy of it.
+#[inline]
+pub(crate) fn lent_value(value: Option<&DataType>) -> ValueRef<'_> {
+    match value {
+        None => ValueRef::Null,
+        Some(DataType::Text(s)) => ValueRef::Text(s),
+        Some(DataType::Integer(n)) => ValueRef::Integer(*n),
+        Some(DataType::Boolean(b)) => ValueRef::Boolean(*b),
+        Some(DataType::Real(r)) => ValueRef::Real(r.get()),
+        Some(DataType::Blob(b)) => ValueRef::Blob(b),
+    }
+}
+
 /// Encodes a row for storage in `TableBTree` (omitting `VIRTUAL` columns).
 pub(crate) fn encode_table_row(schema: &[ColumnSchema], row: &Row) -> Vec<u8> {
-    let mut vals = Vec::with_capacity(schema.len());
-    for (i, col) in schema.iter().enumerate() {
-        if col.is_virtual() {
-            continue;
-        }
-        vals.push(to_storage_value(row.get(i)));
+    let stored = || {
+        let columns = schema.iter().enumerate();
+        let stored = columns.filter(|(_, column)| !column.is_virtual());
+        stored.map(|(i, _)| row.get(i))
+    };
+    let count = stored().count();
+    let mut out = Vec::with_capacity(count * 8 + 4);
+    encode_values_into(&mut out, count, stored());
+    out
+}
+
+/// Encodes the `count` values that are stored of a row, in a buffer that is
+/// used again.
+#[inline]
+pub(crate) fn encode_values_into<'a>(
+    out: &mut Vec<u8>,
+    count: usize,
+    values: impl Iterator<Item = Option<&'a DataType>>,
+) {
+    out.clear();
+    put_uvarint(out, count as u64);
+    for value in values {
+        put_record_value(out, lent_value(value));
     }
-    encode_record(&vals)
 }
 
 /// Decodes a stored record from `TableBTree` into a full `Row`, recomputing
@@ -2790,7 +2822,7 @@ pub(crate) fn materialize_all_from_reader<R: PageReader>(
     let cat = CatalogState::load(reader).map_err(map_err)?;
     let mut db = FerrousDB::in_memory();
 
-    for (name, meta) in &cat.tables {
+    for (name, meta) in cat.tables.iter() {
         let mut table = meta.empty_table();
         let rows = table_scan_all(reader, meta).map_err(map_err)?;
         table.rows = rows;
@@ -2799,7 +2831,7 @@ pub(crate) fn materialize_all_from_reader<R: PageReader>(
         db.tables.insert(name.clone(), table);
     }
 
-    for (name, meta) in &cat.indexes {
+    for (name, meta) in cat.indexes.iter() {
         let mut idx = meta.empty_index();
         if let Some(table) = db.tables.get(&meta.table_name) {
             idx.rebuild(table);
