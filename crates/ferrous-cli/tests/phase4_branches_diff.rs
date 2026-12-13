@@ -395,3 +395,120 @@ fn cli_and_mcp_three_way_branch_merge_conflicts_and_preview() {
     assert!(mcp.wait().unwrap().success());
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// What the shell and the MCP server say of a merge that brings a unique index
+/// and a hash one, and of one that cannot because a value repeats.
+#[test]
+fn cli_and_mcp_merges_tell_the_kind_of_the_indexes() {
+    let (dir, db) = temp_db("merge_indexes");
+    let shell = |commands: &[&str]| {
+        let mut shell = Command::new(env!("CARGO_BIN_EXE_ferrousdb"));
+        shell.arg("--json").arg(&db);
+        for command in commands {
+            shell.args(["-c", command]);
+        }
+        let out = shell.output().unwrap();
+        let lines: Vec<Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        (out.status.code(), lines)
+    };
+    let hash = "CREATE INDEX h ON t USING HASH (a)";
+    let unique = "CREATE UNIQUE INDEX u ON t (a DESC) WHERE a > 0";
+
+    let (status, lines) = shell(&[
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
+        "INSERT INTO t VALUES (1, 1)",
+        ".branch create b",
+        ".branch switch b",
+        hash,
+        unique,
+        ".indexes",
+        ".diff main b",
+        ".branch switch main",
+        "INSERT INTO t VALUES (2, 1)",
+        ".branch merge b --preview",
+    ]);
+    assert_eq!(status, Some(0), "{lines:?}");
+    assert_eq!(
+        lines[6]["indexes"],
+        json!([
+            "h on t USING HASH (a)",
+            "u UNIQUE on t (a DESC) WHERE a > 0"
+        ])
+    );
+    assert_eq!(
+        lines[7]["diff"]["schema_changes"],
+        json!([format!("{hash};"), format!("{unique};")])
+    );
+    let previewed = &lines[10]["merge"];
+    let conflict = &previewed["conflicts"][0];
+    assert_eq!(conflict["kind"], "unique_index_conflict");
+    assert_eq!(conflict["table"], "t");
+
+    // The shell is strict with `-c`: what comes after the merge is not run.
+    for strategy in ["fail", "theirs"] {
+        let merge = format!(".branch merge b --strategy {strategy}");
+        let (status, lines) = shell(&[&merge, "DELETE FROM t"]);
+        assert_eq!(status, Some(1), "{lines:?}");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["ok"], false);
+        assert_eq!(lines[0]["merge"]["applied"], false);
+        assert_eq!(lines[0]["merge"]["conflicts"], previewed["conflicts"]);
+    }
+
+    let (status, lines) = shell(&[
+        "SELECT id FROM t",
+        ".indexes",
+        "UPDATE t SET a = 2 WHERE id = 2",
+        ".branch merge b",
+        "SELECT sql FROM sqlite_schema WHERE type = 'index'",
+        "INSERT INTO t VALUES (3, 1)",
+    ]);
+    assert_eq!(status, Some(1), "{lines:?}");
+    assert_eq!(lines[0]["rows"], json!([[1], [2]]));
+    assert_eq!(lines[1]["indexes"], json!([]));
+    assert_eq!(lines[3]["merge"]["schema_changes"], json!([hash, unique]));
+    assert_eq!(lines[4]["rows"], json!([[hash], [unique]]));
+    let refused = lines[5]["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        refused.contains("UNIQUE constraint failed: u"),
+        "{:?}",
+        lines[5]
+    );
+
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
+        .arg("--mcp")
+        .arg(&db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut stdout = BufReader::new(mcp.stdout.take().unwrap());
+    let schema = send_recv(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "schema", "arguments": { "table": "t" } }
+        }),
+    );
+    let text = schema["result"]["content"][0]["text"].as_str().unwrap();
+    let schema: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(
+        schema["tables"][0]["indexes"],
+        json!([
+            { "name": "h", "on": "(a)", "type": "Hash", "unique": false },
+            { "name": "u", "on": "(a DESC) WHERE a > 0", "type": "BTree", "unique": true },
+        ])
+    );
+    drop(stdin);
+    assert!(mcp.wait().unwrap().success());
+    let _ = fs::remove_dir_all(&dir);
+}

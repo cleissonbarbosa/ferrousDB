@@ -31,7 +31,10 @@ use crate::core::{
     constraints::check_schema,
     db::{check_fits, fit_insert_rows, fitted_at, FerrousDB},
     edits::{EditError, RowEdits},
-    engine::bound_insert::BoundInserts,
+    engine::{
+        bound_insert::BoundInserts,
+        merge_rows::{paged_merge_rows, RowsToMerge},
+    },
     error_handling::FerrousDBError,
     index::{Index, IndexKey, IndexType, IndexedValue, Reader as IndexReader},
     integrity::Integrity,
@@ -1902,7 +1905,38 @@ impl Connection {
         strategy: crate::MergeStrategy,
         preview: bool,
     ) -> Result<crate::MergeReport, FerrousDBError> {
-        crate::core::engine::branch::merge_branch(self, source, strategy, preview)
+        crate::core::engine::merge::merge_branch(self, source, strategy, preview)
+    }
+
+    /// Makes the changes of a merge in the rows, as a single statement that
+    /// the audit log has as `told`. The triggers in `quiet` do not fire for
+    /// them: the branch has fired its own already, and what they did there is
+    /// in the rows that it brings. All fire for the rows that then follow a
+    /// foreign key, which the branch does not know of.
+    pub(crate) fn merge_rows(
+        &mut self,
+        told: &str,
+        rows: Vec<RowsToMerge>,
+        quiet: &[String],
+    ) -> Result<Output, FerrousDBError> {
+        let _running = clock::start();
+        self.audited(told, None, |conn| {
+            let rows = conn.with_atomic_write(|conn| {
+                let mut done = PagedDone::with_cdc(conn.should_record_events());
+                let active = conn.active_tx.as_mut().unwrap();
+                active.stmt_rows_changed = 0;
+                let (tx, catalog) = (&mut active.tx, &mut active.catalog);
+                let merged = paged_merge_rows(tx, catalog, rows, &mut done)?;
+                let followed = done.events.split_off(merged.events);
+                conn.fire_triggers_but(quiet, done.events)?;
+                conn.fire_triggers(followed)?;
+                Ok(merged.rows)
+            })?;
+            Ok(Output::Affected {
+                rows,
+                message: format!("{rows} row(s) merged"),
+            })
+        })
     }
 
     /// Imports tables, rows, indexes, views, and triggers from a SQLite 3 database file.
@@ -2918,6 +2952,15 @@ impl Connection {
     // -----------------------------------------------------------------------
 
     fn fire_triggers(&mut self, events: Vec<Event>) -> Result<(), FerrousDBError> {
+        self.fire_triggers_but(&[], events)
+    }
+
+    /// Fires the triggers of what happened, but for those of these names.
+    fn fire_triggers_but(
+        &mut self,
+        quiet: &[String],
+        events: Vec<Event>,
+    ) -> Result<(), FerrousDBError> {
         if let Some(active) = self.active_tx.as_mut() {
             active.stmt_rows_changed = active.stmt_rows_changed.saturating_add(events.len());
             if let Some(cap) = self.limits.max_rows_affected {
@@ -2952,6 +2995,7 @@ impl Connection {
                     .filter(|t| {
                         t.table == event.table()
                             && !self.firing_triggers.contains(&t.name)
+                            && !quiet.contains(&t.name)
                             && event.fires(t, &empty_table)
                     })
                     .cloned()
@@ -5103,7 +5147,7 @@ fn empty_tables_map(catalog: &CatalogState) -> HashMap<String, Table> {
         .collect()
 }
 
-fn materialize_schema_only(catalog: &CatalogState) -> FerrousDB {
+pub(crate) fn materialize_schema_only(catalog: &CatalogState) -> FerrousDB {
     let mut db = FerrousDB::in_memory();
     for (name, tmeta) in catalog.tables.iter() {
         db.tables.insert(name.clone(), tmeta.empty_table());

@@ -1855,7 +1855,7 @@ Index 'recent' created on t (a DESC) WHERE b IS NOT NULL
 Index 'lower_b' created on t (LOWER(b), (a + 1) DESC)
 Error: Parse error: Table 't' already has an index on (a, b), 't_a_b'
 Error: Parse error: An index on an expression needs a name
-byb on t (b)
+byb on t USING HASH (b)
 lower_b on t (LOWER(b), (a + 1) DESC)
 recent on t (a DESC) WHERE b IS NOT NULL
 t_a on t (a)
@@ -1951,7 +1951,9 @@ CREATE UNIQUE INDEX one_email ON users (LOWER(email))
 - `CREATE UNIQUE INDEX` fails, and makes no index, where two rows already have the same. So
   does an `ALTER TABLE` that would leave two that do, as when a column changes to a type in
   which two values are the same.
-- `sqlite_schema` and `PRAGMA index_list` tell which indexes are unique.
+- `sqlite_schema`, `PRAGMA index_list` and `.indexes` tell which indexes are unique.
+- A [merge](#merging-a-branch) brings an index that a branch made unique only if no value
+  repeats in it once the rows are merged.
 - Up to version 0.1.1-alpha.3, `FerrousDB`, the library's engine in memory, which the desktop
   app uses, did not enforce them, and wrote them to the file as indexes that are not unique.
   So in a file that it saved, an index made with `CREATE UNIQUE INDEX` may refuse nothing:
@@ -2343,7 +2345,7 @@ Dot commands (also `exit` and `quit` without the dot):
 | `.help` | Prints the list of commands and statement-ending rules. |
 | `.history [N]` | Shows the last `N` audited write/DDL steps (default: 20). |
 | `.import-sqlite FILE` | Imports tables, rows, indexes, views, and triggers from a SQLite 3 file. |
-| `.indexes [TABLE]` | Lists the indexes as `name on table (column)`, with all their keys and their `WHERE`. |
+| `.indexes [TABLE]` | Lists the indexes as `name on table (column)`, with all their keys and their `WHERE`. A unique one is `name UNIQUE on table (column)`, and a hash one `name on table USING HASH (column)`. |
 | `.preview SQL` | Dry-runs `SQL` inside a savepoint and shows changes without keeping them. |
 | `.read FILE` | Runs the statements in the file. Errors name the file and the lines. |
 | `.restore ACTION` | Manages named restore points: `save NAME \| list \| undo NAME \| delete NAME`. |
@@ -2411,6 +2413,148 @@ Any violation fails with `FerrousDBError::LimitExceeded` (`FERROUS_ERR_LIMIT`, c
 - `.branch create|list|switch|merge|delete NAME` and `.diff A B` (or `Connection::branch_*` / MCP `branch`, `diff`, `merge_branch`): manages isolated branches in `<db>.branches/` (recording the git commit when inside a git work tree), diffs schema SQL + row changes by `rowid`, and performs three-way merges with conflict strategies (`fail`, `ours`, `theirs`) and dry-run `--preview`.
 - `Connection::branch_connection(NAME)` opens an inactive branch independently of the live database. Its commits are visible in `branch_diff` on the live connection. Drop the independent connection before switching to or deleting its branch.
 - On an encrypted database (`Database::open_encrypted`), the restore points, the branches and the audit log (`<db>.audit.jsonl`) are encrypted with the key of the database, like its WAL. An audit log written in plain text by an earlier version is read, and encrypted the next time it is written.
+
+### Merging a branch
+
+```sql
+CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+INSERT INTO notes VALUES (1, 'one'), (2, 'two');
+.branch create draft
+.branch switch draft
+UPDATE notes SET body = 'ONE' WHERE id = 1;
+INSERT INTO notes VALUES (3, 'three'), (4, 'of draft');
+.branch switch main
+INSERT INTO notes VALUES (5, 'five'), (4, 'of main');
+.branch merge draft
+.branch merge draft --strategy theirs
+SELECT * FROM notes ORDER BY id;
+```
+
+```text
+Table 'notes' created successfully
+2 row(s) inserted into table 'notes'
+Branch 'draft' created (16384 bytes)
+Switched to branch 'draft'
+1 row(s) updated in table 'notes'
+2 row(s) inserted into table 'notes'
+Switched to branch 'main'
+2 row(s) inserted into table 'notes'
+Merge 'draft' -> 'main' [aborted (conflicts)]: 0 schema change(s), 2 row change(s), 1 conflict(s)
+  CONFLICT [row_conflict]: A row with id = 4 was added to 'notes' on both 'main' and 'draft', with other values on each
+Merge 'draft' -> 'main' [applied]: 0 schema change(s), 3 row change(s), 1 conflict(s)
+  CONFLICT [row_conflict]: A row with id = 4 was added to 'notes' on both 'main' and 'draft', with other values on each
+id | body
+---+---------
+ 1 | ONE
+ 2 | two
+ 3 | three
+ 4 | of draft
+ 5 | five
+(5 rows)
+```
+
+A merge brings what the other branch changed into the active one. What each of them changed is
+told by a snapshot of what they come from, taken when the branch was made. What only one of them
+changed is merged, and what both changed, each in its way, is a conflict. `--preview` says the
+same as the merge, and changes nothing.
+
+**Which rows are the same one.** With a primary key, the rows with the same key are, whatever
+their row ids. A row whose key a branch changed is still the one that it was in the snapshot.
+Without a primary key, a row of the snapshot is known by its row id, and the rows that both
+branches added are the same, one for one, if they have the same values. A row that is added by a
+merge gets the next row id of the active branch.
+
+**All the rows are merged as by one statement.** The `ON UPDATE` and `ON DELETE` of foreign keys
+are followed, also in rows that only the active branch has, and the constraints are tested once
+all the rows are there. If one fails, such as a row of the other branch that references one that
+the active branch deleted, the merge is an error, and nothing changes. `.undo` undoes a merge
+whole.
+
+**Triggers.** One that the other branch has too does not fire for the rows that are merged: what
+it did there is in the rows that come. One that only the active branch has fires for them, and all
+do for the rows that then follow a foreign key.
+
+**The schema.** Tables, views, indexes and triggers that the other branch made or dropped are
+made or dropped, and those of them that it changed, but for tables, are dropped and made again.
+In a table that both have, only new columns are merged, in their places. Any other change of it
+has to be made by hand on the active branch too, after which the rows are merged.
+
+With the strategy `fail`, the default, any conflict leaves all as it was. `ours` and `theirs` say
+what is done with each:
+
+| Conflict | When | `ours` | `theirs` |
+|---|---|---|---|
+| `row_conflict` | Both changed or deleted a row, or added one with the same primary key, each in its way. | Keeps the row of the active branch. | Takes that of the other. |
+| `unique_conflict` | Rows of the two would have the same in a primary key, a `UNIQUE` or a unique index of the active branch. | Leaves each of those rows as the active branch has it. | Leaves them as the other has them. If that repeats a value too, nothing changes. |
+| `schema_add_conflict` | Both made a table of the same name, and not the same one. | Keeps the one of the active branch, with its rows. | Drops it, and makes the other with all its rows. |
+| `schema_drop_conflict` | One dropped a table in which the other changed something, a row or the table itself. | As the active branch has it. | As the other has it. |
+| `schema_modify_conflict` | Both changed a table, each in its way. | Leaves the table as it is, without the rows, indexes and triggers that the other changed in it. | Changes nothing. |
+| | The other gave rows a value in a column that the active branch dropped. | Merges those rows without it. | Changes nothing. |
+| | The active branch changed the type of a column, and the other has a value in it that cannot be read as one of that type. | Leaves the table as it is, as above. | Changes nothing. |
+| `schema_alter_unsupported` | The other changed a table in another way than with new columns. | Leaves the table as it is, as above. | Changes nothing. |
+| `view_add_conflict`, `view_drop_conflict`, `view_modify_conflict`, and the same with `index_` and `trigger_` | Both made one of the same name, one dropped what the other changed, or both changed it, each in its way. | As the active branch has it. | As the other has it. |
+| `schema_change_refused` | A change of the other cannot be made on the active branch, such as an index on a column that it dropped. | Leaves it out. | Changes nothing. |
+| `unique_index_conflict` | The rows that are merged would repeat a value in an index that the other made unique. | Leaves the index out. | Changes nothing. |
+
+- A merge that is not made says `applied: false` in its report, and in the shell it is an error:
+  `"ok": false` with `--json`, and the exit status 1.
+- The snapshot stays as it is after a merge. So a branch can be merged again, which brings what
+  is new on it, and what `ours` left out is told again. But a row that it added, and that was
+  changed on the active branch after it was merged, is a `row_conflict` then, or without a primary
+  key comes a second time.
+- Any branch can be merged into any other: with a branch active, `.branch merge main` brings it
+  what is new on `main`, and one that was made from another branch brings what that one had done
+  by then. The snapshot is that of the nearest branch that both come from.
+- When a branch is deleted, those that were made from it are then of the one that it was made
+  from, and what it had done is theirs. If that branch was `main`, or was deleted by a version
+  before this one, there may be no snapshot in common, and the merge is refused: `Cannot merge
+  branch 'c' into 'main': a branch that they come from was deleted`.
+- `PRAGMA user_version` is not merged: the active branch keeps its own.
+
+An index that is unique on the branch, where the rows of `main` repeat a value:
+
+```sql
+CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, team TEXT);
+INSERT INTO users VALUES (1, 'ana@x.org', 'red'), (2, 'bea@x.org', 'red');
+.branch create emails
+.branch switch emails
+CREATE UNIQUE INDEX one_email ON users (email);
+CREATE INDEX by_team ON users USING HASH (team);
+.branch switch main
+INSERT INTO users VALUES (3, 'ana@x.org', 'blue');
+.branch merge emails
+UPDATE users SET email = 'ann@x.org' WHERE id = 3;
+.branch merge emails
+.indexes
+INSERT INTO users VALUES (4, 'bea@x.org', 'blue');
+```
+
+```text
+Table 'users' created successfully
+2 row(s) inserted into table 'users'
+Branch 'emails' created (16384 bytes)
+Switched to branch 'emails'
+Index 'one_email' created on users.email
+Index 'by_team' created on users.team
+Switched to branch 'main'
+Data inserted into table 'users' successfully
+Merge 'emails' -> 'main' [aborted (conflicts)]: 1 schema change(s), 0 row change(s), 1 conflict(s)
+  CONFLICT [unique_index_conflict]: Index 'one_email' is unique on 'emails', but rows 1 and 3 of 'users' would have the same in it on 'main'. Change or delete the rows that repeat, or merge without the index with the strategy 'ours'
+1 row(s) updated in table 'users'
+Merge 'emails' -> 'main' [applied]: 2 schema change(s), 0 row change(s), 0 conflict(s)
+by_team on users USING HASH (team)
+one_email UNIQUE on users (email)
+Error: Constraint violation: UNIQUE constraint failed: one_email
+```
+
+- An index that the branch made arrives as it is there: `UNIQUE`, `USING HASH`, its keys with
+  their `DESC`, and its `WHERE`. The indexes and the triggers are made after the rows are merged,
+  so a branch can end the repeats of a column and then make a unique index on it.
+- A `unique_index_conflict` names two of the rows that repeat, as they would be on the active
+  branch.
+- What triggers do as the rows are merged is not looked at beforehand. If it leaves two rows with
+  the same in a unique index, the merge fails with `UNIQUE constraint failed: <index>`, and
+  changes nothing.
 
 ## Hybrid full-text and vector search (Reciprocal Rank Fusion)
 

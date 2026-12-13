@@ -819,6 +819,8 @@ pub struct IndexSchema {
     pub keys: Vec<IndexKey>,
     pub condition: Option<String>,
     pub index_type: IndexType,
+    /// Whether no two rows may have the same in it (`CREATE UNIQUE INDEX`).
+    pub unique: bool,
     pub entry_count: u64,
 }
 
@@ -836,24 +838,30 @@ impl IndexSchema {
         }
     }
 
+    /// The statement that creates it, with all that it is: `UNIQUE`,
+    /// `USING HASH`, its keys and its `WHERE`.
     pub fn to_sql(&self) -> String {
-        let idx = Index::on(
-            self.table.clone(),
-            self.keys.clone(),
-            self.condition.clone(),
-            self.index_type,
-        );
-        idx.to_sql(&self.name)
+        self.empty_index().to_sql(&self.name)
     }
 
+    /// Its keys and its `WHERE` alone, as they are written after the name of
+    /// the table: not whether it is unique, nor of which type.
     pub fn on_sql(&self) -> String {
-        let idx = Index::on(
+        self.empty_index().on_sql()
+    }
+
+    /// The index, without any rows.
+    pub(crate) fn empty_index(&self) -> Index {
+        let index = Index::on(
             self.table.clone(),
             self.keys.clone(),
             self.condition.clone(),
             self.index_type,
         );
-        idx.on_sql()
+        match self.unique {
+            true => index.unique(),
+            false => index,
+        }
     }
 }
 
@@ -1065,6 +1073,7 @@ impl IndexMeta {
             keys: self.keys.clone(),
             condition: self.condition.clone(),
             index_type: self.index_type,
+            unique: self.unique,
             entry_count: self.entry_count,
         }
     }

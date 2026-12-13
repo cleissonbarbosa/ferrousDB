@@ -169,12 +169,14 @@ impl FerrousDB {
     }
 
     /// A table other than `name` with a foreign key to it, and the column the
-    /// key is on.
+    /// key is on. Of several, the first by name: an error says the same each
+    /// time.
     fn reference_to(&self, name: &str) -> Option<(&str, &str)> {
-        let mut tables = self.tables.iter().filter(|(child, _)| *child != name);
-        tables.find_map(|(child, table)| {
+        let tables = self.tables.iter().filter(|(child, _)| *child != name);
+        let references = tables.filter_map(|(child, table)| {
             let key = table.foreign_keys().find(|key| key.to.table == name)?;
             Some((child.as_str(), key.column))
-        })
+        });
+        references.min_by_key(|(child, _)| *child)
     }
 }

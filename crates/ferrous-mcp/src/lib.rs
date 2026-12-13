@@ -490,6 +490,7 @@ impl McpServer {
                             "name": idx.name,
                             "on": idx.on_sql(),
                             "type": format!("{:?}", idx.index_type),
+                            "unique": idx.unique,
                         })
                     })
                     .collect();

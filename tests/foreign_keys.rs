@@ -401,6 +401,187 @@ fn rows_go_with_the_one_they_pointed_to_and_not_with_its_key() {
     }
 }
 
+/// What an edit writes in a foreign key is of the rows as it leaves them, also
+/// where the key was of a row that it takes away.
+#[test]
+fn a_row_sent_to_a_key_that_is_given_again_stays() {
+    let one =
+        |column: &str, value| HashMap::from([(column.to_string(), Some(DataType::Integer(value)))]);
+    let set = |row, column: &str, value| RowUpdate {
+        row,
+        values: one(column, value),
+    };
+    let deletes = |row| RowEdits {
+        deletes: vec![row],
+        ..RowEdits::default()
+    };
+    // What is done to `p`, whose keys are 1, 2 and 3, and what is in `c`.
+    let cases = [
+        // Another row takes the key of the one that is deleted.
+        (
+            RowEdits {
+                updates: vec![set(2, "id", 1)],
+                ..deletes(1)
+            },
+            ["2|1", "3|1", "4|3"],
+        ),
+        // A new row does.
+        (
+            RowEdits {
+                inserts: vec![one("id", 1)],
+                ..deletes(1)
+            },
+            ["2|2", "3|1", "4|3"],
+        ),
+        // The row that had it has another now, and a new one takes it.
+        (
+            RowEdits {
+                updates: vec![set(1, "id", 9)],
+                inserts: vec![one("id", 1)],
+                ..RowEdits::default()
+            },
+            ["2|2", "3|1", "4|3"],
+        ),
+        // Nobody does, so it goes with the row that had it.
+        (deletes(1), ["2|2", "4|3", ""]),
+    ];
+    for (of_p, left) in &cases {
+        for on_delete in ["CASCADE", "SET NULL"] {
+            let actions = format!("ON DELETE {on_delete} ON UPDATE CASCADE");
+            let mut both = Both::new(&[
+                "CREATE TABLE p (id INTEGER PRIMARY KEY)",
+                // Through these two, it is the same.
+                &format!("CREATE TABLE q (id INTEGER UNIQUE REFERENCES p (id) {actions})"),
+                &format!("CREATE TABLE r (id INTEGER UNIQUE REFERENCES q (id) {actions})"),
+                &format!("CREATE TABLE c (n INTEGER, p INTEGER REFERENCES p (id) {actions})"),
+                &format!("CREATE TABLE d (n INTEGER, r INTEGER REFERENCES r (id) {actions})"),
+                "INSERT INTO p VALUES (1), (2), (3)",
+                "INSERT INTO q VALUES (1), (2), (3)",
+                "INSERT INTO r VALUES (1), (2), (3)",
+                "INSERT INTO c VALUES (1, 1), (2, 2), (3, 3), (4, 3)",
+                "INSERT INTO d VALUES (1, 1), (2, 2), (3, 3), (4, 3)",
+            ]);
+            let third = |column| RowEdits {
+                updates: vec![set(3, column, 1)],
+                ..RowEdits::default()
+            };
+            both.edit(&[("p", of_p), ("c", &third("p"))]);
+            let of_one = match of_p.deletes.is_empty() {
+                true => Some("1|9"),
+                false => (on_delete == "SET NULL").then_some("1|NULL"),
+            };
+            let mut expected: Vec<&str> = of_one.into_iter().chain(*left).collect();
+            expected.retain(|row| !row.is_empty());
+            if left[2].is_empty() && on_delete == "SET NULL" {
+                expected.insert(2, "3|NULL");
+            }
+            assert_eq!(both.rows("SELECT * FROM c"), expected, "{of_p:?} {actions}");
+
+            // The keys of `r` follow those of `p`, and a new one has nothing
+            // there that has its key.
+            if of_p.inserts.is_empty() && !of_p.updates.is_empty() {
+                let mut both = Both::new(&[
+                    "CREATE TABLE p (id INTEGER PRIMARY KEY)",
+                    &format!("CREATE TABLE q (id INTEGER UNIQUE REFERENCES p (id) {actions})"),
+                    &format!("CREATE TABLE r (id INTEGER UNIQUE REFERENCES q (id) {actions})"),
+                    &format!("CREATE TABLE d (n INTEGER, r INTEGER REFERENCES r (id) {actions})"),
+                    "INSERT INTO p VALUES (1), (2), (3)",
+                    "INSERT INTO q VALUES (1), (2), (3)",
+                    "INSERT INTO r VALUES (1), (2), (3)",
+                    "INSERT INTO d VALUES (1, 1), (2, 2), (3, 3), (4, 3)",
+                ]);
+                both.edit(&[("p", of_p), ("d", &third("r"))]);
+                assert_eq!(both.rows("SELECT * FROM d"), expected, "{of_p:?} {actions}");
+            }
+        }
+    }
+}
+
+/// Who has a key is known when an edit has done all that it does.
+#[test]
+fn an_edit_looks_at_who_has_a_key_in_the_end() {
+    let one =
+        |column: &str, value| HashMap::from([(column.to_string(), Some(DataType::Integer(value)))]);
+    let edit = |row, column: &str, value, deletes: &[i64]| RowEdits {
+        updates: vec![RowUpdate {
+            row,
+            values: one(column, value),
+        }],
+        deletes: deletes.to_vec(),
+        ..RowEdits::default()
+    };
+    let cascade = "ON DELETE CASCADE ON UPDATE CASCADE";
+
+    // Key 1 of `r` is gone at once, and comes back through `q`.
+    let mut db = db(&[
+        "CREATE TABLE p (id INTEGER PRIMARY KEY)",
+        &format!("CREATE TABLE q (id INTEGER UNIQUE REFERENCES p (id) {cascade})"),
+        &format!("CREATE TABLE r (id INTEGER UNIQUE REFERENCES q (id) {cascade})"),
+        &format!("CREATE TABLE d (n INTEGER, r INTEGER REFERENCES r (id) {cascade})"),
+        "INSERT INTO p VALUES (1), (2), (3)",
+        "INSERT INTO q VALUES (1), (2), (3)",
+        "INSERT INTO r VALUES (1), (2), (3)",
+        "INSERT INTO d VALUES (1, 1), (2, 2), (3, 3), (4, 3)",
+    ]);
+    let of_r = RowEdits {
+        deletes: vec![1],
+        ..RowEdits::default()
+    };
+    let edits = [
+        ("p", &edit(2, "id", 1, &[1])),
+        ("r", &of_r),
+        ("d", &edit(3, "r", 1, &[])),
+    ];
+    db.edit_rows(&edits).unwrap();
+    assert_eq!(rows(&db, "SELECT * FROM d"), ["2|1", "3|1", "4|3"]);
+
+    // A new row does not go with the one it is to point to: it is refused.
+    let new = RowEdits {
+        inserts: vec![one("r", 3)],
+        ..RowEdits::default()
+    };
+    let before = db.clone();
+    let err = (db.edit_rows(&[("p", &edit(2, "id", 1, &[3])), ("d", &new)])).unwrap_err();
+    let FerrousDBError::ConstraintViolation(why) = &err.error else {
+        panic!("{err}");
+    };
+    assert_eq!(why, "FOREIGN KEY constraint failed: r references r.id");
+    assert!(db == before);
+
+    // Row 4 takes key 2 and then goes with row 3, which goes with row 1. What
+    // points to 2 pointed to row 2, and stays.
+    let mut db = self::db(&[
+        &format!("CREATE TABLE t (id INTEGER PRIMARY KEY, up INTEGER REFERENCES t (id) {cascade})"),
+        "INSERT INTO t VALUES (1, NULL), (2, 2), (3, 1), (4, 3), (5, 2)",
+    ]);
+    db.edit_rows(&[("t", &edit(4, "id", 2, &[1]))]).unwrap();
+    assert_eq!(rows(&db, "SELECT * FROM t"), ["2|2", "5|2"]);
+
+    // Row 2 takes key 4 and goes with row 1. Row 3 follows it there, and goes.
+    let mut db = self::db(&[
+        &format!("CREATE TABLE t (id INTEGER PRIMARY KEY, up INTEGER REFERENCES t (id) {cascade})"),
+        "INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2), (5, NULL)",
+    ]);
+    db.edit_rows(&[("t", &edit(2, "id", 4, &[1]))]).unwrap();
+    assert_eq!(rows(&db, "SELECT * FROM t"), ["5|NULL"]);
+
+    // Key 1 of `r` becomes NULL before another row has it.
+    let mut db = self::db(&[
+        "CREATE TABLE p (id INTEGER PRIMARY KEY)",
+        &format!("CREATE TABLE q (id INTEGER UNIQUE REFERENCES p (id) {cascade})"),
+        "CREATE TABLE r (id INTEGER UNIQUE REFERENCES q (id) ON DELETE SET NULL ON UPDATE CASCADE)",
+        &format!("CREATE TABLE d (n INTEGER, r INTEGER REFERENCES r (id) {cascade})"),
+        "INSERT INTO p VALUES (1), (2), (3)",
+        "INSERT INTO q VALUES (1), (2), (3)",
+        "INSERT INTO r VALUES (1), (2), (3)",
+        "INSERT INTO d VALUES (1, 1), (2, 2), (3, 3)",
+    ]);
+    let edits = [("p", &edit(2, "id", 1, &[1])), ("d", &edit(3, "r", 1, &[]))];
+    db.edit_rows(&edits).unwrap();
+    assert_eq!(rows(&db, "SELECT * FROM r"), ["NULL", "1", "3"]);
+    assert_eq!(rows(&db, "SELECT * FROM d"), ["1|NULL", "2|1", "3|1"]);
+}
+
 /// One change is followed by another, in as many tables as there are.
 #[test]
 fn what_follows_is_followed() {
