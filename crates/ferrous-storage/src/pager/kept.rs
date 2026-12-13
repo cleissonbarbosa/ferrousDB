@@ -143,11 +143,14 @@ fn seeds() -> std::ops::Range<u64> {
 fn everybody_reads_the_snapshot_they_took() {
     for seed in seeds() {
         for sync_mode in [SyncMode::Full, SyncMode::Normal, SyncMode::Off] {
-            let vfs = Arc::new(MemoryVfs::new());
-            let states = run(&vfs, seed, sync_mode);
-            let pager = open(&vfs, 50, sync_mode);
-            let now = state(&pager.begin_read().unwrap());
-            assert_eq!(now, *states.last().unwrap(), "seed {seed}");
+            // The second one has the locks of Windows.
+            for vfs in [MemoryVfs::new(), MemoryVfs::with_mandatory_locks()] {
+                let vfs = Arc::new(vfs);
+                let states = run(&vfs, seed, sync_mode);
+                let pager = open(&vfs, 50, sync_mode);
+                let now = state(&pager.begin_read().unwrap());
+                assert_eq!(now, *states.last().unwrap(), "seed {seed}");
+            }
         }
     }
 }

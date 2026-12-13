@@ -89,6 +89,14 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Fixed
 
+- On Windows, while a transaction was open nobody else could read the database: any page that
+  was not in memory failed with `The process cannot access the file because another process has
+  locked a portion of the file` (os error 33). Others read what was last committed, as on the
+  other systems. Writers lock a file beside the database, `<database>.wal.lock`.
+- On Windows, a checkpoint or a `VACUUM` did not see that another program had the database
+  open, and could write over pages that it was reading. Now, as on the other systems, the
+  checkpoint waits until nobody else has it open, and `VACUUM` is refused as busy. While this
+  version has a database open, versions before it can only open it to read.
 - `FerrousDB` wrote every unique index to the file as one that is not unique, so a database
   saved by the desktop app, or by a program that uses `FerrousDB`, lost its unique indexes for
   `Database` and the shell too. They are kept now. In a file that was already saved that way

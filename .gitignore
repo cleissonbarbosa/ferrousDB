@@ -1,5 +1,6 @@
 *.ferrous
 *.ferrous.wal
+*.ferrous.wal.lock
 *.socket
 *.log
 target/

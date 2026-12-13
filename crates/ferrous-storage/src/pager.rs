@@ -19,6 +19,7 @@ mod creation;
 #[cfg(test)]
 mod kept;
 mod new_pages;
+mod writer_lock;
 
 use std::{
     borrow::Cow,
@@ -82,7 +83,7 @@ use crate::{
         stamp_page_checksum, verify_page_checksum, DbHeader, FreelistTrunk, PageId, PageKind,
         SlottedPageMut, DEFAULT_PAGE_SIZE, NO_PAGE,
     },
-    vfs::{OpenFlags, Vfs, VfsFile},
+    vfs::{is_lock_violation, OpenFlags, Vfs, VfsFile},
     wal::{self, CheckpointMode, CheckpointStats, ReadSnapshot, SyncMode, Wal, WalFrameRecord},
 };
 use buffers::{any_page, let_go, zero_page};
@@ -365,7 +366,9 @@ struct WriteSlot {
 pub struct Pager<V: Vfs> {
     vfs: Arc<V>,
     db_path: PathBuf,
-    db_file: V::File,
+    db_file: Arc<V::File>,
+    /// What writers lock, where it is not the database file.
+    writer_lock: Option<V::File>,
     wal: Arc<Wal<V>>,
     pool: Mutex<BufferPool>,
     cached_header: RwLock<Option<(u64, u32, DbHeader)>>,
@@ -386,14 +389,16 @@ impl<V: Vfs> Pager<V> {
         } else {
             OpenFlags::READ_WRITE_CREATE
         };
-        let db_file = vfs.open(&db_path, flags)?;
+        let db_file = Arc::new(vfs.open(&db_path, flags)?);
+        let writer_lock = Self::open_writer_lock(&*vfs, &db_path, &db_file, options.read_only)?;
+        let init_lock = writer_lock.as_ref().unwrap_or(&db_file);
 
         // Serialize initial file creation/header probe across processes so two
         // processes opening a brand-new database at the same time never race.
         let init_locked = if !options.read_only {
             let deadline = Deadline::after(options.busy_timeout);
             loop {
-                match db_file.try_lock_exclusive() {
+                match init_lock.try_lock_exclusive() {
                     Ok(true) => break true,
                     Ok(false) => {
                         if deadline.expired() {
@@ -410,17 +415,30 @@ impl<V: Vfs> Pager<V> {
         };
 
         let open_wal = |page_size| {
-            Wal::open(
+            Wal::open_beside(
                 Arc::clone(&vfs),
                 &db_path,
+                Some(Arc::clone(&db_file)),
                 page_size,
                 options.sync_mode,
                 options.read_only,
             )
         };
-        let init_result = Self::find_or_make(&*vfs, &db_path, &db_file, &options, open_wal);
+        let deadline = Deadline::after(options.busy_timeout);
+        let init_result = loop {
+            match Self::find_or_make(&*vfs, &db_path, &db_file, &options, open_wal) {
+                // Who only reads has no lock yet, and somebody who was alone with
+                // the database is writing the file. It takes a moment.
+                Err(StorageError::Io(err))
+                    if is_lock_violation(&*db_file, &err) && !deadline.expired() =>
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                found => break found,
+            }
+        };
         if init_locked {
-            let _ = db_file.unlock();
+            let _ = init_lock.unlock();
         }
         let (page_size, wal) = init_result?;
         let wal = match wal {
@@ -433,6 +451,7 @@ impl<V: Vfs> Pager<V> {
             vfs,
             db_path,
             db_file,
+            writer_lock,
             wal,
             pool: Mutex::new(BufferPool::new(max_frames)),
             cached_header: RwLock::new(None),
@@ -555,7 +574,7 @@ impl<V: Vfs> Pager<V> {
 
     fn lock_db_exclusive(&self, deadline: Deadline) -> Result<()> {
         loop {
-            match self.db_file.try_lock_exclusive() {
+            match self.writer_lock().try_lock_exclusive() {
                 Ok(true) => return Ok(()),
                 Ok(false) => {
                     if deadline.expired() {
@@ -577,9 +596,9 @@ impl<V: Vfs> Pager<V> {
         let deadline = Deadline::after(self.options.busy_timeout);
         self.acquire_write_slot(deadline)?;
 
-        // Acquire inter-process exclusive lock on the database file with busy timeout.
+        // Acquire the inter-process lock of the writers with busy timeout.
         loop {
-            match self.db_file.try_lock_exclusive() {
+            match self.writer_lock().try_lock_exclusive() {
                 Ok(true) => break,
                 Ok(false) => {
                     if deadline.expired() {
@@ -602,7 +621,7 @@ impl<V: Vfs> Pager<V> {
         let (snapshot, header) = match snapshot_and_header {
             Ok(found) => found,
             Err(err) => {
-                let _ = self.db_file.unlock();
+                let _ = self.writer_lock().unlock();
                 self.release_write_slot();
                 return Err(err);
             }
@@ -738,7 +757,7 @@ impl<V: Vfs> Pager<V> {
             }
             Ok(applied_batches)
         })();
-        let _ = self.db_file.unlock();
+        let _ = self.writer_lock().unlock();
         self.release_write_slot();
         result
     }
@@ -759,7 +778,7 @@ impl<V: Vfs> Pager<V> {
             self.refresh_wal()?;
             self.checkpoint_with(|wal, db_file| wal.checkpoint(db_file, mode))
         })();
-        let _ = self.db_file.unlock();
+        let _ = self.writer_lock().unlock();
         self.release_write_slot();
         res
     }
@@ -796,18 +815,20 @@ impl<V: Vfs> Pager<V> {
         let result = (|| {
             let _gate = self.snapshot_gate.lock().unwrap();
             // Ensure no active readers before overwriting the main DB file & resetting WAL.
-            self.wal.reset_empty()?;
-            self.db_file.write_all_at(0, compacted)?;
-            self.db_file.set_len(compacted.len() as u64)?;
-            if self.options.sync_mode != SyncMode::Off {
-                self.db_file.sync_all()?;
-                let _ = self.vfs.sync_dir(&self.db_path);
-            }
+            self.wal.reset_empty_and(|| {
+                self.db_file.write_all_at(0, compacted)?;
+                self.db_file.set_len(compacted.len() as u64)?;
+                if self.options.sync_mode != SyncMode::Off {
+                    self.db_file.sync_all()?;
+                    let _ = self.vfs.sync_dir(&self.db_path);
+                }
+                Ok(())
+            })?;
             self.clear_caches();
             Ok(())
         })();
 
-        let _ = self.db_file.unlock();
+        let _ = self.writer_lock().unlock();
         self.release_write_slot();
         result
     }
@@ -860,7 +881,7 @@ impl<V: Vfs> Pager<V> {
             }
             Ok(())
         })();
-        let _ = self.db_file.unlock();
+        let _ = self.writer_lock().unlock();
         self.release_write_slot();
         result
     }
@@ -1326,7 +1347,7 @@ impl<V: Vfs> WriteTx<V> {
         let deadline = Deadline::after(self.pager.options.busy_timeout);
         self.pager.acquire_write_slot(deadline)?;
         loop {
-            match self.pager.db_file.try_lock_exclusive() {
+            match self.pager.writer_lock().try_lock_exclusive() {
                 Ok(true) => break,
                 Ok(false) => {
                     if deadline.expired() {
@@ -1527,7 +1548,7 @@ impl<V: Vfs> Drop for WriteTx<V> {
         let_go(self.dirty.drain().map(|(_, page)| page));
         self.snapshot.take();
         if self.holds_write_lock {
-            let _ = self.pager.db_file.unlock();
+            let _ = self.pager.writer_lock().unlock();
             self.pager.release_write_slot();
             self.holds_write_lock = false;
         }
@@ -1674,6 +1695,103 @@ mod tests {
         let mut tx = reopened.begin_write().unwrap();
         tx.allocate_page().unwrap();
         tx.commit().unwrap();
+    }
+
+    /// The writers' lock was on the database file. On Windows that stops the reads
+    /// of everybody else, so while a transaction was open another program failed
+    /// with os error 33 as soon as it read a page it did not have in memory.
+    #[test]
+    fn others_read_during_a_transaction_where_locks_are_mandatory() {
+        let vfs = Arc::new(MemoryVfs::with_mandatory_locks());
+        let open = |read_only| {
+            let options = OpenOptions {
+                busy_timeout: Duration::ZERO,
+                read_only,
+                ..Default::default()
+            };
+            Pager::open(Arc::clone(&vfs), "windows.ferrous", options).unwrap()
+        };
+        let write = |tx: &mut WriteTx<MemoryVfs>, page, cell: &[u8]| {
+            let mut page = SlottedPageMut::init(tx.page_mut(page).unwrap(), PageKind::TableLeaf);
+            page.insert_cell(0, cell).unwrap();
+        };
+        let read = |pager: &Arc<Pager<MemoryVfs>>, page| {
+            let bytes = pager.begin_read().unwrap().read_page(page).unwrap();
+            let page = SlottedPageRef::new(&bytes).unwrap();
+            page.cell(0).unwrap().to_vec()
+        };
+        let writer = open(false);
+        let mut tx = writer.begin_write().unwrap();
+        let page = tx.allocate_page().unwrap();
+        write(&mut tx, page, b"before");
+        tx.commit().unwrap();
+        // The page is in the database file, and not in the log.
+        writer.checkpoint(CheckpointMode::Truncate).unwrap();
+
+        let other = open(false);
+        let mut tx = writer.begin_write().unwrap();
+        write(&mut tx, page, b"after");
+        assert_eq!(read(&other, page), b"before");
+        // One that only reads is opened meanwhile too.
+        assert_eq!(read(&open(true), page), b"before");
+        // There is still one writer at a time.
+        assert!(matches!(other.begin_write(), Err(StorageError::Busy)));
+        let mut late = other.begin_concurrent_write().unwrap();
+        late.allocate_page().unwrap();
+        assert!(matches!(late.commit(), Err(StorageError::Busy)));
+
+        tx.commit().unwrap();
+        assert_eq!(read(&other, page), b"after");
+        // The other one writes now, and the database file only once it is alone.
+        let mut tx = other.begin_write().unwrap();
+        write(&mut tx, page, b"last");
+        tx.commit().unwrap();
+        let stats = other.checkpoint(CheckpointMode::Truncate).unwrap();
+        assert!(!stats.truncated, "{stats:?}");
+        assert_eq!(read(&writer, page), b"last");
+        drop(writer);
+        let stats = other.checkpoint(CheckpointMode::Truncate).unwrap();
+        assert!(stats.truncated, "{stats:?}");
+        assert_eq!(read(&other, page), b"last");
+        assert_eq!(read(&open(true), page), b"last");
+    }
+
+    /// Versions before this one lock the database file to write, on Windows too.
+    #[test]
+    fn who_writes_as_before_waits_where_locks_are_mandatory() {
+        let vfs = Arc::new(MemoryVfs::with_mandatory_locks());
+        let path = Path::new("windows.ferrous");
+        let pager = Pager::open(Arc::clone(&vfs), path, OpenOptions::default()).unwrap();
+        let before = vfs.open(path, OpenFlags::READ_WRITE_CREATE).unwrap();
+        assert!(!before.try_lock_exclusive().unwrap());
+        drop(pager);
+        assert!(before.try_lock_exclusive().unwrap());
+    }
+
+    /// A checkpoint and a `VACUUM` keep the others from the file while they write it.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn who_opens_to_read_waits_for_the_file_to_be_written() {
+        let vfs = Arc::new(MemoryVfs::with_mandatory_locks());
+        let path = Path::new("windows.ferrous");
+        drop(Pager::open(Arc::clone(&vfs), path, OpenOptions::default()).unwrap());
+        let open = |busy_timeout| {
+            let options = OpenOptions {
+                read_only: true,
+                busy_timeout,
+                ..Default::default()
+            };
+            Pager::open(Arc::clone(&vfs), path, options)
+        };
+        let writing = vfs.open(path, OpenFlags::READ_WRITE_CREATE).unwrap();
+        assert!(writing.try_lock_exclusive().unwrap());
+        assert!(open(Duration::ZERO).is_err());
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| open(Duration::from_secs(60)).map(|_| ()));
+            std::thread::sleep(Duration::from_millis(30));
+            writing.unlock().unwrap();
+            reader.join().unwrap().unwrap();
+        });
     }
 
     #[test]

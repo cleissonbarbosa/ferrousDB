@@ -84,8 +84,11 @@ impl<V: Vfs> Pager<V> {
                 let nothing_else =
                     size <= both && (0..2).all(|at| lost[at] || pages[at] == made[at]);
                 if nothing_else && !options.read_only {
-                    db_file.write_all_at(0, &made[0])?;
-                    db_file.write_all_at(page_size as u64, &made[1])?;
+                    wal.make_db_file(|| {
+                        db_file.write_all_at(0, &made[0])?;
+                        db_file.write_all_at(page_size as u64, &made[1])?;
+                        Ok(())
+                    })?;
                     // Only a log synced at each commit makes it durable later.
                     let later =
                         options.sync_mode == SyncMode::Full && db_file.lost_bytes_are_zeros();

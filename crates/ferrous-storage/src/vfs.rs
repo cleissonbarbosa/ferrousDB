@@ -52,6 +52,16 @@ pub trait Vfs: Send + Sync + 'static {
     fn sync_dir(&self, path: &Path) -> io::Result<()>;
 }
 
+/// What Windows answers to who reads or writes what another handle has locked:
+/// `ERROR_LOCK_VIOLATION`.
+const LOCK_VIOLATION: i32 = 33;
+
+/// Whether `file` was not read or written because of a lock on it, where locks
+/// do that.
+pub(crate) fn is_lock_violation<F: VfsFile>(file: &F, err: &io::Error) -> bool {
+    file.locks_are_mandatory() && err.raw_os_error() == Some(LOCK_VIOLATION)
+}
+
 /// Positional-I/O file handle with shared/exclusive locking.
 pub trait VfsFile: Send + Sync + 'static {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
@@ -554,10 +564,7 @@ impl MemoryFile {
             write && state > 0
         };
         if refused {
-            return Err(io::Error::other(
-                "the process cannot access the file because another process has locked a \
-                 portion of the file (mandatory lock, as on Windows)",
-            ));
+            return Err(io::Error::from_raw_os_error(LOCK_VIOLATION));
         }
         Ok(())
     }
@@ -636,6 +643,11 @@ impl VfsFile for MemoryFile {
 
     fn lock_shared(&self) -> io::Result<()> {
         let mut held = self.held_lock.lock().unwrap();
+        if self.mandatory_locks && *held != 0 {
+            // Windows gives a handle both locks, and keeps both: the exclusive
+            // one is not turned into a shared one, and each has to be let go.
+            return Err(io::Error::other("this handle has a lock already"));
+        }
         if *held == 1 {
             return Ok(());
         }
@@ -669,7 +681,8 @@ impl VfsFile for MemoryFile {
     fn try_lock_exclusive(&self) -> io::Result<bool> {
         let mut held = self.held_lock.lock().unwrap();
         if *held == -1 {
-            return Ok(true);
+            // On Windows not even the handle that has the lock is given it again.
+            return Ok(!self.mandatory_locks);
         }
         let mut state = self.inner.lock_state.lock().unwrap();
         if *held == 1 {

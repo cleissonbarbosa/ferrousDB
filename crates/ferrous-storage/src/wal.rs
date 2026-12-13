@@ -354,6 +354,8 @@ pub struct Wal<V: Vfs> {
     vfs: Arc<V>,
     wal_path: PathBuf,
     file: RwLock<Option<V::File>>,
+    /// The database file, as the pager has it open.
+    db_file: Option<Arc<V::File>>,
     page_size: usize,
     sync_mode: SyncMode,
     read_only: bool,
@@ -381,7 +383,9 @@ impl<V: Vfs> Drop for Wal<V> {
     fn drop(&mut self) {
         if let Ok(guard) = self.file.read() {
             if let Some(file) = guard.as_ref() {
-                let _ = file.unlock();
+                if let Some(locked) = self.presence_on(file) {
+                    let _ = locked.unlock();
+                }
                 if self.has_room.load(Ordering::Relaxed) && !file.locks_are_mandatory() {
                     self.take_room_off(file);
                 }
@@ -390,10 +394,12 @@ impl<V: Vfs> Drop for Wal<V> {
     }
 }
 
-/// What is known from the shared lock that this process has on the log.
+/// What is known from the shared lock that this process has while the log is
+/// open, which is on the log or on the database file ([`presence_on`]).
 ///
-/// The log starts over only under an exclusive lock. So while the shared one
-/// is held, its header stays as it is, and others can only add frames to it.
+/// The log starts over, and the database file is written, only under an
+/// exclusive lock. So while the shared one is held, the header of the log stays
+/// as it is, and others can only add frames to it.
 #[derive(Debug, Default)]
 struct Presence {
     held: AtomicBool,
@@ -435,16 +441,25 @@ impl Presence {
     }
 }
 
-/// Takes the shared lock that tells other processes this one has the WAL open,
-/// and says whether there is one to hold.
+/// The file that has the presence lock: the log.
 ///
 /// Not where locks are mandatory, as on Windows: a shared lock there stops every
-/// write to the file, the holder's included, so the WAL could not be written. There
-/// a checkpoint does not see the other processes, as before this lock was added.
-fn acquire_wal_shared<F: VfsFile>(file: &F) -> Result<bool> {
-    if file.locks_are_mandatory() {
-        return Ok(false);
+/// write to the file, the holder's included, so the log could not be written. It
+/// is on the database file there, which everybody goes on reading, and which is
+/// written only by who is alone and has the exclusive lock.
+///
+/// `None` if that file is not known, or its locks are not of the same kind: then
+/// a checkpoint does not see the other processes.
+fn presence_on<'a, F: VfsFile>(db_file: Option<&'a F>, log: &'a F) -> Option<&'a F> {
+    match log.locks_are_mandatory() {
+        true => db_file.filter(|db_file| db_file.locks_are_mandatory()),
+        false => Some(log),
     }
+}
+
+/// Takes the shared lock that tells other processes this one has the WAL open,
+/// and says whether there is one to hold.
+fn acquire_wal_shared<F: VfsFile>(file: &F) -> Result<bool> {
     #[cfg(target_arch = "wasm32")]
     {
         match file.lock_shared() {
@@ -475,21 +490,17 @@ fn acquire_wal_shared<F: VfsFile>(file: &F) -> Result<bool> {
 
 /// Restores the WAL presence shared lock when dropped.
 struct WalExclusiveGuard<'a, F: VfsFile> {
-    /// `None` where locks are mandatory: no lock was taken, and none is given back.
+    /// `None` where there is no such lock: none was taken, and none is given back.
     file: Option<&'a F>,
     presence: &'a Presence,
 }
 
 impl<'a, F: VfsFile> WalExclusiveGuard<'a, F> {
-    fn try_acquire(file: &'a F, presence: &'a Presence) -> Result<Option<Self>> {
-        // Nobody holds the presence lock there (see `acquire_wal_shared`), and an
-        // exclusive lock would stop the reads of other processes.
-        if file.locks_are_mandatory() {
-            return Ok(Some(Self {
-                file: None,
-                presence,
-            }));
-        }
+    /// `file` is the one that [`presence_on`] says.
+    fn try_acquire(file: Option<&'a F>, presence: &'a Presence) -> Result<Option<Self>> {
+        let Some(file) = file else {
+            return Ok(Some(Self { file, presence }));
+        };
         presence.let_go(file);
         // It takes the shared one back if this is not the one returned.
         let guard = Self {
@@ -524,6 +535,19 @@ impl<V: Vfs> Wal<V> {
         sync_mode: SyncMode,
         read_only: bool,
     ) -> Result<Arc<Self>> {
+        Self::open_beside(vfs, db_path, None, page_size, sync_mode, read_only)
+    }
+
+    /// Opens the log as [`Wal::open`] does, beside a database file that is open.
+    /// Where the presence lock is on that file, it has to be this same handle.
+    pub(crate) fn open_beside(
+        vfs: Arc<V>,
+        db_path: &Path,
+        db_file: Option<Arc<V::File>>,
+        page_size: usize,
+        sync_mode: SyncMode,
+        read_only: bool,
+    ) -> Result<Arc<Self>> {
         let wal_path = wal_path_for(db_path);
         let flags = if read_only {
             if vfs.exists(&wal_path) {
@@ -541,7 +565,9 @@ impl<V: Vfs> Wal<V> {
         let presence = Presence::default();
         let file = match vfs.open(&wal_path, flags) {
             Ok(f) => {
-                presence.take(&f)?;
+                if let Some(locked) = presence_on(db_file.as_deref(), &f) {
+                    presence.take(locked)?;
+                }
                 Some(f)
             }
             Err(err) if read_only && err.kind() == std::io::ErrorKind::NotFound => None,
@@ -560,6 +586,7 @@ impl<V: Vfs> Wal<V> {
             vfs,
             wal_path,
             file: RwLock::new(file),
+            db_file,
             page_size,
             sync_mode,
             read_only,
@@ -596,6 +623,11 @@ impl<V: Vfs> Wal<V> {
         &self.wal_path
     }
 
+    /// The file that has the presence lock, where `log` is this log.
+    fn presence_on<'a>(&'a self, log: &'a V::File) -> Option<&'a V::File> {
+        presence_on(self.db_file.as_deref(), log)
+    }
+
     /// Safe read-path WAL refresh: only re-scans `<db>.wal` for external-process
     /// commits when no in-process readers currently hold snapshots, preventing
     /// any mutation of `WalIndex` underneath active snapshots.
@@ -621,7 +653,9 @@ impl<V: Vfs> Wal<V> {
         if self.file.read().unwrap().is_none() {
             if self.read_only && self.vfs.exists(&self.wal_path) {
                 if let Ok(opened) = self.vfs.open(&self.wal_path, OpenFlags::READ_ONLY) {
-                    self.presence.take(&opened)?;
+                    if let Some(locked) = self.presence_on(&opened) {
+                        self.presence.take(locked)?;
+                    }
                     *self.file.write().unwrap() = Some(opened);
                     self.recover()?;
                     return Ok(true);
@@ -1178,6 +1212,27 @@ impl<V: Vfs> Wal<V> {
         self.checkpoint_as(db_file, |_| mode)
     }
 
+    /// Asks for the lock that only who is alone with the database has. `None` if
+    /// another process has it open.
+    fn try_be_alone<'a>(
+        &'a self,
+        log: &'a V::File,
+    ) -> Result<Option<WalExclusiveGuard<'a, V::File>>> {
+        WalExclusiveGuard::try_acquire(self.presence_on(log), &self.presence)
+    }
+
+    /// Makes a new database file with `write`, which needs the exclusive lock
+    /// where the presence lock is on that file.
+    pub(crate) fn make_db_file(&self, write: impl FnOnce() -> Result<()>) -> Result<()> {
+        let file_guard = self.file.read().unwrap();
+        let log = file_guard.as_ref().ok_or(StorageError::ReadOnly)?;
+        let _exclusive_guard = match log.locks_are_mandatory() {
+            true => Some(self.try_be_alone(log)?.ok_or(StorageError::Busy)?),
+            false => None,
+        };
+        write()
+    }
+
     /// The checkpoint of a log that is full, which leaves the file as long as
     /// it is where the next frames are better written over the old ones.
     pub(crate) fn checkpoint_full(&self, db_file: &V::File) -> Result<CheckpointStats> {
@@ -1205,7 +1260,7 @@ impl<V: Vfs> Wal<V> {
         // Check whether another process holds this database open. If another
         // process holds the WAL shared lock, we must not overwrite main DB
         // pages or truncate/reset WAL frames out from under its snapshots.
-        let Some(_exclusive_guard) = WalExclusiveGuard::try_acquire(file, &self.presence)? else {
+        let Some(_exclusive_guard) = self.try_be_alone(file)? else {
             let idx = self.index.read().unwrap();
             return Ok(CheckpointStats {
                 wal_frames: idx.committed_frame,
@@ -1233,7 +1288,7 @@ impl<V: Vfs> Wal<V> {
     ) -> Result<Option<Result<CheckpointStats>>> {
         let file_guard = self.file.read().unwrap();
         let file = file_guard.as_ref().ok_or(StorageError::ReadOnly)?;
-        let Some(_exclusive_guard) = WalExclusiveGuard::try_acquire(file, &self.presence)? else {
+        let Some(_exclusive_guard) = self.try_be_alone(file)? else {
             return Ok(None);
         };
         if !self.index.read().unwrap().active_readers.is_empty() {
@@ -1407,12 +1462,18 @@ impl<V: Vfs> Wal<V> {
     /// replaces the main database file). Fails with [`StorageError::Busy`] if
     /// any read snapshots or other processes are currently active.
     pub fn reset_empty(&self) -> Result<()> {
+        self.reset_empty_and(|| Ok(()))
+    }
+
+    /// Empties the log, and then runs `write`, which may write over the database
+    /// file: nobody else opens it before that ends.
+    pub(crate) fn reset_empty_and(&self, write: impl FnOnce() -> Result<()>) -> Result<()> {
         if self.read_only {
             return Err(StorageError::ReadOnly);
         }
         let file_guard = self.file.read().unwrap();
         let file = file_guard.as_ref().ok_or(StorageError::ReadOnly)?;
-        let Some(_exclusive_guard) = WalExclusiveGuard::try_acquire(file, &self.presence)? else {
+        let Some(_exclusive_guard) = self.try_be_alone(file)? else {
             return Err(StorageError::Busy);
         };
         let mut idx = self.index.write().unwrap();
@@ -1420,10 +1481,11 @@ impl<V: Vfs> Wal<V> {
             return Err(StorageError::Busy);
         }
         self.start_over(file, &mut idx, CheckpointMode::Truncate)?;
+        drop(idx);
         if self.sync_mode != SyncMode::Off {
             file.sync_all()?;
         }
-        Ok(())
+        write()
     }
 
     /// Deletes the WAL file if empty (used on clean shutdown after full truncate).
