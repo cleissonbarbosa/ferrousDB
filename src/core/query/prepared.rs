@@ -70,6 +70,8 @@ pub struct Statement {
     texts: Arc<[String]>,
     /// Pre-analyzed point lookup fast path for `SELECT <cols|*> FROM t WHERE col = ?`.
     fast_point: Option<FastPointSpec>,
+    /// One VALUES tuple made of the parameters in binding order.
+    direct_insert: bool,
 }
 
 /// What it was read from, and not the marks of its parameters, which stand
@@ -139,12 +141,22 @@ impl Statement {
                 fast_point = detect_fast_point(select);
             }
         }
+        let direct_insert = match &command {
+            Some(SQLCommand::InsertInto { rows, .. }) if rows.len() == 1 => {
+                rows[0].iter().enumerate().all(|(at, value)| {
+                    matches!(value, Inserted::Value(Some(DataType::Blob(mark)))
+                        if Marks::number(mark) == Some(at + 1))
+                })
+            }
+            _ => false,
+        };
         Ok(Statement {
             sql: sql.to_string(),
             shape,
             command: command.map(Arc::new),
             texts: texts.into(),
             fast_point,
+            direct_insert,
         })
     }
 
@@ -182,7 +194,7 @@ impl Statement {
         &self,
         conn: &mut Connection,
         command: &Arc<SQLCommand>,
-        values: Vec<Option<DataType>>,
+        mut values: Vec<Option<DataType>>,
     ) -> Result<Output, FerrousDBError> {
         self.shape.check(values.len())?;
         if let (Some(spec), SQLCommand::SelectFrom(_)) = (&self.fast_point, command.as_ref()) {
@@ -198,6 +210,13 @@ impl Statement {
             rows,
         } = command.as_ref()
         {
+            if self.direct_insert {
+                if let Some(output) =
+                    conn.try_insert_bound(command, table, columns.as_deref(), &mut values)?
+                {
+                    return Ok(output);
+                }
+            }
             let filled = |one: &Inserted| match one {
                 Inserted::Value(Some(DataType::Blob(bytes))) => {
                     let number = Marks::number(bytes).and_then(|number| number.checked_sub(1));

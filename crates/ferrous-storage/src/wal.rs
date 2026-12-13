@@ -912,15 +912,36 @@ impl<V: Vfs> Wal<V> {
             (wal_frames, safe_frame, already_done, to_copy, can_reset)
         };
 
+        // Commits write dirty pages in page-number order. Copy adjacent
+        // runs in bounded blocks when the selected snapshot's frames are
+        // consecutive as well. Never span a skipped or superseded frame.
         let frame_stride = WAL_FRAME_HEADER_SIZE + self.page_size;
-        let mut buf = vec![0u8; self.page_size];
-        for (page_id, frame_no) in &to_copy {
+        let max_run = (256 * 1024 / frame_stride).max(1);
+        let mut buf = Vec::new();
+        let mut pending = to_copy.as_slice();
+        while let Some(&(page_id, frame_no)) = pending.first() {
+            let mut run = 1;
+            while run < pending.len().min(max_run)
+                && pending[run].0 - page_id == run as u32
+                && pending[run].1.checked_sub(frame_no) == Some(run as u32)
+            {
+                run += 1;
+            }
             let frame_offset = (WAL_HEADER_SIZE
-                + ((*frame_no - 1) as usize) * frame_stride
+                + ((frame_no - 1) as usize) * frame_stride
                 + WAL_FRAME_HEADER_SIZE) as u64;
-            file.read_exact_at(frame_offset, &mut buf)?;
-            let offset = u64::from(*page_id) * (self.page_size as u64);
-            db_file.write_all_at(offset, &buf)?;
+            let len = run * frame_stride - WAL_FRAME_HEADER_SIZE;
+            if buf.len() < len {
+                buf.resize(len, 0);
+            }
+            file.read_exact_at(frame_offset, &mut buf[..len])?;
+            for i in 1..run {
+                let start = i * frame_stride;
+                buf.copy_within(start..start + self.page_size, i * self.page_size);
+            }
+            let offset = u64::from(page_id) * self.page_size as u64;
+            db_file.write_all_at(offset, &buf[..run * self.page_size])?;
+            pending = &pending[run..];
         }
 
         if !to_copy.is_empty() && self.sync_mode != SyncMode::Off {
@@ -1040,6 +1061,56 @@ impl<V: Vfs> Wal<V> {
 mod tests {
     use super::*;
     use crate::{page::DEFAULT_PAGE_SIZE, vfs::FaultInjectVfs};
+
+    #[test]
+    fn checkpoint_runs_respect_snapshot_gaps_and_overwritten_frames() {
+        let vfs = Arc::new(FaultInjectVfs::new());
+        let path = Path::new("runs.ferrous");
+        let db = vfs.open(path, OpenFlags::READ_WRITE_CREATE).unwrap();
+        let ps = DEFAULT_PAGE_SIZE;
+        let wal = Wal::open(vfs, path, ps, SyncMode::Full, false).unwrap();
+        // More than two checkpoint buffers, and one untouched page.
+        db.write_all_at(0, &vec![0; 151 * ps]).unwrap();
+        let data: Vec<_> = (1..=150u8).map(|n| vec![n; ps]).collect();
+        let pages: Vec<_> = data
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 10)
+            .map(|(i, page)| (i as u32 + 1, page.as_slice()))
+            .collect();
+        wal.append_commit(&pages, 151).unwrap();
+        let old = wal.begin_read();
+        let newer = vec![200; ps];
+        wal.append_commit(&[(65, &newer), (66, &newer), (33, &newer)], 151)
+            .unwrap();
+        let check = |changed: &[usize]| {
+            let mut actual = vec![0; ps];
+            for id in 1..=150 {
+                db.read_exact_at((id * ps) as u64, &mut actual).unwrap();
+                let expected = if changed.contains(&id) {
+                    200
+                } else if id == 11 {
+                    0
+                } else {
+                    id as u8
+                };
+                assert!(actual.iter().all(|&byte| byte == expected), "page {id}");
+            }
+        };
+        assert!(
+            !wal.checkpoint(&db, CheckpointMode::Truncate)
+                .unwrap()
+                .truncated
+        );
+        check(&[]);
+        drop(old);
+        assert!(
+            wal.checkpoint(&db, CheckpointMode::Truncate)
+                .unwrap()
+                .truncated
+        );
+        check(&[33, 65, 66]);
+    }
 
     #[test]
     fn wal_commit_snapshot_isolation_and_checkpoint() {

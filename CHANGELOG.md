@@ -44,6 +44,15 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Fixed
 
+- Prepared inserts in a transaction avoid rebuilding rows that already match
+  the table. Numeric range counts and limited sorts can skip decoding rows,
+  and indexed lookups reuse the table root across matches.
+- Checkpoints copy consecutive WAL frames in blocks. Page reads avoid an
+  extra copy, and x86-64 CPUs with SSE4.2 compute page checksums in parallel
+  without changing the file format.
+- SQLite imports now reuse prepared inserts for groups of up to 32 rows in the
+  shell, Rust API and `ferrous-compat`. Failed groups are retried one row at a
+  time so valid rows are kept and refusals are reported individually.
 - `CREATE VIEW` accepts CTEs, derived tables and scalar or correlated subqueries. It
   validates output types and dependencies against the schema, including empty tables. ([#10])
 - New reads see commits from other processes even while earlier local snapshots are active.

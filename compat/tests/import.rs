@@ -150,3 +150,126 @@ fn a_file_that_is_no_database_is_an_error() {
     .unwrap();
     assert!(import(&source, None).is_err());
 }
+
+#[test]
+fn both_importers_retry_failed_inserts_in_source_order() {
+    let dir = TempDir::new("retry");
+    let source = dir.join("rows.sqlite");
+    sqlite_file(
+        &source,
+        "PRAGMA foreign_keys = OFF;
+         CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         INSERT INTO parent VALUES (1);
+         CREATE TABLE child (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id), qty INTEGER);
+         WITH RECURSIVE seq(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM seq WHERE i<99)
+         INSERT INTO child SELECT i, CASE WHEN i IN (2, 32) THEN 9 ELSE 1 END,
+             CASE WHEN i IN (65, 99) THEN 'bad' ELSE i END FROM seq;",
+    );
+    let target = dir.join("rows.ferrous");
+    let report = import(&source, Some(&target)).unwrap();
+    let child = report.items[1].rows.as_ref().unwrap();
+    assert_eq!((child.total, child.copied), (99, 95));
+    assert_eq!(child.refused.len(), 2);
+    assert!(child.refused.iter().all(|(_, n)| *n == 2));
+    let copied = Database::open(target).unwrap().connect();
+    let mut native = Database::in_memory().connect();
+    let result = native.import_sqlite_file(&source).unwrap();
+    assert_eq!((result.rows_copied, result.rows_failed), (96, 4));
+    assert_eq!(result.warnings.len(), 2);
+    assert!(result.warnings[0].starts_with("table 'child' row 2:"));
+    assert!(result.warnings[1].starts_with("table 'child' row 65:"));
+    for conn in [&copied, &native] {
+        let rows = conn.query("SELECT id FROM child ORDER BY id").unwrap().rows;
+        let expected: Vec<_> = (1..=99)
+            .filter(|i| ![2, 32, 65, 99].contains(i))
+            .map(|i| vec![Some(ferrous_db::DataType::Integer(i))])
+            .collect();
+        assert_eq!(rows, expected);
+    }
+}
+
+#[test]
+fn a_later_row_cannot_satisfy_an_earlier_self_reference() {
+    let dir = TempDir::new("self-reference");
+    let source = dir.join("nodes.sqlite");
+    sqlite_file(
+        &source,
+        "PRAGMA foreign_keys = OFF;
+         CREATE TABLE nodes (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES nodes(id));
+         WITH RECURSIVE seq(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM seq WHERE i<64)
+         INSERT INTO nodes SELECT i, CASE WHEN i=1 THEN 2 ELSE NULL END FROM seq;",
+    );
+    let report = import(&source, None).unwrap();
+    let rows = report.items[0].rows.as_ref().unwrap();
+    assert_eq!((rows.total, rows.copied), (64, 63));
+    let mut conn = Database::in_memory().connect();
+    let result = conn.import_sqlite_file(&source).unwrap();
+    assert_eq!((result.rows_copied, result.rows_failed), (63, 1));
+}
+
+#[test]
+fn native_import_preserves_per_row_audit_entries_and_write_limits() {
+    let dir = TempDir::new("audit");
+    let source = dir.join("data.sqlite");
+    sqlite_file(
+        &source,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY);
+         WITH RECURSIVE seq(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM seq WHERE i<64)
+         INSERT INTO t SELECT i FROM seq;",
+    );
+    let mut audited = Database::in_memory().connect();
+    audited.enable_audit("import", 0);
+    assert_eq!(audited.import_sqlite_file(&source).unwrap().rows_copied, 64);
+    let entries = audited.audit_history(None).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.sql.starts_with("INSERT"))
+            .count(),
+        64
+    );
+    for cap in [0, 1] {
+        let mut conn = Database::in_memory().connect();
+        conn.set_limits(ferrous_db::ExecutionLimits {
+            max_rows_affected: Some(cap),
+            ..Default::default()
+        });
+        let report = conn.import_sqlite_file(&source).unwrap();
+        assert_eq!(report.rows_copied, 64 * cap as u64);
+        assert_eq!(report.rows_failed, 64 - report.rows_copied);
+    }
+}
+
+#[test]
+fn large_values_and_invalid_parameters_keep_rows_aligned() {
+    let dir = TempDir::new("large-rows");
+    let source = dir.join("data.sqlite");
+    sqlite_file(
+        &source,
+        "CREATE TABLE records (id INTEGER PRIMARY KEY, amount REAL, payload BLOB);
+         WITH RECURSIVE seq(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM seq WHERE i<70)
+         INSERT INTO records SELECT i, CASE WHEN i=40 THEN 1e999 ELSE 1.5 END,
+             CASE WHEN i=3 THEN zeroblob(1048577) ELSE X'FF' END FROM seq;",
+    );
+    let target = dir.join("data.ferrous");
+    let report = import(&source, Some(&target)).unwrap();
+    let rows = report.items[0].rows.as_ref().unwrap();
+    assert_eq!((rows.total, rows.copied), (70, 69));
+    let copied = Database::open(target).unwrap().connect();
+    let mut native = Database::in_memory().connect();
+    let result = native.import_sqlite_file(&source).unwrap();
+    assert_eq!((result.rows_copied, result.rows_failed), (69, 1));
+    assert!(result.warnings[0].starts_with("table 'records' row 40:"));
+    for conn in [&copied, &native] {
+        let rows = conn
+            .query("SELECT id, payload FROM records ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 69);
+        for (row, id) in rows.iter().zip((1..=70i64).filter(|id| *id != 40)) {
+            assert_eq!(row[0], Some(id.into()));
+            let bytes = if id == 3 { vec![0; 1048577] } else { vec![255] };
+            assert_eq!(row[1], Some(bytes.into()));
+        }
+    }
+}

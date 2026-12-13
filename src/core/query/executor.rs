@@ -17,7 +17,7 @@ use ferrous_storage::{
 };
 
 use crate::core::{
-    condition::Condition,
+    condition::{Condition, StoredNumbers},
     error_handling::FerrousDBError,
     generated::Generated,
     join::{Source, Sources},
@@ -327,6 +327,30 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
             table, qualifier, ..
         } => {
             let tmeta = &catalog.tables[table];
+            let quick = read.as_ref().and_then(Condition::quick);
+            if let Some(test) = quick
+                .as_ref()
+                .filter(|q| q.complete && !tmeta.has_virtual())
+            {
+                if let Some(name) = super::planner::detect_count_star(select) {
+                    // No projection needs a decoded row. If the record cannot
+                    // be read, let the ordinary decoder report the error.
+                    let mut scan = ferrous_storage::TableScan::new(reader, tmeta.root_page)?;
+                    let mut count = 0i64;
+                    loop {
+                        let Some((_, record)) = scan.next()? else {
+                            return Ok(Some(ResultSet {
+                                columns: vec![name],
+                                rows: vec![vec![Some(DataType::Integer(count))]],
+                            }));
+                        };
+                        let Some(matches) = test.holds(record) else {
+                            break;
+                        };
+                        count += i64::from(matches);
+                    }
+                }
+            }
             let sources = Sources::new(vec![Source {
                 qualifier: qualifier.clone(),
                 table: Cow::Borrowed(tmeta.shell()),
@@ -339,11 +363,40 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
                 None => Prepared::new(select, &sources)?,
             };
             let wanted = until_last(prepared.columns_wanted(tmeta.schema.len()));
+            if select.limit.is_some() && !select.order_by.is_empty() && !tmeta.has_virtual() {
+                let top = prepared.top_by_column(tmeta.shell(), |column, first| {
+                    let mut scan = ferrous_storage::TableScan::new(reader, tmeta.root_page)?;
+                    let mut row = Row {
+                        id: 0,
+                        values: Vec::new(),
+                    };
+                    while let Some((id, bytes)) = scan.next()? {
+                        if StoredNumbers::new(bytes)
+                            .and_then(|mut fields| fields.at(column))
+                            .flatten()
+                            .is_some_and(|v| first.past_limit(Some(&v)))
+                        {
+                            continue;
+                        }
+                        crate::core::paged::decode_table_row_into(
+                            tmeta,
+                            id,
+                            bytes,
+                            Some(&wanted),
+                            None,
+                            &mut row,
+                        )?;
+                        first.offer(&row)?;
+                    }
+                    Ok(())
+                })?;
+                if top.is_some() {
+                    return Ok(top);
+                }
+            }
             // What is in the WHERE alone leaves rows out: nothing else may
             // fail for them.
-            let filter = prepared.filter.as_ref();
-            let filter = filter.filter(|_| prepared.reads_without_failing());
-            let quick = filter.and_then(Condition::quick);
+            let quick = quick.filter(|_| prepared.reads_without_failing());
             let rows = |sink: &mut Sink<'_>| {
                 table_scan_lent(reader, tmeta, Some(&wanted), quick.as_ref(), sink)
             };

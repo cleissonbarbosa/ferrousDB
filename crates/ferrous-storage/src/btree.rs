@@ -345,10 +345,39 @@ impl TableBTree {
         row_id: RowId,
         read: impl FnOnce(&[u8]) -> T,
     ) -> Result<Option<T>> {
-        let mut cur = root;
+        let bytes = reader.read_page(root)?;
+        Self::get_from(reader, &bytes, row_id, read)
+    }
+
+    /// Fetches rows in the order supplied, keeping the table root pinned
+    /// across all the seeks. Missing ids are skipped.
+    pub fn for_each_id<R: PageReader, E: From<StorageError>>(
+        reader: &R,
+        root: PageId,
+        ids: &[RowId],
+        mut read: impl FnMut(RowId, &[u8]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let bytes = reader.read_page(root)?;
+        for &id in ids {
+            if let Some(result) = Self::get_from(reader, &bytes, id, |data| read(id, data))? {
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    fn get_from<R: PageReader, T>(
+        reader: &R,
+        root: &[u8],
+        row_id: RowId,
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>> {
+        let mut child;
+        let mut sp = SlottedPageRef::new(root)?;
         loop {
-            let bytes = reader.read_page(cur)?;
-            let sp = SlottedPageRef::new(&bytes)?;
             match sp.kind()? {
                 PageKind::TableLeaf => {
                     let Ok(idx) = search_table_leaf(&sp, row_id)? else {
@@ -369,7 +398,8 @@ impl TableBTree {
                 }
                 PageKind::TableInterior => {
                     let slot = search_table_interior(&sp, row_id)?;
-                    cur = table_interior_child(&sp, slot)?;
+                    child = reader.read_page(table_interior_child(&sp, slot)?)?;
+                    sp = SlottedPageRef::new(&child)?;
                 }
                 other => {
                     return Err(StorageError::Corrupt(format!(
@@ -397,13 +427,23 @@ impl TableBTree {
             let sp = SlottedPageRef::new(&bytes)?;
             match sp.kind()? {
                 PageKind::TableLeaf => {
+                    let n = sp.cell_count();
+                    if n > 0 && table_leaf_key(sp.cell(n - 1)?)? < row_id {
+                        break Err(n);
+                    }
                     break match search_table_leaf(&sp, row_id)? {
                         Ok(idx) => Ok((idx, table_leaf_meta(sp.cell(idx)?)?.2)),
                         Err(idx) => Err(idx),
                     };
                 }
                 PageKind::TableInterior => {
-                    let slot = search_table_interior(&sp, row_id)?;
+                    // Appends take the rightmost child at every level.
+                    let n = sp.cell_count();
+                    let slot = if n > 0 && table_interior_cell(sp.cell(n - 1)?)?.1 < row_id {
+                        n
+                    } else {
+                        search_table_interior(&sp, row_id)?
+                    };
                     let next = table_interior_child(&sp, slot)?;
                     path.push((cur, slot));
                     cur = next;
@@ -1440,6 +1480,18 @@ fn read_index_interior_key<R: PageReader>(reader: &R, cell: &[u8]) -> Result<Vec
     Ok(out)
 }
 
+/// Single numeric keys consist of a tag and two big-endian words.
+/// This is the same byte ordering even for other keys of that length.
+#[inline]
+fn cmp_inline(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
+    if left.len() == 17 && right.len() == 17 && left[0] == right[0] {
+        let words = |bytes: &[u8]| u128::from_be_bytes(bytes[1..17].try_into().unwrap());
+        return words(left).cmp(&words(right));
+    }
+    left.cmp(right)
+}
+
+#[inline]
 fn cmp_index_leaf_cell<R: PageReader>(
     reader: &R,
     cell: &[u8],
@@ -1451,7 +1503,7 @@ fn cmp_index_leaf_cell<R: PageReader>(
     let overflow = u32::from_le_bytes(cell[4..8].try_into().unwrap());
     let inline = &cell[INDEX_LEAF_HDR..];
     if overflow == NO_PAGE {
-        return Ok(inline.cmp(target));
+        return Ok(cmp_inline(inline, target));
     }
     // Fast-path compare on inline prefix before touching overflow pages.
     let prefix_cmp = inline.cmp(&target[..target.len().min(inline.len())]);
@@ -1462,6 +1514,7 @@ fn cmp_index_leaf_cell<R: PageReader>(
     Ok(full.as_slice().cmp(target))
 }
 
+#[inline]
 fn cmp_index_interior_cell<R: PageReader>(
     reader: &R,
     cell: &[u8],
@@ -1475,7 +1528,7 @@ fn cmp_index_interior_cell<R: PageReader>(
     let overflow = u32::from_le_bytes(cell[8..12].try_into().unwrap());
     let inline = &cell[INDEX_INTERIOR_HDR..];
     if overflow == NO_PAGE {
-        return Ok(inline.cmp(target));
+        return Ok(cmp_inline(inline, target));
     }
     let prefix_cmp = inline.cmp(&target[..target.len().min(inline.len())]);
     if prefix_cmp != std::cmp::Ordering::Equal {
@@ -1492,6 +1545,15 @@ fn search_index_leaf<R: PageReader>(
 ) -> Result<std::result::Result<usize, usize>> {
     let mut lo = 0usize;
     let mut hi = page.cell_count();
+    // Ascending inserts and their uniqueness probes land past the last
+    // entry. Avoid reading an overflow chain just for this shortcut.
+    if hi > 0 && page.right_or_next() == NO_PAGE {
+        let last = page.cell(hi - 1)?;
+        if index_leaf_overflow(last)? == NO_PAGE && cmp_inline(&last[INDEX_LEAF_HDR..], key).is_lt()
+        {
+            return Ok(Err(hi));
+        }
+    }
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         match cmp_index_leaf_cell(reader, page.cell(mid)?, key)? {
@@ -1510,6 +1572,14 @@ fn search_index_interior<R: PageReader>(
 ) -> Result<usize> {
     let mut lo = 0usize;
     let mut hi = page.cell_count();
+    if hi > 0 {
+        let last = page.cell(hi - 1)?;
+        if index_interior_overflow(last)? == NO_PAGE
+            && cmp_inline(&last[INDEX_INTERIOR_HDR..], key).is_lt()
+        {
+            return Ok(hi);
+        }
+    }
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         if cmp_index_interior_cell(reader, page.cell(mid)?, key)? != std::cmp::Ordering::Less {
@@ -2538,6 +2608,14 @@ mod tests {
             let view = pager.begin_read().unwrap();
             let mut visited = HashSet::new();
             assert_eq!(TableBTree::verify(&view, root, &mut visited).unwrap(), 1500);
+
+            let mut matches = Vec::new();
+            TableBTree::for_each_id(&view, root, &[300, 0, 42, 300, 1501], |id, data| {
+                matches.push((id, data.len()));
+                Ok::<_, StorageError>(())
+            })
+            .unwrap();
+            assert_eq!(matches, [(300, 10_000), (42, 18), (300, 10_000)]);
 
             assert_eq!(
                 TableBTree::get(&view, root, 300).unwrap().unwrap(),
