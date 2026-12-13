@@ -99,13 +99,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 <!-- bench:start -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-dark.gif">
-  <img src="docs/images/bench-light.gif" width="840" alt="SQLite and FerrousDB race through the same work on 100,000 orders: their logos run side by side, slowed down, each over the work it is doing. A chart then shows the 11 operations. FerrousDB is faster in 11: Open the file and count the rows, 7.3 times; INSERT one row, outside a transaction, 5.4 times; DELETE one row by its key, outside a transaction, 5.2 times; UPDATE one row by its key, outside a transaction, 5.1 times; SELECT one row by its key, 2.5 times; GROUP BY, 2.4 times; JOIN and GROUP BY, 2.2 times; ORDER BY, LIMIT 10, 2.1 times; Load the rows, in one transaction, 1.6 times; COUNT the rows in a range, 1.4 times; SELECT the rows of an indexed value, 1.2 times.">
+  <img src="docs/images/bench-light.gif" width="840" alt="SQLite and FerrousDB race through the same work on 100,000 orders: their logos run side by side, slowed down, each over the work it is doing. A chart then shows the 11 operations. FerrousDB is faster in 11: UPDATE one row by its key, outside a transaction, 8.5 times; INSERT one row, outside a transaction, 7.8 times; DELETE one row by its key, outside a transaction, 7.6 times; Open the file and count the rows, 3.2 times; GROUP BY, 2.3 times; JOIN and GROUP BY, 2.1 times; SELECT one row by its key, 1.9 times; ORDER BY, LIMIT 10, 1.8 times; Load the rows, in one transaction, 1.6 times; COUNT the rows in a range, 1.2 times; SELECT the rows of an indexed value, 1.1 times.">
 </picture>
 
-Measured on 2026-12-13: AMD Ryzen 5 5600G. [`docs/bench.md`](docs/bench.md) has every
-time. At 100,000 orders FerrousDB takes less time than SQLite in 11 of the 11 operations.
-The one it does worst in is “SELECT the rows of an indexed value”. There it takes this
-much of SQLite's time: 0.4× at 1,000, 0.8× at 10,000 and 0.8× at 100,000 orders.
+Measured on 2026-12-13 at commit 14ea87f, on a GitHub runner: INTEL XEON PLATINUM 8573C, 4
+cores. [`docs/bench.md`](docs/bench.md) has every time. At 100,000 orders FerrousDB takes
+less time than SQLite in 11 of the 11 operations. The one it does worst in is “SELECT the
+rows of an indexed value”. There it takes this much of SQLite's time: 0.5× at 1,000, 0.7×
+at 10,000 and 0.9× at 100,000 orders.
 <!-- bench:end -->
 
 `ferrous-compat bench` runs the same tables and statements in both, on files, with each
