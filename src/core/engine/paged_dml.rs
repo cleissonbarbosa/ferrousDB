@@ -305,6 +305,120 @@ fn keys_referenced_in(
         .collect()
 }
 
+/// Only take a bound row when every value is already fitted, every constraint
+/// is checked below and the only side effects are ordinary B-tree writes.
+/// Check this against the current catalog, even when a statement is reused.
+pub(crate) fn accepts_bound_row(
+    catalog: &CatalogState,
+    name: &str,
+    columns: Option<&[String]>,
+    values: &[Option<DataType>],
+) -> bool {
+    let Some(table) = catalog.tables.get(name) else {
+        return false;
+    };
+    if values.len() != table.schema.len()
+        || !table.constraints.is_empty()
+        || !catalog.fts_indexes.is_empty()
+        || !catalog.vector_indexes.is_empty()
+        || has_triggers_on_insert(catalog, name)
+        || columns.is_some_and(|cols| !cols.iter().eq(table.schema.iter().map(|col| &col.name)))
+    {
+        return false;
+    }
+    for (at, (column, value)) in table.schema.iter().zip(values).enumerate() {
+        let Some(value) = value else { return false };
+        if column.data_type != value.get_type()
+            && crate::core::table::canonical_type(&column.data_type) != Some(value.get_type())
+        {
+            return false;
+        }
+        for constraint in &column.constraints {
+            match constraint {
+                Constraint::NotNull | Constraint::PrimaryKey | Constraint::Unique => {}
+                Constraint::ForeignKey(to) if to.table != name => {}
+                _ => return false,
+            }
+        }
+        // No declared key can be left without its backing tree.
+        if column
+            .constraints
+            .iter()
+            .any(|c| matches!(c, Constraint::PrimaryKey | Constraint::Unique))
+            && catalog.key_index_on(name, &[at]).is_none()
+        {
+            return false;
+        }
+    }
+    catalog
+        .indexes
+        .values()
+        .filter(|idx| idx.table_name == name)
+        .all(|idx| {
+            !idx.unique
+                && idx
+                    .plain_column()
+                    .and_then(|col| table.position(col))
+                    .is_some()
+        })
+}
+
+/// The caller holds a statement savepoint. Validate in declaration order
+/// before writing the table or any of its indexes.
+pub(crate) fn insert_bound_row(
+    tx: &mut PagedWriteTx,
+    catalog: &mut CatalogState,
+    name: &str,
+    values: Vec<Option<DataType>>,
+) -> Result<(), FerrousDBError> {
+    let table = &catalog.tables[name];
+    let row = Row {
+        id: table.next_id,
+        values,
+    };
+    let next = row
+        .id
+        .checked_add(1)
+        .ok_or_else(|| FerrousDBError::Evaluation("Row id limit reached".into()))?;
+    check_columns(tx, catalog, table, std::slice::from_ref(&row), None)?;
+
+    let encoded = encode_table_row(&table.schema, &row);
+    let table = catalog.tables.get_mut(name).unwrap();
+    tx.table_put(&mut table.root_page, row.id, &encoded)?;
+    table.row_count += 1;
+    table.next_id = next;
+    table.dirty = true;
+    for index in catalog
+        .key_indexes
+        .values_mut()
+        .chain(catalog.indexes.values_mut())
+    {
+        if index.table_name != name {
+            continue;
+        }
+        let at = if index.is_internal_key {
+            index.key_columns[0]
+        } else {
+            table.position(index.plain_column().unwrap()).unwrap()
+        };
+        let value = crate::core::paged::to_storage_value(row.get(at));
+        let key = ferrous_storage::StackKeyBuf::try_encode_single_entry(&value, false, row.id);
+        let long;
+        let bytes = match &key {
+            Some(key) => key.as_slice(),
+            None => {
+                long = ferrous_storage::encode_index_entry(&[(&value, false)], row.id);
+                &long
+            }
+        };
+        if tx.index_insert(&mut index.root_page, bytes)? {
+            index.entry_count += 1;
+            index.dirty = true;
+        }
+    }
+    Ok(())
+}
+
 /// Inserts rows into `TableBTree` and updates every derived and named `IndexBTree`.
 pub(crate) fn paged_add_rows(
     tx: &mut PagedWriteTx,
@@ -1071,6 +1185,67 @@ pub(crate) fn paged_follow_fks(
 // Post-Statement $O(\log N)$ Constraint Checking
 // ===========================================================================
 
+/// Check column constraints in declaration order. A complete bound row
+/// supplies every column, so it needs no set of changed positions.
+fn check_columns<R: PageReader>(
+    reader: &R,
+    catalog: &CatalogState,
+    table: &TableMeta,
+    rows: &[Row],
+    written_cols: Option<&BTreeSet<usize>>,
+) -> Result<(), FerrousDBError> {
+    for (col_idx, col) in table.schema.iter().enumerate() {
+        let col_written = written_cols.is_none_or(|cols| cols.contains(&col_idx));
+        for constraint in &col.constraints {
+            match constraint {
+                Constraint::NotNull => {
+                    if rows.iter().any(|r| r.get(col_idx).is_none()) {
+                        return Err(violation("NOT NULL", &col.name));
+                    }
+                }
+                Constraint::PrimaryKey => {
+                    if rows.iter().any(|r| r.get(col_idx).is_none()) {
+                        return Err(violation("PRIMARY KEY", &col.name));
+                    }
+                    if col_written && !check_unique_paged(reader, catalog, table, &[col_idx], rows)?
+                    {
+                        return Err(violation("PRIMARY KEY", &col.name));
+                    }
+                }
+                Constraint::Unique => {
+                    if col_written && !check_unique_paged(reader, catalog, table, &[col_idx], rows)?
+                    {
+                        return Err(violation("UNIQUE", &col.name));
+                    }
+                }
+                Constraint::ForeignKey(to) => {
+                    if col_written && !check_fk_paged(reader, catalog, to, rows, col_idx)? {
+                        return Err(violation(
+                            "FOREIGN KEY",
+                            format!("{} references {}.{}", col.name, to.table, to.column),
+                        ));
+                    }
+                }
+                Constraint::Check(text) => {
+                    let cond = Condition::parse(table.shell().as_ref(), text)?;
+                    for row in rows {
+                        if cond.is_false(row)? {
+                            return Err(violation("CHECK", text));
+                        }
+                    }
+                }
+                Constraint::Default(_)
+                | Constraint::DefaultExpression(_)
+                | Constraint::Generated(_)
+                | Constraint::Virtual(_)
+                | Constraint::AutoIncrement => {}
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Verifies all constraints on touched rows and checks that no remaining child
 /// row references a deleted/changed parent key.
 pub(crate) fn paged_check_constraints<R: PageReader>(
@@ -1115,57 +1290,7 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
         }
         let empty_table: &Table = table.shell();
 
-        // 1. Column constraints.
-        for (col_idx, col) in table.schema.iter().enumerate() {
-            let col_written = written_cols.contains(&col_idx);
-            for constraint in &col.constraints {
-                match constraint {
-                    Constraint::NotNull => {
-                        if rows.iter().any(|r| r.get(col_idx).is_none()) {
-                            return Err(violation("NOT NULL", &col.name));
-                        }
-                    }
-                    Constraint::PrimaryKey => {
-                        if rows.iter().any(|r| r.get(col_idx).is_none()) {
-                            return Err(violation("PRIMARY KEY", &col.name));
-                        }
-                        if col_written
-                            && !check_unique_paged(reader, catalog, table, &[col_idx], rows)?
-                        {
-                            return Err(violation("PRIMARY KEY", &col.name));
-                        }
-                    }
-                    Constraint::Unique => {
-                        if col_written
-                            && !check_unique_paged(reader, catalog, table, &[col_idx], rows)?
-                        {
-                            return Err(violation("UNIQUE", &col.name));
-                        }
-                    }
-                    Constraint::ForeignKey(to) => {
-                        if col_written && !check_fk_paged(reader, catalog, to, rows, col_idx)? {
-                            return Err(violation(
-                                "FOREIGN KEY",
-                                format!("{} references {}.{}", col.name, to.table, to.column),
-                            ));
-                        }
-                    }
-                    Constraint::Check(text) => {
-                        let cond = Condition::parse(empty_table, text)?;
-                        for row in rows {
-                            if cond.is_false(row)? {
-                                return Err(violation("CHECK", text));
-                            }
-                        }
-                    }
-                    Constraint::Default(_)
-                    | Constraint::DefaultExpression(_)
-                    | Constraint::Generated(_)
-                    | Constraint::Virtual(_)
-                    | Constraint::AutoIncrement => {}
-                }
-            }
-        }
+        check_columns(reader, catalog, table, rows, Some(&written_cols))?;
 
         // 2. Table constraints.
         for tc in &table.constraints {

@@ -319,3 +319,67 @@ fn the_log_has_the_values() {
     let condition = r#""condition":"name = 'a \"b\" \\ c'""#;
     assert!(lines[3].contains(condition), "{}", lines[3]);
 }
+
+#[test]
+fn bound_inserts_keep_constraints_indexes_and_statement_rollback() {
+    let dir = TempDir::new();
+    let path = dir.db_file();
+    let db = ferrous_db::Database::open(&path).unwrap();
+    let mut conn = db.connect();
+    conn.begin().unwrap();
+    conn.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO customers VALUES (1), (3)")
+        .unwrap();
+    conn.execute("CREATE TABLE purchases (id INTEGER PRIMARY KEY, customer INTEGER NOT NULL REFERENCES customers(id), code TEXT UNIQUE, price REAL NOT NULL)").unwrap();
+    conn.execute("CREATE INDEX buyer ON purchases (customer)")
+        .unwrap();
+    let put = conn
+        .prepare("INSERT INTO purchases VALUES (?1, ?2, ?3, ?4)")
+        .unwrap();
+    let save = |conn: &mut ferrous_db::Connection, id: i64, buyer: i64, code: &str| {
+        put.execute_on(conn, params![id, buyer, code, 1.5])
+    };
+    let long = "abcd".repeat(400);
+    save(&mut conn, 1, 3, &long).unwrap();
+    for (id, buyer, code, constraint) in [
+        (1, 1, "two", "PRIMARY KEY"),
+        (2, 2, "two", "FOREIGN KEY"),
+        (2, 1, long.as_str(), "UNIQUE"),
+    ] {
+        let err = save(&mut conn, id, buyer, code).unwrap_err();
+        assert!(err.to_string().contains(constraint), "{err}");
+    }
+    conn.savepoint("before").unwrap();
+    for i in 2..=400 {
+        save(&mut conn, i, 1, &format!("s{i}")).unwrap();
+    }
+    conn.rollback_to("before").unwrap();
+    save(&mut conn, 2, 1, "two").unwrap();
+    conn.commit().unwrap();
+    drop(conn);
+    drop(db);
+    let db = ferrous_db::Database::open(&path).unwrap();
+    let mut conn = db.connect();
+    conn.check_physical_integrity().unwrap();
+    let lookup = conn
+        .prepare("SELECT id FROM purchases WHERE customer = ?")
+        .unwrap();
+    assert_eq!(
+        lookup.query_on(&conn, [1]).unwrap().rows,
+        [vec![Some(2.into())]]
+    );
+    assert_eq!(
+        lookup.query_on(&conn, [3]).unwrap().rows,
+        [vec![Some(1.into())]]
+    );
+    conn.begin().unwrap();
+    conn.execute("CREATE TABLE events (id INTEGER)").unwrap();
+    conn.execute("CREATE TRIGGER log_purchase AFTER INSERT ON purchases BEGIN INSERT INTO events VALUES (NEW.id); END").unwrap();
+    save(&mut conn, 3, 1, "three").unwrap();
+    assert_eq!(
+        conn.query("SELECT id FROM events").unwrap().rows,
+        [vec![Some(3.into())]]
+    );
+    conn.rollback().unwrap();
+}

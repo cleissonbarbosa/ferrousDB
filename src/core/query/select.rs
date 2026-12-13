@@ -993,6 +993,55 @@ impl Prepared {
         Ok(ResultSet { columns, rows })
     }
 
+    /// Allow a scan to discard rows by the leading sort column before
+    /// materializing the projection. Ties still need all the sort keys.
+    pub(super) fn top_by_column(
+        &self,
+        table: &Table,
+        read: impl FnOnce(usize, &mut First<'_>) -> Result<(), FerrousDBError>,
+    ) -> Result<Option<ResultSet>, FerrousDBError> {
+        let plan = &self.query.plan;
+        let Some(limit) = plan.limit else {
+            return Ok(None);
+        };
+        if self.filter.is_some()
+            || !self.wanted.is_empty()
+            || self.query.grouping.is_some()
+            || plan.distinct
+            || !plan
+                .order
+                .iter()
+                .all(|key| key.scalar.never_fails() && key.scalar.volatile().is_none())
+        {
+            return Ok(None);
+        }
+        let Some(Scalar::Column(Column {
+            slot: Some(Slot::Column(at)),
+            ..
+        })) = plan.order.first().map(|key| &key.scalar)
+        else {
+            return Ok(None);
+        };
+        if !matches!(
+            crate::core::table::canonical_type(&table.schema[*at].data_type),
+            Some("INTEGER" | "REAL")
+        ) {
+            return Ok(None);
+        }
+        let mut first = First::new(&plan.order, limit.saturating_add(plan.offset));
+        read(*at, &mut first)?;
+        let records = first.in_order();
+        Ok(Some(ResultSet {
+            columns: self
+                .query
+                .outputs
+                .iter()
+                .map(|out| out.name.clone())
+                .collect(),
+            rows: plan.slice(records.iter())?,
+        }))
+    }
+
     /// Runs it over rows that are handed over one at a time: `feed` is given
     /// what to call with each row, which is only lent, and stops when that
     /// says no more are needed. The `WHERE`, `GROUP BY` / `HAVING`, `DISTINCT`,
@@ -2019,7 +2068,7 @@ impl Plan {
 
 /// The first rows in an order, of those offered one at a time: no more than
 /// `most` are kept.
-struct First<'p> {
+pub(super) struct First<'p> {
     order: &'p [SortKey],
     most: usize,
     /// A heap: the one at the front is the last of them in the order, and
@@ -2055,8 +2104,18 @@ impl<'p> First<'p> {
             .unwrap_or_else(|| left.at.cmp(&right.at))
     }
 
+    pub(super) fn past_limit(&self, value: Option<&DataType>) -> bool {
+        self.kept.len() == self.most
+            && self.kept.first().is_some_and(|last| {
+                self.order[0]
+                    .direction
+                    .compare(value, last.keys[0].as_ref())
+                    .is_gt()
+            })
+    }
+
     /// Keeps `record` if it is one of the first so far.
-    fn offer(&mut self, record: &Row) -> Result<(), FerrousDBError> {
+    pub(super) fn offer(&mut self, record: &Row) -> Result<(), FerrousDBError> {
         let at = self.offered;
         self.offered += 1;
         if self.most == 0 {

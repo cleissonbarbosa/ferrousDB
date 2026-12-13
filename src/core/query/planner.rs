@@ -679,7 +679,7 @@ fn find_leading_eq_index<'a>(
 }
 
 /// Checks if `select` is a pure `SELECT COUNT(*) FROM ...` (with optional alias).
-fn detect_count_star(select: &Select) -> Option<String> {
+pub(super) fn detect_count_star(select: &Select) -> Option<String> {
     if !select.joins.is_empty()
         || !select.group_by.is_empty()
         || select.having.is_some()

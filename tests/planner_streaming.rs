@@ -301,3 +301,95 @@ fn a_key_of_several_columns_is_not_read_for_the_rows_it_does_not_have() {
     );
     assert_eq!(by_id(sql), [10, 20]);
 }
+
+#[test]
+fn count_on_stored_values_matches_filtering_rows() {
+    let mut conn = Database::in_memory().connect();
+    conn.execute("CREATE TABLE measures (label TEXT, a INTEGER, b REAL)")
+        .unwrap();
+    conn.execute("INSERT INTO measures VALUES ('x', NULL, 1.0), ('y', -1, 2.5), ('x', 3, NULL), ('y', 3, 3.0), ('x', 9007199254740993, 4.0)").unwrap();
+    for predicate in [
+        "a BETWEEN -1 AND 3",
+        "a > 9007199254740992.0",
+        "b BETWEEN 2 AND 3",
+        "a >= 0 AND 4 > a AND b >= 1",
+        "a = 3 AND label = 'y'",
+        "b > 7",
+        "a IS NULL OR b < 3",
+    ] {
+        let count = conn
+            .query(&format!(
+                "SELECT COUNT(*) AS n FROM measures WHERE {predicate}"
+            ))
+            .unwrap();
+        let matching = conn
+            .query(&format!("SELECT a FROM measures WHERE {predicate}"))
+            .unwrap();
+        assert_eq!(count.columns, ["n"]);
+        assert_eq!(
+            count.rows,
+            [vec![Some(DataType::Integer(matching.rows.len() as i64))]],
+            "{predicate}"
+        );
+    }
+    assert!(conn
+        .query("SELECT COUNT(*) FROM measures WHERE a > 0 AND 1 / 0 = 1")
+        .is_err());
+}
+
+#[test]
+fn prepared_integer_lookup_verifies_the_key_and_respects_index_cardinality() {
+    let mut conn = Database::in_memory().connect();
+    conn.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY, tag INTEGER, value TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX by_tag ON entries(tag)").unwrap();
+    conn.execute("INSERT INTO entries VALUES (1, 1, 'first'), (3, 1, 'third'), (2, 1, 'second'), (9, 2, 'last')").unwrap();
+    let select = conn
+        .prepare("SELECT value, id AS k, value FROM entries WHERE id = ?")
+        .unwrap();
+    for id in [1, 2, 3, 4, 0, 9] {
+        let result = select.query_on(&conn, [id]).unwrap();
+        assert_eq!(result.columns, ["value", "k", "value"]);
+        assert_eq!(
+            result.rows,
+            conn.query_with(select.sql(), [id]).unwrap().rows
+        );
+    }
+    let by_tag = conn.prepare("SELECT * FROM entries WHERE tag = ?").unwrap();
+    assert_eq!(by_tag.query_on(&conn, [1]).unwrap().rows.len(), 3);
+    conn.begin().unwrap();
+    conn.execute("UPDATE entries SET id = 8 WHERE id = 1")
+        .unwrap();
+    assert!(select.query_on(&conn, [1]).unwrap().rows.is_empty());
+    assert_eq!(select.query_on(&conn, [8]).unwrap().rows.len(), 1);
+    conn.rollback().unwrap();
+    assert_eq!(select.query_on(&conn, [1]).unwrap().rows.len(), 1);
+}
+
+#[test]
+fn limited_numeric_order_keeps_ties_nulls_aliases_and_offsets() {
+    let mut conn = Database::in_memory().connect();
+    conn.execute("CREATE TABLE scores (label TEXT, points REAL, seq INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO scores VALUES ('z',2.5,1), ('y',2.5,3), ('a',2.5,2), ('b',0.5,4), ('c',NULL,5), ('d',NULL,6), ('e',3.0,7)").unwrap();
+    for order in [
+        "p DESC, label",
+        "p NULLS LAST, seq DESC",
+        "seq DESC, p",
+        "p DESC NULLS FIRST, label DESC",
+    ] {
+        let sql = format!("SELECT label, points AS p, seq FROM scores ORDER BY {order}");
+        let all = conn.query(&sql).unwrap();
+        for offset in 0..=7 {
+            let limited = conn
+                .query(&format!("{sql} LIMIT 2 OFFSET {offset}"))
+                .unwrap();
+            assert_eq!(limited.columns, all.columns);
+            assert_eq!(
+                limited.rows,
+                all.rows[offset..(offset + 2).min(7)],
+                "{sql} offset {offset}"
+            );
+        }
+    }
+}

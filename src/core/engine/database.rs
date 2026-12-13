@@ -43,7 +43,7 @@ use crate::core::{
         TableSchema, TriggerMeta, ViewMeta,
     },
     paged_dml::{
-        paged_add_rows, paged_check_constraints, paged_delete_rows, paged_edit_rows,
+        self, paged_add_rows, paged_check_constraints, paged_delete_rows, paged_edit_rows,
         paged_follow_fks, paged_matching_rows, paged_write_rows, PagedDone, PagedNewValues,
         RowValues,
     },
@@ -2533,6 +2533,41 @@ impl Connection {
     // -----------------------------------------------------------------------
     // Direct Paged DML
     // -----------------------------------------------------------------------
+
+    /// A prepared row that already has exactly the table's layout can be
+    /// moved into the write transaction without reconstructing INSERT syntax.
+    pub(crate) fn try_insert_bound(
+        &mut self,
+        command: &SQLCommand,
+        name: &str,
+        columns: Option<&[String]>,
+        values: &mut Vec<Option<DataType>>,
+    ) -> Result<Option<Output>, FerrousDBError> {
+        let Some(active) = &self.active_tx else {
+            return Ok(None);
+        };
+        if self.should_record_events()
+            || !self.firing_triggers.is_empty()
+            || !paged_dml::accepts_bound_row(&active.catalog, name, columns, values)
+        {
+            return Ok(None);
+        }
+        self.limits.check_command(command)?;
+        self.with_atomic_rows(|conn| {
+            let active = conn.active_tx.as_mut().unwrap();
+            active.stmt_rows_changed = 0;
+            paged_dml::insert_bound_row(
+                &mut active.tx,
+                &mut active.catalog,
+                name,
+                std::mem::take(values),
+            )
+        })?;
+        Ok(Some(Output::Affected {
+            rows: 1,
+            message: insert_message(name, 1),
+        }))
+    }
 
     /// Runs an `INSERT ... VALUES` whose rows a prepared statement filled
     /// in, as [`Connection::run_command`] runs `command`, which is the
@@ -5179,7 +5214,7 @@ fn exec_fast_point_select<R: PageReader>(
     let Some(filter_idx) = tmeta.position(&spec.filter_col) else {
         return Ok(None);
     };
-    let Some((idx_root, idx_desc)) = catalog
+    let Some((index, idx_desc)) = catalog
         .key_indexes
         .values()
         .chain(catalog.indexes.values())
@@ -5191,7 +5226,7 @@ fn exec_fast_point_select<R: PageReader>(
             }
             let cols = idx.plain_columns()?;
             let &(first, desc) = cols.first()?;
-            (first == spec.filter_col).then_some((idx.root_page, desc))
+            (first == spec.filter_col).then_some((idx, desc))
         })
     else {
         return Ok(None);
@@ -5250,24 +5285,49 @@ fn exec_fast_point_select<R: PageReader>(
         _ => return Ok(None),
     };
 
-    let sv = crate::core::paged::to_storage_value(Some(&typed_val));
-    let lo = ferrous_storage::encode_index_prefix_low(&[(&sv, idx_desc)]);
-    let hi = ferrous_storage::encode_index_prefix_high(&[(&sv, idx_desc)]);
-    let mut rids = crate::core::paged::index_scan_raw_range(
-        reader,
-        idx_root,
-        Some(&lo),
-        Some(&hi),
-        false,
-        usize::MAX,
-    )?;
-    rids.sort_unstable();
-    rids.dedup();
-
     // The columns that are asked for are the only ones read, and a row that
     // is given whole is not copied.
     let width = tmeta.schema.len();
     let whole = out_indices.iter().copied().eq(0..width);
+    // Sequential integer keys often coincide with the internal row id.
+    // Only a verified match on a single unique key can bypass the index.
+    if let DataType::Integer(id) = typed_val {
+        if index.is_internal_key
+            && index.key_columns == [filter_idx]
+            && id > 0
+            && id < tmeta.next_id
+            && !tmeta.has_virtual()
+        {
+            if let Some(row) = table_get_row(reader, tmeta, id)? {
+                if row.get(filter_idx) == Some(&typed_val) {
+                    let values = if whole {
+                        row.values
+                    } else {
+                        out_indices.iter().map(|&at| row.get(at).cloned()).collect()
+                    };
+                    return Ok(Some(ResultSet {
+                        columns: out_columns,
+                        rows: vec![values],
+                    }));
+                }
+            }
+        }
+    }
+    let sv = crate::core::paged::to_storage_value(Some(&typed_val));
+    let lo = ferrous_storage::encode_index_prefix_low(&[(&sv, idx_desc)]);
+    let hi = ferrous_storage::encode_index_prefix_high(&[(&sv, idx_desc)]);
+    let mut rids = Vec::new();
+    ferrous_storage::IndexBTree::for_each_from(reader, index.root_page, &lo, |key| {
+        if key > hi.as_slice() {
+            return Ok::<_, FerrousDBError>(false);
+        }
+        rids.push(ferrous_storage::decode_index_entry_rowid(key)?);
+        Ok(true)
+    })?;
+    if index.keys.len() > 1 {
+        rids.sort_unstable();
+        rids.dedup();
+    }
     let wanted: Vec<bool> = (0..width).map(|at| out_indices.contains(&at)).collect();
     let virtual_gen = match tmeta.has_virtual() {
         true => Some(crate::core::generated::Generated::virtual_of(
@@ -5280,18 +5340,15 @@ fn exec_fast_point_select<R: PageReader>(
         values: Vec::new(),
     };
     let mut rows = Vec::with_capacity(rids.len());
-    for rid in rids {
-        let found = crate::core::paged::table_get_row_into(
-            reader,
+    ferrous_storage::TableBTree::for_each_id(reader, tmeta.root_page, &rids, |rid, bytes| {
+        crate::core::paged::decode_table_row_into(
             tmeta,
             rid,
+            bytes,
             Some(&wanted),
             virtual_gen.as_ref(),
             &mut row,
         )?;
-        if !found {
-            continue;
-        }
         rows.push(match whole {
             true => std::mem::take(&mut row.values),
             false => {
@@ -5299,7 +5356,8 @@ fn exec_fast_point_select<R: PageReader>(
                 out_indices.iter().map(value).collect()
             }
         });
-    }
+        Ok::<_, FerrousDBError>(())
+    })?;
     Ok(Some(ResultSet {
         columns: out_columns,
         rows,

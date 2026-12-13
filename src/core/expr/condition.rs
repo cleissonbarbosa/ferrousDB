@@ -991,6 +991,8 @@ impl Comparison {
 pub(crate) struct Quick {
     /// In the order of their columns.
     tests: Vec<QuickTest>,
+    /// Every conjunct can be evaluated from the stored record.
+    pub(crate) complete: bool,
 }
 
 struct QuickTest {
@@ -1081,6 +1083,57 @@ impl QuickTest {
     }
 }
 
+/// Read numeric fields in nondecreasing column order. The outer option
+/// indicates a malformed record, which must go through the full decoder.
+pub(crate) struct StoredNumbers<'a> {
+    record: &'a [u8],
+    count: usize,
+    column: usize,
+    cursor: usize,
+}
+
+impl<'a> StoredNumbers<'a> {
+    #[inline]
+    pub(crate) fn new(record: &'a [u8]) -> Option<Self> {
+        let mut cursor = 0;
+        let count = ferrous_storage::record::get_uvarint(record, &mut cursor).ok()? as usize;
+        (count <= record.len()).then_some(Self {
+            record,
+            count,
+            column: 0,
+            cursor,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn at(&mut self, column: usize) -> Option<Option<DataType>> {
+        use ferrous_storage::record::{
+            get_uvarint, skip_record_value, zigzag_decode, REC_BLOB, REC_FALSE, REC_INT, REC_NULL,
+            REC_REAL, REC_TEXT, REC_TRUE,
+        };
+        if column < self.column || column >= self.count {
+            return None;
+        }
+        while self.column < column {
+            let tag = *self.record.get(self.cursor)?;
+            self.cursor += 1;
+            skip_record_value(tag, self.record, &mut self.cursor).ok()?;
+            self.column += 1;
+        }
+        let mut at = self.cursor + 1;
+        let value = match *self.record.get(self.cursor)? {
+            REC_INT => DataType::Integer(zigzag_decode(get_uvarint(self.record, &mut at).ok()?)),
+            REC_REAL => {
+                let raw = self.record.get(at..at + 8)?.try_into().ok()?;
+                DataType::Real(Real::new(f64::from_le_bytes(raw))?)
+            }
+            REC_NULL | REC_TEXT | REC_FALSE | REC_TRUE | REC_BLOB => return Some(None),
+            _ => return None,
+        };
+        Some(Some(value))
+    }
+}
+
 impl Quick {
     /// Whether the condition may be true of the row that is stored as
     /// `record`, where the place of a column among those stored is its place
@@ -1090,35 +1143,11 @@ impl Quick {
         self.holds(record).unwrap_or(true)
     }
 
-    fn holds(&self, record: &[u8]) -> Option<bool> {
-        use ferrous_storage::record::{
-            get_uvarint, skip_record_value, zigzag_decode, REC_BLOB, REC_FALSE, REC_INT, REC_NULL,
-            REC_REAL, REC_TEXT, REC_TRUE,
-        };
-        let mut cursor = 0usize;
-        let count = get_uvarint(record, &mut cursor).ok()? as usize;
-        let mut column = 0usize;
+    pub(crate) fn holds(&self, record: &[u8]) -> Option<bool> {
+        let mut numbers = StoredNumbers::new(record)?;
         for test in &self.tests {
-            if test.column >= count {
-                return None;
-            }
-            while column < test.column {
-                let tag = *record.get(cursor)?;
-                cursor += 1;
-                skip_record_value(tag, record, &mut cursor).ok()?;
-                column += 1;
-            }
-            // It stays before the column, which may have another test.
-            let mut at = cursor + 1;
-            let value = match *record.get(cursor)? {
-                REC_INT => DataType::Integer(zigzag_decode(get_uvarint(record, &mut at).ok()?)),
-                REC_REAL => {
-                    let mut real = [0u8; 8];
-                    real.copy_from_slice(record.get(at..at + 8)?);
-                    DataType::Real(Real::new(f64::from_le_bytes(real))?)
-                }
-                REC_NULL | REC_TEXT | REC_FALSE | REC_TRUE | REC_BLOB => return Some(false),
-                _ => return None,
+            let Some(value) = numbers.at(test.column)? else {
+                return Some(false);
             };
             if !test.passes(&value) {
                 return Some(false);
@@ -1142,7 +1171,8 @@ impl Condition {
         };
         let mut tests: Vec<QuickTest> = parts.iter().filter_map(QuickTest::of).collect();
         tests.sort_by_key(|test| test.column);
-        (!tests.is_empty()).then_some(Quick { tests })
+        let complete = tests.len() == parts.len();
+        (!tests.is_empty()).then_some(Quick { tests, complete })
     }
 }
 

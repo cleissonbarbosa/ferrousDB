@@ -332,8 +332,16 @@ impl<V: Vfs> Pager<V> {
             false
         };
 
-        // Whether the file is new, and its directory is still to be synced.
-        let mut created = false;
+        let open_wal = |page_size| {
+            Wal::open(
+                Arc::clone(&vfs),
+                &db_path,
+                page_size,
+                options.sync_mode,
+                options.read_only,
+            )
+        };
+        let mut new_wal = None;
         let init_result = (|| -> Result<usize> {
             let size = db_file.file_size()?;
             if size == 0 {
@@ -351,8 +359,15 @@ impl<V: Vfs> Pager<V> {
                 db_file.write_all_at(0, &page0)?;
                 db_file.write_all_at(ps as u64, &page1)?;
                 if options.sync_mode != SyncMode::Off {
+                    // Create both directory entries before the first sync.
+                    // A journaling filesystem can then persist both in the
+                    // same journal commit. Keep the explicit directory sync.
+                    let wal = open_wal(ps);
                     db_file.sync_all()?;
-                    created = true;
+                    vfs.sync_dir(&db_path)?;
+                    let wal = wal?;
+                    wal.mark_dir_synced();
+                    new_wal = Some(wal);
                 }
                 Ok(ps)
             } else {
@@ -377,32 +392,11 @@ impl<V: Vfs> Pager<V> {
         if init_locked {
             let _ = db_file.unlock();
         }
-        let page_size = match init_result {
-            Ok(page_size) => page_size,
-            Err(err) => {
-                if created {
-                    let _ = vfs.sync_dir(&db_path);
-                }
-                return Err(err);
-            }
+        let page_size = init_result?;
+        let wal = match new_wal {
+            Some(wal) => wal,
+            None => open_wal(page_size)?,
         };
-
-        let wal = Wal::open(
-            Arc::clone(&vfs),
-            &db_path,
-            page_size,
-            options.sync_mode,
-            options.read_only,
-        );
-        // One sync of the directory is for the new file and for its log, which
-        // was made beside it.
-        if created {
-            let _ = vfs.sync_dir(&db_path);
-        }
-        let wal = wal?;
-        if created {
-            wal.mark_dir_synced();
-        }
 
         let max_frames = (options.cache_bytes / page_size).max(32);
         let pager = Arc::new(Self {
@@ -835,21 +829,23 @@ impl<V: Vfs> Pager<V> {
             return Ok(hit);
         }
 
-        let mut buf = vec![0u8; self.page_size];
+        // Read into the cache allocation itself. The page remains private
+        // until the header or the page-bound checksum has been verified.
+        let mut arc = zero_page(self.page_size);
+        let buf = Arc::get_mut(&mut arc).expect("fresh page");
         if wal_frame > 0 {
-            snapshot.read_frame(wal_frame, &mut buf)?;
+            snapshot.read_frame(wal_frame, buf)?;
         } else {
             let offset = u64::from(page_id) * (self.page_size as u64);
-            self.db_file.read_exact_at(offset, &mut buf)?;
+            self.db_file.read_exact_at(offset, buf)?;
         }
 
         if page_id == 0 {
-            let _ = DbHeader::decode(&buf)?;
+            let _ = DbHeader::decode(buf)?;
         } else {
-            verify_page_checksum(page_id, &buf)?;
+            verify_page_checksum(page_id, buf)?;
         }
 
-        let arc: Arc<[u8]> = Arc::from(buf);
         self.pool.lock().unwrap().insert(key, Arc::clone(&arc));
         Ok(arc)
     }

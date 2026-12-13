@@ -279,6 +279,7 @@ impl<'a> SlottedPageRef<'a> {
         self.contiguous_free() + self.fragmented_bytes()
     }
 
+    #[inline]
     fn slot_offset(&self, index: usize) -> Result<usize> {
         if index >= self.cell_count() {
             return Err(StorageError::Corrupt(format!(
@@ -291,6 +292,7 @@ impl<'a> SlottedPageRef<'a> {
     }
 
     /// Returns the raw payload slice of cell `index`.
+    #[inline]
     pub fn cell(&self, index: usize) -> Result<&'a [u8]> {
         let off = self.slot_offset(index)?;
         if off + CELL_LEN_SIZE > self.data.len() {

@@ -54,12 +54,57 @@ pub fn crc32c_update(prev: u32, bytes: &[u8]) -> u32 {
     crc32c_slice_by_8(prev, bytes)
 }
 
+// Three independent CRC chains fit the body of a 4 KiB page. Advancing
+// the raw state by a lane of zeros is linear over XOR, so we can join
+// the chains with four byte lookups per lane.
+#[cfg(target_arch = "x86_64")]
+const LANE: usize = 1360;
+
+#[cfg(target_arch = "x86_64")]
+fn advance_lane(state: u64) -> u64 {
+    static SKIP: [[u32; 256]; 4] = {
+        let mut table = [[0u32; 256]; 4];
+        let mut bit = 0;
+        while bit < 32 {
+            let mut crc = 1u32 << bit;
+            let mut n = 0;
+            while n < LANE {
+                crc = (crc >> 8) ^ TABLES[0][crc as u8 as usize];
+                n += 1;
+            }
+            let row = &mut table[bit / 8];
+            let mask = 1 << (bit % 8);
+            let mut low = 0;
+            while low < mask {
+                row[mask + low] = row[low] ^ crc;
+                low += 1;
+            }
+            bit += 1;
+        }
+        table
+    };
+    let [a, b, c, d] = (state as u32).to_le_bytes();
+    u64::from(SKIP[0][a as usize] ^ SKIP[1][b as usize] ^ SKIP[2][c as usize] ^ SKIP[3][d as usize])
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
 unsafe fn crc32c_sse42(prev: u32, mut bytes: &[u8]) -> u32 {
     use core::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
 
     let mut crc = u64::from(!prev);
+    while let Some(block) = bytes.first_chunk::<{ 3 * LANE }>() {
+        let mut second = 0;
+        let mut third = 0;
+        for offset in (0..LANE).step_by(8) {
+            let word = |i: usize| u64::from_le_bytes(block[i..i + 8].try_into().unwrap());
+            crc = _mm_crc32_u64(crc, word(offset));
+            second = _mm_crc32_u64(second, word(LANE + offset));
+            third = _mm_crc32_u64(third, word(2 * LANE + offset));
+        }
+        crc = advance_lane(advance_lane(crc) ^ second) ^ third;
+        bytes = &bytes[block.len()..];
+    }
     while bytes.len() >= 32 {
         let a = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
         let b = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
@@ -130,8 +175,13 @@ mod tests {
         let part3 = crc32c_update(part2, b"paged storage");
         assert_eq!(full, part3);
 
-        let data: Vec<u8> = (0..4129).map(|i| (i * 131 + 17) as u8).collect();
-        for len in [0, 1, 7, 8, 9, 15, 16, 31, 32, 33, 64, 511, 4096, 4129] {
+        let data: Vec<u8> = (0..=16384)
+            .map(|i| (i * 131 + i / 129 + 17) as u8)
+            .collect();
+        for len in [
+            0, 1, 7, 8, 9, 15, 16, 31, 32, 33, 64, 511, 4079, 4080, 4081, 4096, 4129, 8159, 8160,
+            8161, 16384,
+        ] {
             let slice = &data[..len];
             let expected = crc32c_reference(0x1234_5678, slice);
             assert_eq!(crc32c_slice_by_8(0x1234_5678, slice), expected, "len={len}");
