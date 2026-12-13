@@ -6,6 +6,7 @@
 
 use crate::core::{
     changes::placed,
+    constraints::check_unique_index,
     db::FerrousDB,
     error_handling::FerrousDBError,
     index::{Index, IndexKey, IndexType, IndexedValue, Reader},
@@ -120,7 +121,8 @@ impl FerrousDB {
     }
 
     /// Creates an index under a name that is free. A second one on the same
-    /// would have nothing to add to the first, so it is refused.
+    /// would have nothing to add to the first, so it is refused, unless it is
+    /// unique and the first is not.
     fn add_index(&mut self, index_name: String, index: Index) -> Result<(), FerrousDBError> {
         let table = self.table(index.table_name())?;
         if index.keys().is_empty() {
@@ -139,10 +141,13 @@ impl FerrousDB {
         let mut index = index.emptied();
         // Before anything else is told of it.
         Reader::of(&index, table)?;
-        let is_same =
-            |other: &Index| other.keys() == index.keys() && other.condition() == index.condition();
+        let is_enough = |other: &Index| {
+            other.keys() == index.keys()
+                && other.condition() == index.condition()
+                && (other.is_unique() || !index.is_unique())
+        };
         let existing = indexes_of(self, index.table_name())
-            .find(|(_, other)| is_same(other))
+            .find(|(_, other)| is_enough(other))
             .map(|(name, _)| name);
         if let Some(existing) = existing {
             return Err(FerrousDBError::ParseError(match index.column_name() {
@@ -158,6 +163,7 @@ impl FerrousDB {
             }));
         }
         placed(&index_name, index.try_rebuild(table))?;
+        check_unique_index(&index_name, &index)?;
         self.indexes.insert(index_name, index);
         Ok(())
     }

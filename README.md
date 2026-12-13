@@ -118,12 +118,18 @@ SQLite in WAL mode is not in the GIF nor in what the command prints. Measured ap
 AMD Ryzen 5 5600G:
 
 - With `synchronous = FULL`, which promises the same as FerrousDB, its single-row writes take
-  a third of the time they take with the rollback journal, and FerrousDB's take 0.6× of that.
-  SQLite is faster in one of the eleven operations, at one size: the rows of an indexed
-  value at 10,000 orders, 12.5 µs to FerrousDB's 15.5.
+  a third of the time they take with the rollback journal, and FerrousDB's take half of that,
+  about 250 µs. FerrousDB is faster in the eleven operations at the three sizes. The two are
+  closest in the rows of an indexed value at 10,000 and 100,000 orders, about 0.85×.
 - With `synchronous = NORMAL` it does not wait for the disk at each commit, and the last ones
-  may be lost if the power fails. Its single-row writes are then 8 to 12 times faster than
-  FerrousDB's, which always wait.
+  may be lost if the power fails. With `SyncMode::Normal` FerrousDB does not wait either, and
+  is again faster in the eleven operations at the three sizes: a single-row write takes 11 to
+  20 µs, and SQLite's 15 to 26.
+
+These are medians of five runs, and a median leaves out the few commits that fill the log,
+which do wait for the disk. FerrousDB logs more pages for each row added or deleted, so it waits
+for longer there. Over 4,000 commits with `NORMAL`, the mean of an `INSERT` or a `DELETE` was
+1.1 to 1.9 times that of SQLite.
 
 To measure again, start the Benchmark workflow (`gh workflow run bench.yml`). Five machines
 of GitHub run the same program, and it opens a pull request with the times of the one in the
@@ -142,8 +148,8 @@ The GIFs are made with Remotion, in `docs/promo`, and need node, ffmpeg and Pill
 
 <!-- compat-summary:start -->
 The compatibility suite runs each of its statements in SQLite and in FerrousDB and
-compares the rows, the counts and the tables after each. It currently covers 759
-statements: 607 gave the same result and 12 more differed only in column names. 96 were
+compares the rows, the counts and the tables after each. It currently covers 784
+statements: 632 gave the same result and 12 more differed only in column names. 96 were
 refused: 38 used something FerrousDB does not support (100% with an actionable hint), and
 58 broke a rule FerrousDB is stricter about, such as storing text in an `INTEGER` column.
 37 gave another result, 7 ran in FerrousDB where SQLite refuses them, and 0 crashed.

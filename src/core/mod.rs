@@ -20,7 +20,7 @@ pub(crate) mod search;
 pub(crate) use engine::{
     cdc, changes, database, db, edits, encrypted, integrity, paged, paged_dml, transaction, undo,
 };
-pub(crate) use expr::{condition, dates, format, json, like, names, params, scalar};
+pub(crate) use expr::{condition, dates, format, json, known, like, names, params, scalar};
 pub(crate) use query::{
     advanced_sql, aggregate, executor, explain, filter, join, planner, prepared, stats, wanted,
 };

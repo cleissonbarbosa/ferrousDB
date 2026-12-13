@@ -5,10 +5,7 @@
 //! they become are those the parser only takes for values: it reads 'text' in
 //! quotes as a name where one is expected, but not these.
 
-use std::{
-    cell::RefCell,
-    sync::{Arc, OnceLock},
-};
+use std::sync::OnceLock;
 
 use sqlparser::{
     ast::{Expr, Value},
@@ -17,6 +14,7 @@ use sqlparser::{
 
 use crate::core::{
     error_handling::FerrousDBError,
+    known::Running,
     row::{hex, DataType, Real},
 };
 
@@ -385,56 +383,18 @@ impl Marks {
     }
 }
 
-/// A statement that is read once, while it runs: the texts it keeps, as of a
-/// `WHERE`, which have marks, and the values of its parameters.
-struct Bound {
-    texts: Arc<[String]>,
-    values: Vec<Option<DataType>>,
-}
-
-thread_local! {
-    /// The statements that are read once and are running on this thread, the
-    /// last one inside the others.
-    static RUNNING: RefCell<Vec<Bound>> = const { RefCell::new(Vec::new()) };
-}
-
-/// A statement that is read once, while it runs. When one of its `texts` is
-/// read in the meantime, it has the values in the place of their marks.
-pub(crate) struct Running(());
-
-impl Running {
-    pub(crate) fn with(texts: Arc<[String]>, values: Vec<Option<DataType>>) -> Running {
-        RUNNING.with(|running| running.borrow_mut().push(Bound { texts, values }));
-        Running(())
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        RUNNING.with(|running| running.borrow_mut().pop());
-    }
-}
-
 /// Puts the values of the statement that is running in the place of their
 /// marks among the `tokens` of `sql`, if `sql` is one of its texts: as tokens
 /// of values, as [`bind`] does. What any other text has, such as the values of
 /// a row that a trigger is given, is left as it is.
 pub(crate) fn fill_marks(sql: &str, tokens: &mut [TokenWithLocation]) {
-    RUNNING.with(|running| {
-        let running = running.borrow();
-        let Some(bound) = running.last() else {
-            return;
-        };
-        if !bound.texts.iter().any(|text| text == sql) {
-            return;
-        }
+    Running::values_for(sql, |values| {
         for TokenWithLocation { token, .. } in tokens {
             let Token::HexStringLiteral(digits) = token else {
                 continue;
             };
             let number = Marks::number_in_digits(digits);
-            let value = number.and_then(|number| bound.values.get(number.checked_sub(1)?));
-            if let Some(value) = value {
+            if let Some(value) = number.and_then(|number| values.get(number.checked_sub(1)?)) {
                 *token = token_of(value.as_ref());
             }
         }

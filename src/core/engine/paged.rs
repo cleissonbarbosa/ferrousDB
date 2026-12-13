@@ -26,6 +26,7 @@ use ferrous_storage::{
 use crate::core::{
     condition::Quick,
     db::FerrousDB,
+    defaults::Defaults,
     engine::places::Places,
     error_handling::FerrousDBError,
     generated::Generated,
@@ -687,6 +688,10 @@ impl PagedWriteTx {
         dispatch_tx!(self, tx => tx.commit()).map_err(Into::into)
     }
 
+    pub(crate) fn change_counter_after_commit(&self) -> Result<u32, FerrousDBError> {
+        dispatch_tx!(self, tx => Ok(tx.change_counter_after_commit()?))
+    }
+
     pub(crate) fn rollback(self) {
         dispatch_tx!(self, tx => tx.rollback());
     }
@@ -865,35 +870,80 @@ pub struct SchemaSnapshot {
 // Internal Catalog State (persisted on Page 1 via SystemCatalog)
 // ===========================================================================
 
+/// What the catalog has of a table. Who copies it to change its rows shares
+/// what only a change of the schema changes, which is in the [`TableDef`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TableMeta {
-    pub(crate) object_id: u64,
-    pub(crate) name: String,
+    pub(crate) def: Arc<TableDef>,
     pub(crate) root_page: PageId,
     pub(crate) next_id: i64,
     pub(crate) row_count: u64,
-    pub(crate) schema: Vec<ColumnSchema>,
-    pub(crate) constraints: Vec<TableConstraint>,
+    /// Whether what the catalog has of it changed.
     pub(crate) dirty: bool,
-    /// See [`TableMeta::shell`]. Whatever changes `schema` or `constraints`
-    /// has to empty it.
-    pub(crate) shell: Shell,
+    /// Whether rows of it were changed where they are, which the catalog does
+    /// not tell.
+    pub(crate) rows_changed: bool,
 }
 
-/// The table of a [`TableMeta`] without its rows, once it was asked for.
-#[derive(Clone, Default)]
-pub(crate) struct Shell(OnceLock<Arc<Table>>);
+#[derive(Debug, PartialEq)]
+pub(crate) struct TableDef {
+    pub(crate) object_id: u64,
+    pub(crate) name: String,
+    pub(crate) schema: Vec<ColumnSchema>,
+    pub(crate) constraints: Vec<TableConstraint>,
+    /// See [`TableMeta::shell`].
+    pub(crate) shell: Made<Arc<Table>>,
+    /// The columns and the constraints as the catalog stores them.
+    pub(crate) stored: Made<Vec<u8>>,
+    /// See [`TableMeta::defaults`].
+    pub(crate) defaults: Made<Arc<Defaults>>,
+    /// See [`TableMeta::generated`].
+    pub(crate) generated: Made<Arc<Generated>>,
+    /// See [`TableMeta::has_other_ids`].
+    pub(crate) other_ids: Made<()>,
+}
 
-/// It says nothing that the rest of a [`TableMeta`] does not say.
-impl PartialEq for Shell {
-    fn eq(&self, _: &Shell) -> bool {
+impl std::ops::Deref for TableMeta {
+    type Target = TableDef;
+
+    fn deref(&self) -> &TableDef {
+        &self.def
+    }
+}
+
+/// What is made of the rest of what it is in, when it is first asked for. It
+/// says nothing that the rest does not say.
+pub(crate) struct Made<T>(OnceLock<T>);
+
+impl<T> Made<Arc<T>> {
+    /// What was made, or what `make` makes now. An error is not kept.
+    fn or_make(
+        &self,
+        make: impl FnOnce() -> Result<T, FerrousDBError>,
+    ) -> Result<Arc<T>, FerrousDBError> {
+        if let Some(made) = self.0.get() {
+            return Ok(Arc::clone(made));
+        }
+        let made = Arc::new(make()?);
+        Ok(Arc::clone(self.0.get_or_init(|| made)))
+    }
+}
+
+impl<T> Default for Made<T> {
+    fn default() -> Self {
+        Made(OnceLock::new())
+    }
+}
+
+impl<T> PartialEq for Made<T> {
+    fn eq(&self, _: &Self) -> bool {
         true
     }
 }
 
-impl std::fmt::Debug for Shell {
+impl<T> std::fmt::Debug for Made<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Shell")
+        f.write_str("Made")
     }
 }
 
@@ -901,8 +951,8 @@ impl TableMeta {
     pub(crate) fn to_schema(&self) -> TableSchema {
         TableSchema {
             name: self.name.clone(),
-            columns: self.schema.clone(),
-            constraints: self.constraints.clone(),
+            columns: self.schema.to_vec(),
+            constraints: self.constraints.to_vec(),
             row_count: self.row_count,
             next_id: self.next_id,
         }
@@ -911,8 +961,8 @@ impl TableMeta {
     /// Creates an empty `Table` shell (schema + constraints, zero rows) for
     /// reusing existing schema/binding/expression helpers.
     pub(crate) fn empty_table(&self) -> Table {
-        let mut t = Table::new(self.name.clone(), self.schema.clone());
-        t.constraints.clone_from(&self.constraints);
+        let mut t = Table::new(self.name.clone(), self.schema.to_vec());
+        t.constraints = self.constraints.to_vec();
         t.next_id = self.next_id;
         t
     }
@@ -922,15 +972,27 @@ impl TableMeta {
     /// [`TableMeta::empty_table`] copies the schema each time, so its
     /// `next_id` is not kept up: nothing that takes it reads that.
     pub(crate) fn shell(&self) -> &Arc<Table> {
-        let shell = self.shell.0.get_or_init(|| Arc::new(self.empty_table()));
-        debug_assert!(
-            shell.name == self.name
-                && shell.schema == self.schema
-                && shell.constraints == self.constraints,
-            "the schema of '{}' changed after its shell was made",
-            self.name
-        );
-        shell
+        self.shell.0.get_or_init(|| Arc::new(self.empty_table()))
+    }
+
+    /// What the columns get that a row is not given, read once.
+    pub(crate) fn defaults(&self) -> Result<Arc<Defaults>, FerrousDBError> {
+        self.defaults.or_make(|| Defaults::of(self.shell()))
+    }
+
+    /// Whether a row was found that does not have its key for id, so that
+    /// looking there first for another is not worth it.
+    pub(crate) fn has_other_ids(&self) -> bool {
+        self.other_ids.0.get().is_some()
+    }
+
+    pub(crate) fn found_other_ids(&self) {
+        let _ = self.other_ids.0.set(());
+    }
+
+    /// The columns that are computed from the others, read once.
+    pub(crate) fn generated(&self) -> Result<Arc<Generated>, FerrousDBError> {
+        self.generated.or_make(|| Generated::of(self.shell()))
     }
 
     pub(crate) fn position(&self, column: &str) -> Option<usize> {
@@ -963,20 +1025,36 @@ impl TableMeta {
     }
 }
 
+/// What the catalog has of an index, shared as a [`TableMeta`] is.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct IndexMeta {
+    pub(crate) def: Arc<IndexDef>,
+    pub(crate) root_page: PageId,
+    pub(crate) entry_count: u64,
+    pub(crate) dirty: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct IndexDef {
     pub(crate) object_id: u64,
     pub(crate) name: String,
     pub(crate) table_name: String,
-    pub(crate) root_page: PageId,
     pub(crate) keys: Vec<IndexKey>,
     pub(crate) condition: Option<String>,
     pub(crate) index_type: IndexType,
     pub(crate) is_internal_key: bool,
     pub(crate) unique: bool,
     pub(crate) key_columns: Vec<usize>,
-    pub(crate) entry_count: u64,
-    pub(crate) dirty: bool,
+    /// See [`IndexMeta::reader`].
+    pub(crate) reader: Made<(Arc<Table>, Arc<IndexReader>)>,
+}
+
+impl std::ops::Deref for IndexMeta {
+    type Target = IndexDef;
+
+    fn deref(&self) -> &IndexDef {
+        &self.def
+    }
 }
 
 impl IndexMeta {
@@ -1034,13 +1112,32 @@ impl IndexMeta {
         !self.is_internal_key || left.all(|&column| table.is_never_null(column))
     }
 
+    /// What tells where the rows of `table`, which the index is on, go in it.
+    /// It is made once for a table that stays the same.
+    pub(crate) fn reader(&self, table: &Arc<Table>) -> Result<Arc<IndexReader>, FerrousDBError> {
+        if let Some((of, reader)) = self.reader.0.get() {
+            if Arc::ptr_eq(of, table) {
+                return Ok(Arc::clone(reader));
+            }
+        }
+        let reader = IndexReader::of_keys(&self.keys, self.condition.as_deref(), table)?;
+        let reader = Arc::new(reader);
+        let made = (Arc::clone(table), Arc::clone(&reader));
+        let _ = self.reader.0.set(made);
+        Ok(reader)
+    }
+
     pub(crate) fn empty_index(&self) -> Index {
-        Index::on(
+        let index = Index::on(
             self.table_name.clone(),
             self.keys.clone(),
             self.condition.clone(),
             self.index_type,
-        )
+        );
+        match self.unique {
+            true => index.unique(),
+            false => index,
+        }
     }
 }
 
@@ -1066,10 +1163,10 @@ pub(crate) struct CatalogState {
     pub(crate) indexes: Places<String, IndexMeta>,
     /// Derived internal key indexes (`PRIMARY KEY` and `UNIQUE`) keyed by `object_id`.
     pub(crate) key_indexes: Places<u64, IndexMeta>,
-    pub(crate) views: HashMap<String, ViewMeta>,
-    pub(crate) triggers: HashMap<String, TriggerMeta>,
+    pub(crate) views: Places<String, ViewMeta>,
+    pub(crate) triggers: Places<String, TriggerMeta>,
     /// Persisted column/table statistics populated by `ANALYZE`.
-    pub(crate) stats: HashMap<String, TableStats>,
+    pub(crate) stats: Places<String, TableStats>,
     /// Persisted full-text inverted indexes (`CREATE FULLTEXT INDEX`).
     pub(crate) fts_indexes: HashMap<String, crate::core::fts::FullTextIndexMeta>,
     /// Persisted HNSW vector indexes (`CREATE VECTOR INDEX`).
@@ -1086,7 +1183,7 @@ pub(crate) struct CatalogState {
 /// where the trees of its tables and indexes start and how much they hold.
 /// Taking it and putting it back copies no schema.
 pub(crate) struct CatalogMarks {
-    tables: Vec<(u64, PageId, i64, u64, bool)>,
+    tables: Vec<(u64, PageId, i64, u64, bool, bool)>,
     indexes: Vec<(u64, PageId, u64, bool)>,
     key_indexes: Vec<(u64, PageId, u64, bool)>,
 }
@@ -1118,6 +1215,7 @@ impl CatalogState {
                         table.next_id,
                         table.row_count,
                         table.dirty,
+                        table.rows_changed,
                     )
                 })
                 .collect(),
@@ -1137,16 +1235,17 @@ impl CatalogState {
                 .values()
                 .zip(&marks.tables)
                 .all(|(table, mark)| table.object_id == mark.0);
-        for (at, table) in self.tables.values_mut().enumerate() {
+        for (at, table) in self.tables.those_mut(|_| true).enumerate() {
             let mark = match in_order {
                 true => marks.tables.get(at),
                 false => marks.tables.iter().find(|mark| mark.0 == table.object_id),
             };
-            if let Some(&(_, root_page, next_id, row_count, dirty)) = mark {
+            if let Some(&(_, root_page, next_id, row_count, dirty, rows_changed)) = mark {
                 table.root_page = root_page;
                 table.next_id = next_id;
                 table.row_count = row_count;
                 table.dirty = dirty;
+                table.rows_changed = rows_changed;
             }
         }
         let put_back = |indexes: &mut dyn Iterator<Item = &mut IndexMeta>,
@@ -1163,8 +1262,11 @@ impl CatalogState {
                 }
             }
         };
-        put_back(&mut self.indexes.values_mut(), &marks.indexes);
-        put_back(&mut self.key_indexes.values_mut(), &marks.key_indexes);
+        put_back(&mut self.indexes.those_mut(|_| true), &marks.indexes);
+        put_back(
+            &mut self.key_indexes.those_mut(|_| true),
+            &marks.key_indexes,
+        );
     }
 
     pub(crate) fn load<R: PageReader>(reader: &R) -> Result<Self, FerrousDBError> {
@@ -1223,41 +1325,32 @@ impl CatalogState {
             tx.catalog_delete(oid)?;
         }
         let mut entries: Vec<CatalogEntry> = Vec::new();
-        for table in self.tables.values_mut() {
+        for table in (self.tables).those_mut(|table| table.dirty || table.rows_changed) {
             if table.dirty {
                 entries.push(encode_table_meta(table));
-                table.dirty = false;
             }
+            table.dirty = false;
+            table.rows_changed = false;
         }
-        for idx in self.indexes.values_mut() {
-            if idx.dirty {
-                entries.push(encode_index_meta(idx));
-                idx.dirty = false;
-            }
+        for idx in self.indexes.those_mut(|idx| idx.dirty) {
+            entries.push(encode_index_meta(idx));
+            idx.dirty = false;
         }
-        for kidx in self.key_indexes.values_mut() {
-            if kidx.dirty {
-                entries.push(encode_index_meta(kidx));
-                kidx.dirty = false;
-            }
+        for kidx in self.key_indexes.those_mut(|kidx| kidx.dirty) {
+            entries.push(encode_index_meta(kidx));
+            kidx.dirty = false;
         }
-        for view in self.views.values_mut() {
-            if view.dirty {
-                entries.push(encode_view_meta(view));
-                view.dirty = false;
-            }
+        for view in self.views.those_mut(|view| view.dirty) {
+            entries.push(encode_view_meta(view));
+            view.dirty = false;
         }
-        for trig in self.triggers.values_mut() {
-            if trig.dirty {
-                entries.push(encode_trigger_meta(trig));
-                trig.dirty = false;
-            }
+        for trig in self.triggers.those_mut(|trig| trig.dirty) {
+            entries.push(encode_trigger_meta(trig));
+            trig.dirty = false;
         }
-        for st in self.stats.values_mut() {
-            if st.dirty {
-                entries.push(encode_stats_entry(st));
-                st.dirty = false;
-            }
+        for st in self.stats.those_mut(|st| st.dirty) {
+            entries.push(encode_stats_entry(st));
+            st.dirty = false;
         }
         for fts in self.fts_indexes.values_mut() {
             if fts.dirty {
@@ -1414,6 +1507,34 @@ impl CatalogState {
             .collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// Where the key indexes of `table_name` are in `key_indexes`, in the order
+    /// of their object ids.
+    pub(crate) fn key_index_places_of(&self, table_name: &str) -> Vec<usize> {
+        let all = self.key_indexes.values().enumerate();
+        let of_table = all.filter(|(_, index)| index.table_name == table_name);
+        let mut found: Vec<usize> = of_table.map(|(at, _)| at).collect();
+        found.sort_unstable_by_key(|&at| self.key_indexes.at(at).map(|index| index.object_id));
+        found
+    }
+
+    /// Where each named index of a table is in `indexes`, with what tells where
+    /// a row goes in it, in the order of their names. `shell` is
+    /// [`TableMeta::shell`].
+    pub(crate) fn named_readers_of(
+        &self,
+        table_name: &str,
+        shell: &Arc<Table>,
+    ) -> Vec<(usize, Arc<IndexReader>)> {
+        let all = self.indexes.values().enumerate();
+        let of_table = all.filter(|(_, index)| index.table_name == table_name);
+        let mut found: Vec<(usize, Arc<IndexReader>)> = of_table
+            .filter_map(|(at, index)| Some((at, index.reader(shell).ok()?)))
+            .collect();
+        let name = |at: usize| self.indexes.at(at).map(|index| index.name.as_str());
+        found.sort_unstable_by(|(left, _), (right, _)| name(*left).cmp(&name(*right)));
+        found
     }
 
     /// All named index names for `table_name`.
@@ -1875,10 +1996,28 @@ pub(crate) fn index_find_eq<R: PageReader>(
     root: PageId,
     value: &DataType,
 ) -> Result<Vec<RowId>, FerrousDBError> {
+    index_find_eq_up_to(reader, root, value, usize::MAX)
+}
+
+/// [`index_find_eq`], of at most `limit` rows.
+pub(crate) fn index_find_eq_up_to<R: PageReader>(
+    reader: &R,
+    root: PageId,
+    value: &DataType,
+    limit: usize,
+) -> Result<Vec<RowId>, FerrousDBError> {
     let sv = to_storage_value(Some(value));
+    // The two ends of what one short value has are made without a place of
+    // their own.
+    let low = StackKeyBuf::try_encode_single_entry(&sv, false, i64::MIN);
+    let high = StackKeyBuf::try_encode_single_entry(&sv, false, i64::MAX);
+    if let (Some(low), Some(high)) = (low, high) {
+        let (low, high) = (Some(low.as_slice()), Some(high.as_slice()));
+        return index_scan_raw_range(reader, root, low, high, false, limit);
+    }
     let low = encode_index_prefix_low(&[(&sv, false)]);
     let high = encode_index_prefix_high(&[(&sv, false)]);
-    index_scan_raw_range(reader, root, Some(&low), Some(&high), false, usize::MAX)
+    index_scan_raw_range(reader, root, Some(&low), Some(&high), false, limit)
 }
 
 /// Returns whether any row (optionally excluding `except_row_id`) matches `place`
@@ -2038,13 +2177,7 @@ pub(crate) fn index_scan_raw_range<R: PageReader>(
 }
 
 pub(crate) fn place_has_no_nulls(place: &Place) -> bool {
-    match place {
-        Place::One(_) => true,
-        Place::Several(fields) => fields.iter().all(|f| match f {
-            Field::Ascending(v) => v.is_some(),
-            Field::Descending(r) => r.0.is_some(),
-        }),
-    }
+    !place.has_null()
 }
 
 /// Rebuilds an `IndexBTree` from scratch by streaming all rows of `table`.
@@ -2123,7 +2256,7 @@ pub(crate) fn create_key_indexes_for_table(
             add(vec![at]);
         }
     }
-    for tc in &table.constraints {
+    for tc in table.constraints.iter() {
         if let TableRule::Unique(names) | TableRule::PrimaryKey(names) = &tc.rule {
             if let Some(cols) = names
                 .iter()
@@ -2148,16 +2281,19 @@ pub(crate) fn create_key_indexes_for_table(
             .map(|&c| table.schema[c].name.as_str())
             .collect();
         out.push(IndexMeta {
-            object_id: oid,
-            name: format!("__key_{}_{}", table.name, col_names.join("_")),
-            table_name: table.name.clone(),
+            def: Arc::new(IndexDef {
+                object_id: oid,
+                name: format!("__key_{}_{}", table.name, col_names.join("_")),
+                table_name: table.name.clone(),
+                keys,
+                condition: None,
+                index_type: IndexType::BTree,
+                is_internal_key: true,
+                unique: true,
+                key_columns: cols,
+                reader: Made::default(),
+            }),
             root_page,
-            keys,
-            condition: None,
-            index_type: IndexType::BTree,
-            is_internal_key: true,
-            unique: true,
-            key_columns: cols,
             entry_count: 0,
             dirty: true,
         });
@@ -2270,11 +2406,26 @@ fn get_reference(buf: &[u8], cur: &mut usize) -> Result<Reference, FerrousDBErro
 }
 
 fn encode_table_meta(meta: &TableMeta) -> CatalogEntry {
-    let mut out = Vec::with_capacity(128);
+    let stored = meta.stored.0.get_or_init(|| encode_table_def(&meta.def));
+    let mut out = Vec::with_capacity(20 + stored.len());
     put_uvarint(&mut out, zigzag_encode(meta.next_id));
     put_uvarint(&mut out, meta.row_count);
+    out.extend_from_slice(stored);
+    CatalogEntry {
+        object_id: meta.object_id,
+        kind: CatalogKind::Table,
+        name: meta.name.clone(),
+        root_page: meta.root_page,
+        meta_blob: out,
+    }
+}
+
+/// The columns and the constraints of a table, as its entry of the catalog
+/// ends.
+fn encode_table_def(meta: &TableDef) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
     put_uvarint(&mut out, meta.schema.len() as u64);
-    for col in &meta.schema {
+    for col in meta.schema.iter() {
         put_str(&mut out, &col.name);
         put_str(
             &mut out,
@@ -2317,7 +2468,7 @@ fn encode_table_meta(meta: &TableMeta) -> CatalogEntry {
         }
     }
     put_uvarint(&mut out, meta.constraints.len() as u64);
-    for tc in &meta.constraints {
+    for tc in meta.constraints.iter() {
         put_str(&mut out, tc.name.as_deref().unwrap_or_default());
         match &tc.rule {
             TableRule::Unique(cols) => {
@@ -2345,13 +2496,7 @@ fn encode_table_meta(meta: &TableMeta) -> CatalogEntry {
             }
         }
     }
-    CatalogEntry {
-        object_id: meta.object_id,
-        kind: CatalogKind::Table,
-        name: meta.name.clone(),
-        root_page: meta.root_page,
-        meta_blob: out,
-    }
+    out
 }
 
 fn decode_table_meta(entry: CatalogEntry) -> Result<TableMeta, FerrousDBError> {
@@ -2447,15 +2592,22 @@ fn decode_table_meta(entry: CatalogEntry) -> Result<TableMeta, FerrousDBError> {
         constraints.push(TableConstraint { name, rule });
     }
     Ok(TableMeta {
-        object_id: entry.object_id,
-        name: entry.name,
+        def: Arc::new(TableDef {
+            object_id: entry.object_id,
+            name: entry.name,
+            schema,
+            constraints,
+            shell: Made::default(),
+            stored: Made::default(),
+            defaults: Made::default(),
+            generated: Made::default(),
+            other_ids: Made::default(),
+        }),
         root_page: entry.root_page,
         next_id,
         row_count,
-        schema,
-        constraints,
         dirty: false,
-        shell: Shell::default(),
+        rows_changed: false,
     })
 }
 
@@ -2530,16 +2682,19 @@ fn decode_index_meta(entry: CatalogEntry) -> Result<IndexMeta, FerrousDBError> {
     let cond = get_str(b, &mut cur)?;
     let condition = (!cond.is_empty()).then_some(cond);
     Ok(IndexMeta {
-        object_id: entry.object_id,
-        name: entry.name,
-        table_name,
+        def: Arc::new(IndexDef {
+            object_id: entry.object_id,
+            name: entry.name,
+            table_name,
+            keys,
+            condition,
+            index_type,
+            is_internal_key,
+            unique,
+            key_columns,
+            reader: Made::default(),
+        }),
         root_page: entry.root_page,
-        keys,
-        condition,
-        index_type,
-        is_internal_key,
-        unique,
-        key_columns,
         entry_count,
         dirty: false,
     })
@@ -2707,15 +2862,22 @@ pub(crate) fn encode_ferrous_db_v2(db: &FerrousDB) -> Result<Vec<u8>, FerrousDBE
             tx.table_put(&mut root_page, row.id, &encoded)?;
         }
         let meta = TableMeta {
-            object_id: oid,
-            name: name.to_string(),
+            def: Arc::new(TableDef {
+                object_id: oid,
+                name: name.to_string(),
+                schema: table.schema.clone(),
+                constraints: table.constraints.clone(),
+                shell: Made::default(),
+                stored: Made::default(),
+                defaults: Made::default(),
+                generated: Made::default(),
+                other_ids: Made::default(),
+            }),
             root_page,
             next_id: table.next_id,
             row_count: table.rows.len() as u64,
-            schema: table.schema.clone(),
-            constraints: table.constraints.clone(),
             dirty: true,
-            shell: Shell::default(),
+            rows_changed: false,
         };
         let mut kidxs = create_key_indexes_for_table(&mut tx, &meta)?;
         for kidx in &mut kidxs {
@@ -2752,16 +2914,19 @@ pub(crate) fn encode_ferrous_db_v2(db: &FerrousDB) -> Result<Vec<u8>, FerrousDBE
             }
         }
         let meta = IndexMeta {
-            object_id: oid,
-            name: name.to_string(),
-            table_name: idx.table_name().to_string(),
+            def: Arc::new(IndexDef {
+                object_id: oid,
+                name: name.to_string(),
+                table_name: idx.table_name().to_string(),
+                index_type: *idx.index_type(),
+                keys: idx.keys().to_vec(),
+                condition: idx.condition().map(ToString::to_string),
+                is_internal_key: false,
+                unique: idx.is_unique(),
+                key_columns: Vec::new(),
+                reader: Made::default(),
+            }),
             root_page,
-            index_type: *idx.index_type(),
-            keys: idx.keys().to_vec(),
-            condition: idx.condition().map(ToString::to_string),
-            is_internal_key: false,
-            unique: false,
-            key_columns: Vec::new(),
             entry_count,
             dirty: true,
         };
@@ -2906,22 +3071,29 @@ mod tests {
         let t_oid = tx.next_object_id();
         let t_root = tx.create_table_tree().unwrap();
         let mut table = TableMeta {
-            object_id: t_oid,
-            name: "items".into(),
+            def: Arc::new(TableDef {
+                object_id: t_oid,
+                name: "items".into(),
+                schema: vec![
+                    ColumnSchema::with_constraints(
+                        "id".into(),
+                        "INTEGER".into(),
+                        vec![Constraint::PrimaryKey],
+                    ),
+                    ColumnSchema::new("name".into(), "TEXT".into()),
+                ],
+                constraints: Vec::new(),
+                shell: Made::default(),
+                stored: Made::default(),
+                defaults: Made::default(),
+                generated: Made::default(),
+                other_ids: Made::default(),
+            }),
             root_page: t_root,
             next_id: 1,
             row_count: 0,
-            schema: vec![
-                ColumnSchema::with_constraints(
-                    "id".into(),
-                    "INTEGER".into(),
-                    vec![Constraint::PrimaryKey],
-                ),
-                ColumnSchema::new("name".into(), "TEXT".into()),
-            ],
-            constraints: Vec::new(),
             dirty: true,
-            shell: Shell::default(),
+            rows_changed: false,
         };
         let mut kidxs = create_key_indexes_for_table(&mut tx, &table).unwrap();
         let mut pk_idx = kidxs.pop().unwrap();

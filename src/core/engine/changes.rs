@@ -77,6 +77,8 @@ pub(crate) struct PlannedUpdate {
 #[derive(Default)]
 pub(crate) struct Done {
     written: Vec<Written>,
+    /// Those that whoever wrote them checks in another way.
+    checked_apart: Vec<Written>,
     /// The values that rows had in columns that foreign keys point to, by
     /// table and column, and have no longer.
     lost: BTreeMap<(String, String), HashSet<DataType>>,
@@ -396,7 +398,9 @@ impl Attempt<'_> {
     }
 
     /// Changes the rows of a table whose foreign key in `column` was one of the
-    /// keys that were moved.
+    /// keys that were moved, also when another row has that key now. One that
+    /// was given its key by this statement, or followed another to it, is where
+    /// it should be already if there is such a key.
     fn follow_one(
         &mut self,
         table_name: &str,
@@ -411,12 +415,20 @@ impl Attempt<'_> {
         };
         let generated = Generated::of(table)?;
         let computed = generated.following(&[at], &[]);
+        let given = done.given(table_name, at);
+        let parent = self.db.table(&moved.table)?;
         let mut positions = Vec::new();
         let mut rows = Vec::new();
         for (position, row) in table.rows.iter().enumerate() {
-            let Some(new) = row.get(at).and_then(|key| moved.keys.get(key)) else {
+            let Some(old) = row.get(at) else {
                 continue;
             };
+            let Some(new) = moved.keys.get(old) else {
+                continue;
+            };
+            if given.contains(&row.id) && has_key(parent, &moved.column, old) {
+                continue;
+            }
             let mut values = vec![(at, new.clone().filter(|_| !sets_null))];
             let mut made = Vec::with_capacity(computed.len());
             for one in &computed {
@@ -456,6 +468,7 @@ impl Attempt<'_> {
             let name = |at: &usize| table.schema[*at].name.as_str();
             let columns = written.columns.iter().map(name).collect();
             constraints::check_rows(tables, &written.table, &positions, &columns)?;
+            constraints::check_unique_indexes(table, &self.db.indexes, &positions)?;
         }
         for ((table, column), keys) in &done.lost {
             about(table);
@@ -480,10 +493,17 @@ impl Done {
         kept
     }
 
-    /// Forgets the last rows that were written, for whoever checks them in
+    /// Leaves the last rows that were written to whoever checks them in
     /// another way.
     pub(crate) fn forget_last_written(&mut self) {
-        self.written.pop();
+        self.checked_apart.extend(self.written.pop());
+    }
+
+    /// The rows of a table that were given a value in a column so far.
+    fn given(&self, table: &str, column: usize) -> HashSet<i64> {
+        let written = self.written.iter().chain(&self.checked_apart);
+        let written = written.filter(|one| one.table == table && one.columns.contains(&column));
+        written.flat_map(|one| one.ids.iter().copied()).collect()
     }
 
     /// It without what there is to check, for whoever did.
@@ -505,6 +525,17 @@ impl Done {
                 None
             }
         }
+    }
+}
+
+/// Whether a row has `value` in a column that foreign keys point to.
+fn has_key(table: &Table, column: &str, value: &DataType) -> bool {
+    let Some(at) = table.position(column) else {
+        return false;
+    };
+    match table.keys.on(&table.schema, &[at]) {
+        Some(key) => table.has_at(key.find(value), at, value),
+        None => table.rows.iter().any(|row| row.get(at) == Some(value)),
     }
 }
 

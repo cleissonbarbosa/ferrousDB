@@ -1631,8 +1631,12 @@ when that one gets another value in the column.
 
 - What follows is part of the statement: it is followed by others in turn, its constraints are
   checked, and if anything fails nothing changes. Rows that swap their keys take the rows that
-  point to them along. (SQLite applies the actions row by row, as it changes each row, also to
+  point to them along, and so do those of `UPDATE t SET id = id - 1`, where each takes the key
+  that another had. (SQLite applies the actions row by row, as it changes each row, also to
   the rows that the statement goes on to delete itself.)
+- A row is moved once, also where two foreign keys lead to it. One that the statement itself
+  points to a key, in a table that points to itself, stays there if there is such a key when
+  the statement has made its changes: `UPDATE t SET id = id - 1, up = up - 1` is what it says.
 - Only the rows the statement names are counted in its message.
 - `SET DEFAULT` is refused. The foreign key of a generated column can only have
   `ON DELETE CASCADE`.
@@ -1866,7 +1870,8 @@ t_a_b on t (a, b)
 - Without a name the index is called `<table>_<column>`, with all its columns. One on an
   expression needs a name.
 - A table does not have two indexes on the same. A second `CREATE INDEX` on the same column
-  fails with `Column a of table 't' already has an index, 't_a'`.
+  fails with `Column a of table 't' already has an index, 't_a'`. A [unique one](#unique-indexes)
+  can be made where there is one that is not.
 - A row that an expression of an index has no value for is refused, as in a division by zero
   (`Index 'i' has no place for a row: 100 / 0 divides by zero`).
 - An index cannot name `rowid`, nor use `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `'now'`, `RANDOM` or `RANDOMBLOB`.
@@ -1900,9 +1905,64 @@ t_a_b on t (a, b)
   or aggregate, has no key or part of its `WHERE` that can fail, and has no index of another
   column for its `WHERE`.
 - Any other `WHERE` reads every row, such as `n <> 1`, `n = 1 OR m = 2` and `n + 0 = 1`. The
-  result is the same with and without an index. An index is not a constraint either.
+  result is the same with and without an index. Only a [unique index](#unique-indexes) is
+  also a constraint.
   [`EXPLAIN QUERY PLAN`](#explain-query-plan) tells which index a `SELECT` reads.
 - `DROP INDEX nope` fails with `Index on 'nope' not found`. The wording says "on" although the name given is the index's name.
+
+### Unique indexes
+
+```sql
+CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, team TEXT, active INTEGER);
+INSERT INTO users VALUES (1, 'ana@x.org', 'red', 1), (2, NULL, 'red', 0), (3, NULL, 'blue', 1);
+CREATE UNIQUE INDEX one_email ON users (LOWER(email));
+CREATE UNIQUE INDEX one_active ON users (team) WHERE active = 1;
+INSERT INTO users VALUES (4, 'ANA@x.org', NULL, 0);
+UPDATE users SET active = 1 WHERE id = 2;
+INSERT INTO users VALUES (5, NULL, 'red', 0);
+CREATE UNIQUE INDEX one_team ON users (team);
+SELECT sql FROM sqlite_schema WHERE type = 'index';
+```
+
+```text
+Table 'users' created successfully
+3 row(s) inserted into table 'users'
+Index 'one_email' created on users (LOWER(email))
+Index 'one_active' created on users (team) WHERE active = 1
+Error: Constraint violation: UNIQUE constraint failed: one_email
+Error: Constraint violation: UNIQUE constraint failed: one_active
+Data inserted into table 'users' successfully
+Error: Constraint violation: UNIQUE constraint failed: one_team
+sql
+---------------------------------------------------------------
+CREATE UNIQUE INDEX one_active ON users (team) WHERE active = 1
+CREATE UNIQUE INDEX one_email ON users (LOWER(email))
+(2 rows)
+```
+
+- With `UNIQUE`, a statement that would leave two rows with the same in the index fails, and
+  the error has the name of the index. It is checked after the statement has changed all its
+  rows, so `UPDATE t SET n = n + 1` is fine where each row takes the value of the next.
+- What is compared is all the keys of the index, with the value that each expression gives.
+  `DESC` and `USING HASH` make no difference. A row with a `NULL` in any of the keys repeats
+  no other.
+- With `WHERE`, only the rows that the condition is true for are compared. A row that comes to
+  follow it is compared then, as by the `UPDATE` above.
+- `CREATE UNIQUE INDEX` fails, and makes no index, where two rows already have the same. So
+  does an `ALTER TABLE` that would leave two that do, as when a column changes to a type in
+  which two values are the same.
+- `sqlite_schema` and `PRAGMA index_list` tell which indexes are unique.
+- Up to version 0.1.1-alpha.3, `FerrousDB`, the library's engine in memory, which the desktop
+  app uses, did not enforce them, and wrote them to the file as indexes that are not unique.
+  So in a file that it saved, an index made with `CREATE UNIQUE INDEX` may refuse nothing:
+  the file is opened, and nothing in it tells that the index was to be unique. `DROP INDEX`
+  and `CREATE UNIQUE INDEX` make it again, if no value repeats by then.
+- No statement leaves values that repeat in a unique index, but a program that changes
+  `FerrousDB::indexes` itself can. A file with one is opened, and all its rows are read.
+  `PRAGMA integrity_check` gives `RepeatedInIndex("name")`, and `check_integrity` in the
+  library also which rows. A row that repeats another cannot be changed, in any column, unless
+  the change ends the repeat, and `ALTER TABLE` of the table and `VACUUM` fail too. All are
+  accepted once the rows have different values, all but one are deleted, or the index is dropped.
 
 ## EXPLAIN QUERY PLAN
 

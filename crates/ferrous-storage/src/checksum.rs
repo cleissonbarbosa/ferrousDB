@@ -54,6 +54,44 @@ pub fn crc32c_update(prev: u32, bytes: &[u8]) -> u32 {
     crc32c_slice_by_8(prev, bytes)
 }
 
+/// What going over bytes that are the same does to the difference of two
+/// checksums: with it, two that go on over them are computed in one pass.
+///
+/// For each four bits of a difference, and for each value of them, what they
+/// become: the whole is the sum of its parts.
+#[derive(Debug, Clone)]
+pub(crate) struct Skip([[u32; 16]; 8]);
+
+impl Skip {
+    /// For `len` bytes.
+    pub(crate) fn over(mut len: usize) -> Self {
+        let mut skip = Self::of(|bits| bits);
+        let mut step = Self::of(|bits| (bits >> 8) ^ TABLES[0][bits as u8 as usize]);
+        while len > 0 {
+            if len & 1 == 1 {
+                skip = Self::of(|bits| step.apply(skip.apply(bits)));
+            }
+            step = Self::of(|bits| step.apply(step.apply(bits)));
+            len >>= 1;
+        }
+        skip
+    }
+
+    fn of(become_: impl Fn(u32) -> u32) -> Self {
+        Self(std::array::from_fn(|part| {
+            std::array::from_fn(|value| become_((value as u32) << (4 * part)))
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn apply(&self, bits: u32) -> u32 {
+        let each = self.0.iter().enumerate();
+        each.fold(0, |sum, (part, skipped)| {
+            sum ^ skipped[(bits >> (4 * part) & 15) as usize]
+        })
+    }
+}
+
 // Three independent CRC chains fit the body of a 4 KiB page. Advancing
 // the raw state by a lane of zeros is linear over XOR, so we can join
 // the chains with four byte lookups per lane.
@@ -165,6 +203,18 @@ mod tests {
     #[test]
     fn rfc3720_standard_vector() {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    }
+
+    #[test]
+    fn the_difference_of_two_checksums_goes_over_the_same_bytes() {
+        let data: Vec<u8> = (0..4129).map(|i| (i * 131 + i / 129 + 17) as u8).collect();
+        for len in [0, 1, 2, 15, 512, 4095, 4096, 4129] {
+            let skip = Skip::over(len);
+            for (a, b) in [(0, 0), (0, 1), (7, u32::MAX), (0x1234_5678, 0x9abc_def0)] {
+                let [one, other] = [a, b].map(|prev| crc32c_update(prev, &data[..len]));
+                assert_eq!(one ^ other, skip.apply(a ^ b), "{len} bytes");
+            }
+        }
     }
 
     #[test]

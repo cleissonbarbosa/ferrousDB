@@ -19,6 +19,12 @@ use crate::core::{
 /// what the column holds, as in the array `VARCHAR(10)[]` and in
 /// `INT(11) UNSIGNED`, so a type with anything there is not one of these.
 pub(crate) fn canonical_type(declared: &str) -> Option<&'static str> {
+    // As the catalog has nearly every one.
+    for stored in ["INTEGER", "TEXT", "REAL", "BLOB", "BOOLEAN"] {
+        if declared == stored {
+            return Some(stored);
+        }
+    }
     let declared = declared.trim();
     let base = match declared.split_once('(') {
         Some((base, length)) => match length.find(')') {

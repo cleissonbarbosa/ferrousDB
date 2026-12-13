@@ -14,7 +14,7 @@ use std::{
 use crate::core::{
     changes::{self, Done},
     clock,
-    constraints::check_rows,
+    constraints::{check_rows, check_unique_indexes},
     db::{fitted, fitted_row, FerrousDB},
     defaults::Defaults,
     error_handling::FerrousDBError,
@@ -211,7 +211,8 @@ impl Attempt<'_> {
         let columns = group.columns.iter().map(String::as_str).collect();
         let check = |rows: &[(usize, EditedRow)]| {
             let positions: Vec<usize> = rows.iter().map(|(position, _)| *position).collect();
-            check_rows(&self.db.tables, &group.table, &positions, &columns)
+            check_rows(&self.db.tables, &group.table, &positions, &columns)?;
+            check_unique_indexes(table, &self.db.indexes, &positions)
         };
         let error = match check(&rows) {
             Ok(()) => return Ok(()),

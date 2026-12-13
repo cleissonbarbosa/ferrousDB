@@ -277,7 +277,7 @@ pub fn decode_record(bytes: &[u8]) -> Result<Vec<StorageValue>> {
 
 const KEY_NULL: u8 = 0x00;
 const KEY_TEXT: u8 = 0x10;
-const KEY_INT: u8 = 0x20;
+pub(crate) const KEY_INT: u8 = 0x20;
 const KEY_BOOL: u8 = 0x30;
 const KEY_REAL: u8 = 0x40;
 const KEY_BLOB: u8 = 0x50;

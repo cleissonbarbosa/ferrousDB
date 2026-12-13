@@ -16,7 +16,7 @@
 //!   - [`PageKind::FreelistTrunk`]: linked list of recycled page IDs.
 
 use crate::{
-    checksum::{crc32c, crc32c_update},
+    checksum::{crc32c, crc32c_update, Skip},
     error::{Result, StorageError},
 };
 
@@ -27,7 +27,8 @@ pub const FORMAT_VERSION: u32 = 2;
 /// The flag of [`DbHeader::flags`] of a database whose leaves have short cells
 /// ([`SlottedPageRef::short_cells`]). One made before there were any does not
 /// have it, and never gets such a leaf: the version that made it still reads it.
-pub const SHORT_CELLS: u16 = 1;
+/// Bit 0 was of a first form of those cells, which no release has.
+pub const SHORT_CELLS: u16 = 2;
 /// Default page size in bytes (4 KiB).
 pub const DEFAULT_PAGE_SIZE: usize = 4096;
 /// Minimum valid page size.
@@ -39,6 +40,8 @@ pub const MAX_PAGE_SIZE: usize = 65536;
 pub const PAGE_HEADER_SIZE: usize = 16;
 /// Offset of the 4-byte CRC-32C field inside the common page header.
 const CHECKSUM_OFFSET: usize = 12;
+/// What [`DbHeader::encode`] writes of a page. The rest is zeros.
+const HEADER_SIZE: usize = 48;
 
 /// Unique 0-based page identifier within a database file.
 /// Page 0 is always the [`DbHeader`]; `0` also serves as a null pointer
@@ -97,7 +100,7 @@ impl DbHeader {
         buf[32..40].copy_from_slice(&self.next_object_id.to_le_bytes());
         buf[40..44].copy_from_slice(&self.change_counter.to_le_bytes());
         let crc = crc32c(&buf[0..44]);
-        buf[44..48].copy_from_slice(&crc.to_le_bytes());
+        buf[44..HEADER_SIZE].copy_from_slice(&crc.to_le_bytes());
     }
 
     /// Decodes and validates a Page 0 header buffer.
@@ -197,6 +200,56 @@ pub fn compute_page_checksum(page_id: PageId, data: &[u8]) -> u32 {
     crc = crc32c_update(crc, &[0u8; 4]);
     crc = crc32c_update(crc, &data[CHECKSUM_OFFSET + 4..]);
     crc
+}
+
+/// Goes on over pages whose checksums are known, with a checksum of something
+/// else that they are part of, and does not go over their bytes again.
+#[derive(Debug, Clone)]
+pub(crate) struct KnownPages {
+    whole: Skip,
+    /// From the checksum of a page on.
+    from_checksum: Skip,
+    /// What a header page has after the header, which is zeros.
+    after_header: Skip,
+}
+
+impl KnownPages {
+    pub(crate) fn of_size(page_size: usize) -> Self {
+        Self {
+            whole: Skip::over(page_size),
+            from_checksum: Skip::over(page_size - CHECKSUM_OFFSET),
+            after_header: Skip::over(page_size - HEADER_SIZE),
+        }
+    }
+
+    /// The difference of two checksums after both go on over the same page.
+    #[inline]
+    pub(crate) fn over(&self, difference: u32) -> u32 {
+        self.whole.apply(difference)
+    }
+
+    /// `crc32c_update(prev, data)`, where `data` is page `page_id` with its
+    /// checksum, as [`stamp_page_checksum`] leaves it and
+    /// [`verify_page_checksum`] checks it, or a header that
+    /// [`DbHeader::encode`] made.
+    #[inline]
+    pub(crate) fn update(&self, prev: u32, page_id: PageId, data: &[u8]) -> u32 {
+        let crc = if page_id == 0 {
+            // Zeros change a state as they change a difference.
+            !self
+                .after_header
+                .apply(!crc32c_update(prev, &data[..HEADER_SIZE]))
+        } else {
+            // The checksum of the page goes over its number first, and over
+            // zeros where the checksum is.
+            let stored = &data[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4];
+            let stored = u32::from_le_bytes(stored.try_into().expect("four bytes"));
+            let number = crc32c(&page_id.to_le_bytes());
+            stored ^ self.whole.apply(number ^ prev) ^ self.from_checksum.apply(stored)
+        };
+        debug_assert_eq!(crc, crc32c_update(prev, data), "page {page_id}");
+        crc
+    }
 }
 
 /// Writes the page CRC-32C into bytes `12..16` of `data`.

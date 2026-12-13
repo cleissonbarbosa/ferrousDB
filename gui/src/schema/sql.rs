@@ -31,7 +31,8 @@ pub fn indexes(definition: &Definition) -> Vec<String> {
     let plain = definition.indexes.iter();
     let plain = plain.map(|index| {
         let (name, column) = (&index.name, &index.column);
-        create_index(name, &definition.name, column, index.hash)
+        let table = &definition.name;
+        create_index(name, table, column, index.hash, index.unique)
     });
     let others = definition.other_indexes.iter();
     plain
@@ -87,18 +88,20 @@ fn new_indexes(draft: &Draft) -> impl Iterator<Item = String> + '_ {
                 &draft.name,
                 &column.name,
                 index.hash,
+                false,
             ))
         })
 }
 
-fn create_index(name: &str, table: &str, column: &str, hash: bool) -> String {
+fn create_index(name: &str, table: &str, column: &str, hash: bool, unique: bool) -> String {
     let name = match name {
         "" => String::new(),
         name => format!("{} ", sql_name(name)),
     };
     let method = if hash { "USING HASH " } else { "" };
+    let kind = if unique { "UNIQUE INDEX" } else { "INDEX" };
     format!(
-        "CREATE INDEX {name}ON {} {method}({});",
+        "CREATE {kind} {name}ON {} {method}({});",
         sql_name(table),
         sql_name(column)
     )
@@ -315,6 +318,25 @@ mod tests {
             "CREATE TABLE pessoas (id INT PRIMARY KEY, nome TEXT NOT NULL, idade INT CHECK (idade >= 0), cidade INT REFERENCES cidades (id), chefe INT REFERENCES pessoas (id))",
             "CREATE INDEX por_nome ON pessoas USING HASH (nome)",
         ])
+    }
+
+    #[test]
+    fn a_unique_index_is_written_as_one() {
+        let statements = [
+            "CREATE TABLE t (a INTEGER, b INTEGER);",
+            "CREATE UNIQUE INDEX um ON t (a);",
+            "CREATE UNIQUE INDEX outro ON t USING HASH (b);",
+            "CREATE UNIQUE INDEX par ON t (a, b DESC) WHERE b > 0;",
+        ];
+        let db = db(&statements);
+        let base = Definition::of(&db, "t").unwrap();
+        let mut written = indexes(&base);
+        written.sort();
+        let mut expected = statements[1..].to_vec();
+        expected.sort();
+        assert_eq!(written, expected);
+        // What is done to the table does not touch them.
+        assert!(changed(&db, "t", |_| {}).is_empty());
     }
 
     /// The statements for a change to a table.
@@ -784,6 +806,7 @@ mod tests {
                 name: String::new(),
                 column: draft.column(index.column).unwrap().name.clone(),
                 hash: index.hash,
+                unique: false,
             })
             .collect();
         described(&Definition {

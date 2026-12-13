@@ -70,10 +70,11 @@ pub trait VfsFile: Send + Sync + 'static {
         self.sync_all()
     }
 
-    /// Whether a sync takes much less where the file already had bytes than
-    /// where it grew, which the file system has to write down as well. Then a
-    /// log is worth making longer than it has to be.
-    fn syncs_faster_in_place(&self) -> bool {
+    /// Whether a write, and the sync of it, take much less where the file already
+    /// had bytes than where it grew, which the file system has to write down as
+    /// well. Then a log is worth making longer than it has to be, and leaving as
+    /// long as it is when it starts over.
+    fn faster_in_place(&self) -> bool {
         false
     }
 
@@ -132,8 +133,8 @@ impl VfsFile for DynVfsFile {
         self.0.sync_data()
     }
 
-    fn syncs_faster_in_place(&self) -> bool {
-        self.0.syncs_faster_in_place()
+    fn faster_in_place(&self) -> bool {
+        self.0.faster_in_place()
     }
 
     fn read_start(&self, buf: &mut [u8]) -> io::Result<usize> {
@@ -219,15 +220,54 @@ pub struct OsFile {
     file: File,
 }
 
+/// Opens a file so that reading it does not write down when it was last read,
+/// which Linux does, by default, for the first read after each write: a commit
+/// looks at the log before it writes there, and that was half of looking.
+///
+/// `None` where it cannot be done. Only who owns a file may ask for it.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64"
+    )
+))]
+fn open_without_access_time(options: &OpenOptions, path: &Path) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_NOATIME: i32 = 0o1_000_000;
+    options.clone().custom_flags(O_NOATIME).open(path).ok()
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64"
+    )
+)))]
+fn open_without_access_time(_: &OpenOptions, _: &Path) -> Option<File> {
+    None
+}
+
 impl Vfs for OsVfs {
     type File = OsFile;
 
     fn open(&self, path: &Path, flags: OpenFlags) -> io::Result<Self::File> {
-        let file = OpenOptions::new()
+        let mut options = OpenOptions::new();
+        options
             .read(flags.read)
             .write(flags.write)
-            .create(flags.create)
-            .open(path)?;
+            .create(flags.create);
+        if let Some(file) = open_without_access_time(&options, path) {
+            return Ok(OsFile { file });
+        }
+        let file = options.open(path)?;
         Ok(OsFile { file })
     }
 
@@ -347,8 +387,8 @@ impl VfsFile for OsFile {
         self.file.sync_data()
     }
 
-    /// On ext4, half the time.
-    fn syncs_faster_in_place(&self) -> bool {
+    /// On ext4, half the time of a sync, and a third of that of a write.
+    fn faster_in_place(&self) -> bool {
         cfg!(target_os = "linux")
     }
 
@@ -842,7 +882,7 @@ impl Drop for FaultInjectFile {
 }
 
 impl VfsFile for FaultInjectFile {
-    fn syncs_faster_in_place(&self) -> bool {
+    fn faster_in_place(&self) -> bool {
         true
     }
 

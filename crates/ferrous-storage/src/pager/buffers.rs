@@ -19,7 +19,7 @@ static FREE: Mutex<Vec<Arc<[u8]>>> = Mutex::new(Vec::new());
 
 /// A page for all of it to be written over: it may have anything.
 pub(super) fn any_page(page_size: usize) -> Arc<[u8]> {
-    if page_size == DEFAULT_PAGE_SIZE as usize {
+    if page_size == DEFAULT_PAGE_SIZE {
         let mut free = FREE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(page) = free.pop() {
             return page;
@@ -45,8 +45,44 @@ pub(super) fn let_go(pages: impl IntoIterator<Item = Arc<[u8]>>) {
         let Some(mut page) = pages.next() else {
             return;
         };
-        if page.len() == DEFAULT_PAGE_SIZE as usize && Arc::get_mut(&mut page).is_some() {
+        if page.len() == DEFAULT_PAGE_SIZE && Arc::get_mut(&mut page).is_some() {
             free.push(page);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_that_comes_back_has_nothing_of_the_one_before() {
+        for _ in 0..3 {
+            let mut pages = vec![any_page(DEFAULT_PAGE_SIZE), any_page(512)];
+            for page in &mut pages {
+                Arc::get_mut(page).unwrap().fill(0xAB);
+            }
+            let_go(pages);
+            for size in [DEFAULT_PAGE_SIZE, 512] {
+                let mut page = zero_page(size);
+                assert_eq!(page.len(), size);
+                assert!(page.iter().all(|&byte| byte == 0));
+                assert!(Arc::get_mut(&mut page).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_that_somebody_holds_is_not_given_to_another() {
+        let held = any_page(DEFAULT_PAGE_SIZE);
+        let_go([Arc::clone(&held)]);
+        let pages: Vec<_> = (0..=KEPT).map(|_| any_page(DEFAULT_PAGE_SIZE)).collect();
+        assert!(pages.iter().all(|page| !Arc::ptr_eq(page, &held)));
+    }
+
+    #[test]
+    fn no_more_pages_are_kept_than_there_is_room_for() {
+        let_go((0..2 * KEPT).map(|_| vec![1; DEFAULT_PAGE_SIZE].into()));
+        assert!(FREE.lock().unwrap().len() <= KEPT);
     }
 }

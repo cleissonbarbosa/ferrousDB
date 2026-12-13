@@ -20,7 +20,7 @@ use std::{
 };
 
 use ferrous_storage::{
-    CheckpointMode, CheckpointStats, FaultInjectVfs, OpenOptions, PageReader,
+    CheckpointMode, CheckpointStats, FaultInjectVfs, OpenOptions, PageBuildHasher, PageReader,
     PhysicalIntegrityReport, RowId, WalFrameRecord,
 };
 
@@ -30,23 +30,21 @@ use crate::core::{
     clock,
     constraints::check_schema,
     db::{check_fits, fit_insert_rows, fitted_at, FerrousDB},
-    defaults::Defaults,
     edits::{EditError, RowEdits},
     engine::bound_insert::BoundInserts,
     error_handling::FerrousDBError,
-    generated::Generated,
     index::{Index, IndexKey, IndexType, IndexedValue, Reader as IndexReader},
     integrity::Integrity,
     paged::{
         check_physical, check_physical_of, create_key_indexes_for_table, encode_table_row,
         populate_key_index, populate_named_index, table_get_row, table_scan_all, table_scan_window,
-        CatalogState, IndexMeta, PagedBackend, PagedWriteTx, SchemaSnapshot, TableMeta,
-        TableSchema, TriggerMeta, ViewMeta,
+        CatalogState, IndexDef, IndexMeta, Made, PagedBackend, PagedWriteTx, SchemaSnapshot,
+        TableDef, TableMeta, TableSchema, TriggerMeta, ViewMeta,
     },
     paged_dml::{
         self, paged_add_rows, paged_check_constraints, paged_delete_rows, paged_edit_rows,
         paged_follow_fks, paged_matching_rows, paged_write_rows, PagedDone, PagedNewValues,
-        RowValues,
+        RowValues, RowsToChange,
     },
     params::{self, Param},
     parser::{
@@ -163,12 +161,15 @@ fn is_mutating_command(command: &SQLCommand) -> bool {
 // Database (Arc-shared handle)
 // ===========================================================================
 
+/// How many commits changed each table.
+type TableVersions = HashMap<Arc<String>, u64, PageBuildHasher>;
+
 struct DatabaseInner {
     backend: PagedBackend,
     /// Cached schema catalog keyed by `(change_counter, schema_cookie)`.
     catalog_cache: RwLock<Option<(u32, u32, Arc<CatalogState>)>>,
     /// Per-table monotonic commit version for MVCC optimistic conflict detection.
-    table_versions: RwLock<HashMap<String, u64>>,
+    table_versions: RwLock<TableVersions>,
     /// Monotonic schema version bumped on DDL commits.
     schema_version: AtomicU64,
     /// Multi-subscriber CDC event hub (zero overhead when no subscribers exist).
@@ -358,7 +359,7 @@ impl Database {
         let inner = Arc::new(DatabaseInner {
             backend,
             catalog_cache: RwLock::new(None),
-            table_versions: RwLock::new(HashMap::new()),
+            table_versions: RwLock::default(),
             schema_version: AtomicU64::new(0),
             cdc: CdcHub::default(),
             memory_restore_points: RwLock::new(HashMap::new()),
@@ -627,7 +628,7 @@ struct ActiveTx {
     /// Present for `BEGIN CONCURRENT` optimistic MVCC transactions: captures
     /// `(base_table_versions, base_schema_version)` at snapshot start so commit
     /// validates First-Committer-Wins directly over paged `WriteTx::dirty`.
-    concurrent_base: Option<(HashMap<String, u64>, u64)>,
+    concurrent_base: Option<(TableVersions, u64)>,
 }
 
 /// A session connected to a [`Database`].
@@ -1323,13 +1324,9 @@ impl Connection {
             FerrousDBError::ParseError("There is no transaction to COMMIT".to_string())
         })?;
         // Collect tables mutated during this transaction BEFORE flush clears dirty flags.
-        let dirty_tables: Vec<String> = active
-            .catalog
-            .tables
-            .iter()
-            .filter(|(_, m)| m.dirty)
-            .map(|(k, _)| k.clone())
-            .collect();
+        let tables = &active.catalog.tables;
+        let dirty_tables: Vec<Arc<String>> =
+            tables.keys_of(|table| table.dirty || table.rows_changed);
         let schema_changed = active.schema_changed
             || !active.catalog.deleted_objects.is_empty()
             || active.catalog.user_version_dirty;
@@ -1380,9 +1377,10 @@ impl Connection {
             }
             return Err(err);
         }
-        let next_cc = active.tx.header().change_counter.wrapping_add(1);
         let sc = active.tx.header().schema_cookie;
-        let cat_copy = active.catalog.clone();
+        // One that cannot be told is that of no commit, and no reader asks for
+        // what the cache has.
+        let next_cc = active.tx.change_counter_after_commit().unwrap_or(0);
         match active.tx.commit() {
             Ok(()) => {
                 if is_concurrent {
@@ -1390,12 +1388,12 @@ impl Connection {
                     // on Page 1; invalidate so next reader loads the merged catalog.
                     self.db.invalidate_catalog_cache();
                 } else {
-                    self.db.update_cached_catalog(next_cc, sc, cat_copy);
+                    self.db.update_cached_catalog(next_cc, sc, active.catalog);
                 }
                 if !dirty_tables.is_empty() {
                     let mut vers = self.db.table_versions.write().unwrap();
-                    for t in dirty_tables {
-                        *vers.entry(t).or_insert(0) += 1;
+                    for table in dirty_tables {
+                        *vers.entry(table).or_insert(0) += 1;
                     }
                 }
                 if schema_changed {
@@ -2635,7 +2633,7 @@ impl Connection {
                     .get(table_name)
                     .ok_or_else(|| table_or_view_err(&active.catalog, table_name))?;
                 let empty_table = Arc::clone(tmeta.shell());
-                let defaults = Defaults::of(&empty_table)?;
+                let defaults = tmeta.defaults()?;
                 let target_cols = resolve_insert_columns(&empty_table, columns)?;
                 let data = fit_insert_rows(
                     &empty_table,
@@ -2687,8 +2685,8 @@ impl Connection {
                     .tables
                     .get(table_name)
                     .ok_or_else(|| table_or_view_err(&active.catalog, table_name))?;
-                let empty_table = tmeta.empty_table();
-                let defaults = Defaults::of(&empty_table)?;
+                let empty_table = Arc::clone(tmeta.shell());
+                let defaults = tmeta.defaults()?;
                 let target_cols = resolve_insert_columns(&empty_table, columns.as_deref())?;
                 let data = fit_insert_rows(
                     &empty_table,
@@ -2727,6 +2725,7 @@ impl Connection {
     ) -> Result<Output, FerrousDBError> {
         let count = self.with_atomic_write(|conn| {
             let mut done = PagedDone::with_cdc(conn.should_record_events());
+            done.keep_fresh = true;
             let updated = {
                 let active = conn.active_tx.as_mut().unwrap();
                 let tmeta = active
@@ -2734,9 +2733,9 @@ impl Connection {
                     .tables
                     .get(table_name)
                     .ok_or_else(|| table_or_view_err(&active.catalog, table_name))?;
-                let empty_table = tmeta.empty_table();
-                let defaults = Defaults::of(&empty_table)?;
-                let generated = Generated::of(&empty_table)?;
+                let empty_table = Arc::clone(tmeta.shell());
+                let defaults = tmeta.defaults()?;
+                let generated = tmeta.generated()?;
 
                 // Validate assignments & bind expressions up front (even if 0 rows match!).
                 enum BoundAssign {
@@ -2764,7 +2763,7 @@ impl Connection {
                         }
                         Assignment::Expr(text) => {
                             let mut scalar = Scalar::read(&text)?;
-                            let kind = scalar.bind(&empty_table)?;
+                            let kind = scalar.bind(empty_table.as_ref())?;
                             check_fits(&empty_table, col_idx, kind)?;
                             if scalar.is_constant() {
                                 let val = scalar
@@ -2791,7 +2790,7 @@ impl Connection {
                     return Ok(0usize);
                 }
 
-                let row_ids: Vec<RowId> = matched_rows.iter().map(|r| r.id).collect();
+                let count = matched_rows.len();
                 let new_vals = if !has_dynamic && generated.following(&set_cols, &[]).is_empty() {
                     let vals: RowValues = bound
                         .into_iter()
@@ -2845,21 +2844,27 @@ impl Connection {
                     &mut active.tx,
                     &mut active.catalog,
                     table_name,
-                    &row_ids,
+                    RowsToChange::Read(matched_rows),
                     &new_vals,
                     &set_cols,
                     &mut done,
                 )?;
                 paged_follow_fks(&mut active.tx, &mut active.catalog, moved, &mut done)?;
                 paged_check_constraints(&active.tx, &active.catalog, &done)?;
-                row_ids.len()
+                count
             };
             conn.fire_triggers(done.events)?;
             Ok(updated)
         })?;
         Ok(Output::Affected {
             rows: count,
-            message: format!("{count} row(s) updated in table '{table_name}'"),
+            message: [
+                &count.to_string(),
+                " row(s) updated in table '",
+                table_name,
+                "'",
+            ]
+            .concat(),
         })
     }
 
@@ -2881,24 +2886,30 @@ impl Connection {
                     table_name,
                     condition.as_deref(),
                 )?;
-                let row_ids: Vec<RowId> = matched.iter().map(|r| r.id).collect();
+                let count = matched.len();
                 let moved = paged_delete_rows(
                     &mut active.tx,
                     &mut active.catalog,
                     table_name,
-                    &row_ids,
+                    RowsToChange::Read(matched),
                     &mut done,
                 )?;
                 paged_follow_fks(&mut active.tx, &mut active.catalog, moved, &mut done)?;
                 paged_check_constraints(&active.tx, &active.catalog, &done)?;
-                row_ids.len()
+                count
             };
             conn.fire_triggers(done.events)?;
             Ok(deleted)
         })?;
         Ok(Output::Affected {
             rows: count,
-            message: format!("{count} row(s) deleted from table '{table_name}'"),
+            message: [
+                &count.to_string(),
+                " row(s) deleted from table '",
+                table_name,
+                "'",
+            ]
+            .concat(),
         })
     }
 
@@ -2932,7 +2943,7 @@ impl Connection {
                 let Some(tmeta) = active.catalog.tables.get(event.table()) else {
                     continue;
                 };
-                let empty_table = tmeta.empty_table();
+                let empty_table = Arc::clone(tmeta.shell());
                 let mut trigs: Vec<Trigger> = active
                     .catalog
                     .triggers
@@ -3032,15 +3043,22 @@ impl Connection {
             let oid = active.tx.next_object_id();
             let root_page = active.tx.create_table_tree()?;
             let tmeta = TableMeta {
-                object_id: oid,
-                name: name.clone(),
+                def: Arc::new(TableDef {
+                    object_id: oid,
+                    name: name.clone(),
+                    schema: shell.schema,
+                    constraints: shell.constraints,
+                    shell: Made::default(),
+                    stored: Made::default(),
+                    defaults: Made::default(),
+                    generated: Made::default(),
+                    other_ids: Made::default(),
+                }),
                 root_page,
                 next_id: 1,
                 row_count: 0,
-                schema: shell.schema,
-                constraints: shell.constraints,
                 dirty: true,
-                shell: Default::default(),
+                rows_changed: false,
             };
             let key_indexes = create_key_indexes_for_table(&mut active.tx, &tmeta)?;
             for kidx in key_indexes {
@@ -3235,10 +3253,11 @@ impl Connection {
                 if other_name == &name {
                     continue;
                 }
-                for (fk_col, fk_ref) in other.to_schema().foreign_keys() {
-                    if fk_ref.table == name {
+                for key in other.shell().foreign_keys() {
+                    if key.to.table == name {
+                        let column = key.column;
                         return Err(FerrousDBError::ConstraintViolation(format!(
-                            "Table '{name}' cannot be dropped: {other_name}.{fk_col} references it"
+                            "Table '{name}' cannot be dropped: {other_name}.{column} references it"
                         )));
                     }
                 }
@@ -3393,15 +3412,22 @@ impl Connection {
                 active.tx.table_put(&mut new_root, row.id, &bytes)?;
             }
             let new_tmeta = TableMeta {
-                object_id: new_oid,
-                name: new_name.clone(),
+                def: Arc::new(TableDef {
+                    object_id: new_oid,
+                    name: new_name.clone(),
+                    schema: altered.schema,
+                    constraints: altered.constraints,
+                    shell: Made::default(),
+                    stored: Made::default(),
+                    defaults: Made::default(),
+                    generated: Made::default(),
+                    other_ids: Made::default(),
+                }),
                 root_page: new_root,
                 next_id: altered.next_id,
                 row_count: altered.rows.len() as u64,
-                schema: altered.schema,
-                constraints: altered.constraints,
                 dirty: true,
-                shell: Default::default(),
+                rows_changed: false,
             };
             let mut new_keys = create_key_indexes_for_table(&mut active.tx, &new_tmeta)?;
             for kidx in &mut new_keys {
@@ -3417,16 +3443,19 @@ impl Connection {
                     let ioid = active.tx.next_object_id();
                     let iroot = active.tx.create_index_tree()?;
                     let mut imeta = IndexMeta {
-                        object_id: ioid,
-                        name: iname.clone(),
-                        table_name: new_name.clone(),
+                        def: Arc::new(IndexDef {
+                            object_id: ioid,
+                            name: iname.clone(),
+                            table_name: new_name.clone(),
+                            keys: idx.keys().to_vec(),
+                            condition: idx.condition().map(str::to_string),
+                            index_type: *idx.index_type(),
+                            is_internal_key: false,
+                            unique: unique_indexes.contains(&iname),
+                            key_columns: Vec::new(),
+                            reader: Made::default(),
+                        }),
                         root_page: iroot,
-                        keys: idx.keys().to_vec(),
-                        condition: idx.condition().map(str::to_string),
-                        index_type: *idx.index_type(),
-                        is_internal_key: false,
-                        unique: unique_indexes.contains(&iname),
-                        key_columns: Vec::new(),
                         entry_count: 0,
                         dirty: true,
                     };
@@ -3439,9 +3468,17 @@ impl Connection {
             for (other_name, other_t) in temp.tables {
                 if let Some(meta) = active.catalog.tables.get_mut(&other_name) {
                     if meta.schema != other_t.schema || meta.constraints != other_t.constraints {
-                        meta.schema = other_t.schema;
-                        meta.constraints = other_t.constraints;
-                        meta.shell = Default::default();
+                        meta.def = Arc::new(TableDef {
+                            object_id: meta.object_id,
+                            name: meta.name.clone(),
+                            schema: other_t.schema,
+                            constraints: other_t.constraints,
+                            shell: Made::default(),
+                            stored: Made::default(),
+                            defaults: Made::default(),
+                            generated: Made::default(),
+                            other_ids: Made::default(),
+                        });
                         meta.dirty = true;
                     }
                 }
@@ -3514,16 +3551,19 @@ impl Connection {
             let oid = active.tx.next_object_id();
             let root_page = active.tx.create_index_tree()?;
             let mut imeta = IndexMeta {
-                object_id: oid,
-                name: final_name.clone(),
-                table_name: table,
+                def: Arc::new(IndexDef {
+                    object_id: oid,
+                    name: final_name.clone(),
+                    table_name: table,
+                    keys,
+                    condition,
+                    index_type,
+                    is_internal_key: false,
+                    unique,
+                    key_columns: Vec::new(),
+                    reader: Made::default(),
+                }),
                 root_page,
-                keys,
-                condition,
-                index_type,
-                is_internal_key: false,
-                unique,
-                key_columns: Vec::new(),
                 entry_count: 0,
                 dirty: true,
             };
@@ -3874,15 +3914,22 @@ impl Connection {
                         tx.table_put(&mut root, row.id, &bytes)?;
                     }
                     let tmeta = TableMeta {
-                        object_id: oid,
-                        name: old_t.name.clone(),
+                        def: Arc::new(TableDef {
+                            object_id: oid,
+                            name: old_t.name.clone(),
+                            schema: old_t.schema.clone(),
+                            constraints: old_t.constraints.clone(),
+                            shell: Made::default(),
+                            stored: Made::default(),
+                            defaults: Made::default(),
+                            generated: Made::default(),
+                            other_ids: Made::default(),
+                        }),
                         root_page: root,
                         next_id: old_t.next_id,
                         row_count: rows.len() as u64,
-                        schema: old_t.schema.clone(),
-                        constraints: old_t.constraints.clone(),
                         dirty: true,
-                        shell: Default::default(),
+                        rows_changed: false,
                     };
                     let mut keys = create_key_indexes_for_table(&mut tx, &tmeta)?;
                     for kidx in &mut keys {
@@ -3903,16 +3950,19 @@ impl Connection {
                     let oid = tx.next_object_id();
                     let root = tx.create_index_tree()?;
                     let mut imeta = IndexMeta {
-                        object_id: oid,
-                        name: old_i.name.clone(),
-                        table_name: old_i.table_name.clone(),
+                        def: Arc::new(IndexDef {
+                            object_id: oid,
+                            name: old_i.name.clone(),
+                            table_name: old_i.table_name.clone(),
+                            keys: old_i.keys.clone(),
+                            condition: old_i.condition.clone(),
+                            index_type: old_i.index_type,
+                            is_internal_key: false,
+                            unique: old_i.unique,
+                            key_columns: Vec::new(),
+                            reader: Made::default(),
+                        }),
                         root_page: root,
-                        keys: old_i.keys.clone(),
-                        condition: old_i.condition.clone(),
-                        index_type: old_i.index_type,
-                        is_internal_key: false,
-                        unique: old_i.unique,
-                        key_columns: Vec::new(),
                         entry_count: 0,
                         dirty: true,
                     };
@@ -4239,8 +4289,8 @@ impl Connection {
                     .tables
                     .get(table_name)
                     .ok_or_else(|| table_or_view_err(&active.catalog, table_name))?;
-                let empty_table = tmeta.empty_table();
-                let defaults = Defaults::of(&empty_table)?;
+                let empty_table = Arc::clone(tmeta.shell());
+                let defaults = tmeta.defaults()?;
                 let target_cols = resolve_insert_columns(&empty_table, columns.as_deref())?;
                 let fitted = fit_insert_rows(
                     &empty_table,
@@ -4249,10 +4299,10 @@ impl Connection {
                     rows.into_iter().map(IntoIterator::into_iter),
                 )?;
                 let schema_cols = empty_table.schema.clone();
+                let generated = tmeta.generated()?;
 
                 for candidate_vals in fitted {
                     // Build a tentative row with computed generated columns to check conflicts.
-                    let generated = Generated::of(&empty_table)?;
                     let mut full_vals = candidate_vals.clone();
                     full_vals.resize(empty_table.schema.len(), None);
                     let mut probe_row = Row {
@@ -4307,7 +4357,7 @@ impl Connection {
                                     &mut active.tx,
                                     &mut active.catalog,
                                     table_name,
-                                    &conflicting_ids,
+                                    RowsToChange::Ids(&conflicting_ids),
                                     &mut done,
                                 )?;
                                 paged_follow_fks(
@@ -4371,7 +4421,7 @@ impl Connection {
                                                 &probe_row.values,
                                             );
                                             let mut scalar = Scalar::read(&replaced)?;
-                                            let kind = scalar.bind(&empty_table)?;
+                                            let kind = scalar.bind(empty_table.as_ref())?;
                                             check_fits(&empty_table, col_idx, kind)?;
                                             scalar
                                                 .eval(&existing_row)?
@@ -4409,7 +4459,7 @@ impl Connection {
                                     &mut active.tx,
                                     &mut active.catalog,
                                     table_name,
-                                    &[target_rid],
+                                    RowsToChange::Ids(&[target_rid]),
                                     &PagedNewValues::Each(vec![row_vals]),
                                     &set_cols,
                                     &mut done,
@@ -4471,10 +4521,10 @@ impl Connection {
                     .tables
                     .get(table_name)
                     .ok_or_else(|| table_or_view_err(&active.catalog, table_name))?;
-                let empty_table = tmeta.empty_table();
+                let empty_table = Arc::clone(tmeta.shell());
                 let schema_cols = empty_table.schema.clone();
-                let defaults = Defaults::of(&empty_table)?;
-                let generated = Generated::of(&empty_table)?;
+                let defaults = tmeta.defaults()?;
+                let generated = tmeta.generated()?;
 
                 enum BoundAssign {
                     Value(usize, Option<DataType>),
@@ -4497,7 +4547,7 @@ impl Connection {
                         Assignment::Default => bound.push(BoundAssign::Default(col_idx)),
                         Assignment::Expr(text) => {
                             let mut scalar = Scalar::read(&text)?;
-                            let kind = scalar.bind(&empty_table)?;
+                            let kind = scalar.bind(empty_table.as_ref())?;
                             check_fits(&empty_table, col_idx, kind)?;
                             bound.push(BoundAssign::Expr(col_idx, scalar));
                         }
@@ -4556,7 +4606,7 @@ impl Connection {
                     &mut active.tx,
                     &mut active.catalog,
                     table_name,
-                    &row_ids,
+                    RowsToChange::Read(matched_rows),
                     &PagedNewValues::Each(each),
                     &set_cols,
                     &mut done,
@@ -4595,7 +4645,7 @@ impl Connection {
                     .tables
                     .get(table_name)
                     .ok_or_else(|| table_or_view_err(&active.catalog, table_name))?;
-                let schema_cols = tmeta.schema.clone();
+                let schema_cols = tmeta.schema.to_vec();
                 let matched = paged_matching_rows(
                     &active.tx,
                     &active.catalog,
@@ -4607,7 +4657,7 @@ impl Connection {
                     &mut active.tx,
                     &mut active.catalog,
                     table_name,
-                    &row_ids,
+                    RowsToChange::Ids(&row_ids),
                     &mut done,
                 )?;
                 paged_follow_fks(&mut active.tx, &mut active.catalog, moved, &mut done)?;
@@ -5115,17 +5165,12 @@ fn materialize_tables_for_alter<R: PageReader>(
     needed.insert(target.to_string());
     // Also load any parent/child FK tables so ALTER TABLE ADD CONSTRAINT / MODIFY COLUMN checks FKs.
     if let Some(tmeta) = catalog.tables.get(target) {
-        for (_, fk) in tmeta.to_schema().foreign_keys() {
-            needed.insert(fk.table);
+        for key in tmeta.shell().foreign_keys() {
+            needed.insert(key.to.table.clone());
         }
     }
     for (other_name, other) in catalog.tables.iter() {
-        if other
-            .to_schema()
-            .foreign_keys()
-            .iter()
-            .any(|(_, fk)| fk.table == target)
-        {
+        if (other.shell().foreign_keys()).any(|key| key.to.table == target) {
             needed.insert(other_name.clone());
         }
     }
@@ -5187,7 +5232,7 @@ fn resolve_insert_columns(
 
 fn insert_message(table: &str, count: usize) -> String {
     match count {
-        1 => format!("Data inserted into table '{table}' successfully"),
+        1 => ["Data inserted into table '", table, "' successfully"].concat(),
         n => format!("{n} row(s) inserted into table '{table}'"),
     }
 }

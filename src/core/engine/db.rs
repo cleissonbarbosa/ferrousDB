@@ -1008,7 +1008,7 @@ impl FerrousDB {
                         return Ok(Output::Done(format!("Index '{name}' already exists")));
                     }
                 }
-                let index = Index::on(table, keys, condition, index_type);
+                let index = Index::on(table, keys, condition, index_type).unique();
                 let name = self.create_index_on(name, index)?;
                 Ok(Output::Done(format!("Unique index '{name}' created")))
             }

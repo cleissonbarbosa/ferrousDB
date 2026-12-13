@@ -23,7 +23,7 @@ use crate::core::{
     condition::{self, Condition},
     dates,
     error_handling::FerrousDBError,
-    format, json, names, params,
+    format, json, known, names, params,
     parser::{
         limits::{parse_within_limits, parser_error},
         sql_parser::{literal, literal_error},
@@ -2551,6 +2551,12 @@ impl Scalar {
 
     /// Reads all of `text` as an expression, which may be for groups of rows.
     pub(crate) fn read(text: &str) -> Result<Scalar, FerrousDBError> {
+        let again = || Scalar::read_again(text);
+        known::scalar(text, again).unwrap_or_else(again)
+    }
+
+    /// Reads it from its text, whether or not it was read before.
+    pub(crate) fn read_again(text: &str) -> Result<Scalar, FerrousDBError> {
         Scalar::read_with(text, &AsWritten { groups: true })
     }
 

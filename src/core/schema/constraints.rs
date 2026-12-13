@@ -23,7 +23,7 @@ use crate::core::{
     error_handling::FerrousDBError,
     filter,
     generated::{self, Generated},
-    index::Index,
+    index::{Index, Reader},
     names,
     parser::limits::{parse_within_limits, parser_error},
     row::Row,
@@ -347,6 +347,56 @@ pub(crate) fn check_rows(
         check_table_constraint(tables, table, &rows, constraint, written)?;
     }
     Ok(())
+}
+
+/// Checks that none of the rows at `positions`, which a statement added or
+/// changed, has what another one has in a unique index of their table.
+///
+/// Whatever the columns it wrote are: a row comes into an index, and into a
+/// value of it, with a NULL too, and one that is in a file with what another has
+/// is not written again before one of the two is another thing.
+pub(crate) fn check_unique_indexes(
+    table: &Table,
+    indexes: &HashMap<String, Index>,
+    positions: &[usize],
+) -> Result<(), FerrousDBError> {
+    let mut unique: Vec<(&String, &Index)> = (indexes.iter())
+        .filter(|(_, index)| index.is_unique() && index.table_name() == table.name)
+        .collect();
+    // The one that is told is always the same.
+    unique.sort_unstable_by_key(|(name, _)| *name);
+    for (name, index) in unique {
+        // One that is on nothing is told when the integrity is checked.
+        let Ok(reader) = Reader::of(index, table) else {
+            continue;
+        };
+        for &position in positions {
+            let row = table.rows.get(position);
+            // Why a row has no place is told by what puts it in the index.
+            let place = row.and_then(|row| reader.place(row).ok().flatten());
+            let Some(place) = place.filter(|place| !place.has_null()) else {
+                continue;
+            };
+            let has_the_same = |at: &usize| {
+                let other = table.rows.get(*at).filter(|_| *at != position);
+                let other = other.and_then(|row| reader.place(row).ok().flatten());
+                other.as_ref() == Some(&place)
+            };
+            if index.rows_at(&place).iter().any(has_the_same) {
+                return Err(violation("UNIQUE", name));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks that no two rows have the same in the index called `name`, if it is
+/// a unique one.
+pub(crate) fn check_unique_index(name: &str, index: &Index) -> Result<(), FerrousDBError> {
+    match index.is_unique() && index.repeated().next().is_some() {
+        true => Err(violation("UNIQUE", name)),
+        false => Ok(()),
+    }
 }
 
 /// Checks a constraint that is kept in no column, as [`check_constraint`] does.

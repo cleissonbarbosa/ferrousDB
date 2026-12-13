@@ -6,9 +6,16 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Breaking changes
 
+- `FerrousDB`, the engine in memory, which the desktop app uses, enforces `CREATE UNIQUE INDEX`
+  as `Database` does. It accepted any row, and made the index where values already repeated.
+  Now `INSERT`, `UPDATE`, `edit_rows`, `ALTER TABLE` and `CREATE UNIQUE INDEX` itself fail with
+  `UNIQUE constraint failed: <index>` where two rows would have the same in it. See `Fixed`
+  for files that it wrote.
+- `Fault` has a new variant, `RepeatedInIndex(name)`: rows have in a unique index what a row
+  before them has. A `match` on `Fault` without `_` must handle it.
 - New database files have shorter cells in the leaves of their trees, and say so in the header
-  (bit 0 of its flags). Versions before this one refuse them with `unsupported header flags
-  0x0001`. Files that they wrote are read and written as they were, and can still be opened
+  (bit 1 of its flags). Versions before this one refuse them with `unsupported header flags
+  0x0002`. Files that they wrote are read and written as they were, and can still be opened
   with them, until a `VACUUM` with this version writes them again in the new form.
 - The Rust parser's `SQLCommand::CreateView::query` field is now a `SourceQuery`.
   Match `SourceQuery::Select` for a plain `SELECT` or `SourceQuery::Extended` for SQL
@@ -51,7 +58,13 @@ All notable changes to FerrousDB are documented in this file.
 - A prepared `INSERT` of one row, run in a transaction, looks its keys up and writes the row
   where it found that it goes, in one pass over each tree. With the shorter cells and what
   follows, loading 100,000 orders with an index and a foreign key went from 2.1× SQLite's time
-  to 0.6×.
+  to 0.5×.
+- In the shorter cells the number of a row takes 2 to 4 bytes rather than 16 with its lengths,
+  and an entry of an ascending index of one integer takes 9 bytes when both the value and the
+  row are from 0 to 2³² − 1. A row whose number follows from the first of its page is found
+  without a search. Reading the rows of an indexed value takes less time than in SQLite at
+  every size of the benchmark, in WAL mode too.
+- A statement that only changes rows in place does not write the page of the catalog again.
 - A commit that adds more pages than the log keeps before a checkpoint writes the new pages to
   the database file, once, and only the pages that were there to the log. It is not done while
   another process has the database open or a snapshot is being read. A program that sends the
@@ -59,14 +72,47 @@ All notable changes to FerrousDB are documented in this file.
   `OpenOptions::wal_autocheckpoint` at 0.
 - The log is made longer than it has to be, from the second commit, so that the next ones are
   written where the file already has space and only their data is synced. On ext4 a commit
-  waits for half the time. On Linux only; the space left is taken off when the database is
-  closed.
+  waits for half the time. A log that is full starts over in the same file, if it has up to
+  16 MiB, rather than being cut and made longer again. On Linux only; the space left is taken
+  off when the last program that has the database open closes it.
+- A row added, changed or deleted by itself takes a quarter to a third of the time with
+  `SyncMode::Normal`, and less than in SQLite with `synchronous = NORMAL`. The pages that were
+  read stay in memory when the log starts over, a commit writes no page that it did not
+  change, and what the catalog says of a table is read once rather than by each statement. A
+  prepared `UPDATE` or `DELETE` is not read again for each run either.
+- `WHERE id = 7`, on a column that is a key, looks first at the row number 7, which is the one
+  when the keys were given in order from 1.
+- On Linux, reading a database does not write down when its files were last read.
 - Creating a database file does not wait for the disk: the first commit does.
 - Release builds are optimized across crates (`lto = "fat"`, `codegen-units = 1`), and take
   longer to make.
 
 ### Fixed
 
+- `FerrousDB` wrote every unique index to the file as one that is not unique, so a database
+  saved by the desktop app, or by a program that uses `FerrousDB`, lost its unique indexes for
+  `Database` and the shell too. They are kept now. In a file that was already saved that way
+  they are plain indexes, which refuse nothing, and nothing in it tells which were unique:
+  `SELECT name, sql FROM sqlite_schema WHERE type = 'index'` shows how they are now, and
+  `DROP INDEX` and `CREATE UNIQUE INDEX` make one again, which fails if values already repeat.
+- `sqlite_schema` and the SQL that the desktop app exports wrote a unique index as
+  `CREATE INDEX`. They write `CREATE UNIQUE INDEX`.
+- **Rows could be lost.** After nearly all of a large range of rows was deleted, deleting one
+  more beside it could take a whole page of other rows, or of entries of an index, with it. It
+  took a table or an index of at least three levels: tens of thousands of short rows, or a few
+  hundred with keys of 1 KB. Every version since 0.1.0-rc.2 has it. `check_integrity` tells
+  a file that was damaged: some page is `referenced twice`, or out of the order of its tree.
+- With `SyncMode::Normal`, a power loss during a checkpoint could damage the database, and not
+  only take its last commits: pages were written over before the log was on the disk. The log is
+  synced first. So are, in any mode, the commits that another process left in the log.
+- After a checkpoint, a power loss during the next commit could bring back older commits from
+  the log, over newer pages of the database file, on a disk that wrote that commit out of order.
+  The header of the log is synced before its old frames are written over, as SQLite does: one
+  more sync for each checkpoint, not for each commit.
+- An encrypted database did not open after a crash in the middle of a checkpoint, if it left
+  part of the first page: the key was said to be wrong. The page is read from the log.
+- Pages that a crash left after the end of the database file stayed there. The next checkpoint
+  cuts them.
 - Prepared inserts in a transaction avoid rebuilding rows that already match
   the table. Numeric range counts and limited sorts can skip decoding rows,
   and indexed lookups reuse the table root across matches.
@@ -76,6 +122,16 @@ All notable changes to FerrousDB are documented in this file.
 - SQLite imports now reuse prepared inserts for groups of up to 32 rows in the
   shell, Rust API and `ferrous-compat`. Failed groups are retried one row at a
   time so valid rows are kept and refusals are reported individually.
+- **Rows could be left pointing to the wrong row.** When an `UPDATE` of several keys gave one
+  the old key of another, as `UPDATE items SET id = id - 3` with the keys 10, 13 and 16,
+  `ON UPDATE CASCADE` and `SET NULL` left the rows that pointed to 10 and to 13 as they were,
+  which by then are the keys of other rows. Through a second table the statement failed. Every
+  version since 0.1.0-rc.2 has it, in `Database`, the shell and all that is made on them, and
+  nothing in a file tells which rows were left. `Connection::edit_rows` did the same to the rows
+  of a key that it took away and gave to another row.
+- `FerrousDB` moved a row twice, to the key of another, when two foreign keys led to it or when
+  the same `UPDATE` wrote it and the keys of its own table. An `UPDATE` of a key that points to
+  itself, such as `SET id = id - 1`, failed.
 - `CREATE VIEW` accepts CTEs, derived tables and scalar or correlated subqueries. It
   validates output types and dependencies against the schema, including empty tables. ([#10])
 - New reads see commits from other processes even while earlier local snapshots are active.

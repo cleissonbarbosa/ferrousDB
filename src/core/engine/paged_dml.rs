@@ -3,6 +3,7 @@
 //! `IndexBTree` inside a [`PagedWriteTx`].
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
@@ -18,11 +19,11 @@ use crate::core::{
     error_handling::FerrousDBError,
     filter,
     generated::Generated,
-    index::{IndexType, Place, Reader as IndexReader},
+    index::{IndexType, Place},
     paged::{
-        encode_place_key, encode_table_row, index_find_eq, index_find_range, index_place_exists,
-        key_place_for_row, table_get_row, table_scan_all, CatalogState, IndexMeta, PagedWriteTx,
-        TableMeta,
+        encode_place_key, encode_table_row, index_find_eq, index_find_eq_up_to, index_find_range,
+        index_place_exists, key_place_for_row, table_get_row, table_scan_all, CatalogState,
+        IndexMeta, PagedWriteTx, TableMeta,
     },
     row::{DataType, Row},
     table::{Action, ColumnSchema, Constraint, Table, TableRule},
@@ -39,8 +40,9 @@ pub(crate) struct PagedDone {
     pub(crate) events: Vec<Event>,
     pub(crate) misplaced: Option<FerrousDBError>,
     pub(crate) record_all_events: bool,
-    /// Asks [`paged_add_rows`] to leave the rows it adds in `fresh`. Only for
-    /// a statement that does nothing else to them before they are checked.
+    /// Asks [`paged_add_rows`] and [`paged_write_rows`] to leave the rows as
+    /// they write them in `fresh`. Only for a statement that does nothing else
+    /// to them before they are checked.
     pub(crate) keep_fresh: bool,
     /// The rows of the only entry of `written`, as they are in their table,
     /// so that checking them does not read them again.
@@ -80,6 +82,7 @@ impl PagedDone {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct PagedWritten {
     pub(crate) table: String,
     pub(crate) row_ids: Vec<RowId>,
@@ -95,6 +98,41 @@ pub(crate) struct MovedKeys {
 
 pub(crate) type RowValues = Vec<(usize, Option<DataType>)>;
 
+/// The rows of a table that are about to be changed or deleted.
+pub(crate) enum RowsToChange<'a> {
+    Ids(&'a [RowId]),
+    /// As they are in the table, where the statement read them already to find
+    /// them. None is there twice.
+    Read(Vec<Row>),
+}
+
+impl RowsToChange<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Ids(ids) => ids.len(),
+            Self::Read(rows) => rows.len(),
+        }
+    }
+}
+
+/// Each row, or where it is to be read.
+impl<'a> IntoIterator for RowsToChange<'a> {
+    type Item = Result<Row, RowId>;
+    type IntoIter = std::iter::Chain<
+        std::iter::Map<std::vec::IntoIter<Row>, fn(Row) -> Self::Item>,
+        std::iter::Map<std::iter::Copied<std::slice::Iter<'a, RowId>>, fn(RowId) -> Self::Item>,
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let (rows, ids): (Vec<Row>, &[RowId]) = match self {
+            Self::Ids(ids) => (Vec::new(), ids),
+            Self::Read(rows) => (rows, &[]),
+        };
+        let read = rows.into_iter().map(Ok as fn(Row) -> Self::Item);
+        read.chain(ids.iter().copied().map(Err as fn(RowId) -> Self::Item))
+    }
+}
+
 pub(crate) enum PagedNewValues {
     Same(RowValues),
     Each(Vec<RowValues>),
@@ -108,15 +146,21 @@ impl PagedNewValues {
         }
     }
 
-    fn columns(&self) -> BTreeMap<usize, bool> {
-        let mut columns = BTreeMap::new();
+    /// The columns that get a value, in order, and whether it is ever one other
+    /// than NULL.
+    fn columns(&self) -> Vec<(usize, bool)> {
         let rows = match self {
             Self::Same(v) => std::slice::from_ref(v),
             Self::Each(rows) => rows.as_slice(),
         };
+        let mut columns: Vec<(usize, bool)> = Vec::new();
         for (col, val) in rows.iter().flatten() {
-            *columns.entry(*col).or_default() |= val.is_some();
+            match columns.iter_mut().find(|(found, _)| found == col) {
+                Some((_, some)) => *some |= val.is_some(),
+                None => columns.push((*col, val.is_some())),
+            }
         }
+        columns.sort_unstable();
         columns
     }
 }
@@ -148,7 +192,7 @@ pub(crate) fn indexed_candidate_row_ids<R: PageReader>(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let empty_table = table.empty_table();
+    let empty_table = table.shell();
 
     let find_index = |col: usize, ordered: bool| -> Option<&IndexMeta> {
         let col_name = table.schema.get(col)?.name.as_str();
@@ -159,13 +203,21 @@ pub(crate) fn indexed_candidate_row_ids<R: PageReader>(
 
     let mut best: Option<Vec<RowId>> = None;
 
-    for (col, values) in filter::equalities(&empty_table, filter) {
+    for (col, values) in filter::equalities(empty_table, filter) {
         let Some(idx) = find_index(col, false) else {
             continue;
         };
         let mut ids = Vec::new();
         for v in &values {
-            ids.extend(index_find_eq(reader, idx.root_page, v)?);
+            // A program can put a unique index over values that repeat in the
+            // `indexes` of a `FerrousDB`, and then the file has it, so only a
+            // key of the table is taken at its word.
+            let most = if idx.is_internal_key { 1 } else { usize::MAX };
+            let found = index_find_eq_up_to(reader, idx.root_page, v, most)?;
+            match ids.is_empty() {
+                true => ids = found,
+                false => ids.extend(found),
+            }
         }
         if values.len() > 1 {
             ids.sort_unstable();
@@ -177,7 +229,7 @@ pub(crate) fn indexed_candidate_row_ids<R: PageReader>(
     }
 
     let most = ((table.row_count / 2) as usize).max(32);
-    for (col, bounds) in filter::ranges(&empty_table, filter) {
+    for (col, bounds) in filter::ranges(empty_table, filter) {
         let Some(idx) = find_index(col, true) else {
             continue;
         };
@@ -191,6 +243,41 @@ pub(crate) fn indexed_candidate_row_ids<R: PageReader>(
     }
 
     Ok(best)
+}
+
+/// The only row that `filter` can be true for, when it asks for one by its key
+/// and the row has for id that same number. So it is where the keys are given
+/// in order from 1, and then the index is not asked where the row is. `None`
+/// says nothing.
+fn row_with_its_key<R: PageReader>(
+    reader: &R,
+    table: &TableMeta,
+    filter: &Condition,
+) -> Result<Option<Row>, FerrousDBError> {
+    if table.has_other_ids() || !filter.never_fails() {
+        return Ok(None);
+    }
+    let is_key = |col: usize| {
+        let mut constraints = table.schema[col].constraints.iter();
+        constraints.any(|one| matches!(one, Constraint::PrimaryKey | Constraint::Unique))
+    };
+    for (col, values) in filter::equalities(table.shell(), filter) {
+        let [DataType::Integer(key)] = values[..] else {
+            continue;
+        };
+        if !is_key(col) || !(1..table.next_id).contains(&key) {
+            continue;
+        }
+        // One that is not there may have been deleted.
+        let Some(row) = table_get_row(reader, table, key)? else {
+            continue;
+        };
+        if row.get(col) == Some(&DataType::Integer(key)) {
+            return Ok(Some(row));
+        }
+        table.found_other_ids();
+    }
+    Ok(None)
 }
 
 /// Finds all rows of `table_name` satisfying `condition` (or all rows if `None`),
@@ -208,8 +295,11 @@ pub(crate) fn paged_matching_rows<R: PageReader>(
     let Some(cond_text) = condition else {
         return table_scan_all(reader, table);
     };
-    let empty_table = table.empty_table();
-    let filter = Condition::parse(&empty_table, cond_text)?;
+    let filter = Condition::parse(table.shell().as_ref(), cond_text)?;
+    if let Some(row) = row_with_its_key(reader, table, &filter)? {
+        let matches = filter.matches(&row)?;
+        return Ok(Vec::from_iter(matches.then_some(row)));
+    }
     if let Some(ids) = indexed_candidate_row_ids(reader, catalog, table, &filter)? {
         let mut out = Vec::with_capacity(ids.len());
         for rid in ids {
@@ -280,9 +370,9 @@ fn keys_referenced_in(
     };
     let mut cols: BTreeSet<usize> = BTreeSet::new();
     for other in catalog.tables.values() {
-        for (_, fk) in other.to_schema().foreign_keys() {
-            if fk.table == table_name {
-                if let Some(pos) = table.position(&fk.column) {
+        for key in other.shell().foreign_keys() {
+            if key.to.table == table_name {
+                if let Some(pos) = table.position(&key.to.column) {
                     if written.is_none_or(|w| w.contains(&pos)) {
                         cols.insert(pos);
                     }
@@ -401,14 +491,9 @@ pub(crate) fn insert_bound_row(
     table.row_count += 1;
     table.next_id = next;
     table.dirty = true;
-    for index in catalog
-        .key_indexes
-        .values_mut()
-        .chain(catalog.indexes.values_mut())
-    {
-        if index.table_name != name {
-            continue;
-        }
+    let of_table = |index: &IndexMeta| index.table_name == name;
+    let named = catalog.indexes.those_mut(of_table);
+    for index in catalog.key_indexes.those_mut(of_table).chain(named) {
         let at = if index.is_internal_key {
             index.key_columns[0]
         } else {
@@ -441,7 +526,7 @@ pub(crate) fn paged_add_rows(
     done: &mut PagedDone,
 ) -> Result<Vec<RowId>, FerrousDBError> {
     let fires = done.record_all_events || has_triggers_on_insert(catalog, table_name);
-    let key_ids = catalog.key_index_ids_of(table_name);
+    let key_places = catalog.key_index_places_of(table_name);
 
     let (shell, schema_len) = {
         let t = catalog
@@ -454,17 +539,7 @@ pub(crate) fn paged_add_rows(
 
     // Prepare named index readers once for the batch, in the order of their
     // names, which is the order their trees are written in.
-    let mut named_readers: Vec<(String, IndexReader)> = catalog
-        .indexes
-        .values()
-        .filter(|imeta| imeta.table_name == table_name)
-        .filter_map(|imeta| {
-            let reader =
-                IndexReader::of_keys(&imeta.keys, imeta.condition.as_deref(), empty_table).ok()?;
-            Some((imeta.name.clone(), reader))
-        })
-        .collect();
-    named_readers.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let named_readers = catalog.named_readers_of(table_name, &shell);
 
     let mut added_rows = Vec::with_capacity(rows.len());
     let mut added_ids = Vec::with_capacity(rows.len());
@@ -512,8 +587,8 @@ pub(crate) fn paged_add_rows(
     }
 
     // Update derived PK/UNIQUE IndexBTrees.
-    for kid in key_ids {
-        if let Some(kidx) = catalog.key_indexes.get_mut(&kid) {
+    for place in key_places {
+        if let Some(kidx) = catalog.key_indexes.at_mut(place) {
             for row in &added_rows {
                 if let Some(place) = key_place_for_row(&kidx.key_columns, row) {
                     let k = encode_place_key(&place, row.id);
@@ -527,10 +602,10 @@ pub(crate) fn paged_add_rows(
     }
 
     // Update named IndexBTrees.
-    for (name, reader) in &named_readers {
-        if let Some(imeta) = catalog.indexes.get_mut(name) {
+    for (at, reader) in &named_readers {
+        if let Some(imeta) = catalog.indexes.at_mut(*at) {
             for row in &added_rows {
-                if let Some(place) = done.placed(name, reader.place(row)).flatten() {
+                if let Some(place) = done.placed(&imeta.name, reader.place(row)).flatten() {
                     let k = encode_place_key(&place, row.id);
                     if tx.index_insert(&mut imeta.root_page, &k)? {
                         imeta.entry_count += 1;
@@ -571,53 +646,49 @@ pub(crate) fn paged_write_rows(
     tx: &mut PagedWriteTx,
     catalog: &mut CatalogState,
     table_name: &str,
-    row_ids: &[RowId],
+    rows: RowsToChange<'_>,
     new: &PagedNewValues,
     set: &[usize],
     done: &mut PagedDone,
 ) -> Result<Vec<MovedKeys>, FerrousDBError> {
-    let columns_map = new.columns();
-    let written: Vec<usize> = columns_map.keys().copied().collect();
+    let columns = new.columns();
+    let written: Vec<usize> = columns.iter().map(|&(col, _)| col).collect();
     let fires = done.record_all_events || has_triggers_on_update(catalog, table_name, set);
     let mut moved = keys_referenced_in(catalog, table_name, Some(&written), false);
 
-    let key_ids = catalog.key_index_ids_of(table_name);
-    let named_names = catalog.named_index_names_of(table_name);
-    let empty_table = catalog
-        .tables
-        .get(table_name)
-        .ok_or_else(|| not_found(table_name))?
-        .empty_table();
+    let empty_table = match catalog.tables.get(table_name) {
+        Some(table) => Arc::clone(table.shell()),
+        None => return Err(not_found(table_name)),
+    };
 
-    let affected_keys: Vec<u64> = key_ids
-        .into_iter()
-        .filter(|kid| {
-            catalog
-                .key_indexes
-                .get(kid)
-                .is_some_and(|k| k.key_columns.iter().any(|c| written.contains(c)))
-        })
-        .collect();
+    let mut affected_keys = catalog.key_index_places_of(table_name);
+    affected_keys.retain(|&place| {
+        let kidx = catalog.key_indexes.at(place);
+        kidx.is_some_and(|k| k.key_columns.iter().any(|c| written.contains(c)))
+    });
+    let mut affected_named = catalog.named_readers_of(table_name, &empty_table);
+    affected_named.retain(|(_, reader)| reader.is_on(&written));
 
-    let affected_named: Vec<(String, IndexReader)> = named_names
-        .iter()
-        .filter_map(|name| {
-            let imeta = catalog.indexes.get(name)?;
-            let reader = IndexReader::of(&imeta.empty_index(), &empty_table).ok()?;
-            reader.is_on(&written).then_some((name.clone(), reader))
-        })
-        .collect();
-
-    for (n, &row_id) in row_ids.iter().enumerate() {
-        let old_row = {
-            let table = catalog
-                .tables
-                .get(table_name)
-                .ok_or_else(|| not_found(table_name))?;
-            table_get_row(tx, table, row_id)?.ok_or_else(|| {
-                FerrousDBError::ParseError(format!("Row {row_id} not found in '{table_name}'"))
-            })?
+    // Only these look at a row as it was once it is written.
+    let keeps_old = fires || !catalog.fts_indexes.is_empty() || !catalog.vector_indexes.is_empty();
+    let keeps = done.keep_fresh && done.written.is_empty();
+    let mut written_rows = Vec::with_capacity(if keeps { rows.len() } else { 0 });
+    let mut row_ids = Vec::with_capacity(rows.len());
+    for (n, row) in rows.into_iter().enumerate() {
+        let old_row = match row {
+            Ok(row) => row,
+            Err(row_id) => {
+                let table = catalog
+                    .tables
+                    .get(table_name)
+                    .ok_or_else(|| not_found(table_name))?;
+                table_get_row(tx, table, row_id)?.ok_or_else(|| {
+                    FerrousDBError::ParseError(format!("Row {row_id} not found in '{table_name}'"))
+                })?
+            }
         };
+        let row_id = old_row.id;
+        row_ids.push(row_id);
         let updates = new.of(n);
 
         // Record moved parent keys for FK cascades.
@@ -632,11 +703,11 @@ pub(crate) fn paged_write_rows(
         }
 
         // Capture old index places before mutation.
-        let old_key_places: Vec<(u64, Option<Place>)> = affected_keys
+        let old_key_places: Vec<(usize, Option<Place>)> = affected_keys
             .iter()
-            .filter_map(|&kid| {
-                let kidx = catalog.key_indexes.get(&kid)?;
-                Some((kid, key_place_for_row(&kidx.key_columns, &old_row)))
+            .filter_map(|&at| {
+                let kidx = catalog.key_indexes.at(at)?;
+                Some((at, key_place_for_row(&kidx.key_columns, &old_row)))
             })
             .collect();
         let old_named_places: Vec<Option<Place>> = affected_named
@@ -645,7 +716,10 @@ pub(crate) fn paged_write_rows(
             .collect();
 
         // Build mutated row.
-        let mut new_row = old_row.clone();
+        let (old_row, mut new_row) = match keeps_old {
+            true => (Some(old_row.clone()), old_row),
+            false => (None, old_row),
+        };
         new_row.values.resize(empty_table.schema.len(), None);
         for (col, val) in updates {
             new_row.values[*col].clone_from(val);
@@ -655,13 +729,15 @@ pub(crate) fn paged_write_rows(
         {
             let table = catalog.tables.get_mut(table_name).unwrap();
             let encoded = encode_table_row(&table.schema, &new_row);
+            let root = table.root_page;
             tx.table_put(&mut table.root_page, row_id, &encoded)?;
-            table.dirty = true;
+            table.dirty |= table.root_page != root;
+            table.rows_changed = true;
         }
 
         // Move entries in affected derived PK/UNIQUE IndexBTrees.
-        for (kid, old_place) in old_key_places {
-            if let Some(kidx) = catalog.key_indexes.get_mut(&kid) {
+        for (at, old_place) in old_key_places {
+            if let Some(kidx) = catalog.key_indexes.at_mut(at) {
                 let new_place = key_place_for_row(&kidx.key_columns, &new_row);
                 if old_place != new_place {
                     if let Some(old_p) = old_place {
@@ -683,9 +759,9 @@ pub(crate) fn paged_write_rows(
         }
 
         // Move entries in affected named IndexBTrees.
-        for ((name, reader), old_place) in affected_named.iter().zip(old_named_places) {
-            if let Some(imeta) = catalog.indexes.get_mut(name) {
-                let new_place = done.placed(name, reader.place(&new_row)).flatten();
+        for ((at, reader), old_place) in affected_named.iter().zip(old_named_places) {
+            if let Some(imeta) = catalog.indexes.at_mut(*at) {
+                let new_place = done.placed(&imeta.name, reader.place(&new_row)).flatten();
                 if old_place != new_place {
                     if let Some(old_p) = old_place {
                         let k = encode_place_key(&old_p, row_id);
@@ -706,29 +782,36 @@ pub(crate) fn paged_write_rows(
         }
 
         // Update persisted FTS & Vector indexes attached to this table.
-        maintain_special_indexes_update(
-            tx,
-            catalog,
-            table_name,
-            &empty_table,
-            row_id,
-            &old_row,
-            &new_row,
-        )?;
-
-        if fires {
-            done.events
-                .push(Event::update(table_name, old_row, &new_row, set));
+        if let Some(old_row) = old_row {
+            maintain_special_indexes_update(
+                tx,
+                catalog,
+                table_name,
+                &empty_table,
+                row_id,
+                &old_row,
+                &new_row,
+            )?;
+            if fires {
+                done.events
+                    .push(Event::update(table_name, old_row, &new_row, set));
+            }
+        }
+        if keeps {
+            written_rows.push(new_row);
         }
     }
+    if keeps {
+        done.fresh = Some(written_rows);
+    }
 
-    let with_value: Vec<usize> = columns_map
+    let with_value: Vec<usize> = columns
         .into_iter()
         .filter_map(|(col, has_val)| has_val.then_some(col))
         .collect();
     done.written.push(PagedWritten {
         table: table_name.to_string(),
-        row_ids: row_ids.to_vec(),
+        row_ids,
         columns: with_value,
     });
 
@@ -746,38 +829,30 @@ pub(crate) fn paged_delete_rows(
     tx: &mut PagedWriteTx,
     catalog: &mut CatalogState,
     table_name: &str,
-    row_ids: &[RowId],
+    rows: RowsToChange<'_>,
     done: &mut PagedDone,
 ) -> Result<Vec<MovedKeys>, FerrousDBError> {
-    if row_ids.is_empty() {
+    if rows.len() == 0 {
         return Ok(Vec::new());
     }
     let fires = done.record_all_events || has_triggers_on_delete(catalog, table_name);
     let mut moved = keys_referenced_in(catalog, table_name, None, true);
-    let key_ids = catalog.key_index_ids_of(table_name);
-    let named_names = catalog.named_index_names_of(table_name);
-    let empty_table = catalog
-        .tables
-        .get(table_name)
-        .ok_or_else(|| not_found(table_name))?
-        .empty_table();
+    let key_places = catalog.key_index_places_of(table_name);
+    let empty_table = match catalog.tables.get(table_name) {
+        Some(table) => Arc::clone(table.shell()),
+        None => return Err(not_found(table_name)),
+    };
+    let named_readers = catalog.named_readers_of(table_name, &empty_table);
 
-    let named_readers: Vec<(String, IndexReader)> = named_names
-        .iter()
-        .filter_map(|name| {
-            let imeta = catalog.indexes.get(name)?;
-            let reader = IndexReader::of(&imeta.empty_index(), &empty_table).ok()?;
-            Some((name.clone(), reader))
-        })
-        .collect();
-
-    for &row_id in row_ids {
-        let Some(row) = ({
-            let table = catalog.tables.get(table_name).unwrap();
-            table_get_row(tx, table, row_id)?
-        }) else {
-            continue;
+    for row in rows {
+        let row = match row {
+            Ok(row) => row,
+            Err(row_id) => match table_get_row(tx, &catalog.tables[table_name], row_id)? {
+                Some(row) => row,
+                None => continue,
+            },
         };
+        let row_id = row.id;
 
         for (col, mk) in &mut moved {
             if let Some(old_val) = row.get(*col) {
@@ -786,8 +861,8 @@ pub(crate) fn paged_delete_rows(
         }
 
         // Delete from derived PK/UNIQUE IndexBTrees.
-        for &kid in &key_ids {
-            if let Some(kidx) = catalog.key_indexes.get_mut(&kid) {
+        for &at in &key_places {
+            if let Some(kidx) = catalog.key_indexes.at_mut(at) {
                 if let Some(place) = key_place_for_row(&kidx.key_columns, &row) {
                     let k = encode_place_key(&place, row_id);
                     if tx.index_delete(&mut kidx.root_page, &k)? {
@@ -799,8 +874,8 @@ pub(crate) fn paged_delete_rows(
         }
 
         // Delete from named IndexBTrees.
-        for (name, reader) in &named_readers {
-            if let Some(imeta) = catalog.indexes.get_mut(name) {
+        for (at, reader) in &named_readers {
+            if let Some(imeta) = catalog.indexes.at_mut(*at) {
                 if let Ok(Some(place)) = reader.place(&row) {
                     let k = encode_place_key(&place, row_id);
                     if tx.index_delete(&mut imeta.root_page, &k)? {
@@ -1027,19 +1102,44 @@ fn find_child_rows_pointing_to<R: PageReader>(
     }
 }
 
+/// Whether a row of `table` has `value` in the column at `col`, which foreign
+/// keys point to.
+fn has_key<R: PageReader>(
+    reader: &R,
+    catalog: &CatalogState,
+    table: &TableMeta,
+    col: usize,
+    value: &DataType,
+) -> Result<bool, FerrousDBError> {
+    if let Some(key) = catalog.key_index_on(&table.name, &[col]) {
+        return index_place_exists(reader, key.root_page, &Place::One(value.clone()), None);
+    }
+    let rows = table_scan_all(reader, table)?;
+    Ok(rows.iter().any(|row| row.get(col) == Some(value)))
+}
+
 /// Follows foreign key `CASCADE` and `SET NULL` actions triggered by `moved`.
+///
+/// A row follows the key it had, also when another row has that key now. One
+/// that was given its key by this statement, or followed another to it, is
+/// where it should be already if there is such a key.
 pub(crate) fn paged_follow_fks(
     tx: &mut PagedWriteTx,
     catalog: &mut CatalogState,
     mut moved: Vec<MovedKeys>,
     done: &mut PagedDone,
 ) -> Result<(), FerrousDBError> {
+    // What is there already is what the statement itself wrote.
+    let by_statement = done.written.len();
+    // The rows that were given a value in each foreign key that is followed.
+    let mut given: HashMap<(String, usize), HashSet<RowId>> = HashMap::new();
     let mut round = 0usize;
     while !moved.is_empty() {
         round += 1;
         if round > MAX_ROUNDS {
-            return Err(FerrousDBError::ConstraintViolation(
-                "Foreign key actions went in a circle".to_string(),
+            return Err(violation(
+                "FOREIGN KEY",
+                format!("the changes are followed by others more than {MAX_ROUNDS} times"),
             ));
         }
 
@@ -1055,73 +1155,60 @@ pub(crate) fn paged_follow_fks(
         };
 
         for m in &moved {
-            // Check which keys are genuinely gone from the parent (some may still exist
-            // on another parent row, or were re-assigned to another row).
-            let mut gone = m.keys.clone();
-            if let Some(parent) = catalog.tables.get(&m.table) {
-                if let Some(pcol) = parent.position(&m.column) {
-                    if let Some(pk_idx) = catalog.key_index_on(&m.table, &[pcol]) {
-                        gone.retain(|k, _| {
-                            !index_place_exists(tx, pk_idx.root_page, &Place::One(k.clone()), None)
-                                .unwrap_or(false)
-                        });
-                    }
-                }
-            }
-            if gone.is_empty() {
+            let parent = &catalog.tables[&m.table];
+            let Some(parent_col) = parent.position(&m.column) else {
                 continue;
-            }
-
+            };
             for child_name in &child_names {
                 let child = &catalog.tables[child_name];
-                let fks = child.to_schema().foreign_keys();
-                for (fk_col_name, fk_ref) in fks {
-                    if fk_ref.table != m.table || fk_ref.column != m.column {
-                        continue;
-                    }
-                    let action = if m.deleted {
-                        fk_ref.on_delete
-                    } else {
-                        fk_ref.on_update
-                    };
-                    if action == Action::Refuse {
-                        continue;
-                    }
-                    let Some(child_col) = child.position(&fk_col_name) else {
-                        continue;
-                    };
+                let mut followers: Vec<(usize, Action)> = (child.shell().foreign_keys())
+                    .filter(|key| key.to.table == m.table && key.to.column == m.column)
+                    .filter_map(|key| {
+                        let action = match m.deleted {
+                            true => key.to.on_delete,
+                            false => key.to.on_update,
+                        };
+                        Some((child.position(key.column)?, action))
+                    })
+                    .filter(|(_, action)| *action != Action::Refuse)
+                    .collect();
+                // Of two that say what a column becomes, the first is taken.
+                followers.sort_by_key(|(col, action)| (*col, *action == Action::SetNull));
+                for (child_col, action) in followers {
                     let matched =
-                        find_child_rows_pointing_to(tx, catalog, child, child_col, &gone)?;
+                        find_child_rows_pointing_to(tx, catalog, child, child_col, &m.keys)?;
+                    if matched.is_empty() {
+                        continue;
+                    }
+                    let given = given
+                        .entry((child_name.clone(), child_col))
+                        .or_insert_with(|| {
+                            let wrote = done.written[..by_statement].iter().filter(|one| {
+                                one.table == *child_name && one.columns.contains(&child_col)
+                            });
+                            wrote.flat_map(|one| one.row_ids.iter().copied()).collect()
+                        });
                     for row in matched {
-                        match action {
-                            Action::Cascade if m.deleted => {
-                                deletes
-                                    .entry(child_name.clone())
-                                    .or_default()
-                                    .insert(row.id);
-                            }
-                            Action::Cascade => {
-                                if let Some(old_val) = row.get(child_col) {
-                                    if let Some(new_val) = gone.get(old_val) {
-                                        updates
-                                            .entry(child_name.clone())
-                                            .or_default()
-                                            .entry(row.id)
-                                            .or_default()
-                                            .insert(child_col, new_val.clone());
-                                    }
-                                }
-                            }
-                            Action::SetNull => {
-                                updates
-                                    .entry(child_name.clone())
-                                    .or_default()
-                                    .entry(row.id)
-                                    .or_default()
-                                    .insert(child_col, None);
-                            }
-                            Action::Refuse => {}
+                        let Some(old) = row.get(child_col) else {
+                            continue;
+                        };
+                        if given.contains(&row.id) && has_key(tx, catalog, parent, parent_col, old)?
+                        {
+                            continue;
                         }
+                        if m.deleted && action == Action::Cascade {
+                            let deletes = deletes.entry(child_name.clone()).or_default();
+                            deletes.insert(row.id);
+                            continue;
+                        }
+                        let new = match action {
+                            Action::Cascade => m.keys.get(old).cloned().flatten(),
+                            _ => None,
+                        };
+                        let updates = updates.entry(child_name.clone()).or_default();
+                        let columns = updates.entry(row.id).or_default();
+                        columns.entry(child_col).or_insert(new);
+                        given.insert(row.id);
                     }
                 }
             }
@@ -1137,7 +1224,13 @@ pub(crate) fn paged_follow_fks(
                 }
             }
             let rids: Vec<RowId> = ids.iter().copied().collect();
-            next_moved.extend(paged_delete_rows(tx, catalog, tname, &rids, done)?);
+            next_moved.extend(paged_delete_rows(
+                tx,
+                catalog,
+                tname,
+                RowsToChange::Ids(&rids),
+                done,
+            )?);
         }
 
         // Apply cascade / set-null updates (recomputing dependent generated columns!).
@@ -1145,7 +1238,7 @@ pub(crate) fn paged_follow_fks(
             if row_map.is_empty() {
                 continue;
             }
-            let empty_table = catalog.tables[&tname].empty_table();
+            let empty_table = Arc::clone(catalog.tables[&tname].shell());
             let generated = Generated::of(&empty_table)?;
             let mut rids = Vec::with_capacity(row_map.len());
             let mut each = Vec::with_capacity(row_map.len());
@@ -1182,7 +1275,7 @@ pub(crate) fn paged_follow_fks(
                 tx,
                 catalog,
                 &tname,
-                &rids,
+                RowsToChange::Ids(&rids),
                 &PagedNewValues::Each(each),
                 &set_vec,
                 done,
@@ -1205,7 +1298,7 @@ fn check_columns<R: PageReader>(
     catalog: &CatalogState,
     table: &TableMeta,
     rows: &[Row],
-    written_cols: Option<&BTreeSet<usize>>,
+    written_cols: Option<&[usize]>,
 ) -> Result<(), FerrousDBError> {
     for (col_idx, col) in table.schema.iter().enumerate() {
         let col_written = written_cols.is_none_or(|cols| cols.contains(&col_idx));
@@ -1259,6 +1352,31 @@ fn check_columns<R: PageReader>(
     Ok(())
 }
 
+/// The rows and the columns that were written of each table, each once and in
+/// order, as those of a statement that only does what it says are already.
+fn written_by_table(written: &[PagedWritten]) -> Cow<'_, [PagedWritten]> {
+    let once = |one: &PagedWritten| {
+        one.row_ids.is_sorted_by(|left, right| left < right)
+            && one.columns.is_sorted_by(|left, right| left < right)
+    };
+    if written.len() < 2 && written.iter().all(once) {
+        return Cow::Borrowed(written);
+    }
+    let mut by_table: BTreeMap<&str, (BTreeSet<RowId>, BTreeSet<usize>)> = BTreeMap::new();
+    for one in written {
+        let entry = by_table.entry(&one.table).or_default();
+        entry.0.extend(&one.row_ids);
+        entry.1.extend(&one.columns);
+    }
+    let by_table = by_table.into_iter();
+    let by_table = by_table.map(|(table, (row_ids, columns))| PagedWritten {
+        table: table.to_string(),
+        row_ids: row_ids.into_iter().collect(),
+        columns: columns.into_iter().collect(),
+    });
+    Cow::Owned(by_table.collect())
+}
+
 /// Verifies all constraints on touched rows and checks that no remaining child
 /// row references a deleted/changed parent key.
 pub(crate) fn paged_check_constraints<R: PageReader>(
@@ -1266,21 +1384,18 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
     catalog: &CatalogState,
     done: &PagedDone,
 ) -> Result<(), FerrousDBError> {
-    // Merge written rows & columns per table.
-    let mut by_table: BTreeMap<&str, (BTreeSet<RowId>, BTreeSet<usize>)> = BTreeMap::new();
-    for w in &done.written {
-        let entry = by_table.entry(&w.table).or_default();
-        entry.0.extend(&w.row_ids);
-        entry.1.extend(&w.columns);
-    }
-
-    // The rows that were only added are as they were written: nothing of
+    // The rows that were written once are as they were written: nothing of
     // theirs is computed when they are read.
     let fresh = match (&done.fresh, done.written.as_slice()) {
         (Some(rows), [_]) => Some(rows.as_slice()),
         _ => None,
     };
-    for (table_name, (rid_set, written_cols)) in by_table {
+    for PagedWritten {
+        table: table_name,
+        row_ids,
+        columns: written_cols,
+    } in &*written_by_table(&done.written)
+    {
         let Some(table) = catalog.tables.get(table_name) else {
             continue;
         };
@@ -1288,8 +1403,8 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
         let rows: &[Row] = match fresh.filter(|_| !table.has_virtual()) {
             Some(rows) => rows,
             None => {
-                let mut rows = Vec::with_capacity(rid_set.len());
-                for rid in rid_set {
+                let mut rows = Vec::with_capacity(row_ids.len());
+                for &rid in row_ids {
                     if let Some(row) = table_get_row(reader, table, rid)? {
                         rows.push(row);
                     }
@@ -1303,10 +1418,10 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
         }
         let empty_table: &Table = table.shell();
 
-        check_columns(reader, catalog, table, rows, Some(&written_cols))?;
+        check_columns(reader, catalog, table, rows, Some(written_cols))?;
 
         // 2. Table constraints.
-        for tc in &table.constraints {
+        for tc in table.constraints.iter() {
             match &tc.rule {
                 TableRule::Unique(col_names) => {
                     let cols: Vec<usize> = col_names
@@ -1366,14 +1481,10 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
 
         // 2b. Named UNIQUE indexes (`CREATE UNIQUE INDEX`).
         for imeta in catalog.indexes.values() {
-            if imeta.table_name != table_name || !imeta.unique {
+            if imeta.table_name != *table_name || !imeta.unique {
                 continue;
             }
-            let idx_reader = crate::core::index::Reader::of_keys(
-                &imeta.keys,
-                imeta.condition.as_deref(),
-                empty_table,
-            )?;
+            let idx_reader = imeta.reader(table.shell())?;
             for row in rows {
                 if let Some(place) = idx_reader.place(row)? {
                     if crate::core::paged::place_has_no_nulls(&place)
@@ -1561,7 +1672,7 @@ pub(crate) fn paged_edit_rows(
     let mut moved = Vec::new();
 
     for &(name, table_edits) in edits {
-        let empty_table = catalog.tables[name].empty_table();
+        let empty_table = Arc::clone(catalog.tables[name].shell());
         let generated = Generated::of(&empty_table).map_err(|error| EditError {
             table: Some(name.to_string()),
             row: None,
@@ -1625,7 +1736,7 @@ pub(crate) fn paged_edit_rows(
                 tx,
                 catalog,
                 name,
-                &[upd.row],
+                RowsToChange::Ids(&[upd.row]),
                 &PagedNewValues::Same(values),
                 &written_cols,
                 done,
@@ -1640,13 +1751,18 @@ pub(crate) fn paged_edit_rows(
 
         // 2. Deletes
         if !table_edits.deletes.is_empty() {
-            let m = paged_delete_rows(tx, catalog, name, &table_edits.deletes, done).map_err(
-                |error| EditError {
-                    table: Some(name.to_string()),
-                    row: None,
-                    error,
-                },
-            )?;
+            let m = paged_delete_rows(
+                tx,
+                catalog,
+                name,
+                RowsToChange::Ids(&table_edits.deletes),
+                done,
+            )
+            .map_err(|error| EditError {
+                table: Some(name.to_string()),
+                row: None,
+                error,
+            })?;
             moved.extend(m);
         }
 

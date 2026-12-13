@@ -17,7 +17,10 @@ use std::{collections::HashSet, sync::Arc};
 
 use crate::{
     error::{Result, StorageError},
-    page::{OverflowPage, PageId, PageKind, SlottedPageMut, SlottedPageRef, NO_PAGE, SHORT_CELLS},
+    page::{
+        OverflowPage, PageId, PageKind, SlottedPageMut, SlottedPageRef, NO_PAGE, PAGE_HEADER_SIZE,
+        SHORT_CELLS,
+    },
     pager::{PageReader, WriteTx},
     record::RowId,
     vfs::Vfs,
@@ -26,7 +29,7 @@ use crate::{
 mod cell;
 mod spot;
 
-use cell::{key_at, key_of, keys_before, row_at, row_of, rows_before, Header, Payload};
+use cell::{key_at, key_of, keys_before, row_at, row_of, rows_before, Entry, Header, KeyCell};
 
 pub use spot::{Room, Spot, Tail, Trail};
 
@@ -272,12 +275,24 @@ fn row_ids_before(page: &SlottedPageRef<'_>, least: usize, at: usize, key: RowId
     })
 }
 
+/// The cell of the row `key`, if no number is missing from the first row of
+/// the page to it, as is usual: it is looked for nowhere else.
+#[inline]
+fn counted_to(page: &SlottedPageRef<'_>, key: RowId) -> Option<usize> {
+    let first = row_at(page, 0).ok()?.0;
+    let at = usize::try_from(key.checked_sub(first)?).ok()?;
+    (at < page.cell_count() && row_at(page, at).ok()?.0 == key).then_some(at)
+}
+
 /// Binary search inside a `TableLeaf` page. Returns `Ok(idx)` if exact match,
 /// `Err(insert_idx)` otherwise.
 fn search_table_leaf(
     page: &SlottedPageRef<'_>,
     key: RowId,
 ) -> Result<std::result::Result<usize, usize>> {
+    if let Some(found) = counted_to(page, key) {
+        return Ok(Ok(found));
+    }
     if let Some(found) = rows_before(page, key) {
         let there = found < page.cell_count() && row_at(page, found)?.0 == key;
         return Ok(if there { Ok(found) } else { Err(found) });
@@ -326,6 +341,14 @@ fn table_interior_child(page: &SlottedPageRef<'_>, slot: usize) -> Result<PageId
 
 /// Operations on a `TableBTree` (`RowId -> RecordBytes`).
 pub struct TableBTree;
+
+/// What putting a row did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Put {
+    Added,
+    Replaced,
+    Left,
+}
 
 impl TableBTree {
     /// Allocates and initializes a new empty `TableBTree` root page.
@@ -435,6 +458,37 @@ impl TableBTree {
         row_id: RowId,
         payload: &[u8],
     ) -> Result<bool> {
+        let put = Self::put_unless(tx, root, row_id, payload, |_| false)?;
+        Ok(put == Put::Added)
+    }
+
+    /// [`TableBTree::put`], that leaves the row alone, and its page, when it is
+    /// as `payload` has it. Returns whether it was not.
+    pub(crate) fn put_changed<V: Vfs>(
+        tx: &mut WriteTx<V>,
+        root: &mut PageId,
+        row_id: RowId,
+        payload: &[u8],
+    ) -> Result<bool> {
+        // One with overflow pages is looked at apart.
+        if payload.len() > max_inline_payload(tx.page_size())
+            && Self::get_with(tx, *root, row_id, |stored| stored == payload)? == Some(true)
+        {
+            return Ok(false);
+        }
+        let put = Self::put_unless(tx, root, row_id, payload, |inline| inline == payload)?;
+        Ok(put != Put::Left)
+    }
+
+    /// [`TableBTree::put`], unless `left` says so of the payload that the row
+    /// has, when it has no overflow pages.
+    fn put_unless<V: Vfs>(
+        tx: &mut WriteTx<V>,
+        root: &mut PageId,
+        row_id: RowId,
+        payload: &[u8],
+        left: impl Fn(&[u8]) -> bool,
+    ) -> Result<Put> {
         // Descend to the leaf, recording the path, and look for the key in
         // the leaf while it is at hand.
         let mut path = Path::new();
@@ -450,7 +504,13 @@ impl TableBTree {
                         break (short, Err(n));
                     }
                     let found = match search_table_leaf(&sp, row_id)? {
-                        Ok(idx) => Ok((idx, row_at(&sp, idx)?.1.overflow)),
+                        Ok(idx) => {
+                            let row = row_at(&sp, idx)?.1;
+                            if row.overflow == NO_PAGE && left(row.inline) {
+                                return Ok(Put::Left);
+                            }
+                            Ok((idx, row.overflow))
+                        }
                         Err(idx) => Err(idx),
                     };
                     break (short, found);
@@ -498,14 +558,14 @@ impl TableBTree {
                     sp.replace_cell(idx, new_cell.as_slice())
                 };
                 return match replaced {
-                    Ok(()) => Ok(false),
+                    Ok(()) => Ok(Put::Replaced),
                     Err(StorageError::PageFull) => {
                         // Delete old cell and split leaf with new_cell inserted at idx.
                         let new_cell = new_cell.into_vec();
                         let (sep, right_page) =
                             split_table_leaf(tx, cur, Some(idx), idx, new_cell)?;
                         propagate_table_split(tx, root, path.into_vec(), cur, sep, right_page)?;
-                        Ok(false)
+                        Ok(Put::Replaced)
                     }
                     Err(err) => Err(err),
                 };
@@ -520,12 +580,12 @@ impl TableBTree {
             sp.insert_cell(insert_idx, new_cell.as_slice())
         };
         match inserted {
-            Ok(()) => Ok(true),
+            Ok(()) => Ok(Put::Added),
             Err(StorageError::PageFull) => {
                 let new_cell = new_cell.into_vec();
                 let (sep, right_page) = split_table_leaf(tx, cur, None, insert_idx, new_cell)?;
                 propagate_table_split(tx, root, path.into_vec(), cur, sep, right_page)?;
-                Ok(true)
+                Ok(Put::Added)
             }
             Err(err) => Err(err),
         }
@@ -1189,7 +1249,7 @@ fn try_coalesce_table_leaf<V: Vfs>(
 }
 
 /// Puts the cells of the leaf `left` before those of `right`, the one after it,
-/// and makes `before`, if there is one, go on there. `false`, and nothing
+/// and makes `before`, if it is a leaf, go on there. `false`, and nothing
 /// changed, if they do not all fit, or if the two are not of the same form.
 fn merge_leaves<V: Vfs>(
     tx: &mut WriteTx<V>,
@@ -1203,6 +1263,11 @@ fn merge_leaves<V: Vfs>(
     if left.form() != page.form() {
         return Ok(false);
     }
+    // Each is asked to take the other after every row that is deleted from it,
+    // and most times there is no room.
+    if left.total_free() + page.total_free() < tx.page_size() - PAGE_HEADER_SIZE {
+        return Ok(false);
+    }
     let cells: Result<Vec<&[u8]>> = [&left, &page]
         .into_iter()
         .flat_map(|page| (0..page.cell_count()).map(|i| page.cell(i)))
@@ -1213,9 +1278,12 @@ fn merge_leaves<V: Vfs>(
     }
     SlottedPageMut::write(tx.page_mut(right_id)?, page.form(), next, &cells)?;
     if let Some(before) = before {
-        let buf = tx.page_mut(before)?;
-        if let Ok(mut page) = SlottedPageMut::from_existing(buf) {
-            page.set_right_or_next(right_id);
+        // The page beside a leaf is not always one: where a page was left with
+        // a single child, the child took its place, a level above. In an
+        // interior page this is its last child, with all that is under it.
+        let kind = tx.with_page(before, |bytes| SlottedPageRef::new(bytes)?.kind())?;
+        if kind == page.kind()? {
+            SlottedPageMut::known(tx.page_mut(before)?).set_right_or_next(right_id);
         }
     }
     Ok(true)
@@ -1416,14 +1484,14 @@ fn cmp_inline(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
 #[inline]
 fn cmp_index_leaf_key<R: PageReader>(
     reader: &R,
-    entry: Payload<'_>,
+    entry: Entry<'_>,
     target: &[u8],
 ) -> Result<std::cmp::Ordering> {
     if let Some(entry) = entry.whole()? {
         return Ok(cmp_inline(entry, target));
     }
     // Fast-path compare on inline prefix before touching overflow pages.
-    let inline = entry.inline;
+    let inline = entry.inline();
     let prefix_cmp = inline.cmp(&target[..target.len().min(inline.len())]);
     if prefix_cmp != std::cmp::Ordering::Equal {
         return Ok(prefix_cmp);
@@ -1469,18 +1537,22 @@ fn numbers_before<const N: usize>(
     key: &[u8],
     whole: impl Fn(&[u8]) -> bool,
 ) -> Option<usize> {
-    let wanted: &[u8; NUMBER_KEY] = key.try_into().ok()?;
-    let number = |entry: &[u8; NUMBER_KEY]| {
-        let words = entry.last_chunk().expect("an entry is longer than this");
-        u128::from_be_bytes(*words)
-    };
-    let (tag, wanted) = (wanted[0], number(wanted));
+    let (tag, wanted) = numbers_of(key)?;
     count_before(page, |slot| {
         let (len, cell) = page.cell_at(slot)?;
         let cell: &[u8; N] = cell.first_chunk()?;
         let (rest, entry) = cell.split_last_chunk::<NUMBER_KEY>()?;
-        (len == N && whole(rest) && entry[0] == tag).then(|| number(entry) < wanted)
+        let (of, numbers) = numbers_of(entry)?;
+        (len == N && whole(rest) && of == tag).then_some(numbers < wanted)
     })
+}
+
+/// The type of an entry of a number, and what puts it in order among those of
+/// the same type: the number, and that of its row.
+#[inline]
+fn numbers_of(key: &[u8]) -> Option<(u8, u128)> {
+    let (&[tag], numbers) = key.split_first_chunk()?;
+    Some((tag, u128::from_be_bytes(numbers.try_into().ok()?)))
 }
 
 /// Whether a wide header, which ends in the page where the rest is, has none.
@@ -1506,7 +1578,7 @@ fn search_index_leaf<R: PageReader>(
         }
     }
     if let Some(found) = keys_before(page, key) {
-        let there = found < hi && key_at(page, found)?.inline == key;
+        let there = found < hi && key_at(page, found)?.inline() == key;
         return Ok(if there { Ok(found) } else { Err(found) });
     }
     while lo < hi {
@@ -1618,14 +1690,13 @@ impl IndexBTree {
         };
 
         let max_inline = max_inline_payload(tx.page_size());
-        let (inline, overflow) = if key.len() <= max_inline {
-            (key, NO_PAGE)
+        let new_cell = if key.len() <= max_inline {
+            KeyCell::whole(short, key)
         } else {
             let head = write_overflow_chain(tx, &key[max_inline..])?;
-            (&key[..max_inline], head)
+            KeyCell::cut(short, &key[..max_inline], key.len(), head)
         };
-        let header = Header::of_key(short, key.len(), overflow);
-        let new_cell = CellBuf::of(&[header.as_slice(), inline]);
+        let new_cell = CellBuf::of(&new_cell.parts());
         let inserted = {
             let buf = tx.page_mut(cur)?;
             let mut sp = SlottedPageMut::from_existing(buf)?;
@@ -1736,7 +1807,7 @@ impl IndexBTree {
             let bytes = tx.read_page(cur)?;
             let sp = SlottedPageRef::new(&bytes)?;
             match search_index_leaf(tx, &sp, key)? {
-                Ok(idx) => (idx, key_at(&sp, idx)?.overflow),
+                Ok(idx) => (idx, key_at(&sp, idx)?.overflow()),
                 Err(_) => return Ok(false),
             }
         };
@@ -1789,7 +1860,7 @@ impl IndexBTree {
                     }
                     PageKind::IndexLeaf => {
                         for i in 0..sp.cell_count() {
-                            let ov = key_at(&sp, i)?.overflow;
+                            let ov = key_at(&sp, i)?.overflow();
                             if ov != NO_PAGE {
                                 overflows.push(ov);
                             }
@@ -2012,7 +2083,7 @@ impl IndexBTree {
                 PageKind::IndexLeaf => {
                     for i in 0..sp.cell_count() {
                         let entry = key_at(&sp, i)?;
-                        let ov = entry.overflow;
+                        let ov = entry.overflow();
                         if ov != NO_PAGE {
                             let mut h = ov;
                             while h != NO_PAGE {
@@ -2259,11 +2330,7 @@ impl<'a, R: PageReader> IndexScan<'a, R> {
         } else {
             self.cursor.advance_to_next_leaf(self.reader)?;
         }
-        if let Some(entry) = entry.whole()? {
-            return Ok(Some(entry));
-        }
-        entry.read_into(self.reader, &mut self.spilled)?;
-        Ok(Some(&self.spilled))
+        entry.lend(self.reader, &mut self.spilled).map(Some)
     }
 }
 
@@ -2502,10 +2569,30 @@ mod tests {
     }
 
     #[test]
+    fn rows_are_found_with_numbers_missing_before_them_and_at_both_ends() {
+        let ids = [i64::MIN, i64::MIN + 1, -3, -1, 0, 1, 2, 4, 5, i64::MAX];
+        for pager in pagers() {
+            let mut tx = pager.begin_write().unwrap();
+            let mut table = TableBTree::create(&mut tx).unwrap();
+            for id in ids {
+                let row = id.to_le_bytes();
+                assert!(TableBTree::put(&mut tx, &mut table, id, &row).unwrap());
+            }
+            let around = ids
+                .iter()
+                .flat_map(|id| [id.wrapping_sub(1), *id, id.wrapping_add(1)]);
+            for id in around {
+                let row = ids.contains(&id).then(|| id.to_le_bytes().to_vec());
+                assert_eq!(TableBTree::get(&tx, table, id).unwrap(), row, "{id}");
+            }
+        }
+    }
+
+    #[test]
     fn the_trees_have_what_was_put_in_them_whatever_the_order() {
-        // Around the last row that a short cell can say, and rows and keys of
-        // every length up to more than a page.
-        let ids = [0, 1 << 31, i64::MAX - 400, -200];
+        // Around the numbers from which the cell of a row is longer, and rows
+        // and keys of every length up to more than a page.
+        let ids = [-200, 1 << 15, 1 << 22, 1 << 29].map(|id| id - 200);
         for pager in pagers() {
             let mut seed = 7u64;
             let mut random = move |below: u64| {
@@ -2573,6 +2660,58 @@ mod tests {
                 for id in ids.iter().flat_map(|id| (0..400).map(move |n| id + n)) {
                     let found = TableBTree::get(&tx, table, id).unwrap();
                     assert_eq!(found.as_ref(), rows.get(&id));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ranges_that_are_nearly_emptied_take_nothing_else_with_them() {
+        // Where a page is left with a single child, the child goes a level
+        // up, and then there are leaves beside pages that are not.
+        for (pager, start) in pagers().into_iter().zip([5u64, 11]) {
+            let mut seed = start;
+            let mut random = move |below: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % below) as i64
+            };
+            const ROWS: i64 = 8_000;
+            let key = |id: i64| {
+                let text = format!("{id:06}{}", "k".repeat(90));
+                encode_index_entry(&[(&StorageValue::Text(text), false)], id)
+            };
+            let mut tx = pager.begin_write().unwrap();
+            let mut table = TableBTree::create(&mut tx).unwrap();
+            let mut index = IndexBTree::create(&mut tx).unwrap();
+            let mut there = BTreeSet::new();
+            for step in 0..24 {
+                let (from, every) = (
+                    random(ROWS as u64),
+                    [7, 400, 1_300, 2_500][random(4) as usize],
+                );
+                let range = from..(from + 500 + random(5_000)).min(ROWS);
+                for id in if step % 8 == 0 { 0..ROWS } else { range } {
+                    if step % 8 == 0 {
+                        if there.insert(id) {
+                            TableBTree::put(&mut tx, &mut table, id, &[7; 900]).unwrap();
+                            IndexBTree::insert(&mut tx, &mut index, &key(id)).unwrap();
+                        }
+                    } else if id % every > 3 - step % 4 && there.remove(&id) {
+                        assert!(TableBTree::delete(&mut tx, &mut table, id).unwrap());
+                        assert!(IndexBTree::delete(&mut tx, &mut index, &key(id)).unwrap());
+                    }
+                }
+                let mut seen = HashSet::new();
+                let rows = TableBTree::verify(&tx, table, &mut seen).unwrap();
+                let keys = IndexBTree::verify(&tx, index, &mut seen).unwrap();
+                assert_eq!((rows, keys), (there.len() as u64, there.len() as u64));
+                let mut rows = TableScan::new(&tx, table).unwrap();
+                let mut keys = IndexScan::new(&tx, index, None).unwrap();
+                for &id in &there {
+                    assert_eq!(rows.next().unwrap().map(|(id, _)| id), Some(id));
+                    assert_eq!(keys.next().unwrap(), Some(&key(id)[..]));
                 }
             }
         }

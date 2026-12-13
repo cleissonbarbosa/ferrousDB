@@ -37,7 +37,7 @@ impl<V: Vfs> Pager<V> {
         }
         let synced = self.options.sync_mode != SyncMode::Off;
         self.wal
-            .commit_past_the_end(&self.db_file, &[old, header].concat(), total_pages, || {
+            .commit_alone(&self.db_file, &[old, header].concat(), total_pages, || {
                 // A crash is told from a file that is not a database only if
                 // there is nothing after the first pages of a new one, so
                 // those are there before the others are.
@@ -49,7 +49,8 @@ impl<V: Vfs> Pager<V> {
                     self.db_file.sync_all()?;
                 }
                 Ok(())
-            })
+            })?
+            .transpose()
     }
 
     /// Writes pages, which are in order, in their place in the database file.
@@ -88,7 +89,7 @@ pub(super) fn all_there(pages: &[(PageId, &[u8])], end: u32, total_pages: u32) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         page::SlottedPageRef,
@@ -109,7 +110,11 @@ mod tests {
     }
 
     /// Adds `count` pages, and writes `mark` in them and in the ones there were.
-    fn write<V: Vfs>(pager: &Arc<Pager<V>>, count: u32, mark: u8) -> Result<()> {
+    pub(in super::super) fn write<V: Vfs>(
+        pager: &Arc<Pager<V>>,
+        count: u32,
+        mark: u8,
+    ) -> Result<()> {
         let mut tx = pager.begin_write()?;
         for _ in 0..count {
             tx.allocate_page()?;
@@ -122,7 +127,7 @@ mod tests {
     }
 
     /// The pages of the database and the mark that is in all of them.
-    fn read<V: Vfs>(pager: &Arc<Pager<V>>) -> (u32, u8) {
+    pub(in super::super) fn read<V: Vfs>(pager: &Arc<Pager<V>>) -> (u32, u8) {
         let view = pager.begin_read().unwrap();
         let pages = view.header().total_pages;
         let mark = |id| {

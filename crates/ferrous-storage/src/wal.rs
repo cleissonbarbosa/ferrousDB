@@ -26,14 +26,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
     },
 };
 
 use crate::{
     checksum::{crc32c, crc32c_update},
     error::{Result, StorageError},
-    page::{PageId, NO_PAGE},
+    page::{KnownPages, PageId, NO_PAGE},
     pager::PageBuildHasher,
     vfs::{OpenFlags, Vfs, VfsFile},
 };
@@ -50,6 +50,13 @@ const FRAME_PREFIX_SIZE: usize = 16;
 /// The zeros written ahead are as many as the log has bytes, within these.
 const LEAST_ROOM: usize = 256 * 1024;
 const MOST_ROOM: usize = 1024 * 1024;
+
+/// A log that is longer than this is cut when it starts over, where another is
+/// left as long as it was, for the next frames to be written over the old ones.
+const MOST_LEFT: u64 = 16 * 1024 * 1024;
+
+/// The frames are written this many bytes at a time, at least one.
+const AT_ONCE: usize = 64 * 1024;
 
 /// Durability policy on transaction commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -150,10 +157,26 @@ impl WalHeader {
     }
 }
 
-fn frame_chain_crc(prev: (u32, u32), header_prefix: &[u8; 16], page_bytes: &[u8]) -> (u32, u32) {
-    let lo = crc32c_update(crc32c_update(prev.0, header_prefix), page_bytes);
-    let hi = crc32c_update(crc32c_update(prev.1, page_bytes), header_prefix);
-    (lo, hi)
+/// What is known of the checksums that pages have inside.
+#[derive(Debug, Clone, Copy)]
+enum Sums {
+    Right,
+    Any,
+}
+
+/// The first is of the prefix and then the page, and the second of the page
+/// and then the prefix. `over_page` goes on over the page with the first, so
+/// that its bytes are gone over at most once for both.
+fn frame_chain_crc(
+    prev: (u32, u32),
+    header_prefix: &[u8; 16],
+    pages: &KnownPages,
+    over_page: impl FnOnce(u32) -> u32,
+) -> (u32, u32) {
+    let before_page = crc32c_update(prev.0, header_prefix);
+    let lo = over_page(before_page);
+    let after_page = lo ^ pages.over(before_page ^ prev.1);
+    (lo, crc32c_update(after_page, header_prefix))
 }
 
 fn pack_crc(pair: (u32, u32)) -> u64 {
@@ -255,6 +278,9 @@ struct WalIndex {
     committed_db_pages: u32,
     /// Highest frame already synced into the main DB file.
     checkpointed_frame: u32,
+    /// Highest frame known to be on the disk in the log itself. The ones that
+    /// were found in the file may not be: who wrote them may not have synced.
+    synced_frame: u32,
     /// For each PageId, sorted list of committed frame numbers.
     page_frames: PageFrames,
     /// Active concurrent readers: `(reader_id, max_frame)`.
@@ -294,6 +320,16 @@ impl<V: Vfs> ReadSnapshot<V> {
         idx.page_frames.get(&page_id)?.up_to(self.max_frame)
     }
 
+    /// [`ReadSnapshot::find_frame`] of each page, with `0` for `None`.
+    pub(crate) fn find_frames(&self, page_ids: &[PageId]) -> Vec<u32> {
+        let idx = self.wal.index.read().unwrap();
+        let frame_of = |page_id| idx.page_frames.get(page_id)?.up_to(self.max_frame);
+        page_ids
+            .iter()
+            .map(|id| frame_of(id).unwrap_or(0))
+            .collect()
+    }
+
     /// Reads the raw bytes of a WAL frame (`frame_no >= 1`) into `buf`.
     pub fn read_frame(&self, frame_no: u32, buf: &mut [u8]) -> Result<()> {
         self.wal.read_frame_bytes(frame_no, buf)
@@ -330,8 +366,15 @@ pub struct Wal<V: Vfs> {
     /// it is made longer than that: a program that commits once does not need
     /// it.
     grew: AtomicBool,
-    /// Whether there may be zeros after the last frame, written here.
+    /// Whether there may be something after the last frame: zeros written here,
+    /// or the frames of before the log started over.
     has_room: AtomicBool,
+    /// How long the file is, if nobody else made it longer.
+    len: AtomicU64,
+    presence: Presence,
+    /// What the pages of a commit are put together in, kept for the next one.
+    batch: Mutex<Vec<u8>>,
+    pages: KnownPages,
 }
 
 impl<V: Vfs> Drop for Wal<V> {
@@ -347,20 +390,66 @@ impl<V: Vfs> Drop for Wal<V> {
     }
 }
 
-/// Takes the shared lock that tells other processes this one has the WAL open.
+/// What is known from the shared lock that this process has on the log.
+///
+/// The log starts over only under an exclusive lock. So while the shared one
+/// is held, its header stays as it is, and others can only add frames to it.
+#[derive(Debug, Default)]
+struct Presence {
+    held: AtomicBool,
+    /// How many times the lock was let go of.
+    lapses: AtomicU64,
+    /// What `lapses` was, and one more, when the header was last read and was
+    /// the one in the index.
+    seen: AtomicU64,
+}
+
+impl Presence {
+    fn take<F: VfsFile>(&self, file: &F) -> Result<()> {
+        let held = acquire_wal_shared(file);
+        let is_held = matches!(held, Ok(true));
+        self.held.store(is_held, Ordering::SeqCst);
+        held.map(|_| ())
+    }
+
+    fn let_go<F: VfsFile>(&self, file: &F) {
+        self.held.store(false, Ordering::SeqCst);
+        self.lapses.fetch_add(1, Ordering::SeqCst);
+        let _ = file.unlock();
+    }
+
+    fn lapses(&self) -> u64 {
+        self.lapses.load(Ordering::SeqCst)
+    }
+
+    /// Says that the header was seen to be the known one, at some time after
+    /// `lapses` was asked for.
+    fn saw_header(&self, lapses: u64) {
+        self.seen.store(lapses + 1, Ordering::SeqCst);
+    }
+
+    /// Whether the header has to be as it was when it was last seen.
+    fn keeps_header(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
+            && self.seen.load(Ordering::SeqCst) == self.lapses().wrapping_add(1)
+    }
+}
+
+/// Takes the shared lock that tells other processes this one has the WAL open,
+/// and says whether there is one to hold.
 ///
 /// Not where locks are mandatory, as on Windows: a shared lock there stops every
 /// write to the file, the holder's included, so the WAL could not be written. There
 /// a checkpoint does not see the other processes, as before this lock was added.
-fn acquire_wal_shared<F: VfsFile>(file: &F) -> Result<()> {
+fn acquire_wal_shared<F: VfsFile>(file: &F) -> Result<bool> {
     if file.locks_are_mandatory() {
-        return Ok(());
+        return Ok(false);
     }
     #[cfg(target_arch = "wasm32")]
     {
         match file.lock_shared() {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Ok(()),
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Ok(false),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Err(StorageError::Busy),
             Err(err) => Err(err.into()),
         }
@@ -370,8 +459,8 @@ fn acquire_wal_shared<F: VfsFile>(file: &F) -> Result<()> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             match file.lock_shared() {
-                Ok(()) => return Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
+                Ok(()) => return Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::Unsupported => return Ok(false),
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     if std::time::Instant::now() >= deadline {
                         return Err(StorageError::Busy);
@@ -388,29 +477,30 @@ fn acquire_wal_shared<F: VfsFile>(file: &F) -> Result<()> {
 struct WalExclusiveGuard<'a, F: VfsFile> {
     /// `None` where locks are mandatory: no lock was taken, and none is given back.
     file: Option<&'a F>,
+    presence: &'a Presence,
 }
 
 impl<'a, F: VfsFile> WalExclusiveGuard<'a, F> {
-    fn try_acquire(file: &'a F) -> Result<Option<Self>> {
+    fn try_acquire(file: &'a F, presence: &'a Presence) -> Result<Option<Self>> {
         // Nobody holds the presence lock there (see `acquire_wal_shared`), and an
         // exclusive lock would stop the reads of other processes.
         if file.locks_are_mandatory() {
-            return Ok(Some(Self { file: None }));
+            return Ok(Some(Self {
+                file: None,
+                presence,
+            }));
         }
-        let _ = file.unlock();
+        presence.let_go(file);
+        // It takes the shared one back if this is not the one returned.
+        let guard = Self {
+            file: Some(file),
+            presence,
+        };
         match file.try_lock_exclusive() {
-            Ok(true) => Ok(Some(Self { file: Some(file) })),
-            Ok(false) => {
-                let _ = acquire_wal_shared(file);
-                Ok(None)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-                Ok(Some(Self { file: Some(file) }))
-            }
-            Err(err) => {
-                let _ = acquire_wal_shared(file);
-                Err(err.into())
-            }
+            Ok(true) => Ok(Some(guard)),
+            Ok(false) => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Ok(Some(guard)),
+            Err(err) => Err(err.into()),
         }
     }
 }
@@ -418,8 +508,8 @@ impl<'a, F: VfsFile> WalExclusiveGuard<'a, F> {
 impl<F: VfsFile> Drop for WalExclusiveGuard<'_, F> {
     fn drop(&mut self) {
         if let Some(file) = self.file {
-            let _ = file.unlock();
-            let _ = acquire_wal_shared(file);
+            self.presence.let_go(file);
+            let _ = self.presence.take(file);
         }
     }
 }
@@ -448,9 +538,10 @@ impl<V: Vfs> Wal<V> {
             OpenFlags::READ_WRITE_CREATE
         };
 
+        let presence = Presence::default();
         let file = match vfs.open(&wal_path, flags) {
             Ok(f) => {
-                acquire_wal_shared(&f)?;
+                presence.take(&f)?;
                 Some(f)
             }
             Err(err) if read_only && err.kind() == std::io::ErrorKind::NotFound => None,
@@ -479,6 +570,7 @@ impl<V: Vfs> Wal<V> {
                 committed_crc: initial_crc,
                 committed_db_pages: 0,
                 checkpointed_frame: 0,
+                synced_frame: 0,
                 page_frames: PageFrames::default(),
                 active_readers: Vec::with_capacity(8),
             }),
@@ -486,6 +578,10 @@ impl<V: Vfs> Wal<V> {
             dir_synced: AtomicBool::new(false),
             grew: AtomicBool::new(false),
             has_room: AtomicBool::new(false),
+            len: AtomicU64::new(0),
+            presence,
+            batch: Mutex::default(),
+            pages: KnownPages::of_size(page_size),
         });
 
         wal.recover()?;
@@ -525,7 +621,7 @@ impl<V: Vfs> Wal<V> {
         if self.file.read().unwrap().is_none() {
             if self.read_only && self.vfs.exists(&self.wal_path) {
                 if let Ok(opened) = self.vfs.open(&self.wal_path, OpenFlags::READ_ONLY) {
-                    acquire_wal_shared(&opened)?;
+                    self.presence.take(&opened)?;
                     *self.file.write().unwrap() = Some(opened);
                     self.recover()?;
                     return Ok(true);
@@ -564,6 +660,10 @@ impl<V: Vfs> Wal<V> {
             let idx = self.index.read().unwrap();
             (idx.committed_frame, idx.header)
         };
+        if frames > 0 && self.presence.keeps_header() {
+            return self.ends_with(file, &header, frames);
+        }
+        let lapses = self.presence.lapses();
         // An empty log, as it is most of the time that a database is only
         // read, is known from this alone.
         let mut start = [0u8; WAL_HEADER_SIZE + FRAME_PREFIX_SIZE];
@@ -576,15 +676,28 @@ impl<V: Vfs> Wal<V> {
         if found != Some(header) {
             return Ok(false);
         }
+        self.presence.saw_header(lapses);
         if frames == 0 {
             return Ok(!header.has_frame(first));
         }
+        self.ends_with(file, &header, frames)
+    }
+
+    /// Whether the file has no frame of `header` after the first `frames`.
+    fn ends_with(&self, file: &V::File, header: &WalHeader, frames: u32) -> std::io::Result<bool> {
         let end = self.end_of(frames);
+        let mut next = [0u8; FRAME_PREFIX_SIZE];
+        // It is longer than its frames most of the time, and then there is no
+        // need to ask.
+        if self.len.load(Ordering::Relaxed) >= end + next.len() as u64
+            && file.read_exact_at(end, &mut next).is_ok()
+        {
+            return Ok(!header.has_frame(&next));
+        }
         let len = file.file_size()?;
         if len < end + FRAME_PREFIX_SIZE as u64 {
             return Ok(len == end);
         }
-        let mut next = [0u8; FRAME_PREFIX_SIZE];
         file.read_exact_at(end, &mut next)?;
         Ok(!header.has_frame(&next))
     }
@@ -608,13 +721,19 @@ impl<V: Vfs> Wal<V> {
             if file.write_all_at(at, buffer).is_err() {
                 return;
             }
+            self.len
+                .fetch_max(at + buffer.len() as u64, Ordering::Relaxed);
         }
     }
 
     /// Takes off what is after the last frame, unless some other process has
     /// the log open or changed it.
     fn take_room_off(&self, file: &V::File) {
-        if self.index.is_poisoned() || !matches!(file.try_lock_exclusive(), Ok(true)) {
+        if self.index.is_poisoned() {
+            return;
+        }
+        self.presence.let_go(file);
+        if !matches!(file.try_lock_exclusive(), Ok(true)) {
             return;
         }
         if matches!(self.is_as_known(file), Ok(true)) {
@@ -648,6 +767,7 @@ impl<V: Vfs> Wal<V> {
                 idx.committed_crc = idx.header.initial_chain_crc();
                 idx.committed_db_pages = 0;
                 idx.checkpointed_frame = 0;
+                idx.synced_frame = 0;
                 idx.page_frames.clear();
                 return Ok(true);
             }
@@ -737,7 +857,9 @@ impl<V: Vfs> Wal<V> {
             }
             let prefix: &[u8; 16] = frame_buf[0..16].try_into().unwrap();
             let page_bytes = &frame_buf[WAL_FRAME_HEADER_SIZE..];
-            let expected = frame_chain_crc(chain_crc, prefix, page_bytes);
+            let expected = frame_chain_crc(chain_crc, prefix, &self.pages, |before| {
+                crc32c_update(before, page_bytes)
+            });
             if unpack_crc(stored_crc) != expected {
                 // Torn write or corruption: stop recovery at the previous commit.
                 break;
@@ -775,6 +897,7 @@ impl<V: Vfs> Wal<V> {
             }
         } else {
             idx.checkpointed_frame = 0;
+            idx.synced_frame = 0;
             idx.page_frames = page_frames;
         }
         Ok(changed)
@@ -826,7 +949,19 @@ impl<V: Vfs> Wal<V> {
     ) -> Result<u32> {
         let file_guard = self.file.read().unwrap();
         let file = file_guard.as_ref().ok_or(StorageError::ReadOnly)?;
-        self.append_commit_to(file, pages, db_size_after_commit, true)
+        self.append_commit_to(file, pages, Sums::Any, db_size_after_commit, true)
+    }
+
+    /// [`Wal::append_commit`] of pages that each have their checksum, and of a
+    /// header that was just encoded: their bytes are not gone over again.
+    pub(crate) fn append_stamped(
+        &self,
+        pages: &[(PageId, &[u8])],
+        db_size_after_commit: u32,
+    ) -> Result<u32> {
+        let file_guard = self.file.read().unwrap();
+        let file = file_guard.as_ref().ok_or(StorageError::ReadOnly)?;
+        self.append_commit_to(file, pages, Sums::Right, db_size_after_commit, true)
     }
 
     /// `more` says whether others are to come after it in the log.
@@ -834,6 +969,7 @@ impl<V: Vfs> Wal<V> {
         &self,
         file: &V::File,
         pages: &[(PageId, &[u8])],
+        sums: Sums,
         db_size_after_commit: u32,
         more: bool,
     ) -> Result<u32> {
@@ -854,12 +990,10 @@ impl<V: Vfs> Wal<V> {
             )
         };
 
-        // How long the file is, if that matters.
-        let in_place = self.sync_mode == SyncMode::Full && file.syncs_faster_in_place();
-        let len = match more && in_place {
-            true => Some(file.file_size()?),
-            false => None,
-        };
+        if write_header {
+            self.len.store(file.file_size()?, Ordering::Relaxed);
+        }
+        let len = self.len.load(Ordering::Relaxed);
 
         if write_header {
             if header.salt1 == 0 {
@@ -870,14 +1004,28 @@ impl<V: Vfs> Wal<V> {
             let hdr_bytes = header.encode();
             file.write_all_at(0, &hdr_bytes)?;
             chain_crc = header.initial_chain_crc();
+            // A checkpoint leaves its frames after the header, on the disk if
+            // not in the file. With the header of before, the first ones are
+            // read again if the power goes when only others were written over,
+            // and the database file has had newer pages since. So the new
+            // header is on the disk before that, once for each checkpoint.
+            let used = header.checkpoint_seq > 1 || len > WAL_HEADER_SIZE as u64;
+            if used && self.sync_mode != SyncMode::Off {
+                file.sync_data()?;
+            }
         }
 
         // The frames are written some at a time, so that a large transaction
         // is not all in memory once more. None counts before the last one,
         // which is what says that they are a commit.
         let frame_stride = WAL_FRAME_HEADER_SIZE + self.page_size;
-        let at_once = (64 * 1024 / frame_stride).max(1);
-        let mut batch = Vec::with_capacity(pages.len().min(at_once) * frame_stride);
+        let at_once = (AT_ONCE / frame_stride).max(1);
+        let mut batch = match self.batch.lock() {
+            Ok(mut kept) => std::mem::take(&mut *kept),
+            Err(_) => Vec::new(),
+        };
+        batch.clear();
+        batch.reserve(pages.len().min(at_once) * frame_stride);
         let mut offset = self.end_of(start_frame);
 
         let last = pages.len() - 1;
@@ -891,7 +1039,10 @@ impl<V: Vfs> Wal<V> {
             prefix[8..12].copy_from_slice(&header.salt1.to_le_bytes());
             prefix[12..16].copy_from_slice(&header.salt2.to_le_bytes());
 
-            chain_crc = frame_chain_crc(chain_crc, &prefix, data);
+            chain_crc = frame_chain_crc(chain_crc, &prefix, &self.pages, |before| match sums {
+                Sums::Right => self.pages.update(before, page_id, data),
+                Sums::Any => crc32c_update(before, data),
+            });
             batch.extend_from_slice(&prefix);
             batch.extend_from_slice(&pack_crc(chain_crc).to_le_bytes());
             batch.extend_from_slice(data);
@@ -902,17 +1053,18 @@ impl<V: Vfs> Wal<V> {
             }
         }
 
-        if self.sync_mode == SyncMode::Full {
-            if len.is_some_and(|len| offset > len) && self.grew.swap(true, Ordering::Relaxed) {
+        if offset > len {
+            self.len.store(offset, Ordering::Relaxed);
+            let grows = more && file.faster_in_place();
+            if grows && self.grew.swap(true, Ordering::Relaxed) {
                 self.make_room(file, offset, &mut batch);
             }
-            // The file is new to its directory only the first time.
-            if write_header && !self.dir_synced.swap(true, Ordering::Relaxed) {
-                file.sync_all()?;
-                let _ = self.vfs.sync_dir(&self.wal_path);
-            } else {
-                file.sync_data()?;
-            }
+        }
+        if self.sync_mode == SyncMode::Full {
+            self.sync_log(file, write_header)?;
+        }
+        if let Ok(mut kept) = self.batch.lock() {
+            *kept = batch;
         }
 
         let final_frame = start_frame + pages.len() as u32;
@@ -929,8 +1081,23 @@ impl<V: Vfs> Wal<V> {
             idx.committed_frame = final_frame;
             idx.committed_crc = chain_crc;
             idx.committed_db_pages = db_size_after_commit;
+            if self.sync_mode == SyncMode::Full {
+                idx.synced_frame = final_frame;
+            }
         }
         Ok(final_frame)
+    }
+
+    /// Syncs the log, and the first time its directory too, if that may not
+    /// have the file yet.
+    fn sync_log(&self, file: &V::File, may_be_new: bool) -> Result<()> {
+        if may_be_new && !self.dir_synced.swap(true, Ordering::Relaxed) {
+            file.sync_all()?;
+            let _ = self.vfs.sync_dir(&self.wal_path);
+        } else {
+            file.sync_data()?;
+        }
+        Ok(())
     }
 
     /// Reads the page payload of frame `frame_no` (`>= 1`).
@@ -1008,6 +1175,26 @@ impl<V: Vfs> Wal<V> {
     ///
     /// Caller MUST hold the database writer lock!
     pub fn checkpoint(&self, db_file: &V::File, mode: CheckpointMode) -> Result<CheckpointStats> {
+        self.checkpoint_as(db_file, |_| mode)
+    }
+
+    /// The checkpoint of a log that is full, which leaves the file as long as
+    /// it is where the next frames are better written over the old ones.
+    pub(crate) fn checkpoint_full(&self, db_file: &V::File) -> Result<CheckpointStats> {
+        self.checkpoint_as(db_file, |file| {
+            let short = || file.file_size().is_ok_and(|len| len <= MOST_LEFT);
+            match file.faster_in_place() && short() {
+                true => CheckpointMode::Passive,
+                false => CheckpointMode::Truncate,
+            }
+        })
+    }
+
+    fn checkpoint_as(
+        &self,
+        db_file: &V::File,
+        mode: impl FnOnce(&V::File) -> CheckpointMode,
+    ) -> Result<CheckpointStats> {
         if self.read_only {
             return Err(StorageError::ReadOnly);
         }
@@ -1018,7 +1205,7 @@ impl<V: Vfs> Wal<V> {
         // Check whether another process holds this database open. If another
         // process holds the WAL shared lock, we must not overwrite main DB
         // pages or truncate/reset WAL frames out from under its snapshots.
-        let Some(_exclusive_guard) = WalExclusiveGuard::try_acquire(file)? else {
+        let Some(_exclusive_guard) = WalExclusiveGuard::try_acquire(file, &self.presence)? else {
             let idx = self.index.read().unwrap();
             return Ok(CheckpointStats {
                 wal_frames: idx.committed_frame,
@@ -1026,34 +1213,46 @@ impl<V: Vfs> Wal<V> {
                 truncated: false,
             });
         };
-        self.checkpoint_alone(file, db_file, mode)
+        self.checkpoint_alone(file, db_file, mode(file))
     }
 
-    /// Commits `pages` as [`Wal::append_commit`] does, once `put_new` has put
+    /// Commits `pages` as [`Wal::append_stamped`] does, once `put_new` has put
     /// in the database file, for good, the pages that the commit adds after its
-    /// end, and checkpoints it.
+    /// end and that are not in `pages`, and checkpoints it.
     ///
     /// `None`, with nothing done, if another process has the database open or
-    /// somebody here is reading it.
-    pub(crate) fn commit_past_the_end(
+    /// somebody here is reading it. An error is of the commit, which was not
+    /// made. One of the checkpoint is inside: the log has the commit, and the
+    /// next checkpoint starts again.
+    pub(crate) fn commit_alone(
         &self,
         db_file: &V::File,
         pages: &[(PageId, &[u8])],
         db_size_after_commit: u32,
         put_new: impl FnOnce() -> Result<()>,
-    ) -> Result<Option<CheckpointStats>> {
+    ) -> Result<Option<Result<CheckpointStats>>> {
         let file_guard = self.file.read().unwrap();
         let file = file_guard.as_ref().ok_or(StorageError::ReadOnly)?;
-        let Some(_exclusive_guard) = WalExclusiveGuard::try_acquire(file)? else {
+        let Some(_exclusive_guard) = WalExclusiveGuard::try_acquire(file, &self.presence)? else {
             return Ok(None);
         };
         if !self.index.read().unwrap().active_readers.is_empty() {
             return Ok(None);
         }
         put_new()?;
-        self.append_commit_to(file, pages, db_size_after_commit, false)?;
-        self.checkpoint_alone(file, db_file, CheckpointMode::Truncate)
-            .map(Some)
+        let before = self.committed_frames();
+        if let Err(err) =
+            self.append_commit_to(file, pages, Sums::Right, db_size_after_commit, false)
+        {
+            // The disk may be full, and this may be most of what fills it.
+            let end = self.end_of(before);
+            if file.file_size().is_ok_and(|len| len > end) {
+                let _ = file.set_len(end);
+            }
+            return Err(err);
+        }
+        let mode = CheckpointMode::Truncate;
+        Ok(Some(self.checkpoint_alone(file, db_file, mode)))
     }
 
     /// The checkpoint, when no other process has the database open.
@@ -1063,7 +1262,7 @@ impl<V: Vfs> Wal<V> {
         db_file: &V::File,
         mode: CheckpointMode,
     ) -> Result<CheckpointStats> {
-        let (wal_frames, safe_frame, already_done, to_copy, can_reset) = {
+        let (wal_frames, safe_frame, already_done, synced, db_pages, to_copy, can_reset) = {
             let idx = self.index.read().unwrap();
             let wal_frames = idx.committed_frame;
             if wal_frames == 0 {
@@ -1088,8 +1287,25 @@ impl<V: Vfs> Wal<V> {
                 to_copy.sort_unstable_by_key(|&(pid, _)| pid);
             }
             let can_reset = safe_frame == wal_frames && min_reader.is_none();
-            (wal_frames, safe_frame, already_done, to_copy, can_reset)
+            (
+                wal_frames,
+                safe_frame,
+                already_done,
+                idx.synced_frame,
+                idx.committed_db_pages,
+                to_copy,
+                can_reset,
+            )
         };
+
+        // The log is on the disk before any page is written over: if the power
+        // fails half way, it is what makes the database whole again. A commit
+        // of `SyncMode::Normal` is synced here for the first time, as is one of
+        // another process, of which it is not known if it was.
+        if synced < safe_frame && self.sync_mode != SyncMode::Off {
+            self.sync_log(file, true)?;
+            self.index.write().unwrap().synced_frame = wal_frames;
+        }
 
         // Commits write dirty pages in page-number order. Copy adjacent
         // runs in bounded blocks when the selected snapshot's frames are
@@ -1123,7 +1339,16 @@ impl<V: Vfs> Wal<V> {
             pending = &pending[run..];
         }
 
-        if !to_copy.is_empty() && self.sync_mode != SyncMode::Off {
+        // The file may have more pages than the database: a `VACUUM` left it
+        // with fewer, or a crash left there some that were never committed. Who
+        // reads it as it was is not here, or not all would be copied.
+        let end = u64::from(db_pages) * self.page_size as u64;
+        let longer = safe_frame == wal_frames && db_file.file_size()? > end;
+        if longer {
+            db_file.set_len(end)?;
+        }
+
+        if (longer || !to_copy.is_empty()) && self.sync_mode != SyncMode::Off {
             db_file.sync_all()?;
         }
 
@@ -1134,31 +1359,7 @@ impl<V: Vfs> Wal<V> {
         }
         // Re-check that no reader arrived while we copied pages before resetting WAL.
         if can_reset && idx.active_readers.is_empty() && idx.committed_frame == wal_frames {
-            let (s1, s2) = random_salt();
-            let next_header = WalHeader {
-                page_size: self.page_size as u32,
-                checkpoint_seq: idx.header.checkpoint_seq.wrapping_add(1).max(1),
-                salt1: s1,
-                salt2: s2,
-            };
-            let hdr_bytes = next_header.encode();
-            file.write_all_at(0, &hdr_bytes)?;
-            if mode == CheckpointMode::Truncate {
-                file.set_len(WAL_HEADER_SIZE as u64)?;
-            }
-            // The log is not synced here: every page of its frames is in the
-            // database file, which was. If the new header or the new length is
-            // lost, the frames that come back are either all there under the
-            // old header, and say what the file already has, or under a header
-            // whose salts are not theirs, and are not read. The next commit
-            // syncs the log with its own frames.
-            idx.header = next_header;
-            idx.generation = idx.generation.wrapping_add(1).max(1);
-            idx.committed_frame = 0;
-            idx.committed_crc = next_header.initial_chain_crc();
-            idx.committed_db_pages = 0;
-            idx.checkpointed_frame = 0;
-            idx.page_frames.clear();
+            self.start_over(file, &mut idx, mode)?;
             truncated = true;
         }
 
@@ -1167,6 +1368,39 @@ impl<V: Vfs> Wal<V> {
             checkpointed_frames: safe_frame,
             truncated,
         })
+    }
+
+    /// Gives the log a new header, after which it has no frames.
+    fn start_over(&self, file: &V::File, idx: &mut WalIndex, mode: CheckpointMode) -> Result<()> {
+        let (s1, s2) = random_salt();
+        let next_header = WalHeader {
+            page_size: self.page_size as u32,
+            checkpoint_seq: idx.header.checkpoint_seq.wrapping_add(1).max(1),
+            salt1: s1,
+            salt2: s2,
+        };
+        let hdr_bytes = next_header.encode();
+        file.write_all_at(0, &hdr_bytes)?;
+        match mode {
+            CheckpointMode::Truncate => file.set_len(WAL_HEADER_SIZE as u64)?,
+            CheckpointMode::Passive => self.has_room.store(true, Ordering::Relaxed),
+        }
+        // A checkpoint does not sync the log now: every page of its frames is
+        // in the database file, which was. If the new header or the new length is
+        // lost, the frames that come back are either all there under the
+        // old header, and say what the file already has, or under a header
+        // whose salts are not theirs, and are not read. The next commit
+        // syncs the new header before it writes over any of them, and the
+        // log with its own frames.
+        idx.header = next_header;
+        idx.generation = idx.generation.wrapping_add(1).max(1);
+        idx.committed_frame = 0;
+        idx.committed_crc = next_header.initial_chain_crc();
+        idx.committed_db_pages = 0;
+        idx.checkpointed_frame = 0;
+        idx.synced_frame = 0;
+        idx.page_frames.clear();
+        Ok(())
     }
 
     /// Resets and truncates the WAL to an empty header (used after `VACUUM`
@@ -1178,33 +1412,17 @@ impl<V: Vfs> Wal<V> {
         }
         let file_guard = self.file.read().unwrap();
         let file = file_guard.as_ref().ok_or(StorageError::ReadOnly)?;
-        let Some(_exclusive_guard) = WalExclusiveGuard::try_acquire(file)? else {
+        let Some(_exclusive_guard) = WalExclusiveGuard::try_acquire(file, &self.presence)? else {
             return Err(StorageError::Busy);
         };
         let mut idx = self.index.write().unwrap();
         if !idx.active_readers.is_empty() {
             return Err(StorageError::Busy);
         }
-        let (s1, s2) = random_salt();
-        let next_header = WalHeader {
-            page_size: self.page_size as u32,
-            checkpoint_seq: idx.header.checkpoint_seq.wrapping_add(1).max(1),
-            salt1: s1,
-            salt2: s2,
-        };
-        let hdr_bytes = next_header.encode();
-        file.write_all_at(0, &hdr_bytes)?;
-        file.set_len(WAL_HEADER_SIZE as u64)?;
+        self.start_over(file, &mut idx, CheckpointMode::Truncate)?;
         if self.sync_mode != SyncMode::Off {
             file.sync_all()?;
         }
-        idx.header = next_header;
-        idx.generation = idx.generation.wrapping_add(1).max(1);
-        idx.committed_frame = 0;
-        idx.committed_crc = next_header.initial_chain_crc();
-        idx.committed_db_pages = 0;
-        idx.checkpointed_frame = 0;
-        idx.page_frames.clear();
         Ok(())
     }
 
@@ -1223,6 +1441,15 @@ impl<V: Vfs> Wal<V> {
         let idx = self.index.read().unwrap();
         let fno = idx.page_frames.get(&page_id)?.up_to(u32::MAX)?;
         Some((idx.generation, fno))
+    }
+
+    /// The generation of the log and the last committed frame of each page that
+    /// is in it.
+    pub(crate) fn latest_frames(&self) -> (u64, HashMap<PageId, u32, PageBuildHasher>) {
+        let idx = self.index.read().unwrap();
+        let latest = |(&id, frames): (&PageId, &Frames)| Some((id, frames.up_to(u32::MAX)?));
+        let latest = idx.page_frames.iter().filter_map(latest).collect();
+        (idx.generation, latest)
     }
 
     /// Returns committed db page count if WAL has commits, or `NO_PAGE` (0).
@@ -1523,6 +1750,40 @@ mod tests {
         drop(other);
         drop(wal);
         assert_eq!(read(&open(&vfs)), (8, 9));
+    }
+
+    /// The header is not read again while the lock is held. It is once the lock
+    /// was let go of, as a checkpoint does for a moment to see if it is alone.
+    #[test]
+    fn a_log_that_started_over_behind_our_back_is_noticed() {
+        let vfs = Arc::new(FaultInjectVfs::new());
+        let db = vfs
+            .open(Path::new(DB), OpenFlags::READ_WRITE_CREATE)
+            .unwrap();
+        let wal = open(&vfs);
+        commit(&wal, 2, 1).unwrap();
+        for (mark, count) in [(2, 2), (4, 1), (6, 3)] {
+            assert!(!wal.refresh_if_changed().unwrap());
+            assert!(wal.presence.keeps_header());
+            let file = wal.file.read().unwrap();
+            let file = file.as_ref().unwrap();
+            let other = open(&vfs);
+            let refused = other.checkpoint(&db, CheckpointMode::Passive).unwrap();
+            assert!(!refused.truncated);
+
+            wal.presence.let_go(file);
+            let done = other.checkpoint(&db, CheckpointMode::Passive).unwrap();
+            assert!(done.truncated);
+            // As many frames as there were, or fewer, or more.
+            commit(&other, count, mark).unwrap();
+            wal.presence.take(file).unwrap();
+            assert!(!wal.presence.keeps_header());
+            assert!(wal.refresh_if_changed().unwrap());
+            assert_eq!(read(&wal), read(&other));
+            commit(&wal, 2, mark + 1).unwrap();
+            assert!(other.refresh_if_changed().unwrap());
+            assert_eq!(read(&other), read(&wal));
+        }
     }
 
     /// The frames from before a reset that left the file long are not read as

@@ -171,7 +171,7 @@ impl Leaves {
         if self.taken != taken || self.leaves.is_empty() {
             return None;
         }
-        let (tag, number) = number_of(key)?;
+        let (tag, number) = numbers_of(key)?;
         if tag != self.tag {
             return None;
         }
@@ -185,7 +185,7 @@ impl Leaves {
         if self.missed < Self::FROM {
             return;
         }
-        let Some((tag, _)) = number_of(key) else {
+        let Some((tag, _)) = numbers_of(key) else {
             return;
         };
         if self.taken != taken || self.tag != tag {
@@ -249,7 +249,8 @@ impl IndexBTree {
                     let Some(last) = count.checked_sub(1) else {
                         return Ok(None);
                     };
-                    let Some(last) = key_at(&page, last)?.whole()? else {
+                    let last = key_at(&page, last)?;
+                    let Some(last) = last.whole()? else {
                         return Ok(None);
                     };
                     if cmp_inline(last, key).is_ge()
@@ -353,8 +354,8 @@ impl IndexBTree {
     /// Writes an entry at the spot that was found for it, whose page is held.
     pub fn insert_at<V: Vfs>(tx: &mut WriteTx<V>, spot: Spot, key: &[u8]) {
         let mut page = tx.held(spot);
-        let header = Header::of_key(page.as_ref().short_cells(), key.len(), NO_PAGE);
-        page.insert_fitting(spot.index, [header.as_slice(), key]);
+        let cell = KeyCell::whole(page.as_ref().short_cells(), key);
+        page.insert_fitting(spot.index, cell.parts());
     }
 
     /// Whether some row has the value of `lowest`, which is the smallest entry
@@ -381,8 +382,8 @@ impl IndexBTree {
                         if index == count {
                             return Ok(Ok(last.then_some(false)));
                         }
-                        let entry = key_at(&page, index)?.whole()?;
-                        Ok(Ok(entry.map(|entry| is_same_value(entry, lowest))))
+                        let entry = key_at(&page, index)?;
+                        Ok(Ok(entry.whole()?.map(|entry| is_same_value(entry, lowest))))
                     }
                     other => Err(unexpected(other, "IndexBTree")),
                 }
@@ -410,8 +411,8 @@ fn room_at(
             if beside < page.cell_count() {
                 // One that goes on in overflow pages may be of the same value,
                 // and is not read to find out.
-                let entry = key_at(page, beside)?.whole()?;
-                if entry.is_none_or(|entry| is_same_value(entry, key)) {
+                let entry = key_at(page, beside)?;
+                if entry.whole()?.is_none_or(|entry| is_same_value(entry, key)) {
                     return Ok(Room::Unsure);
                 }
             }
@@ -427,21 +428,14 @@ fn room_at(
     })
 }
 
-/// The type of an entry of a number, and what puts it in order among those of
-/// the same type: the number, and that of its row.
-fn number_of(key: &[u8]) -> Option<(u8, u128)> {
-    let (&[tag], number) = key.split_first_chunk()?;
-    Some((tag, u128::from_be_bytes(number.try_into().ok()?)))
-}
-
 /// What the entries after the cell of an interior page are above, of those of
 /// the type of `key`. `None` if the cell does not have its whole entry.
 fn number_below(cell: &[u8], key: &[u8]) -> Result<Option<u128>> {
     if index_interior_overflow(cell)? != NO_PAGE {
         return Ok(None);
     }
-    let entry = cell.get(INDEX_INTERIOR_HDR..).and_then(number_of);
-    Ok(match (entry, number_of(key)) {
+    let entry = cell.get(INDEX_INTERIOR_HDR..).and_then(numbers_of);
+    Ok(match (entry, numbers_of(key)) {
         (Some((of, number)), Some((tag, _))) if of == tag => Some(number),
         (Some(_), Some(_)) => Some(0),
         _ => None,
@@ -450,8 +444,7 @@ fn number_below(cell: &[u8], key: &[u8]) -> Result<Option<u128>> {
 
 /// Whether the page has room for the entry `key`, with none of it elsewhere.
 fn fits_key(page: &SlottedPageRef<'_>, key: &[u8]) -> bool {
-    let header = Header::of_key(page.short_cells(), key.len(), NO_PAGE);
-    page.fits(header.as_slice().len() + key.len())
+    page.fits(KeyCell::whole(page.short_cells(), key).len())
 }
 
 /// Whether an entry is of the same value as `key`: equal but for the number of
@@ -745,7 +738,7 @@ mod tests {
     fn the_leaves_of_a_large_index_are_kept_up_to_a_limit() {
         let mut leaves = Leaves::default();
         let key = |value: i64| entry(value, 1);
-        let of = |value: i64| number_of(&key(value)).unwrap().1;
+        let of = |value: i64| numbers_of(&key(value)).unwrap().1;
         for at in 0..Leaves::MOST as i64 + 100 {
             leaves.found(1, &key(at * 10 + 5), of(at * 10), at as PageId);
         }

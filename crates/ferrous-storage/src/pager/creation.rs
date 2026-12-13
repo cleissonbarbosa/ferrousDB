@@ -7,6 +7,7 @@
 //! whole if the log has a commit, and else it is made again.
 
 use super::*;
+use crate::crypto::is_authentication_failure;
 
 /// The pages of a database with nothing in it: the header, and the catalog.
 fn new_database(page_size: u16) -> [Vec<u8>; 2] {
@@ -35,8 +36,23 @@ impl<V: Vfs> Pager<V> {
             0..48 => Err(StorageError::NotADatabase),
             _ => {
                 let mut probe = [0u8; 48];
-                db_file.read_exact_at(0, &mut probe)?;
-                DbHeader::decode(&probe)
+                match db_file.read_exact_at(0, &mut probe) {
+                    Ok(()) => DbHeader::decode(&probe),
+                    Err(err) if is_authentication_failure(&err) => {
+                        // A checkpoint writes the page of the header over, and
+                        // encrypted it is of use only whole. If that stopped,
+                        // the log has the page, as it has that of each commit.
+                        // With another key the log does not open either.
+                        if let Some(page_size) = wal::page_size_beside(vfs, db_path) {
+                            let wal = open_wal(page_size)?;
+                            if wal.committed_frames() > 0 {
+                                return Ok((page_size, Some(wal)));
+                            }
+                        }
+                        return Err(err.into());
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
         };
         // One that was checkpointed is whole in its file, or in its log still.
