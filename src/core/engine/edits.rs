@@ -14,7 +14,7 @@ use std::{
 use crate::core::{
     changes::{self, Done},
     clock,
-    constraints::check_rows,
+    constraints::{check_rows, check_unique_indexes},
     db::{fitted, fitted_row, FerrousDB},
     defaults::Defaults,
     error_handling::FerrousDBError,
@@ -96,6 +96,8 @@ impl FerrousDB {
     ///
     /// Constraints are checked when all the changes are made, those of the rows
     /// whose foreign keys follow them included. Triggers are fired after that.
+    /// A row that is given a foreign key here points to whoever has that key in
+    /// the end, also when the row that had it before is deleted or has another.
     /// A table can be listed once.
     pub fn edit_rows(&mut self, edits: &[(&str, &RowEdits)]) -> Result<(), EditError> {
         let _running = clock::start();
@@ -167,13 +169,13 @@ impl Attempt<'_> {
             }
             added.push((name, planned.inserts));
         }
-        moved.extend(self.take_rows(doomed, &mut done)?);
-        self.follow(moved, &mut done)?;
+        // A row that is added may have the key of one that is deleted or has
+        // another now, so it is there before what follows these is looked at.
         for (name, inserts) in added {
+            fault.table = Some(name.to_string());
             if inserts.is_empty() {
                 continue;
             }
-            fault.table = Some(name.to_string());
             let table = self.db.table(name)?;
             let mut alike: BTreeMap<BTreeSet<usize>, Vec<(i64, EditedRow)>> = BTreeMap::new();
             for (at, values) in inserts.iter().enumerate() {
@@ -191,6 +193,8 @@ impl Attempt<'_> {
             self.add_rows(name, inserts, &mut done)?;
             done.forget_last_written();
         }
+        moved.extend(self.take_rows(doomed, &mut done)?);
+        self.follow(moved, &mut done)?;
 
         for group in &groups {
             fault.table = Some(group.table.clone());
@@ -211,7 +215,8 @@ impl Attempt<'_> {
         let columns = group.columns.iter().map(String::as_str).collect();
         let check = |rows: &[(usize, EditedRow)]| {
             let positions: Vec<usize> = rows.iter().map(|(position, _)| *position).collect();
-            check_rows(&self.db.tables, &group.table, &positions, &columns)
+            check_rows(&self.db.tables, &group.table, &positions, &columns)?;
+            check_unique_indexes(table, &self.db.indexes, &positions)
         };
         let error = match check(&rows) {
             Ok(()) => return Ok(()),

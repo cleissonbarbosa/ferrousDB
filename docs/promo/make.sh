@@ -16,6 +16,7 @@ repo=$(cd "$here/../.." && pwd)
 ${BLENDER:-blender} -b --factory-startup -P "$here/blender/icon.py" -- assemble
 mkdir -p "$here/public/fonts"
 cp "$repo/gui/assets/fonts/AtkinsonHyperlegibleNext.ttf" \
+	"$repo/gui/assets/fonts/AtkinsonHyperlegibleNext-Tabular.ttf" \
 	"$repo/gui/assets/fonts/AtkinsonHyperlegibleMono.ttf" "$here/public/fonts/"
 
 cd "$here"

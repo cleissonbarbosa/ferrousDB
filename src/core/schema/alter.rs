@@ -11,7 +11,7 @@ use crate::core::{
     clock, condition,
     constraints::{
         check_constraint, check_foreign_key, check_key, check_schema, check_table_constraint,
-        references_to,
+        check_unique_index, references_to,
     },
     db::FerrousDB,
     defaults,
@@ -223,7 +223,8 @@ impl FerrousDB {
     }
 
     /// Makes again the indexes of the table that are on columns with other
-    /// values: those of another type, and those that were `computed`.
+    /// values: those of another type, and those that were `computed`. No two
+    /// rows are left with the same in a unique one.
     fn remake_indexes(&mut self, plan: &Plan, computed: &[String]) -> Result<(), FerrousDBError> {
         let not_found = || FerrousDBError::TableNotFound(plan.name.clone());
         let table = self.tables.get(&plan.name).ok_or_else(not_found)?;
@@ -247,6 +248,7 @@ impl FerrousDB {
             if reader.is_on(&others) {
                 placed(name, index.try_rebuild(table))?;
             }
+            check_unique_index(name, index)?;
         }
         Ok(())
     }

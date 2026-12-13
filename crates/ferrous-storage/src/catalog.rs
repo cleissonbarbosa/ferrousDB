@@ -131,11 +131,15 @@ impl SystemCatalog {
         id
     }
 
-    /// Inserts or updates a catalog entry and bumps `schema_cookie`.
+    /// Inserts or updates a catalog entry and bumps `schema_cookie`. One that is
+    /// already as `entry` has it is left alone, and so is its page: what changes
+    /// rows in place does not change what the catalog says of their table.
     pub fn put<V: Vfs>(tx: &mut WriteTx<V>, entry: &CatalogEntry) -> Result<()> {
         let mut root = tx.header().catalog_root;
         let payload = entry.encode();
-        TableBTree::put(tx, &mut root, entry.object_id as i64, &payload)?;
+        if !TableBTree::put_changed(tx, &mut root, entry.object_id as i64, &payload)? {
+            return Ok(());
+        }
         let h = tx.header_mut();
         h.catalog_root = root;
         h.schema_cookie = h.schema_cookie.wrapping_add(1);

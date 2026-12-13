@@ -274,6 +274,10 @@ pub fn problem(problem: &Problem) -> String {
             format!("O índice {name} não confere com as linhas"),
             format!("Index {name} does not match the rows")
         ),
+        Fault::RepeatedInIndex(name) => tr!(
+            format!("{rows} com valor repetido no índice único {name}"),
+            format!("{rows} with a repeated value in unique index {name}")
+        ),
         Fault::KeyOutOfDate(key) => tr!(
             format!("O índice de {key} não confere com as linhas"),
             format!("The index of {key} does not match the rows")
@@ -2169,6 +2173,24 @@ mod tests {
     }
 
     #[test]
+    fn values_that_repeat_in_a_unique_index_are_told() {
+        let mut db = FerrousDB::in_memory();
+        db.execute("CREATE TABLE t (a INT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1), (2), (1)").unwrap();
+        let index = ferrous_db::Index::new("t".into(), "a".into(), ferrous_db::IndexType::BTree);
+        let mut index = index.unique();
+        index.rebuild(&db.tables["t"]);
+        db.indexes.insert("i".to_string(), index);
+        let told: Vec<String> = (db.check_integrity().problems.iter())
+            .map(problem)
+            .collect();
+        assert_eq!(
+            told,
+            ["1 linha com valor repetido no índice único i, a partir da linha 3."]
+        );
+    }
+
+    #[test]
     fn rows_that_are_in_the_way_are_told() {
         let mut db = FerrousDB::in_memory();
         for sql in [
@@ -2963,6 +2985,11 @@ mod tests {
                 Fault::IndexOutOfDate("i".to_string()),
                 vec![],
                 "Index i does not match the rows.",
+            ),
+            (
+                Fault::RepeatedInIndex("i".to_string()),
+                vec![2],
+                "1 row with a repeated value in unique index i, starting at row 3.",
             ),
             (
                 Fault::UnreadableView("v".to_string()),

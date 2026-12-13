@@ -4,6 +4,9 @@
 //!
 //! Run `cargo run --example seeds` in `fuzz/` after the cases or the file
 //! format change. Pass a directory after `--` to write the seeds there.
+//!
+//! The `wide-*` files of `from_bytes` are not written again: they were made by
+//! a version from before the leaves had short cells.
 
 use std::{
     env, fs, io,

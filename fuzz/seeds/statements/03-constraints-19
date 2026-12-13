@@ -1,0 +1,17 @@
+PRAGMA foreign_keys = ON
+;
+CREATE TABLE prices (net REAL, tax REAL, gross REAL GENERATED ALWAYS AS (net + tax) STORED, half REAL AS (net / 2) VIRTUAL)
+;
+INSERT INTO prices (net, tax) VALUES (10.0, 2.5)
+;
+SELECT net, tax, gross, half FROM prices
+;
+UPDATE prices SET tax = 5.0
+;
+SELECT gross FROM prices
+;
+INSERT INTO prices VALUES (1.0, 1.0, 2.0, 0.5)
+;
+CREATE TABLE doubled (a INTEGER, b INTEGER AS (a * 2))
+;
+CREATE TABLE labels (net REAL, label TEXT AS ('net ' || net) VIRTUAL)

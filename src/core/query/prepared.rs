@@ -26,7 +26,8 @@ use crate::core::{
     database::Connection,
     db::FerrousDB,
     error_handling::FerrousDBError,
-    params::{self, Marks, Param, Running, Shape},
+    known::{KnownText, Running},
+    params::{self, Marks, Param, Shape},
     parser::{
         command::{Assignment, ConflictAction, Inserted, SQLCommand, SourceQuery},
         dialect::FerrousDialect,
@@ -66,8 +67,8 @@ pub struct Statement {
     /// each time. Wrapped in `Arc` so cloning `Statement` or executing queries
     /// avoids deep-cloning the AST.
     command: Option<Arc<SQLCommand>>,
-    /// The texts of `command` that have marks.
-    texts: Arc<[String]>,
+    /// The texts of `command`, with what was read of them.
+    texts: Arc<[KnownText]>,
     /// Pre-analyzed point lookup fast path for `SELECT <cols|*> FROM t WHERE col = ?`.
     fast_point: Option<FastPointSpec>,
     /// One VALUES tuple made of the parameters in binding order.
@@ -133,9 +134,7 @@ impl Statement {
         if let Some(command) = &command {
             let mut copy = command.clone();
             each_text(&mut copy, &mut |text| {
-                if Marks::are_in(text) {
-                    texts.push(text.clone());
-                }
+                texts.push(KnownText::new(std::mem::take(text)));
             });
             if let SQLCommand::SelectFrom(select) = command {
                 fast_point = detect_fast_point(select);

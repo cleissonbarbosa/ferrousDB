@@ -96,32 +96,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Performance next to SQLite
 
+<!-- bench:start -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-dark.gif">
-  <img src="docs/images/bench-light.gif" width="840" alt="Animated bar chart of SQLite and FerrousDB doing the same work on 100,000 orders. FerrousDB takes 4.4 times as long to load the rows in one transaction, the same time to select one row by its key or the rows of an indexed value, 1.1 to 2.6 times less for COUNT of a range, ORDER BY with LIMIT, GROUP BY and a JOIN with GROUP BY, 2.2 to 2.5 times less for one INSERT, UPDATE or DELETE outside a transaction, and 6.1 times less to open the file and count the rows.">
+  <img src="docs/images/bench-light.gif" width="840" alt="SQLite and FerrousDB race through the same work on 100,000 orders: their logos run side by side, slowed down, each over the work it is doing. A chart then shows the 11 operations. FerrousDB is faster in 11: Open the file and count the rows, 7.3 times; INSERT one row, outside a transaction, 5.4 times; DELETE one row by its key, outside a transaction, 5.2 times; UPDATE one row by its key, outside a transaction, 5.1 times; SELECT one row by its key, 2.5 times; GROUP BY, 2.4 times; JOIN and GROUP BY, 2.2 times; ORDER BY, LIMIT 10, 2.1 times; Load the rows, in one transaction, 1.6 times; COUNT the rows in a range, 1.4 times; SELECT the rows of an indexed value, 1.2 times.">
 </picture>
+
+Measured on 2026-12-13: AMD Ryzen 5 5600G. [`docs/bench.md`](docs/bench.md) has every
+time. At 100,000 orders FerrousDB takes less time than SQLite in 11 of the 11 operations.
+The one it does worst in is “SELECT the rows of an indexed value”. There it takes this
+much of SQLite's time: 0.4× at 1,000, 0.8× at 10,000 and 0.8× at 100,000 orders.
+<!-- bench:end -->
 
 `ferrous-compat bench` runs the same tables and statements in both, on files, with each
 statement prepared once. SQLite ran with its defaults, a rollback journal and
 `synchronous = FULL`, and with foreign keys on, as FerrousDB always has them. FerrousDB
 commits through its write-ahead log, so the single-row writes compare two ways of
-journaling; SQLite in WAL mode was not measured. Loading many rows is where FerrousDB is
-furthest behind: 2.3× SQLite's time at 1,000 orders, 3.9× at 10,000 and 4.4× at 100,000.
+journaling: the rollback journal waits for three `fsync`s, the log for one.
 
-To measure again and draw the GIF from the new times:
+SQLite in WAL mode is not in the GIF nor in what the command prints. Measured apart, on an
+AMD Ryzen 5 5600G:
+
+- With `synchronous = FULL`, which promises the same as FerrousDB, its single-row writes take
+  a third of the time they take with the rollback journal, and FerrousDB's take half of that,
+  about 250 µs. FerrousDB is faster in the eleven operations at the three sizes. The two are
+  closest in the rows of an indexed value at 10,000 and 100,000 orders, about 0.85×.
+- With `synchronous = NORMAL` it does not wait for the disk at each commit, and the last ones
+  may be lost if the power fails. With `SyncMode::Normal` FerrousDB does not wait either, and
+  is again faster in the eleven operations at the three sizes: a single-row write takes 11 to
+  20 µs, and SQLite's 15 to 26.
+
+These are medians of five runs, and a median leaves out the few commits that fill the log,
+which do wait for the disk. FerrousDB logs more pages for each row added or deleted, so it waits
+for longer there. Over 4,000 commits with `NORMAL`, the mean of an `INSERT` or a `DELETE` was
+1.1 to 1.9 times that of SQLite.
+
+To measure again, start the Benchmark workflow (`gh workflow run bench.yml`). Five machines
+of GitHub run the same program, and it opens a pull request with the times of the one in the
+middle: the page, the GIFs and the numbers above. The same on your machine:
 
 ```sh
 cd compat
 cargo run --release -- bench --full > target/bench.md
-python3 tools/bench_gif.py target/bench.md --note "DATE, commit COMMIT, MACHINE."
+python3 tools/bench_page.py target/bench.md
+python3 tools/bench_gif.py ../docs/bench.md
 ```
+
+The GIFs are made with Remotion, in `docs/promo`, and need node, ffmpeg and Pillow.
 
 ## SQL compatibility
 
 <!-- compat-summary:start -->
 The compatibility suite runs each of its statements in SQLite and in FerrousDB and
-compares the rows, the counts and the tables after each. It currently covers 759
-statements: 607 gave the same result and 12 more differed only in column names. 96 were
+compares the rows, the counts and the tables after each. It currently covers 784
+statements: 632 gave the same result and 12 more differed only in column names. 96 were
 refused: 38 used something FerrousDB does not support (100% with an actionable hint), and
 58 broke a rule FerrousDB is stricter about, such as storing text in an `INTEGER` column.
 37 gave another result, 7 ran in FerrousDB where SQLite refuses them, and 0 crashed.

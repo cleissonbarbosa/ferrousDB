@@ -13,7 +13,6 @@ use std::{
 
 use ferrous_db::{params, CheckpointMode, DataType, Database};
 
-#[cfg(unix)]
 #[test]
 fn a_new_read_sees_another_process_commit_while_an_old_snapshot_is_open() {
     const CHILD_PATH: &str = "FERROUS_TEST_WAL_WRITER_PATH";

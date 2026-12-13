@@ -10,12 +10,13 @@
 //!   - [`PageKind::TableLeaf`] / [`PageKind::TableInterior`] /
 //!     [`PageKind::IndexLeaf`] / [`PageKind::IndexInterior`]: slotted-page
 //!     layout with 2-byte cell offset directory growing downward and cell
-//!     payloads growing upward.
+//!     payloads growing upward. The second byte of the header of a
+//!     leaf says which of two forms its cells have.
 //!   - [`PageKind::Overflow`]: linked chain for large row payloads/BLOBs.
 //!   - [`PageKind::FreelistTrunk`]: linked list of recycled page IDs.
 
 use crate::{
-    checksum::{crc32c, crc32c_update},
+    checksum::{crc32c, crc32c_update, Skip},
     error::{Result, StorageError},
 };
 
@@ -23,6 +24,11 @@ use crate::{
 pub const MAGIC: [u8; 8] = *b"\x89FeDB\r\n\x1a";
 /// Current paged format version.
 pub const FORMAT_VERSION: u32 = 2;
+/// The flag of [`DbHeader::flags`] of a database whose leaves have short cells
+/// ([`SlottedPageRef::short_cells`]). One made before there were any does not
+/// have it, and never gets such a leaf: the version that made it still reads it.
+/// Bit 0 was of a first form of those cells, which no release has.
+pub const SHORT_CELLS: u16 = 2;
 /// Default page size in bytes (4 KiB).
 pub const DEFAULT_PAGE_SIZE: usize = 4096;
 /// Minimum valid page size.
@@ -34,6 +40,8 @@ pub const MAX_PAGE_SIZE: usize = 65536;
 pub const PAGE_HEADER_SIZE: usize = 16;
 /// Offset of the 4-byte CRC-32C field inside the common page header.
 const CHECKSUM_OFFSET: usize = 12;
+/// What [`DbHeader::encode`] writes of a page. The rest is zeros.
+const HEADER_SIZE: usize = 48;
 
 /// Unique 0-based page identifier within a database file.
 /// Page 0 is always the [`DbHeader`]; `0` also serves as a null pointer
@@ -61,7 +69,7 @@ impl DbHeader {
     pub fn new(page_size: u16) -> Self {
         Self {
             page_size,
-            flags: 0,
+            flags: SHORT_CELLS,
             total_pages: 2, // Page 0 (header) + Page 1 (catalog root)
             freelist_head: NO_PAGE,
             catalog_root: 1,
@@ -92,7 +100,7 @@ impl DbHeader {
         buf[32..40].copy_from_slice(&self.next_object_id.to_le_bytes());
         buf[40..44].copy_from_slice(&self.change_counter.to_le_bytes());
         let crc = crc32c(&buf[0..44]);
-        buf[44..48].copy_from_slice(&crc.to_le_bytes());
+        buf[44..HEADER_SIZE].copy_from_slice(&crc.to_le_bytes());
     }
 
     /// Decodes and validates a Page 0 header buffer.
@@ -125,7 +133,7 @@ impl DbHeader {
             )));
         }
         let flags = u16::from_le_bytes(buf[14..16].try_into().unwrap());
-        if flags != 0 {
+        if flags & !SHORT_CELLS != 0 {
             return Err(StorageError::Corrupt(format!(
                 "unsupported header flags {flags:#06x}"
             )));
@@ -194,6 +202,56 @@ pub fn compute_page_checksum(page_id: PageId, data: &[u8]) -> u32 {
     crc
 }
 
+/// Goes on over pages whose checksums are known, with a checksum of something
+/// else that they are part of, and does not go over their bytes again.
+#[derive(Debug, Clone)]
+pub(crate) struct KnownPages {
+    whole: Skip,
+    /// From the checksum of a page on.
+    from_checksum: Skip,
+    /// What a header page has after the header, which is zeros.
+    after_header: Skip,
+}
+
+impl KnownPages {
+    pub(crate) fn of_size(page_size: usize) -> Self {
+        Self {
+            whole: Skip::over(page_size),
+            from_checksum: Skip::over(page_size - CHECKSUM_OFFSET),
+            after_header: Skip::over(page_size - HEADER_SIZE),
+        }
+    }
+
+    /// The difference of two checksums after both go on over the same page.
+    #[inline]
+    pub(crate) fn over(&self, difference: u32) -> u32 {
+        self.whole.apply(difference)
+    }
+
+    /// `crc32c_update(prev, data)`, where `data` is page `page_id` with its
+    /// checksum, as [`stamp_page_checksum`] leaves it and
+    /// [`verify_page_checksum`] checks it, or a header that
+    /// [`DbHeader::encode`] made.
+    #[inline]
+    pub(crate) fn update(&self, prev: u32, page_id: PageId, data: &[u8]) -> u32 {
+        let crc = if page_id == 0 {
+            // Zeros change a state as they change a difference.
+            !self
+                .after_header
+                .apply(!crc32c_update(prev, &data[..HEADER_SIZE]))
+        } else {
+            // The checksum of the page goes over its number first, and over
+            // zeros where the checksum is.
+            let stored = &data[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4];
+            let stored = u32::from_le_bytes(stored.try_into().expect("four bytes"));
+            let number = crc32c(&page_id.to_le_bytes());
+            stored ^ self.whole.apply(number ^ prev) ^ self.from_checksum.apply(stored)
+        };
+        debug_assert_eq!(crc, crc32c_update(prev, data), "page {page_id}");
+        crc
+    }
+}
+
 /// Writes the page CRC-32C into bytes `12..16` of `data`.
 pub fn stamp_page_checksum(page_id: PageId, data: &mut [u8]) {
     let crc = compute_page_checksum(page_id, data);
@@ -252,6 +310,18 @@ impl<'a> SlottedPageRef<'a> {
         PageKind::from_u8(self.data[0])
     }
 
+    /// Whether the cells of this leaf are short ones, which have nothing that
+    /// is known without it. Where they are not, this byte is 0.
+    #[inline]
+    pub fn short_cells(&self) -> bool {
+        self.data[1] & 1 != 0
+    }
+
+    /// The kind of the page and how its cells are.
+    pub(crate) fn form(&self) -> [u8; 2] {
+        [self.data[0], self.data[1]]
+    }
+
     pub fn cell_count(&self) -> usize {
         u16::from_le_bytes(self.data[2..4].try_into().unwrap()) as usize
     }
@@ -279,36 +349,53 @@ impl<'a> SlottedPageRef<'a> {
         self.contiguous_free() + self.fragmented_bytes()
     }
 
+    /// Whether a cell of `len` bytes can be added without moving the others.
     #[inline]
-    fn slot_offset(&self, index: usize) -> Result<usize> {
-        if index >= self.cell_count() {
-            return Err(StorageError::Corrupt(format!(
-                "cell index {index} out of bounds (count={})",
-                self.cell_count()
-            )));
-        }
-        let pos = PAGE_HEADER_SIZE + index * SLOT_SIZE;
-        Ok(u16::from_le_bytes(self.data[pos..pos + 2].try_into().unwrap()) as usize)
+    pub(crate) fn fits(&self, len: usize) -> bool {
+        self.contiguous_free() >= SLOT_SIZE + CELL_LEN_SIZE + len
     }
 
     /// Returns the raw payload slice of cell `index`.
     #[inline]
     pub fn cell(&self, index: usize) -> Result<&'a [u8]> {
-        let off = self.slot_offset(index)?;
-        if off + CELL_LEN_SIZE > self.data.len() {
-            return Err(StorageError::Corrupt(format!(
-                "cell {index} offset {off} exceeds page size"
-            )));
-        }
-        let len = u16::from_le_bytes(self.data[off..off + 2].try_into().unwrap()) as usize;
-        let end = off + CELL_LEN_SIZE + len;
-        if end > self.data.len() {
-            return Err(StorageError::Corrupt(format!(
-                "cell {index} end {end} exceeds page size {}",
+        let found = || {
+            if index >= self.cell_count() {
+                return None;
+            }
+            let slot = self.data.get(PAGE_HEADER_SIZE + index * SLOT_SIZE..)?;
+            let (len, body) = self.cell_at(slot.first_chunk()?)?;
+            body.get(..len)
+        };
+        found().ok_or_else(|| self.no_cell(index))
+    }
+
+    /// Where each cell is, in order. `None` if the page is too short for them.
+    #[inline]
+    pub(crate) fn slots(&self) -> Option<&'a [[u8; SLOT_SIZE]]> {
+        let slots = self.data.get(PAGE_HEADER_SIZE..)?;
+        Some(slots.get(..self.cell_count() * SLOT_SIZE)?.as_chunks().0)
+    }
+
+    /// The length of the cell at `slot`, and the page from its first byte on,
+    /// which may be less than the cell.
+    #[inline]
+    pub(crate) fn cell_at(&self, slot: &[u8; SLOT_SIZE]) -> Option<(usize, &'a [u8])> {
+        let from = usize::from(u16::from_le_bytes(*slot));
+        let (len, body) = self.data.get(from..)?.split_first_chunk()?;
+        Some((usize::from(u16::from_le_bytes(*len)), body))
+    }
+
+    /// Why there is no cell `index`.
+    #[cold]
+    fn no_cell(&self, index: usize) -> StorageError {
+        let count = self.cell_count();
+        StorageError::Corrupt(match index < count {
+            true => format!(
+                "cell {index} goes past the end of its page of {} bytes",
                 self.data.len()
-            )));
-        }
-        Ok(&self.data[off + CELL_LEN_SIZE..end])
+            ),
+            false => format!("cell index {index} out of bounds (count={count})"),
+        })
     }
 }
 
@@ -327,12 +414,56 @@ impl<'a> SlottedPageMut<'a> {
         Self { data }
     }
 
+    /// How long a page has to be to have `cells`.
+    pub(crate) fn len_with(cells: &[&[u8]]) -> usize {
+        let each = cells
+            .iter()
+            .map(|cell| SLOT_SIZE + CELL_LEN_SIZE + cell.len());
+        PAGE_HEADER_SIZE + each.sum::<usize>()
+    }
+
+    /// Writes a page anew, of the form of another, with `cells` and the page
+    /// that comes after it.
+    /// `Err(PageFull)`, and nothing written, if they do not fit.
+    pub(crate) fn write(
+        data: &'a mut [u8],
+        form: [u8; 2],
+        next: PageId,
+        cells: &[&[u8]],
+    ) -> Result<Self> {
+        if Self::len_with(cells) > data.len() {
+            return Err(StorageError::PageFull);
+        }
+        let mut page = Self::init(data, PageKind::from_u8(form[0])?);
+        page.data[1] = form[1];
+        page.set_right_or_next(next);
+        let mut start = page.data.len();
+        for (i, cell) in cells.iter().enumerate() {
+            let end = start;
+            start -= CELL_LEN_SIZE + cell.len();
+            let (len, body) = page.data[start..end].split_at_mut(CELL_LEN_SIZE);
+            len.copy_from_slice(&(cell.len() as u16).to_le_bytes());
+            body.copy_from_slice(cell);
+            let slot = PAGE_HEADER_SIZE + i * SLOT_SIZE;
+            page.data[slot..slot + SLOT_SIZE].copy_from_slice(&(start as u16).to_le_bytes());
+        }
+        page.set_content_start(start);
+        page.set_cell_count(cells.len());
+        Ok(page)
+    }
+
     pub fn from_existing(data: &'a mut [u8]) -> Result<Self> {
         if data.len() < PAGE_HEADER_SIZE {
             return Err(StorageError::Corrupt("slotted page too short".into()));
         }
         let _ = PageKind::from_u8(data[0])?;
         Ok(Self { data })
+    }
+
+    /// A view over a page that was already seen to be one of cells.
+    #[inline]
+    pub(crate) fn known(data: &'a mut [u8]) -> Self {
+        Self { data }
     }
 
     pub fn as_ref(&self) -> SlottedPageRef<'_> {
@@ -353,6 +484,11 @@ impl<'a> SlottedPageMut<'a> {
 
     pub fn set_right_or_next(&mut self, page_id: PageId) {
         self.data[8..12].copy_from_slice(&page_id.to_le_bytes());
+    }
+
+    /// Says how the cells of a leaf are, before it has any.
+    pub(crate) fn set_short_cells(&mut self, short: bool) {
+        self.data[1] = u8::from(short);
     }
 
     fn set_cell_count(&mut self, count: usize) {
@@ -389,9 +525,23 @@ impl<'a> SlottedPageMut<'a> {
         }
         debug_assert!(self.as_ref().contiguous_free() >= needed_total);
 
-        let new_start = self.as_ref().content_start() - needed_body;
-        self.data[new_start..new_start + 2].copy_from_slice(&(payload.len() as u16).to_le_bytes());
-        self.data[new_start + 2..new_start + needed_body].copy_from_slice(payload);
+        self.insert_fitting(index, [payload]);
+        Ok(())
+    }
+
+    /// Inserts a cell made of `parts` at logical slot `index`, in a page that
+    /// [`SlottedPageRef::fits`] it.
+    #[inline]
+    pub(crate) fn insert_fitting<const N: usize>(&mut self, index: usize, parts: [&[u8]; N]) {
+        let count = self.cell_count();
+        let len: usize = parts.iter().map(|part| part.len()).sum();
+        let new_start = self.as_ref().content_start() - CELL_LEN_SIZE - len;
+        self.data[new_start..new_start + 2].copy_from_slice(&(len as u16).to_le_bytes());
+        let mut at = new_start + CELL_LEN_SIZE;
+        for part in parts {
+            self.data[at..at + part.len()].copy_from_slice(part);
+            at += part.len();
+        }
         self.set_content_start(new_start);
 
         // Shift slot directory entries `[index..count]` right by one slot.
@@ -403,7 +553,6 @@ impl<'a> SlottedPageMut<'a> {
         }
         self.data[src_start..src_start + 2].copy_from_slice(&(new_start as u16).to_le_bytes());
         self.set_cell_count(count + 1);
-        Ok(())
     }
 
     /// Deletes cell at logical slot `index` and marks its body as fragmented free space.
@@ -437,7 +586,8 @@ impl<'a> SlottedPageMut<'a> {
         let old_len = self.as_ref().cell(index)?.len();
         if payload.len() <= old_len {
             // Fast in-place overwrite when new payload fits in old slot.
-            let off = self.as_ref().slot_offset(index)?;
+            let slot = PAGE_HEADER_SIZE + index * SLOT_SIZE;
+            let off = usize::from(u16::from_le_bytes([self.data[slot], self.data[slot + 1]]));
             self.data[off..off + 2].copy_from_slice(&(payload.len() as u16).to_le_bytes());
             self.data[off + 2..off + 2 + payload.len()].copy_from_slice(payload);
             let saved = old_len - payload.len();
@@ -458,32 +608,11 @@ impl<'a> SlottedPageMut<'a> {
 
     /// Defragments all live cells tightly at the end of the page.
     pub fn compact(&mut self) -> Result<()> {
-        let count = self.cell_count();
-        let mut cells: Vec<Vec<u8>> = Vec::with_capacity(count);
-        for i in 0..count {
-            cells.push(self.as_ref().cell(i)?.to_vec());
-        }
-        let kind = self.kind()?;
-        let right = self.right_or_next();
-        let page_len = self.data.len();
-
-        self.data.fill(0);
-        self.data[0] = kind as u8;
-        self.set_right_or_next(right);
-        self.set_cell_count(count);
-        self.set_fragmented_bytes(0);
-
-        let mut cursor = page_len;
-        for (i, payload) in cells.iter().enumerate() {
-            let body = CELL_LEN_SIZE + payload.len();
-            cursor -= body;
-            self.data[cursor..cursor + 2].copy_from_slice(&(payload.len() as u16).to_le_bytes());
-            self.data[cursor + 2..cursor + body].copy_from_slice(payload);
-            let slot_pos = PAGE_HEADER_SIZE + i * SLOT_SIZE;
-            self.data[slot_pos..slot_pos + 2].copy_from_slice(&(cursor as u16).to_le_bytes());
-        }
-        self.set_content_start(cursor);
-        Ok(())
+        let before = self.data.to_vec();
+        let page = SlottedPageRef::new(&before)?;
+        let cells: Result<Vec<&[u8]>> = (0..page.cell_count()).map(|i| page.cell(i)).collect();
+        let next = page.right_or_next();
+        SlottedPageMut::write(&mut *self.data, page.form(), next, &cells?).map(|_| ())
     }
 }
 

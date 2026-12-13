@@ -16,13 +16,14 @@ use serde_json::Value;
 
 use crate::core::{
     engine::{
-        database::{Connection, Database},
+        database::{materialize_schema_only, Connection, Database},
+        db::FerrousDB,
         paged::{table_scan_all, CatalogState},
         safety::{datatype_to_json, now_epoch_ms, schema_diff_sql, validate_safe_name, RowChange},
     },
-    expr::{names::sql_name, params::Param},
+    expr::names::sql_name,
     runtime::{error_handling::FerrousDBError, lock::DatabaseLock},
-    schema::{row::DataType, table::Constraint},
+    schema::row::DataType,
 };
 
 /// Default name of the primary branch.
@@ -48,6 +49,15 @@ struct BranchMeta {
     parent: Option<String>,
     created_at_ms: u64,
     git_commit: Option<String>,
+    /// When its snapshot was taken, if not as it was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_at_ms: Option<u64>,
+}
+
+impl BranchMeta {
+    fn snapshot_at_ms(&self) -> u64 {
+        self.snapshot_at_ms.unwrap_or(self.created_at_ms)
+    }
 }
 
 /// Diff between two database branches: schema changes as SQL and row changes in
@@ -70,12 +80,16 @@ impl BranchDiff {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MergeStrategy {
-    /// Abort the merge without applying any changes when a conflict is found.
+    /// Apply nothing when there is any conflict.
     #[default]
     Fail,
-    /// Keep the active (target) branch's version on conflicts.
+    /// Keep the active (target) branch's version on conflicts. It settles them all.
     Ours,
-    /// Overwrite the active (target) branch with the source branch's version on conflicts.
+    /// Take the source branch's version on conflicts.
+    ///
+    /// Where the source branch has no version that would do, nothing is applied: with a
+    /// `schema_modify_conflict`, `schema_alter_unsupported`, `schema_change_refused` or
+    /// `unique_index_conflict`, and with a `unique_conflict` between its own rows.
     Theirs,
 }
 
@@ -83,6 +97,23 @@ pub enum MergeStrategy {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MergeConflict {
     pub table: String,
+    /// What is in conflict:
+    ///
+    /// - `row_conflict`: both branches changed or deleted a row, or added one with the same
+    ///   primary key, each in its way.
+    /// - `unique_conflict`: rows of the two would have the same in a primary key, a `UNIQUE`
+    ///   or a unique index of the target.
+    /// - `schema_add_conflict`, `schema_drop_conflict`, `schema_modify_conflict`: both made a
+    ///   table of this name, one dropped what the other changed, or both changed it. The last
+    ///   is also told when the source has values in a column that the target dropped or gave
+    ///   another type.
+    /// - `schema_alter_unsupported`: the source changed a table in another way than with new
+    ///   columns.
+    /// - `index_add_conflict`, `index_drop_conflict`, `index_modify_conflict`, and the same
+    ///   with `view_` and `trigger_`.
+    /// - `schema_change_refused`: a change of the source cannot be made on the target.
+    /// - `unique_index_conflict`: the merged rows would repeat a value in an index that the
+    ///   source made unique.
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub row_id: Option<i64>,
@@ -100,6 +131,7 @@ pub struct MergeReport {
     pub target: String,
     pub strategy: MergeStrategy,
     pub preview: bool,
+    /// Whether the merge was made. When it was not, nothing changed.
     pub applied: bool,
     pub schema_changes: Vec<String>,
     pub row_changes: Vec<RowChange>,
@@ -118,7 +150,7 @@ pub(crate) fn branches_dir_for(db_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn head_file(dir: &Path) -> PathBuf {
+pub(super) fn head_file(dir: &Path) -> PathBuf {
     dir.join("HEAD")
 }
 
@@ -126,8 +158,110 @@ fn branch_db_file(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.ferrous"))
 }
 
-fn branch_base_file(dir: &Path, name: &str) -> PathBuf {
+pub(super) fn branch_base_file(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.base.ferrous"))
+}
+
+/// The branches that one comes from.
+struct Lineage {
+    /// Itself, the one that it was made from, the one that this was made from,
+    /// and so on.
+    names: Vec<String>,
+    /// How each of them was made from the next one.
+    made: Vec<BranchMeta>,
+    /// Whether the last one was made from another that is not there any more.
+    cut: bool,
+}
+
+impl Lineage {
+    fn of(dir: &Path, name: &str) -> Self {
+        let mut line = Lineage {
+            names: vec![name.to_string()],
+            made: Vec::new(),
+            cut: false,
+        };
+        let mut next = read_meta(dir, name);
+        while let Some(meta) = next {
+            let Some(parent) = meta.parent.clone() else {
+                break;
+            };
+            next = read_meta(dir, &parent);
+            // Another one may have taken the name since.
+            let is_later = |other: &BranchMeta| other.created_at_ms > meta.created_at_ms;
+            line.cut = next.as_ref().is_none_or(is_later);
+            if line.names.contains(&parent) || next.as_ref().is_some_and(is_later) {
+                line.cut = true;
+                break;
+            }
+            line.names.push(parent);
+            line.made.push(meta);
+        }
+        line
+    }
+}
+
+/// The snapshot from which a merge of `source` into `target` tells what each
+/// of them changed: the last that there is of what is in both. It is of the
+/// nearest branch that both come from, which may be one of the two.
+pub(super) fn merge_base_file(
+    dir: &Path,
+    source: &str,
+    target: &str,
+) -> Result<PathBuf, FerrousDBError> {
+    let [from, into] = [source, target].map(|name| Lineage::of(dir, name));
+    let common = (into.names.iter().enumerate())
+        .find_map(|(at, name)| Some((from.names.iter().position(|one| one == name)?, at)));
+    let Some((of_source, of_target)) = common else {
+        if !from.cut && !into.cut {
+            return Ok(branch_base_file(dir, source));
+        }
+        return Err(FerrousDBError::ParseError(format!(
+            "Cannot merge branch '{source}' into '{target}': a branch that they come from was \
+             deleted, and nothing tells what each of them changed since. Compare them with .diff \
+             {target} {source}, and make the changes that are wanted on '{target}'"
+        )));
+    };
+    // What both have of it is what the first of them that was made from it has.
+    let made = |line: &Lineage, at: usize| line.made.get(at.checked_sub(1)?).cloned();
+    let first = (made(&from, of_source).into_iter())
+        .chain(made(&into, of_target))
+        .filter(|meta| branch_base_file(dir, &meta.name).exists())
+        .min_by_key(BranchMeta::snapshot_at_ms);
+    let name = first.map_or(source.to_string(), |meta| meta.name);
+    Ok(branch_base_file(dir, &name))
+}
+
+/// Leaves the branches that were made from this one, which is deleted, as made
+/// from the one that it was made from, with its snapshot: what it changed is
+/// in them, and is theirs now.
+fn pass_on_merge_base(dir: &Path, deleted: &str) -> Result<(), FerrousDBError> {
+    let base = branch_base_file(dir, deleted);
+    let Some(meta) = read_meta(dir, deleted).filter(|_| base.exists()) else {
+        return Ok(());
+    };
+    for entry in fs::read_dir(dir)? {
+        let file = entry?.file_name();
+        let name = file
+            .to_str()
+            .and_then(|file| file.strip_suffix(".meta.json"));
+        let Some(mut child) = name.and_then(|name| read_meta(dir, name)) else {
+            continue;
+        };
+        if child.parent.as_deref() != Some(deleted) || child.created_at_ms < meta.created_at_ms {
+            continue;
+        }
+        let of_child = branch_base_file(dir, &child.name);
+        let copy = of_child.with_extension("copying");
+        let _ = fs::remove_file(&copy);
+        if fs::hard_link(&base, &copy).is_err() {
+            fs::copy(&base, &copy)?;
+        }
+        fs::rename(&copy, &of_child)?;
+        child.parent.clone_from(&meta.parent);
+        child.snapshot_at_ms = Some(meta.snapshot_at_ms());
+        write_meta(dir, &child)?;
+    }
+    Ok(())
 }
 
 fn branch_meta_file(dir: &Path, name: &str) -> PathBuf {
@@ -226,7 +360,7 @@ fn detect_git_commit(db_path: &Path) -> Option<String> {
     }
 }
 
-fn require_file_path(conn: &Connection) -> Result<PathBuf, FerrousDBError> {
+pub(super) fn require_file_path(conn: &Connection) -> Result<PathBuf, FerrousDBError> {
     conn.path().map(Path::to_path_buf).ok_or_else(|| {
         FerrousDBError::ParseError(
             "Branches require a file-backed database (not :memory:)".to_string(),
@@ -248,7 +382,7 @@ fn copy_live_to(conn: &Connection, db_path: &Path, dest: &Path) -> Result<(), Fe
     conn.save_copy(dest)
 }
 
-fn ensure_current_recorded(
+pub(super) fn ensure_current_recorded(
     conn: &Connection,
     db_path: &Path,
     dir: &Path,
@@ -270,6 +404,7 @@ fn ensure_current_recorded(
                 parent: None,
                 created_at_ms: now_epoch_ms(),
                 git_commit: detect_git_commit(db_path),
+                snapshot_at_ms: None,
             },
         )?;
     }
@@ -310,6 +445,7 @@ pub(crate) fn create_branch(conn: &Connection, name: &str) -> Result<BranchInfo,
         parent: Some(current),
         created_at_ms: now_epoch_ms(),
         git_commit: detect_git_commit(&db_path),
+        snapshot_at_ms: None,
     };
     write_meta(&dir, &meta)?;
     let bytes = fs::metadata(&target_file)?.len();
@@ -508,6 +644,7 @@ pub(crate) fn delete_branch(conn: &Connection, name: &str) -> Result<(), Ferrous
         )));
     }
     let _branch = DatabaseLock::acquire(&file)?;
+    pass_on_merge_base(&dir, name)?;
     fs::remove_file(&file)?;
     let _ = fs::remove_file(branch_base_file(&dir, name));
     let _ = fs::remove_file(branch_meta_file(&dir, name));
@@ -535,7 +672,18 @@ pub(crate) fn diff_branches(
     let from_state = load_branch_state(conn, &dir, &current, from)?;
     let to_state = load_branch_state(conn, &dir, &current, to)?;
 
-    let schema_changes = schema_diff_sql(&from_state.schema, &to_state.schema);
+    // The schema does not have the full-text and the vector indexes.
+    let without = |these: &LoadedBranch, others: &LoadedBranch| {
+        let indexes = these.special_indexes.clone().into_iter();
+        let others = others.special_indexes.clone();
+        indexes.filter(move |(name, index)| others.get(name) != Some(index))
+    };
+    let mut schema_changes: Vec<String> = without(&from_state, &to_state)
+        .map(|(name, _)| format!("DROP INDEX {};", sql_name(&name)))
+        .collect();
+    schema_changes.extend(schema_diff_sql(&from_state.schema, &to_state.schema));
+    let made = without(&to_state, &from_state);
+    schema_changes.extend(made.map(|(_, (_, sql))| format!("{sql};")));
     let mut row_changes = Vec::new();
 
     let mut all_tables: BTreeSet<&String> = BTreeSet::new();
@@ -604,13 +752,21 @@ pub(crate) fn diff_branches(
     })
 }
 
+/// The rows of a table by their ids.
+pub(super) type RawRows = BTreeMap<i64, Vec<Option<DataType>>>;
+
 pub(crate) struct LoadedBranch {
-    schema: crate::SchemaSnapshot,
+    pub(super) schema: crate::SchemaSnapshot,
     tables: BTreeMap<String, BTreeMap<i64, Vec<Value>>>,
-    raw_tables: BTreeMap<String, BTreeMap<i64, Vec<Option<DataType>>>>,
+    pub(super) raw_tables: BTreeMap<String, RawRows>,
+    /// The table of each full-text and vector index, which the schema does
+    /// not have, and the statement that creates it.
+    pub(super) special_indexes: BTreeMap<String, (String, String)>,
+    /// All of its schema but for those, without any rows.
+    pub(super) empty: FerrousDB,
 }
 
-fn load_branch_state(
+pub(super) fn load_branch_state(
     live_conn: &Connection,
     dir: &Path,
     current: &str,
@@ -630,7 +786,10 @@ fn load_branch_state(
 
 /// What the branch file at `path` holds, opened as `live_conn`'s database is
 /// opened: with its key when it is encrypted.
-fn load_file_state(live_conn: &Connection, path: &Path) -> Result<LoadedBranch, FerrousDBError> {
+pub(super) fn load_file_state(
+    live_conn: &Connection,
+    path: &Path,
+) -> Result<LoadedBranch, FerrousDBError> {
     let db = live_conn.open_beside(path)?;
     db.connect().branch_state()
 }
@@ -643,7 +802,7 @@ impl LoadedBranch {
         let schema = catalog.snapshot();
         let mut tables = BTreeMap::new();
         let mut raw_tables = BTreeMap::new();
-        for (table_name, meta) in &catalog.tables {
+        for (table_name, meta) in catalog.tables.iter() {
             let mut rows_map = BTreeMap::new();
             let mut raw_map = BTreeMap::new();
             for row in table_scan_all(reader, meta)? {
@@ -654,487 +813,28 @@ impl LoadedBranch {
             tables.insert(table_name.clone(), rows_map);
             raw_tables.insert(table_name.clone(), raw_map);
         }
+        let full_text = catalog.fts_indexes.values().map(|index| {
+            let (name, table) = (&index.name, &index.table);
+            let on = format!("{} ({})", sql_name(table), sql_name(&index.column));
+            let sql = format!("CREATE FULLTEXT INDEX {} ON {on}", sql_name(name));
+            (name.clone(), (table.clone(), sql))
+        });
+        let vector = catalog.vector_indexes.values().map(|index| {
+            let (name, table) = (&index.name, &index.table);
+            let on = format!("{} ({})", sql_name(table), sql_name(&index.column));
+            let metric = index.metric.as_str();
+            let sql = format!(
+                "CREATE VECTOR INDEX {} ON {on} USING {metric}",
+                sql_name(name)
+            );
+            (name.clone(), (table.clone(), sql))
+        });
         Ok(Self {
             schema,
             tables,
             raw_tables,
+            special_indexes: full_text.chain(vector).collect(),
+            empty: materialize_schema_only(catalog),
         })
     }
-}
-
-fn rows_logically_equal(
-    base: Option<&Vec<Option<DataType>>>,
-    other: Option<&Vec<Option<DataType>>>,
-) -> bool {
-    match (base, other) {
-        (None, None) => true,
-        (Some(a), Some(b)) => {
-            let min_len = a.len().min(b.len());
-            if a[..min_len] != b[..min_len] {
-                return false;
-            }
-            a[min_len..].iter().all(Option::is_none) && b[min_len..].iter().all(Option::is_none)
-        }
-        _ => false,
-    }
-}
-
-fn datatype_to_param(val: &Option<DataType>) -> Param {
-    Param::from(val.clone())
-}
-
-fn writable_columns(table: &crate::TableSchema) -> Vec<(usize, String)> {
-    table
-        .columns
-        .iter()
-        .enumerate()
-        .filter(|(_, col)| {
-            !col.constraints
-                .iter()
-                .any(|c| matches!(c, Constraint::Generated(_) | Constraint::Virtual(_)))
-        })
-        .map(|(idx, col)| (idx, col.name.clone()))
-        .collect()
-}
-
-enum PlannedRowOp {
-    Insert {
-        table: String,
-        row_id: i64,
-        raw: Vec<Option<DataType>>,
-        json: Vec<Value>,
-    },
-    Update {
-        table: String,
-        row_id: i64,
-        raw: Vec<Option<DataType>>,
-        old_json: Vec<Value>,
-        new_json: Vec<Value>,
-    },
-    Delete {
-        table: String,
-        row_id: i64,
-        old_json: Vec<Value>,
-    },
-}
-
-pub(crate) fn merge_branch(
-    conn: &mut Connection,
-    source: &str,
-    strategy: MergeStrategy,
-    preview: bool,
-) -> Result<MergeReport, FerrousDBError> {
-    if conn.in_transaction() {
-        return Err(FerrousDBError::ParseError(
-            "Cannot merge a branch while a transaction is open; COMMIT or ROLLBACK first"
-                .to_string(),
-        ));
-    }
-    validate_safe_name("branch", source)?;
-    let db_path = require_file_path(conn)?;
-    let dir = branches_dir_for(&db_path);
-    fs::create_dir_all(&dir)?;
-    let _metadata = DatabaseLock::acquire(&head_file(&dir))?;
-    let target = ensure_current_recorded(conn, &db_path, &dir)?;
-
-    if source == target {
-        return Err(FerrousDBError::ParseError(format!(
-            "Cannot merge branch '{source}' into itself"
-        )));
-    }
-
-    let source_state = load_branch_state(conn, &dir, &target, source)?;
-    let target_state = conn.branch_state()?;
-    let base_file = branch_base_file(&dir, source);
-    let base_state = if base_file.exists() {
-        load_file_state(conn, &base_file)?
-    } else {
-        // Fallback when merging a legacy branch created without a `.base.ferrous` ancestor.
-        conn.branch_state()?
-    };
-
-    let mut conflicts = Vec::new();
-    let mut schema_changes: Vec<String> = Vec::new();
-    let mut dropped_tables: BTreeSet<String> = BTreeSet::new();
-
-    // 1. Three-way schema merge for tables.
-    let mut all_tables: BTreeSet<String> = BTreeSet::new();
-    all_tables.extend(base_state.schema.tables.keys().cloned());
-    all_tables.extend(target_state.schema.tables.keys().cloned());
-    all_tables.extend(source_state.schema.tables.keys().cloned());
-
-    let mut effective_source_tables: BTreeMap<String, crate::TableSchema> = BTreeMap::new();
-    for tname in &all_tables {
-        let b = base_state.schema.tables.get(tname);
-        let o = target_state.schema.tables.get(tname);
-        let t = source_state.schema.tables.get(tname);
-
-        match (b, o, t) {
-            (None, None, Some(ts)) => {
-                schema_changes.push(ts.to_sql());
-                effective_source_tables.insert(tname.clone(), ts.clone());
-            }
-            (None, Some(os), Some(ts)) => {
-                if os != ts {
-                    conflicts.push(MergeConflict {
-                        table: tname.clone(),
-                        kind: "schema_add_conflict".to_string(),
-                        row_id: None,
-                        detail: format!(
-                            "Table '{tname}' was added on both '{target}' and '{source}' with different definitions"
-                        ),
-                        ours: None,
-                        theirs: None,
-                    });
-                    if strategy == MergeStrategy::Theirs {
-                        schema_changes.push(format!("DROP TABLE {}", sql_name(tname)));
-                        schema_changes.push(ts.to_sql());
-                        effective_source_tables.insert(tname.clone(), ts.clone());
-                    }
-                } else {
-                    effective_source_tables.insert(tname.clone(), ts.clone());
-                }
-            }
-            (Some(bs), Some(os), None) => {
-                if bs == os {
-                    schema_changes.push(format!("DROP TABLE {}", sql_name(tname)));
-                    dropped_tables.insert(tname.clone());
-                } else {
-                    conflicts.push(MergeConflict {
-                        table: tname.clone(),
-                        kind: "schema_drop_conflict".to_string(),
-                        row_id: None,
-                        detail: format!(
-                            "Table '{tname}' was dropped on '{source}' but modified on '{target}'"
-                        ),
-                        ours: None,
-                        theirs: None,
-                    });
-                    if strategy == MergeStrategy::Theirs {
-                        schema_changes.push(format!("DROP TABLE {}", sql_name(tname)));
-                        dropped_tables.insert(tname.clone());
-                    }
-                }
-            }
-            (Some(bs), Some(os), Some(ts)) => {
-                if ts != bs {
-                    if os == bs {
-                        // Compute additive column changes if possible.
-                        let base_cols: BTreeSet<&str> =
-                            bs.columns.iter().map(|c| c.name.as_str()).collect();
-                        let src_cols: BTreeSet<&str> =
-                            ts.columns.iter().map(|c| c.name.as_str()).collect();
-                        if base_cols.is_subset(&src_cols) {
-                            for col in &ts.columns {
-                                if !base_cols.contains(col.name.as_str()) {
-                                    schema_changes.push(format!(
-                                        "ALTER TABLE {} ADD COLUMN {}",
-                                        sql_name(tname),
-                                        col.to_sql()
-                                    ));
-                                }
-                            }
-                            effective_source_tables.insert(tname.clone(), ts.clone());
-                        } else {
-                            conflicts.push(MergeConflict {
-                                table: tname.clone(),
-                                kind: "schema_alter_unsupported".to_string(),
-                                row_id: None,
-                                detail: format!(
-                                    "Table '{tname}' had non-additive schema changes on '{source}' that require manual migration"
-                                ),
-                                ours: None,
-                                theirs: None,
-                            });
-                        }
-                    } else if os != ts {
-                        conflicts.push(MergeConflict {
-                            table: tname.clone(),
-                            kind: "schema_modify_conflict".to_string(),
-                            row_id: None,
-                            detail: format!(
-                                "Table '{tname}' schema was modified on both '{target}' and '{source}'"
-                            ),
-                            ours: None,
-                            theirs: None,
-                        });
-                    } else {
-                        effective_source_tables.insert(tname.clone(), ts.clone());
-                    }
-                } else {
-                    effective_source_tables.insert(tname.clone(), os.clone());
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Indexes, views, and triggers added on source relative to base/target.
-    for (idx_name, idx) in &source_state.schema.indexes {
-        if !base_state.schema.indexes.contains_key(idx_name)
-            && !target_state.schema.indexes.contains_key(idx_name)
-            && !dropped_tables.contains(&idx.table)
-        {
-            schema_changes.push(format!(
-                "CREATE INDEX {} ON {} {}",
-                sql_name(idx_name),
-                sql_name(&idx.table),
-                idx.on_sql()
-            ));
-        }
-    }
-    for (vname, view) in &source_state.schema.views {
-        if !base_state.schema.views.contains_key(vname)
-            && !target_state.schema.views.contains_key(vname)
-        {
-            schema_changes.push(view.to_sql());
-        }
-    }
-    for (tr_name, trig) in &source_state.schema.triggers {
-        if !base_state.schema.triggers.contains_key(tr_name)
-            && !target_state.schema.triggers.contains_key(tr_name)
-            && !dropped_tables.contains(&trig.table)
-        {
-            schema_changes.push(trig.to_sql());
-        }
-    }
-
-    // 2. Three-way row merge.
-    let mut planned_ops: Vec<PlannedRowOp> = Vec::new();
-    let empty_raw: BTreeMap<i64, Vec<Option<DataType>>> = BTreeMap::new();
-    let empty_json: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
-
-    for tname in &all_tables {
-        if dropped_tables.contains(tname) || !effective_source_tables.contains_key(tname) {
-            continue;
-        }
-        let b_rows = base_state.raw_tables.get(tname).unwrap_or(&empty_raw);
-        let o_rows = target_state.raw_tables.get(tname).unwrap_or(&empty_raw);
-        let t_rows = source_state.raw_tables.get(tname).unwrap_or(&empty_raw);
-        let o_json = target_state.tables.get(tname).unwrap_or(&empty_json);
-        let t_json = source_state.tables.get(tname).unwrap_or(&empty_json);
-
-        let mut row_ids = BTreeSet::new();
-        row_ids.extend(b_rows.keys().copied());
-        row_ids.extend(o_rows.keys().copied());
-        row_ids.extend(t_rows.keys().copied());
-
-        for row_id in row_ids {
-            let b = b_rows.get(&row_id);
-            let o = o_rows.get(&row_id);
-            let t = t_rows.get(&row_id);
-
-            if rows_logically_equal(b, t) || rows_logically_equal(o, t) {
-                continue;
-            }
-            if rows_logically_equal(b, o) {
-                match (o, t) {
-                    (None, Some(new_raw)) => planned_ops.push(PlannedRowOp::Insert {
-                        table: tname.clone(),
-                        row_id,
-                        raw: new_raw.clone(),
-                        json: t_json.get(&row_id).cloned().unwrap_or_default(),
-                    }),
-                    (Some(_), Some(new_raw)) => planned_ops.push(PlannedRowOp::Update {
-                        table: tname.clone(),
-                        row_id,
-                        raw: new_raw.clone(),
-                        old_json: o_json.get(&row_id).cloned().unwrap_or_default(),
-                        new_json: t_json.get(&row_id).cloned().unwrap_or_default(),
-                    }),
-                    (Some(_), None) => planned_ops.push(PlannedRowOp::Delete {
-                        table: tname.clone(),
-                        row_id,
-                        old_json: o_json.get(&row_id).cloned().unwrap_or_default(),
-                    }),
-                    (None, None) => {}
-                }
-            } else {
-                // True three-way conflict: both target and source changed this row differently.
-                conflicts.push(MergeConflict {
-                    table: tname.clone(),
-                    kind: "row_conflict".to_string(),
-                    row_id: Some(row_id),
-                    detail: format!(
-                        "Row {row_id} in '{tname}' was modified on both '{target}' and '{source}'"
-                    ),
-                    ours: o_json.get(&row_id).cloned(),
-                    theirs: t_json.get(&row_id).cloned(),
-                });
-                if strategy == MergeStrategy::Theirs {
-                    match (o, t) {
-                        (None, Some(new_raw)) => planned_ops.push(PlannedRowOp::Insert {
-                            table: tname.clone(),
-                            row_id,
-                            raw: new_raw.clone(),
-                            json: t_json.get(&row_id).cloned().unwrap_or_default(),
-                        }),
-                        (Some(_), Some(new_raw)) => planned_ops.push(PlannedRowOp::Update {
-                            table: tname.clone(),
-                            row_id,
-                            raw: new_raw.clone(),
-                            old_json: o_json.get(&row_id).cloned().unwrap_or_default(),
-                            new_json: t_json.get(&row_id).cloned().unwrap_or_default(),
-                        }),
-                        (Some(_), None) => planned_ops.push(PlannedRowOp::Delete {
-                            table: tname.clone(),
-                            row_id,
-                            old_json: o_json.get(&row_id).cloned().unwrap_or_default(),
-                        }),
-                        (None, None) => {}
-                    }
-                }
-            }
-        }
-    }
-
-    let row_changes: Vec<RowChange> = planned_ops
-        .iter()
-        .map(|op| match op {
-            PlannedRowOp::Insert {
-                table,
-                row_id,
-                json,
-                ..
-            } => RowChange::Insert {
-                table: table.clone(),
-                row_id: *row_id,
-                values: json.clone(),
-            },
-            PlannedRowOp::Update {
-                table,
-                row_id,
-                old_json,
-                new_json,
-                ..
-            } => RowChange::Update {
-                table: table.clone(),
-                row_id: *row_id,
-                old: old_json.clone(),
-                new: new_json.clone(),
-            },
-            PlannedRowOp::Delete {
-                table,
-                row_id,
-                old_json,
-            } => RowChange::Delete {
-                table: table.clone(),
-                row_id: *row_id,
-                old: old_json.clone(),
-            },
-        })
-        .collect();
-
-    let should_apply = !preview && (conflicts.is_empty() || strategy != MergeStrategy::Fail);
-
-    // Enforce engine-level limits before applying.
-    if should_apply {
-        let limits = conn.limits().clone();
-        if !schema_changes.is_empty() && !limits.allow_schema {
-            return Err(FerrousDBError::LimitExceeded(
-                "schema changes during branch merge are disallowed by connection limits"
-                    .to_string(),
-            ));
-        }
-        if schema_changes
-            .iter()
-            .any(|s| s.to_ascii_uppercase().starts_with("DROP "))
-            && !limits.allow_drop
-        {
-            return Err(FerrousDBError::LimitExceeded(
-                "DROP statements during branch merge are disallowed by connection limits"
-                    .to_string(),
-            ));
-        }
-        if !planned_ops.is_empty() && !limits.allow_write {
-            return Err(FerrousDBError::LimitExceeded(
-                "write statements during branch merge are disallowed by connection limits"
-                    .to_string(),
-            ));
-        }
-        if let Some(max_rows) = limits.max_rows_affected {
-            if planned_ops.len() > max_rows {
-                return Err(FerrousDBError::LimitExceeded(format!(
-                    "branch merge would modify {} rows, exceeding max_rows_affected ({max_rows})",
-                    planned_ops.len()
-                )));
-            }
-        }
-    }
-
-    if should_apply && (!schema_changes.is_empty() || !planned_ops.is_empty()) {
-        conn.begin()?;
-        let apply_res: Result<(), FerrousDBError> = (|| {
-            for sql in &schema_changes {
-                conn.execute(sql)?;
-            }
-            for op in &planned_ops {
-                match op {
-                    PlannedRowOp::Insert { table, raw, .. } => {
-                        let schema = effective_source_tables
-                            .get(table)
-                            .ok_or_else(|| FerrousDBError::TableNotFound(table.clone()))?;
-                        let cols = writable_columns(schema);
-                        let col_list = cols
-                            .iter()
-                            .map(|(_, n)| sql_name(n))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let placeholders = vec!["?"; cols.len()].join(", ");
-                        let params: Vec<Param> = cols
-                            .iter()
-                            .map(|(i, _)| datatype_to_param(raw.get(*i).unwrap_or(&None)))
-                            .collect();
-                        let sql = format!(
-                            "INSERT INTO {} ({col_list}) VALUES ({placeholders})",
-                            sql_name(table)
-                        );
-                        conn.execute_with(&sql, params)?;
-                    }
-                    PlannedRowOp::Update {
-                        table, row_id, raw, ..
-                    } => {
-                        let schema = effective_source_tables
-                            .get(table)
-                            .ok_or_else(|| FerrousDBError::TableNotFound(table.clone()))?;
-                        let cols = writable_columns(schema);
-                        let sets = cols
-                            .iter()
-                            .map(|(_, n)| format!("{} = ?", sql_name(n)))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let mut params: Vec<Param> = cols
-                            .iter()
-                            .map(|(i, _)| datatype_to_param(raw.get(*i).unwrap_or(&None)))
-                            .collect();
-                        params.push(Param::from(*row_id));
-                        let sql = format!("UPDATE {} SET {sets} WHERE rowid = ?", sql_name(table));
-                        conn.execute_with(&sql, params)?;
-                    }
-                    PlannedRowOp::Delete { table, row_id, .. } => {
-                        let sql = format!("DELETE FROM {} WHERE rowid = ?", sql_name(table));
-                        conn.execute_with(&sql, [Param::from(*row_id)])?;
-                    }
-                }
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = apply_res {
-            let _ = conn.rollback();
-            return Err(err);
-        }
-        conn.commit()?;
-    }
-
-    Ok(MergeReport {
-        source: source.to_string(),
-        target,
-        strategy,
-        preview,
-        applied: should_apply,
-        schema_changes,
-        row_changes,
-        conflicts,
-    })
 }

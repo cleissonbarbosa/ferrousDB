@@ -44,6 +44,8 @@ pub struct IndexDef {
     pub column: String,
     /// Whether it only answers about equality.
     pub hash: bool,
+    /// Whether no two rows may have the same in it.
+    pub unique: bool,
 }
 
 impl Definition {
@@ -60,6 +62,7 @@ impl Definition {
                     name: key.clone(),
                     column: column.to_string(),
                     hash: *index.index_type() == IndexType::Hash,
+                    unique: index.is_unique(),
                 }),
                 _ => other_indexes.push(OtherIndex {
                     name: key.clone(),

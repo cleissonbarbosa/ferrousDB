@@ -63,6 +63,8 @@ pub enum Fault {
     IndexOnNothing(String),
     /// The index of this name does not say what the rows say.
     IndexOutOfDate(String),
+    /// Rows have in the unique index of this name what a row before them has.
+    RepeatedInIndex(String),
     /// The index of a key, as it is written (`PRIMARY KEY (id)`), does not say
     /// what the rows say: they were changed other than by a statement.
     /// [`Table::rebuild_keys`](crate::Table::rebuild_keys) makes it again.
@@ -138,8 +140,10 @@ impl FerrousDB {
         found
     }
 
-    fn check_index(&self, name: &str) -> Option<Problem> {
-        let index = self.indexes.get(name)?;
+    fn check_index(&self, name: &str) -> Vec<Problem> {
+        let Some(index) = self.indexes.get(name) else {
+            return Vec::new();
+        };
         let table = index.table_name();
         let problem = |fault| Problem {
             table: Some(table.to_string()),
@@ -151,11 +155,29 @@ impl FerrousDB {
         let on = self.tables.get(table);
         let on = on.filter(|table| Reader::of(index, table).is_ok());
         let Some(on) = on else {
-            return Some(problem(Fault::IndexOnNothing(name.to_string())));
+            return vec![problem(Fault::IndexOnNothing(name.to_string()))];
         };
+        let mut problems = Vec::new();
         let mut fresh = index.emptied();
         let made = fresh.try_rebuild(on);
-        (made.is_err() || fresh != *index).then(|| problem(Fault::IndexOutOfDate(name.to_string())))
+        if made.is_err() || fresh != *index {
+            problems.push(problem(Fault::IndexOutOfDate(name.to_string())));
+        }
+        if index.is_unique() {
+            let repeated = fresh.repeated().flat_map(|rows| &rows[1..]);
+            let mut rows: Vec<usize> = repeated.copied().collect();
+            if !rows.is_empty() {
+                rows.sort_unstable();
+                let count = rows.len();
+                rows.truncate(MOST_ROWS);
+                problems.push(Problem {
+                    rows,
+                    count,
+                    ..problem(Fault::RepeatedInIndex(name.to_string()))
+                });
+            }
+        }
+        problems
     }
 }
 

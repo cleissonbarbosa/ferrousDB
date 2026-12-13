@@ -1,6 +1,6 @@
 //! The commands that start with a dot, and what they print.
 
-use ferrous_db::{Connection, FerrousDBError, MergeStrategy, TableSchema, Trigger};
+use ferrous_db::{Connection, FerrousDBError, IndexType, MergeStrategy, TableSchema, Trigger};
 
 pub const HELP: &str = "\
 .analyze [TABLE]  Collect table/column statistics for the cost-based planner
@@ -348,8 +348,13 @@ pub fn indexes(db: &Connection, only: Option<&str>) -> Result<String, FerrousDBE
         .iter()
         .filter(|(_, index)| only.is_none_or(|name| name == index.table))
         .map(|(name, index)| {
+            let unique = if index.unique { " UNIQUE" } else { "" };
+            let method = match index.index_type {
+                IndexType::BTree => "",
+                IndexType::Hash => " USING HASH",
+            };
             let on = index.on_sql();
-            format!("{name} on {} {on}", index.table)
+            format!("{name}{unique} on {}{method} {on}", index.table)
         })
         .collect();
     found.sort_unstable();

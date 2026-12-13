@@ -40,7 +40,7 @@ Every MCP tool calls directly into `ferrous_db::Connection` — there is no sepa
 
 | Tool | Required arguments | Optional arguments | Purpose |
 |------|-------------------|-------------------|---------|
-| `schema` | — | `table` | Lists tables, columns, strict types, keys, foreign keys, indexes, views, triggers, and row counts. |
+| `schema` | — | `table` | Lists tables, columns, strict types, keys, foreign keys, indexes (with their type and whether they are unique), views, triggers, and row counts. |
 | `query` | `sql` | `max_rows` | Runs a read-only `SELECT`, `WITH`, `EXPLAIN`, or `PRAGMA` query with automatic row capping. |
 | `execute` | `sql` | — | Runs a single DDL/DML statement in one transaction. Refused in `--read-only` mode or when limits fail. |
 | `explain` | `sql` | — | Returns the cost-based query plan (`EXPLAIN QUERY PLAN`) without scanning rows. |
@@ -49,7 +49,7 @@ Every MCP tool calls directly into `ferrous_db::Connection` — there is no sepa
 | `undo` | — | `steps`, `step_id`, `name` | Undoes the last `steps` mutations, rolls back before `step_id`, or restores a named restore point (defaults to `session_start`). |
 | `branch` | `action` (`create`, `list`, `switch`, `delete`) | `name` | Manages isolated database branches stored beside the database file in `<db>.branches/`. |
 | `diff` | `from`, `to` | — | Compares two branches, returning schema SQL differences and row-level changes by `rowid`. |
-| `merge_branch` | `source` | `strategy` (`fail`, `ours`, `theirs`), `preview` (`bool`) | Performs a three-way branch merge with conflict detection and optional dry-run preview. |
+| `merge_branch` | `source` | `strategy` (`fail`, `ours`, `theirs`), `preview` (`bool`) | Performs a three-way branch merge with conflict detection and optional dry-run preview. Read `applied` in the answer: when it is `false`, nothing changed, and `conflicts` says why ([which there are, and what each strategy does](sql.md#merging-a-branch)). |
 
 Writable MCP sessions automatically capture a `session_start` restore point on startup and record step-level audit history so `undo` works out of the box.
 

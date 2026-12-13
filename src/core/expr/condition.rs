@@ -11,6 +11,7 @@ use sqlparser::tokenizer::Token;
 
 use crate::core::{
     error_handling::FerrousDBError,
+    known,
     like::{is_glob as is_glob_of, is_like},
     names,
     parser::{
@@ -254,6 +255,15 @@ impl Condition {
 
     /// Reads all of `text` as a condition, which may be for groups of rows.
     pub(crate) fn read(text: &str, groups: bool) -> Result<Condition, FerrousDBError> {
+        let again = || Condition::read_again(text, groups);
+        match groups {
+            true => again(),
+            false => known::condition(text, again).unwrap_or_else(again),
+        }
+    }
+
+    /// Reads it from its text, whether or not it was read before.
+    pub(crate) fn read_again(text: &str, groups: bool) -> Result<Condition, FerrousDBError> {
         parse_within_limits(text, |parser| {
             let expr = parser.parse_expr().map_err(parser_error)?;
             let next = parser.peek_token();

@@ -38,6 +38,8 @@ pub struct Index {
     /// The rows it is of, as SQL. All of them without it.
     condition: Option<String>,
     index_type: IndexType,
+    /// Whether no two rows may have the same in it.
+    unique: bool,
     /// The rows holding each value: never an empty list, always in ascending
     /// order and without repeats.
     entries: Entries,
@@ -145,18 +147,32 @@ impl Index {
             keys,
             condition,
             index_type,
+            unique: false,
             rows: 0,
         }
     }
 
+    /// The index as one in which no two rows may have the same. A row that has
+    /// NULL in one of the keys is like no other.
+    ///
+    /// It is what a statement checks of the rows it adds and changes. Putting
+    /// rows in the index with [`Index::insert`] or [`Index::rebuild`] does not.
+    pub fn unique(mut self) -> Self {
+        self.unique = true;
+        self
+    }
+
     /// The index without any rows.
     pub fn emptied(&self) -> Self {
-        Index::on(
-            self.table_name.clone(),
-            self.keys.clone(),
-            self.condition.clone(),
-            self.index_type,
-        )
+        Index {
+            unique: self.unique,
+            ..Index::on(
+                self.table_name.clone(),
+                self.keys.clone(),
+                self.condition.clone(),
+                self.index_type,
+            )
+        }
     }
 
     /// Adds a row to an index on one key. Rows added in ascending order, as
@@ -186,6 +202,31 @@ impl Index {
             }
             _ => None,
         }
+    }
+
+    /// The rows at a place, in ascending order.
+    pub(crate) fn rows_at(&self, place: &Place) -> &[usize] {
+        let rows = match (&self.entries, place) {
+            (Entries::One(entries), Place::One(value)) => entries.get(value),
+            (Entries::Several(entries), Place::Several(fields)) => entries.get(fields),
+            // A place is of the index it was asked for.
+            _ => None,
+        };
+        rows.map_or(&[], Vec::as_slice)
+    }
+
+    /// The rows of each value that more than one has, in ascending order: what
+    /// there is none of in a sound unique index.
+    pub(crate) fn repeated(&self) -> impl Iterator<Item = &[usize]> {
+        let (one, several) = match &self.entries {
+            Entries::One(entries) => (Some(entries.values()), None),
+            Entries::Several(entries) => {
+                let whole = entries.iter().filter(|(fields, _)| !any_null(fields));
+                (None, Some(whole.map(|(_, rows)| rows)))
+            }
+        };
+        let rows = (one.into_iter().flatten()).chain(several.into_iter().flatten());
+        rows.map(Vec::as_slice).filter(|rows| rows.len() > 1)
     }
 
     /// Takes a row out of an index on one key. The row is found in O(log
@@ -323,6 +364,11 @@ impl Index {
         &self.index_type
     }
 
+    /// Whether no two rows may have the same in it.
+    pub fn is_unique(&self) -> bool {
+        self.unique
+    }
+
     /// What it is on, as it is written in a `CREATE INDEX` after the name of
     /// the table: the keys and the condition.
     pub fn on_sql(&self) -> String {
@@ -340,8 +386,9 @@ impl Index {
             IndexType::BTree => "",
             IndexType::Hash => " USING HASH",
         };
+        let unique = if self.unique { "UNIQUE " } else { "" };
         format!(
-            "CREATE INDEX {} ON {}{method} {}",
+            "CREATE {unique}INDEX {} ON {}{method} {}",
             sql_name(name),
             sql_name(&self.table_name),
             self.on_sql()
@@ -526,6 +573,27 @@ impl Field {
         match key.descending {
             false => Field::Ascending(value),
             true => Field::Descending(Reverse(value)),
+        }
+    }
+
+    fn is_null(&self) -> bool {
+        match self {
+            Field::Ascending(value) | Field::Descending(Reverse(value)) => value.is_none(),
+        }
+    }
+}
+
+fn any_null(fields: &[Field]) -> bool {
+    fields.iter().any(Field::is_null)
+}
+
+impl Place {
+    /// Whether NULL is in one of the keys, which makes the row like no other.
+    /// One that has NULL in the only key is not in the index.
+    pub(crate) fn has_null(&self) -> bool {
+        match self {
+            Place::One(_) => false,
+            Place::Several(fields) => any_null(fields),
         }
     }
 }

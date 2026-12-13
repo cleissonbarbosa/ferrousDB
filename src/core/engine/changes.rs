@@ -6,14 +6,14 @@
 //! are checked on the rows as all of that leaves them, and in the end the
 //! triggers are fired, whose statements are made in the same way.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::core::{
     constraints::{self, references_to},
     error_handling::FerrousDBError,
     generated::{Changed, Generated},
     index::{Index, Reader},
-    row::DataType,
+    row::{DataType, Row},
     table::{Action, Table},
     trigger::Event,
     undo::{Attempt, Scope},
@@ -77,11 +77,17 @@ pub(crate) struct PlannedUpdate {
 #[derive(Default)]
 pub(crate) struct Done {
     written: Vec<Written>,
+    /// Those that whoever wrote them checks in another way.
+    checked_apart: Vec<Written>,
+    /// The id of the first row that was added to each table.
+    added: HashMap<String, i64>,
     /// The values that rows had in columns that foreign keys point to, by
     /// table and column, and have no longer.
     lost: BTreeMap<(String, String), HashSet<DataType>>,
     /// What triggers are fired for.
     events: Vec<Event>,
+    /// The same for the rows that were added, which are told last.
+    added_events: Vec<Event>,
     /// Why a row has no place in an index. What is wrong with the row itself is
     /// told before that.
     misplaced: Option<FerrousDBError>,
@@ -152,11 +158,12 @@ impl Attempt<'_> {
     }
 
     /// Checks the rows as they were left, and fires the triggers.
-    pub(crate) fn finish(&mut self, done: Done) -> Result<(), FerrousDBError> {
+    pub(crate) fn finish(&mut self, mut done: Done) -> Result<(), FerrousDBError> {
         self.check(&done)?;
         if let Some(misplaced) = done.misplaced {
             return Err(misplaced);
         }
+        done.events.append(&mut done.added_events);
         self.fire(done.events)
     }
 
@@ -171,6 +178,7 @@ impl Attempt<'_> {
         let fires = self.db.has_triggers_on_insert(table_name);
         let table = (self.db.tables.get_mut(table_name)).ok_or_else(|| not_found(table_name))?;
         let first = table.rows.len();
+        (done.added.entry(table_name.to_string())).or_insert(table.next_id);
         for row in rows {
             table.add_row(row)?;
         }
@@ -200,7 +208,7 @@ impl Attempt<'_> {
         });
         if fires {
             let events = added.iter().map(|row| Event::insert(table_name, row));
-            done.events.extend(events);
+            done.added_events.extend(events);
         }
         Ok(())
     }
@@ -280,15 +288,16 @@ impl Attempt<'_> {
     }
 
     /// Deletes rows of some tables, and with them those whose foreign keys say
-    /// so, without checking anything. Gives the keys that other rows may point
-    /// to.
+    /// so, without checking anything. Those that were given their key by this
+    /// statement are left to [`Attempt::follow`]. Gives the keys that other rows
+    /// may point to.
     pub(crate) fn take_rows(
         &mut self,
         rows: Vec<(&str, Vec<usize>)>,
         done: &mut Done,
     ) -> Result<Vec<Moved>, FerrousDBError> {
         let first: Vec<String> = rows.iter().map(|(table, _)| table.to_string()).collect();
-        let mut doomed = doomed_with(&self.db.tables, rows);
+        let mut doomed = doomed_with(&self.db.tables, rows, done);
         let mut moved = Vec::new();
         // Those that were asked for, and then those that go with them.
         for name in &first {
@@ -376,15 +385,27 @@ impl Attempt<'_> {
         mut moved: Vec<Moved>,
         done: &mut Done,
     ) -> Result<(), FerrousDBError> {
+        // The keys that this statement sent something to, and those of rows that
+        // were deleted, where others may still follow them. Another row may come
+        // to have one, so they are looked at when there is nothing else to
+        // follow.
+        let mut awaited: VecDeque<Moved> = VecDeque::new();
         for _ in 0..MAX_ROUNDS {
-            moved.retain(|one| !one.keys.is_empty());
-            if moved.is_empty() {
-                return Ok(());
+            while moved.is_empty() {
+                let Some(one) = awaited.pop_front() else {
+                    return Ok(());
+                };
+                (moved, _) = self.follow_round(&[one], true, done)?;
             }
-            let mut next = Vec::new();
-            for one in &moved {
-                for (table, column, sets_null) in followers(&self.db.tables, one) {
-                    next.extend(self.follow_one(&table, &column, one, sets_null, done)?);
+            let (next, awaits) = self.follow_round(&moved, false, done)?;
+            for (one, awaits) in moved.into_iter().zip(awaits) {
+                // What was sent to a key is of the last row that had it.
+                let same = |old: &&mut Moved| old.table == one.table && old.column == one.column;
+                for old in awaited.iter_mut().filter(same) {
+                    old.keys.retain(|key, _| !one.keys.contains_key(key));
+                }
+                if awaits || one.deleted {
+                    awaited.push_back(one);
                 }
             }
             moved = next;
@@ -395,43 +416,115 @@ impl Attempt<'_> {
         )))
     }
 
-    /// Changes the rows of a table whose foreign key in `column` was one of the
-    /// keys that were moved.
-    fn follow_one(
+    /// Changes the rows whose foreign keys follow the keys that were moved, all
+    /// as they are before any of them is. Gives the keys that move with them,
+    /// and whether each of `moved` has rows that wait until all is `settled`.
+    fn follow_round(
         &mut self,
-        table_name: &str,
-        column: &str,
-        moved: &Moved,
-        sets_null: bool,
+        moved: &[Moved],
+        settled: bool,
         done: &mut Done,
-    ) -> Result<Vec<Moved>, FerrousDBError> {
-        let table = self.db.table(table_name)?;
-        let Some(at) = table.position(column) else {
-            return Ok(Vec::new());
-        };
-        let generated = Generated::of(table)?;
-        let computed = generated.following(&[at], &[]);
-        let mut positions = Vec::new();
-        let mut rows = Vec::new();
-        for (position, row) in table.rows.iter().enumerate() {
-            let Some(new) = row.get(at).and_then(|key| moved.keys.get(key)) else {
-                continue;
-            };
-            let mut values = vec![(at, new.clone().filter(|_| !sets_null))];
-            let mut made = Vec::with_capacity(computed.len());
-            for one in &computed {
-                let changed = Changed { row, new: &values };
-                made.push((one.position(), one.value(changed)?));
+    ) -> Result<(Vec<Moved>, Vec<bool>), FerrousDBError> {
+        let mut doomed: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut changed: Vec<(String, usize, Vec<Following>)> = Vec::new();
+        let mut awaits = vec![false; moved.len()];
+        for (one, awaits) in moved.iter().zip(&mut awaits) {
+            for follower in followers(&self.db.tables, one) {
+                let table = self.db.table(&follower.table)?;
+                let Some(at) = table.position(&follower.column) else {
+                    continue;
+                };
+                let given = done.given(&follower.table, at);
+                let rows = match settled {
+                    true => self.that_were_sent(table, at, one, &follower, &given)?,
+                    false => {
+                        let (rows, some_wait) =
+                            that_follow(table, at, one, &follower, &given, done);
+                        *awaits |= some_wait;
+                        rows
+                    }
+                };
+                if rows.is_empty() {
+                    continue;
+                }
+                if one.deleted && follower.action == Action::Cascade {
+                    let positions = rows.into_iter().map(|(position, _)| position);
+                    doomed.push((follower.table, positions.collect()));
+                } else {
+                    changed.push((follower.table, at, rows));
+                }
             }
-            values.append(&mut made);
-            positions.push(position);
-            rows.push(values);
         }
-        if positions.is_empty() {
-            return Ok(Vec::new());
+        let mut next = Vec::new();
+        for (n, (table_name, at, rows)) in changed.iter().enumerate() {
+            // Of two that say what a column becomes, the first is taken, and
+            // what is deleted is not changed before that.
+            let first = changed[..n].iter();
+            let first = first.filter(|(table, column, _)| table == table_name && column == at);
+            let first: Vec<&Vec<Following>> = first.map(|(_, _, rows)| rows).collect();
+            let goes = doomed.iter().filter(|(table, _)| table == table_name);
+            let goes: Vec<&Vec<usize>> = goes.map(|(_, positions)| positions).collect();
+            let is_left = |position: &usize| {
+                let in_first = |rows: &&Vec<Following>| {
+                    (rows.binary_search_by_key(position, |(position, _)| *position)).is_ok()
+                };
+                !first.iter().any(in_first)
+                    && !goes.iter().any(|rows| rows.binary_search(position).is_ok())
+            };
+            let table = self.db.table(table_name)?;
+            let generated = Generated::of(table)?;
+            let computed = generated.following(&[*at], &[]);
+            let mut positions = Vec::with_capacity(rows.len());
+            let mut each = Vec::with_capacity(rows.len());
+            for (position, new) in rows.iter().filter(|(position, _)| is_left(position)) {
+                let row = &table.rows[*position];
+                let mut values = vec![(*at, new.clone())];
+                let mut made = Vec::with_capacity(computed.len());
+                for one in &computed {
+                    let changed = Changed { row, new: &values };
+                    made.push((one.position(), one.value(changed)?));
+                }
+                values.append(&mut made);
+                positions.push(*position);
+                each.push(values);
+            }
+            if !positions.is_empty() {
+                let new = NewValues::Each(each);
+                next.extend(self.write_rows(table_name, &positions, &new, &[*at], done)?);
+            }
         }
-        let new = NewValues::Each(rows);
-        self.write_rows(table_name, &positions, &new, &[at], done)
+        if !doomed.is_empty() {
+            let doomed = doomed
+                .iter()
+                .map(|(table, at)| (table.as_str(), at.clone()));
+            next.extend(self.take_rows(doomed.collect(), done)?);
+        }
+        Ok((next, awaits))
+    }
+
+    /// The rows of a table among those that this statement `given` their key, at
+    /// `at`, whose key is one of those that were moved and nothing has now. Where
+    /// there is such a key, they are where they should be already.
+    fn that_were_sent(
+        &self,
+        table: &Table,
+        at: usize,
+        moved: &Moved,
+        follower: &Follower,
+        given: &HashSet<i64>,
+    ) -> Result<Vec<Following>, FerrousDBError> {
+        let parent = self.db.table(&moved.table)?;
+        let mut positions: Vec<usize> = (given.iter())
+            .filter_map(|id| table.row_with_id(*id))
+            .collect();
+        positions.sort_unstable();
+        let rows = positions.into_iter().filter_map(|position| {
+            let key = table.rows[position].get(at)?;
+            let new = moved.keys.get(key)?;
+            let gone = !has_key(parent, &moved.column, key);
+            gone.then(|| (position, follower.new_key(new)))
+        });
+        Ok(rows.collect())
     }
 
     /// Checks the rows that were added and changed, and those that point to
@@ -456,6 +549,7 @@ impl Attempt<'_> {
             let name = |at: &usize| table.schema[*at].name.as_str();
             let columns = written.columns.iter().map(name).collect();
             constraints::check_rows(tables, &written.table, &positions, &columns)?;
+            constraints::check_unique_indexes(table, &self.db.indexes, &positions)?;
         }
         for ((table, column), keys) in &done.lost {
             about(table);
@@ -480,16 +574,33 @@ impl Done {
         kept
     }
 
-    /// Forgets the last rows that were written, for whoever checks them in
+    /// Leaves the last rows that were written to whoever checks them in
     /// another way.
     pub(crate) fn forget_last_written(&mut self) {
-        self.written.pop();
+        self.checked_apart.extend(self.written.pop());
+    }
+
+    /// The rows that a table had which were given a value in a column so far.
+    fn given(&self, table: &str, column: usize) -> HashSet<i64> {
+        let written = self.written.iter().chain(&self.checked_apart);
+        let written = written.filter(|one| one.table == table && one.columns.contains(&column));
+        let ids = written.flat_map(|one| one.ids.iter().copied());
+        match self.added.get(table) {
+            Some(first) => ids.filter(|id| id < first).collect(),
+            None => ids.collect(),
+        }
+    }
+
+    /// Whether a row of a table was added.
+    fn is_new(&self, table: &str, row: &Row) -> bool {
+        self.added.get(table).is_some_and(|first| row.id >= *first)
     }
 
     /// It without what there is to check, for whoever did.
     pub(crate) fn checked(self) -> Self {
         Done {
             events: self.events,
+            added_events: self.added_events,
             misplaced: self.misplaced,
             ..Done::default()
         }
@@ -508,37 +619,102 @@ impl Done {
     }
 }
 
-/// The foreign keys that follow the keys that were moved: their table, their
-/// column, and whether they become NULL.
-fn followers(tables: &HashMap<String, Table>, moved: &Moved) -> Vec<(String, String, bool)> {
-    let mut followers: Vec<(String, String, bool)> = references_to(tables, &moved.table)
+/// Whether a row has `value` in a column that foreign keys point to.
+fn has_key(table: &Table, column: &str, value: &DataType) -> bool {
+    let Some(at) = table.position(column) else {
+        return false;
+    };
+    match table.keys.on(&table.schema, &[at]) {
+        Some(key) => table.has_at(key.find(value), at, value),
+        None => table.rows.iter().any(|row| row.get(at) == Some(value)),
+    }
+}
+
+/// Where a row is that follows a key, and what its foreign key becomes.
+type Following = (usize, Option<DataType>);
+
+/// A foreign key that follows the key it points to.
+struct Follower {
+    table: String,
+    column: String,
+    /// Never [`Action::Refuse`].
+    action: Action,
+}
+
+impl Follower {
+    /// What it becomes where the key it had is `new` now.
+    fn new_key(&self, new: &Option<DataType>) -> Option<DataType> {
+        new.clone().filter(|_| self.action == Action::Cascade)
+    }
+}
+
+/// The rows of a table whose foreign key, at `at`, was one of the keys that were
+/// moved, also when another row has that key now, and whether some have to wait:
+/// those that were `given` it by this statement, or followed another to it, are
+/// looked at when it is known who has it. Rows that this statement added follow
+/// nothing: they never had another key.
+fn that_follow(
+    table: &Table,
+    at: usize,
+    moved: &Moved,
+    follower: &Follower,
+    given: &HashSet<i64>,
+    done: &Done,
+) -> (Vec<Following>, bool) {
+    // The others went with the rows they pointed to.
+    let went = moved.deleted && follower.action == Action::Cascade;
+    let mut some_wait = false;
+    let mut rows = Vec::new();
+    if went && given.is_empty() {
+        return (rows, some_wait);
+    }
+    for (position, row) in table.rows.iter().enumerate() {
+        let new = row.get(at).and_then(|key| moved.keys.get(key));
+        let Some(new) = new.filter(|_| !done.is_new(&table.name, row)) else {
+            continue;
+        };
+        if !given.is_empty() && given.contains(&row.id) {
+            some_wait = true;
+        } else if !went {
+            rows.push((position, follower.new_key(new)));
+        }
+    }
+    (rows, some_wait)
+}
+
+/// The foreign keys that follow the keys that were moved.
+fn followers(tables: &HashMap<String, Table>, moved: &Moved) -> Vec<Follower> {
+    let mut followers: Vec<Follower> = references_to(tables, &moved.table)
         .filter(|(_, key)| key.to.column == moved.column)
         .filter_map(|(child, key)| {
             let action = match moved.deleted {
                 true => key.to.on_delete,
                 false => key.to.on_update,
             };
-            let sets_null = match action {
-                Action::Refuse => return None,
-                // The rows went with those they pointed to.
-                Action::Cascade if moved.deleted => return None,
-                Action::Cascade => false,
-                Action::SetNull => true,
-            };
-            Some((child.name.clone(), key.column.to_string(), sets_null))
+            (action != Action::Refuse).then(|| Follower {
+                table: child.name.clone(),
+                column: key.column.to_string(),
+                action,
+            })
         })
         .collect();
     // Always in the same order.
-    followers.sort_unstable();
-    followers.dedup();
+    let order = |one: &Follower| {
+        let sets_null = one.action == Action::SetNull;
+        (one.table.clone(), one.column.clone(), sets_null)
+    };
+    followers.sort_by_cached_key(order);
+    followers.dedup_by_key(|one| order(one));
     followers
 }
 
 /// Rows to delete, by table and position, with those whose foreign keys say
-/// that they go with them.
+/// that they go with them, but for those that this statement gave their key or
+/// added.
 fn doomed_with(
     tables: &HashMap<String, Table>,
     rows: Vec<(&str, Vec<usize>)>,
+    done: &Done,
 ) -> BTreeMap<String, BTreeSet<usize>> {
     let mut doomed: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut pending: Vec<(&str, usize)> = Vec::new();
@@ -556,8 +732,10 @@ fn doomed_with(
     type Found<'a> = HashMap<&'a DataType, Vec<usize>>;
     let mut found: HashMap<(&str, &str), Found> = HashMap::new();
     // What points to a table and goes with it: the column that is pointed to,
-    // and the table and the column of the foreign key.
-    let mut cascades: HashMap<&str, Vec<(usize, &Table, &str)>> = HashMap::new();
+    // the rows that this statement gave their key in it, and the table and the
+    // column of the foreign key.
+    type Cascade<'a> = (usize, HashSet<i64>, &'a Table, &'a str);
+    let mut cascades: HashMap<&str, Vec<Cascade>> = HashMap::new();
     while let Some((name, position)) = pending.pop() {
         let Some(table) = tables.get(name) else {
             continue;
@@ -566,19 +744,28 @@ fn doomed_with(
             let keys = references_to(tables, name);
             let keys = keys.filter(|(_, key)| key.to.on_delete == Action::Cascade);
             let keys = keys.filter_map(|(child, key)| {
-                Some((table.position(&key.to.column)?, child, key.column))
+                let at = table.position(&key.to.column)?;
+                Some((at, done.given(name, at), child, key.column))
             });
             keys.collect()
         });
-        for (at, child, column) in cascades.iter() {
-            let Some(value) = table.rows[position].get(*at) else {
+        for (at, given, child, column) in cascades.iter() {
+            let row = &table.rows[position];
+            // What has a key that the row was given pointed to another row.
+            let Some(value) = row.get(*at).filter(|_| !given.contains(&row.id)) else {
                 continue;
             };
             let found = found.entry((&child.name, column)).or_insert_with(|| {
                 let mut found: Found = HashMap::new();
-                let at = child.position(column);
+                let Some(at) = child.position(column) else {
+                    return found;
+                };
+                let given = done.given(&child.name, at);
                 for (position, row) in child.rows.iter().enumerate() {
-                    if let Some(value) = at.and_then(|at| row.get(at)) {
+                    if given.contains(&row.id) || done.is_new(&child.name, row) {
+                        continue;
+                    }
+                    if let Some(value) = row.get(at) {
                         found.entry(value).or_default().push(position);
                     }
                 }

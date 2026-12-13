@@ -6,6 +6,47 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Breaking changes
 
+- `FerrousDB`, the engine in memory, which the desktop app uses, enforces `CREATE UNIQUE INDEX`
+  as `Database` does. It accepted any row, and made the index where values already repeated.
+  Now `INSERT`, `UPDATE`, `edit_rows`, `ALTER TABLE` and `CREATE UNIQUE INDEX` itself fail with
+  `UNIQUE constraint failed: <index>` where two rows would have the same in it. See `Fixed`
+  for files that it wrote.
+- `Fault` has a new variant, `RepeatedInIndex(name)`: rows have in a unique index what a row
+  before them has. A `match` on `Fault` without `_` must handle it.
+- New database files have shorter cells in the leaves of their trees, and say so in the header
+  (bit 1 of its flags). Versions before this one refuse them with `unsupported header flags
+  0x0002`. Files that they wrote are read and written as they were, and can still be opened
+  with them, until a `VACUUM` with this version writes them again in the new form.
+- `IndexSchema` has a new public field, `unique: bool`: code that builds one with a struct
+  literal must set it.
+- `.indexes` shows what kind an index is: `name UNIQUE on table (column)` and `name on table
+  USING HASH (column)`. The others are shown as before. With `--json` the texts are the same.
+- A merge has two new kinds of conflict. `unique_index_conflict`: the merged rows would repeat
+  a value in an index that the branch made unique. Neither `fail` nor `theirs` changes anything
+  then, so a merge with `theirs` can now say `applied: false`; `ours` leaves the index out.
+  `index_add_conflict`: both branches made an index of the same name, and not the same one.
+  The one of the active branch was kept without a word. See `Merging a branch` in `docs/sql.md`.
+- A merge tells, and merges, what it left out without a word (see `Fixed`), so a merge that was
+  made can now be refused, and one can change more than it did:
+  - Indexes, views and triggers that the branch dropped or changed are dropped or changed. If
+    the active branch changed them too, it is an `index_drop_conflict`, `index_modify_conflict`,
+    or the same with `view_` and `trigger_`, which also have `_add_conflict`. Full-text and
+    vector indexes are merged as the others, and `.diff` shows them.
+  - `schema_drop_conflict` is also told when the active branch dropped a table in which the other
+    changed something, and when the table dropped had changes only of its rows.
+  - `unique_conflict`: rows of the two branches would have the same in a primary key, a `UNIQUE`
+    or a unique index. The merge failed with an error.
+  - `schema_change_refused`: a change of the branch cannot be made on the active one, such as an
+    index on a column that it does not have. The merge failed with an error.
+  - `theirs` changes nothing with a `schema_modify_conflict` or a `schema_alter_unsupported`.
+    It said `applied: true`, and left the rows of the table out.
+- `Connection::branch_list` gives as the `parent` of a branch the one that its parent was made
+  from, once the parent is deleted. A merge of two branches of which no snapshot in common is
+  left, because a branch was deleted by an earlier version, is refused with an error.
+- Rows are paired in a merge by their primary key, where there is one, and not by their row ids,
+  and the report tells the row ids that they have in the active branch.
+- A trigger that both branches have does not fire for the rows that a merge brings: what it did
+  on the other branch comes with them.
 - The Rust parser's `SQLCommand::CreateView::query` field is now a `SourceQuery`.
   Match `SourceQuery::Select` for a plain `SELECT` or `SourceQuery::Extended` for SQL
   handled by the advanced query engine. ([#10])
@@ -29,6 +70,8 @@ All notable changes to FerrousDB are documented in this file.
   (`run`). A transaction left open is rolled back when it is dropped. ([#8])
 - `AsyncDatabase::execute_with` and `query_with`, for one statement with parameters. ([#8])
 - `.history` shows ` tx=#N` for a step that ran in a transaction.
+- `IndexSchema::unique`, and `unique` in what the MCP tool `schema` says of an index, tell
+  whether it is a unique one.
 - `FerrousDB::open_encrypted(path, key)` opens a file encrypted as `Database::open_encrypted`
   writes it, with or without its WAL, and `FerrousDB::is_encrypted` tells one. Whatever it
   writes is encrypted with the key: the file, the temporary file of each save, and copies made
@@ -42,8 +85,103 @@ All notable changes to FerrousDB are documented in this file.
   database is kept outside its file: its tabs, saved queries and history last only while it is
   open.
 
+### Changed
+
+- A prepared `INSERT` of one row, run in a transaction, looks its keys up and writes the row
+  where it found that it goes, in one pass over each tree. With the shorter cells and what
+  follows, loading 100,000 orders with an index and a foreign key went from 2.1× SQLite's time
+  to 0.5×.
+- In the shorter cells the number of a row takes 2 to 4 bytes rather than 16 with its lengths,
+  and an entry of an ascending index of one integer takes 9 bytes when both the value and the
+  row are from 0 to 2³² − 1. A row whose number follows from the first of its page is found
+  without a search. Reading the rows of an indexed value takes less time than in SQLite at
+  every size of the benchmark, in WAL mode too.
+- A statement that only changes rows in place does not write the page of the catalog again.
+- A commit that adds more pages than the log keeps before a checkpoint writes the new pages to
+  the database file, once, and only the pages that were there to the log. It is not done while
+  another process has the database open or a snapshot is being read. A program that sends the
+  log to replicas with `export_wal_frames_since` has every page in it with
+  `OpenOptions::wal_autocheckpoint` at 0.
+- The log is made longer than it has to be, from the second commit, so that the next ones are
+  written where the file already has space and only their data is synced. On ext4 a commit
+  waits for half the time. A log that is full starts over in the same file, if it has up to
+  16 MiB, rather than being cut and made longer again. On Linux only; the space left is taken
+  off when the last program that has the database open closes it.
+- A row added, changed or deleted by itself takes a quarter to a third of the time with
+  `SyncMode::Normal`, and less than in SQLite with `synchronous = NORMAL`. The pages that were
+  read stay in memory when the log starts over, a commit writes no page that it did not
+  change, and what the catalog says of a table is read once rather than by each statement. A
+  prepared `UPDATE` or `DELETE` is not read again for each run either.
+- `WHERE id = 7`, on a column that is a key, looks first at the row number 7, which is the one
+  when the keys were given in order from 1.
+- On Linux, reading a database does not write down when its files were last read.
+- Creating a database file does not wait for the disk: the first commit does.
+- Release builds are optimized across crates (`lto = "fat"`, `codegen-units = 1`), and take
+  longer to make.
+
 ### Fixed
 
+- On Windows, while a transaction was open nobody else could read the database: any page that
+  was not in memory failed with `The process cannot access the file because another process has
+  locked a portion of the file` (os error 33). Others read what was last committed, as on the
+  other systems. Writers lock a file beside the database, `<database>.wal.lock`.
+- On Windows, a checkpoint or a `VACUUM` did not see that another program had the database
+  open, and could write over pages that it was reading. Now, as on the other systems, the
+  checkpoint waits until nobody else has it open, and `VACUUM` is refused as busy. While this
+  version has a database open, versions before it can only open it to read.
+- `FerrousDB` wrote every unique index to the file as one that is not unique, so a database
+  saved by the desktop app, or by a program that uses `FerrousDB`, lost its unique indexes for
+  `Database` and the shell too. They are kept now. In a file that was already saved that way
+  they are plain indexes, which refuse nothing, and nothing in it tells which were unique:
+  `SELECT name, sql FROM sqlite_schema WHERE type = 'index'` shows how they are now, and
+  `DROP INDEX` and `CREATE UNIQUE INDEX` make one again, which fails if values already repeat.
+- A merge made the `UNIQUE` and the `USING HASH` indexes of the branch as plain ones, so the
+  database accepted values that the branch refuses. They arrive as they are on the branch, and
+  are made after the rows are merged, so that a branch can end the repeats and then make the
+  index unique. In a database that was merged before, the indexes are still plain: `.branch
+  merge NAME --preview` names them, if the branch is still there, and `DROP INDEX` and `CREATE
+  UNIQUE INDEX` make one again.
+- `.diff`, `.preview` and `IndexSchema::to_sql` wrote `UNIQUE` and `USING HASH` indexes as plain
+  ones, and `.diff` showed nothing when an index only became unique or stopped being it.
+- A merge with `theirs` that put the table of the branch in the place of another of the same
+  name left out an index, if the other had one of the same name.
+- **A merge could leave out the rows of the branch and say that it was applied.** When both
+  branches had added rows to a table, it took that for a change of its definition on both, a
+  `schema_modify_conflict`. `fail` refused the merge, and `ours` and `theirs` made it without any
+  row of that table. Merging the branch again with this version brings them.
+- Rows that each of two branches added were taken for one row, changed on both, when they had
+  the same row id. A key that had another row id on each branch made the merge fail with
+  `PRIMARY KEY constraint failed`.
+- A merge with `theirs` that replaced a table did not put back the rows that were the same in
+  the one it dropped.
+- Views that read other views of the branch, and tables that reference other tables of it, were
+  made in any order, and the merge failed at random with `Table 'v' not found`.
+- With a branch active, a merge of `main` deleted what only the branch had, and told no conflict.
+  A branch made from another branch, merged into `main`, left out what the other had done. A
+  merge now starts from the snapshot of the nearest branch that both come from, and a branch that
+  is deleted leaves its snapshot to those that were made from it.
+- What a trigger did on the branch was done again by the merge, for each row that it brought.
+- A merge into a branch where a column was dropped put the values of the others one column over,
+  and a table that the active branch had dropped took the changes of its rows on the other with
+  it without a word.
+- `sqlite_schema` and the SQL that the desktop app exports wrote a unique index as
+  `CREATE INDEX`. They write `CREATE UNIQUE INDEX`.
+- **Rows could be lost.** After nearly all of a large range of rows was deleted, deleting one
+  more beside it could take a whole page of other rows, or of entries of an index, with it. It
+  took a table or an index of at least three levels: tens of thousands of short rows, or a few
+  hundred with keys of 1 KB. Every version since 0.1.0-rc.2 has it. `check_integrity` tells
+  a file that was damaged: some page is `referenced twice`, or out of the order of its tree.
+- With `SyncMode::Normal`, a power loss during a checkpoint could damage the database, and not
+  only take its last commits: pages were written over before the log was on the disk. The log is
+  synced first. So are, in any mode, the commits that another process left in the log.
+- After a checkpoint, a power loss during the next commit could bring back older commits from
+  the log, over newer pages of the database file, on a disk that wrote that commit out of order.
+  The header of the log is synced before its old frames are written over, as SQLite does: one
+  more sync for each checkpoint, not for each commit.
+- An encrypted database did not open after a crash in the middle of a checkpoint, if it left
+  part of the first page: the key was said to be wrong. The page is read from the log.
+- Pages that a crash left after the end of the database file stayed there. The next checkpoint
+  cuts them.
 - Prepared inserts in a transaction avoid rebuilding rows that already match
   the table. Numeric range counts and limited sorts can skip decoding rows,
   and indexed lookups reuse the table root across matches.
@@ -53,6 +191,22 @@ All notable changes to FerrousDB are documented in this file.
 - SQLite imports now reuse prepared inserts for groups of up to 32 rows in the
   shell, Rust API and `ferrous-compat`. Failed groups are retried one row at a
   time so valid rows are kept and refusals are reported individually.
+- **Rows could be left pointing to the wrong row.** When an `UPDATE` of several keys gave one
+  the old key of another, as `UPDATE items SET id = id - 3` with the keys 10, 13 and 16,
+  `ON UPDATE CASCADE` and `SET NULL` left the rows that pointed to 10 and to 13 as they were,
+  which by then are the keys of other rows. Through a second table the statement failed. Every
+  version since 0.1.0-rc.2 has it, in `Database`, the shell and all that is made on them, and
+  nothing in a file tells which rows were left. `Connection::edit_rows` did the same to the rows
+  of a key that it took away and gave to another row.
+- `FerrousDB` moved a row twice, to the key of another, when two foreign keys led to it or when
+  the same `UPDATE` wrote it and the keys of its own table. An `UPDATE` of a key that points to
+  itself, such as `SET id = id - 1`, failed.
+- `FerrousDB::edit_rows`, which the desktop app saves with, took away a row that the same edit sent
+  to a key given again. With 1 deleted, and its key given to another row or to a new one, a row
+  set to point to 1 was deleted with `ON DELETE CASCADE`, and became `NULL` with `SET NULL`. When
+  the row that had the key was given another, it followed that one. Now a row stays where the edit
+  put it when there is such a key in the end. A row that is deleted after the edit gave it the key
+  of another no longer takes with it those that pointed to the other.
 - `CREATE VIEW` accepts CTEs, derived tables and scalar or correlated subqueries. It
   validates output types and dependencies against the schema, including empty tables. ([#10])
 - New reads see commits from other processes even while earlier local snapshots are active.

@@ -360,12 +360,7 @@ pub fn schema_diff_sql(before: &SchemaSnapshot, after: &SchemaSnapshot) -> Vec<S
         .keys()
         .filter(|name| match after.indexes.get(*name) {
             None => true,
-            Some(after_idx) => {
-                let b = &before.indexes[*name];
-                b.table != after_idx.table
-                    || b.on_sql() != after_idx.on_sql()
-                    || b.index_type != after_idx.index_type
-            }
+            Some(after_idx) => before.indexes[*name].to_sql() != after_idx.to_sql(),
         })
         .collect();
     dropped_indexes.sort_unstable();
@@ -446,21 +441,12 @@ pub fn schema_diff_sql(before: &SchemaSnapshot, after: &SchemaSnapshot) -> Vec<S
         .keys()
         .filter(|name| match before.indexes.get(*name) {
             None => true,
-            Some(b) => {
-                let a = &after.indexes[*name];
-                b.table != a.table || b.on_sql() != a.on_sql() || b.index_type != a.index_type
-            }
+            Some(b) => b.to_sql() != after.indexes[*name].to_sql(),
         })
         .collect();
     created_indexes.sort_unstable();
     for name in created_indexes {
-        let idx = &after.indexes[name];
-        sql.push(format!(
-            "CREATE INDEX {} ON {} {};",
-            sql_name(&idx.name),
-            sql_name(&idx.table),
-            idx.on_sql()
-        ));
+        sql.push(format!("{};", after.indexes[name].to_sql()));
     }
 
     // 8. Views created or changed

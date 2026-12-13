@@ -20,7 +20,7 @@ When a change touches one of these, it goes this way:
 
 - **Root (`Cargo.toml`)** — 7 crates: `ferrous_storage` (`crates/ferrous-storage/`), `ferrous_db` (`src/`, organized into 7 domain modules under `src/core/`: `parser/`, `expr/`, `schema/`, `query/`, `engine/`, `search/`, `runtime/`), `ferrous_cli` (`crates/ferrous-cli/`, binary `ferrousdb`), `ferrous_ffi` (`crates/ferrous-ffi/`, C-ABI), `ferrous_wasm` (`crates/ferrous-wasm/`, `wasm32-unknown-unknown`), `ferrous_mcp` (`crates/ferrous-mcp/`, MCP stdio server), and `ferrous_pgwire` (`crates/ferrous-pgwire/`, PostgreSQL wire protocol v3 server).
 - **`gui/`** — crate `ferrous_gui`, binary `ferrousdb-gui` (egui/eframe). Separate `[workspace]`, with its own `Cargo.lock` and `target/`.
-- **`compat/`** — crate `ferrous_compat`, binary `ferrous-compat`: differential SQLite 3.54.1 compatibility suite, importer, benchmarks, and randomized fuzzer. Separate `[workspace]`.
+- **`compat/`** — crate `ferrous_compat`, binary `ferrous-compat`: differential SQLite 3.54.1 compatibility suite, importer, benchmarks, randomized fuzzer, and sqllogictest runner. Separate `[workspace]`.
 - **`fuzz/`** — crate `ferrous_fuzz`: `cargo fuzz` targets (nightly) and helpers (stable). Separate `[workspace]`.
 
 Cargo commands run at the root never build or test `gui/`, `compat/` or `fuzz/`. They use the library's public API (the re-exports in `src/lib.rs`), so after changing a public signature, also build them.
@@ -66,6 +66,9 @@ cargo run --release -- bench [--full] [DIRECTORY]          # the same work timed
 cargo run --release -- random 7 2000                       # 2,000 random episodes of seed 7: each kind of difference once, cut down
 cargo run --release -- random 7 1 --show                   # every statement of one episode, and how the two compare
 cargo run -- run --twin repro.sql                          # a script as the random runs run it: what they print replays here
+tools/sqllogictest.sh                                      # get the files of sqllogictest, 1.1 GB, in target/sqllogictest
+(ulimit -v 8000000; cargo run --release -- sqllogictest target/sqllogictest/test)   # what of them FerrousDB passes, and why not the rest: about 4 minutes
+cargo run --release -- sqllogictest --show target/sqllogictest/test/select4.test    # each failure of one file
 ```
 
 The fuzz targets, from `fuzz/`. Each run here has a cap on memory: `ulimit -v` for the whole process (an out-of-memory once took the desktop down) and libFuzzer's own `-rss_limit_mb`. They are built without a sanitizer: the engine has no `unsafe`, and AddressSanitizer reserves terabytes of address space, which `ulimit -v` refuses.
@@ -93,6 +96,7 @@ cargo fuzz tmin --sanitizer none statements artifacts/statements/crash-...   # t
 - `tests/*.rs` are integration tests, each with `mod common;` (`tests/common/mod.rs`: `TempDir`, a seeded `Rng`, `run_all`, child-process helpers).
 - Randomized tests have fixed seeds and print the seed on failure. `FERROUS_TEST_SEED=n` picks another sequence and `FERROUS_TEST_ROUNDS=n` multiplies their length. `tests/model.rs` checks random statements against a small model kept in plain vectors.
 - `compat/tests/random.rs` runs random statements in SQLite and in FerrousDB (`compat/src/random/`: `generate/` writes them, `twin.rs` runs them in both and undoes in SQLite what FerrousDB refused, `reduce.rs` cuts a difference down). It fails on a panic, on what FerrousDB runs and SQLite refuses, on what FerrousDB refuses and SQLite runs unless it is a `random::Refusal` (one that `docs/sql.md` makes on purpose, told by its message), and on other rows, column names, counts, tables, names of indexes, views and triggers, or transaction. It prints the seed (and `FERROUS_TEST_ROUNDS`) and the fewest statements that still differ the same way, which `ferrous-compat run --twin` runs again as the test does. The generator writes only the part of SQL both read the same way. A difference it keeps finding is a `random::Known`, with why: one that is deliberate is left out by name in `AVOIDED`, never by loosening the comparison; a bug is reported, and left out by name only until it is fixed. After a change to SQL behavior, look at whether a `Known` can go.
+- `ferrous-compat sqllogictest` (`compat/src/slt/`) runs sqllogictest, 5.9 million statements and queries that the authors of SQLite wrote for any database, each with its answer in the file. FerrousDB is given the records for SQLite. Each file runs in a process of its own, which is stopped when a record takes more than the limit, and another goes on after it. A failure is counted by why: a wrong answer is a bug, unless it comes after a statement of the file that was refused (`Wrong after an error`); the rest is what FerrousDB refuses. With `--sqlite` everything has to pass: when it does not, the runner is wrong. CI runs only `compat/tests/sqllogictest.rs`, on small files. After a change to the planner or to how queries run, run it all: no answer may be wrong.
 - `crates/ferrous-cli/tests/` (`repl.rs`, `repl_shell.rs`, `shell_integration.rs`, `cloud_resources.rs`) run the real binary (`CARGO_BIN_EXE_ferrousdb`).
 - What can only be seen from outside, such as a stack overflow, is tested by running the same test binary as a child process (`common::child`, `say`, `run`).
 - The one `#[ignore]` in `tests/durability.rs` documents a known bug: a clone of a `FerrousDB` and the original save over each other.
@@ -166,6 +170,7 @@ The rule: a statement that fails changes nothing, in memory or in the file.
 - `CHANGELOG.md`: add to `Unreleased`, under `Breaking changes`, `Added` or `Fixed`.
 - `README.md` has the list of what is not supported.
 - `llms.txt` is checked against `docs/sql.md` and `docs/compat.md` by `tests/llms_txt.rs` (`UPDATE_SNAPSHOTS=1 cargo test --locked --test llms_txt`).
+- `docs/bench.md`, `docs/images/bench-light.gif` and `bench-dark.gif`, and what the README has between `<!-- bench:start -->` and `<!-- bench:end -->`, are written by the Benchmark workflow (`.github/workflows/bench.yml`) from times measured on five machines of GitHub. Started by hand on a branch, it opens a pull request with them. On a pull request that changes how it is measured or drawn, it only shows the GIF in a comment. Do not write those numbers by hand. `compat/tools/bench_page.py` (page and README) and `bench_gif.py` (GIFs) do it from the output of `ferrous-compat bench`, and run on any machine, to try a change.
 - `docs/images/gui-promo.gif`, the video of the desktop app in the README, is made by `docs/promo/make.sh`: it films the real window with `gui/examples/promo.rs`, renders the icon in 3D with Blender (`docs/promo/blender/icon.py`), and composes both with Remotion (`docs/promo/src/`). After a visible change to the GUI, make it again; `docs/promo/STORYBOARD.md` has the scenes.
 
 ## Releases

@@ -12,6 +12,15 @@
 //! - Savepoints record only pre-images of pages first dirtied *after* the savepoint,
 //!   making `SAVEPOINT` $O(1)$ and `ROLLBACK TO` $O(\text{dirty pages since savepoint})$.
 
+mod buffers;
+#[cfg(test)]
+mod crashes;
+mod creation;
+#[cfg(test)]
+mod kept;
+mod new_pages;
+mod writer_lock;
+
 use std::{
     borrow::Cow,
     collections::{hash_map::Entry, HashMap, HashSet},
@@ -74,9 +83,10 @@ use crate::{
         stamp_page_checksum, verify_page_checksum, DbHeader, FreelistTrunk, PageId, PageKind,
         SlottedPageMut, DEFAULT_PAGE_SIZE, NO_PAGE,
     },
-    vfs::{OpenFlags, Vfs, VfsFile},
-    wal::{CheckpointMode, CheckpointStats, ReadSnapshot, SyncMode, Wal, WalFrameRecord},
+    vfs::{is_lock_violation, OpenFlags, Vfs, VfsFile},
+    wal::{self, CheckpointMode, CheckpointStats, ReadSnapshot, SyncMode, Wal, WalFrameRecord},
 };
+use buffers::{any_page, let_go, zero_page};
 
 /// Configuration for opening a paged database.
 #[derive(Debug, Clone)]
@@ -105,16 +115,21 @@ impl Default for OpenOptions {
     }
 }
 
+/// A commit of more pages than this does not keep them in the buffer pool, where
+/// they would take the place of what is read.
+const MOST_KEPT: usize = 64;
+
 // ---------------------------------------------------------------------------
 // Hashing of page numbers
 // ---------------------------------------------------------------------------
 
-/// Hashes the keys of the maps of pages: one multiplication for each word,
-/// where the default hasher takes many rounds. The keys are page numbers and
-/// frame numbers, which are dense and below the size of the file, so nobody
-/// picks them to collide.
+/// Hashes the keys of the maps of pages, and of those of a schema: one
+/// multiplication for each word, where the default hasher takes many rounds.
+/// The keys are page numbers and frame numbers, which are dense and below the
+/// size of the file, and the names of the tables, which are few: nobody picks
+/// them to collide.
 #[derive(Default, Clone, Copy)]
-pub(crate) struct PageHasher(u64);
+pub struct PageHasher(u64);
 
 impl PageHasher {
     #[inline]
@@ -156,21 +171,14 @@ impl Hasher for PageHasher {
     }
 }
 
-pub(crate) type PageBuildHasher = BuildHasherDefault<PageHasher>;
+pub type PageBuildHasher = BuildHasherDefault<PageHasher>;
 type PageSet = HashSet<PageId, PageBuildHasher>;
-
-/// A page of zeros, in one allocation.
-fn zero_page(page_size: usize) -> Arc<[u8]> {
-    std::iter::repeat_n(0u8, page_size).collect()
-}
 
 /// The bytes of a page of a write set, to be changed. A reader that still
 /// holds the page keeps what it read: the write set gets a copy of its own.
+#[inline]
 fn unshared(page: &mut Arc<[u8]>) -> &mut [u8] {
-    if Arc::get_mut(page).is_none() {
-        *page = Arc::from(&page[..]);
-    }
-    Arc::get_mut(page).expect("the page was just made the only one")
+    Arc::make_mut(page)
 }
 
 // ---------------------------------------------------------------------------
@@ -187,7 +195,9 @@ struct CacheKey {
 
 struct PoolSlot {
     key: CacheKey,
-    data: Arc<[u8]>,
+    /// `None` while the one who writes has it. Who else looks for the page
+    /// reads it again, from where it was.
+    data: Option<Arc<[u8]>>,
     referenced: bool,
 }
 
@@ -203,21 +213,33 @@ impl BufferPool {
         let capacity = capacity.max(32);
         Self {
             capacity,
-            slots: Vec::with_capacity(capacity.min(1024)),
-            index: HashMap::with_capacity_and_hasher(capacity.min(1024), Default::default()),
+            // They grow with what is read: the first pages of a database would
+            // each find a part of a large table that was never written to.
+            slots: Vec::new(),
+            index: HashMap::default(),
             clock_hand: 0,
         }
     }
 
     fn get(&mut self, key: CacheKey) -> Option<Arc<[u8]>> {
         let &pos = self.index.get(&key)?;
-        self.slots[pos].referenced = true;
-        Some(Arc::clone(&self.slots[pos].data))
+        let slot = &mut self.slots[pos];
+        slot.referenced = true;
+        slot.data.clone()
+    }
+
+    /// Takes a page out, to be changed, if nobody else holds it. Its place
+    /// stays, for what it becomes.
+    fn take(&mut self, key: CacheKey) -> Option<Arc<[u8]>> {
+        let &pos = self.index.get(&key)?;
+        let slot = &mut self.slots[pos];
+        slot.referenced = true;
+        slot.data.take_if(|page| Arc::get_mut(page).is_some())
     }
 
     fn insert(&mut self, key: CacheKey, data: Arc<[u8]>) {
         if let Some(&pos) = self.index.get(&key) {
-            self.slots[pos].data = data;
+            self.slots[pos].data = Some(data);
             self.slots[pos].referenced = true;
             return;
         }
@@ -225,7 +247,7 @@ impl BufferPool {
             let pos = self.slots.len();
             self.slots.push(PoolSlot {
                 key,
-                data,
+                data: Some(data),
                 referenced: true,
             });
             self.index.insert(key, pos);
@@ -238,23 +260,71 @@ impl BufferPool {
             if self.slots[pos].referenced {
                 self.slots[pos].referenced = false;
             } else {
-                let old_key = self.slots[pos].key;
-                self.index.remove(&old_key);
-                self.slots[pos] = PoolSlot {
+                let new = PoolSlot {
                     key,
-                    data,
+                    data: Some(data),
                     referenced: true,
                 };
+                let old = std::mem::replace(&mut self.slots[pos], new);
+                self.index.remove(&old.key);
                 self.index.insert(key, pos);
+                let_go(old.data);
                 return;
             }
         }
     }
 
-    fn clear(&mut self) {
-        self.slots.clear();
+    /// Keeps a page that was just committed, in the place of the version of it
+    /// that `before` is the key of, which only who reads an older snapshot may
+    /// still want.
+    fn replace(&mut self, before: CacheKey, key: CacheKey, data: Arc<[u8]>) {
+        let Some(pos) = self.index.remove(&before) else {
+            return self.insert(key, data);
+        };
+        self.index.insert(key, pos);
+        let new = PoolSlot {
+            key,
+            data: Some(data),
+            referenced: true,
+        };
+        let old = std::mem::replace(&mut self.slots[pos], new);
+        let_go(old.data);
+    }
+
+    /// Goes on with the last version of each page, when a checkpoint has put all
+    /// of them in the database file and the log, which was `before` and had
+    /// those of `latest`, has started over as `generation`.
+    fn start_over(
+        &mut self,
+        before: u64,
+        latest: &HashMap<PageId, u32, PageBuildHasher>,
+        generation: u64,
+    ) {
         self.index.clear();
         self.clock_hand = 0;
+        for mut slot in std::mem::take(&mut self.slots) {
+            let frame = latest.get(&slot.key.page_id).copied().unwrap_or(0);
+            if (slot.key.wal_generation, slot.key.wal_frame) != (before, frame) {
+                let_go(slot.data);
+                continue;
+            }
+            slot.key.wal_generation = generation;
+            slot.key.wal_frame = 0;
+            self.index.insert(slot.key, self.slots.len());
+            self.slots.push(slot);
+        }
+    }
+
+    fn clear(&mut self) {
+        let_go(self.slots.drain(..).filter_map(|slot| slot.data));
+        self.index.clear();
+        self.clock_hand = 0;
+    }
+}
+
+impl Drop for BufferPool {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -284,15 +354,25 @@ pub trait PageReader {
 // Pager
 // ---------------------------------------------------------------------------
 
+/// The turn to write, which one transaction of this process has at a time.
+#[derive(Default)]
+struct WriteSlot {
+    busy: bool,
+    /// How many are waiting for it.
+    waiting: usize,
+}
+
 /// Core paged storage manager shared across all connections to one database.
 pub struct Pager<V: Vfs> {
     vfs: Arc<V>,
     db_path: PathBuf,
-    db_file: V::File,
+    db_file: Arc<V::File>,
+    /// What writers lock, where it is not the database file.
+    writer_lock: Option<V::File>,
     wal: Arc<Wal<V>>,
     pool: Mutex<BufferPool>,
     cached_header: RwLock<Option<(u64, u32, DbHeader)>>,
-    write_busy: Mutex<bool>,
+    write_slot: Mutex<WriteSlot>,
     /// Serializes snapshot acquisition with local WAL and database-file changes.
     snapshot_gate: Mutex<()>,
     write_cv: Condvar,
@@ -309,14 +389,16 @@ impl<V: Vfs> Pager<V> {
         } else {
             OpenFlags::READ_WRITE_CREATE
         };
-        let db_file = vfs.open(&db_path, flags)?;
+        let db_file = Arc::new(vfs.open(&db_path, flags)?);
+        let writer_lock = Self::open_writer_lock(&*vfs, &db_path, &db_file, options.read_only)?;
+        let init_lock = writer_lock.as_ref().unwrap_or(&db_file);
 
         // Serialize initial file creation/header probe across processes so two
         // processes opening a brand-new database at the same time never race.
         let init_locked = if !options.read_only {
             let deadline = Deadline::after(options.busy_timeout);
             loop {
-                match db_file.try_lock_exclusive() {
+                match init_lock.try_lock_exclusive() {
                     Ok(true) => break true,
                     Ok(false) => {
                         if deadline.expired() {
@@ -333,67 +415,33 @@ impl<V: Vfs> Pager<V> {
         };
 
         let open_wal = |page_size| {
-            Wal::open(
+            Wal::open_beside(
                 Arc::clone(&vfs),
                 &db_path,
+                Some(Arc::clone(&db_file)),
                 page_size,
                 options.sync_mode,
                 options.read_only,
             )
         };
-        let mut new_wal = None;
-        let init_result = (|| -> Result<usize> {
-            let size = db_file.file_size()?;
-            if size == 0 {
-                if options.read_only {
-                    return Err(StorageError::NotADatabase);
+        let deadline = Deadline::after(options.busy_timeout);
+        let init_result = loop {
+            match Self::find_or_make(&*vfs, &db_path, &db_file, &options, open_wal) {
+                // Who only reads has no lock yet, and somebody who was alone with
+                // the database is writing the file. It takes a moment.
+                Err(StorageError::Io(err))
+                    if is_lock_violation(&*db_file, &err) && !deadline.expired() =>
+                {
+                    std::thread::sleep(Duration::from_millis(2));
                 }
-                // Brand-new database: initialize Page 0 (header) and Page 1 (empty catalog root).
-                let ps = options.page_size as usize;
-                let header = DbHeader::new(options.page_size);
-                let page0 = header.encode();
-                let mut page1 = vec![0u8; ps];
-                SlottedPageMut::init(&mut page1, PageKind::TableLeaf);
-                stamp_page_checksum(1, &mut page1);
-
-                db_file.write_all_at(0, &page0)?;
-                db_file.write_all_at(ps as u64, &page1)?;
-                if options.sync_mode != SyncMode::Off {
-                    // Create both directory entries before the first sync.
-                    // A journaling filesystem can then persist both in the
-                    // same journal commit. Keep the explicit directory sync.
-                    let wal = open_wal(ps);
-                    db_file.sync_all()?;
-                    vfs.sync_dir(&db_path)?;
-                    let wal = wal?;
-                    wal.mark_dir_synced();
-                    new_wal = Some(wal);
-                }
-                Ok(ps)
-            } else {
-                // Read and validate Page 0 header.
-                let mut probe = [0u8; 48];
-                if size < 48 {
-                    return Err(StorageError::NotADatabase);
-                }
-                db_file.read_exact_at(0, &mut probe)?;
-                let header = DbHeader::decode(&probe)?;
-                let ps = header.page_size as usize;
-                if size < (ps as u64) * 2 {
-                    return Err(StorageError::Corrupt(format!(
-                        "database file truncated ({size} bytes, need at least {})",
-                        ps * 2
-                    )));
-                }
-                Ok(ps)
+                found => break found,
             }
-        })();
-
+        };
         if init_locked {
-            let _ = db_file.unlock();
+            let _ = init_lock.unlock();
         }
-        let page_size = init_result?;
-        let wal = match new_wal {
+        let (page_size, wal) = init_result?;
+        let wal = match wal {
             Some(wal) => wal,
             None => open_wal(page_size)?,
         };
@@ -403,10 +451,11 @@ impl<V: Vfs> Pager<V> {
             vfs,
             db_path,
             db_file,
+            writer_lock,
             wal,
             pool: Mutex::new(BufferPool::new(max_frames)),
             cached_header: RwLock::new(None),
-            write_busy: Mutex::new(false),
+            write_slot: Mutex::default(),
             snapshot_gate: Mutex::new(()),
             write_cv: Condvar::new(),
             options,
@@ -439,6 +488,23 @@ impl<V: Vfs> Pager<V> {
     fn clear_caches(&self) {
         self.pool.lock().unwrap().clear();
         *self.cached_header.write().unwrap() = None;
+    }
+
+    /// Runs a checkpoint of the log, and goes on with the pages that are in
+    /// memory if the log starts over. Who calls it has the writer lock, so that
+    /// nothing is committed meanwhile.
+    fn checkpoint_with(
+        &self,
+        checkpoint: impl FnOnce(&Wal<V>, &V::File) -> Result<CheckpointStats>,
+    ) -> Result<CheckpointStats> {
+        let (generation, latest) = self.wal.latest_frames();
+        let stats = checkpoint(&self.wal, &self.db_file)?;
+        if stats.truncated {
+            let mut pool = self.pool.lock().unwrap();
+            pool.start_over(generation, &latest, self.wal.generation());
+            *self.cached_header.write().unwrap() = None;
+        }
+        Ok(stats)
     }
 
     fn read_header_under_snapshot(&self, snapshot: &ReadSnapshot<V>) -> Result<DbHeader> {
@@ -479,30 +545,36 @@ impl<V: Vfs> Pager<V> {
     }
 
     fn acquire_write_slot(&self, deadline: Deadline) -> Result<()> {
-        let mut busy = self.write_busy.lock().unwrap();
-        while *busy {
+        let mut slot = self.write_slot.lock().unwrap();
+        while slot.busy {
             if deadline.expired() {
                 return Err(StorageError::Busy);
             }
+            slot.waiting += 1;
             let (guard, _) = self
                 .write_cv
-                .wait_timeout(busy, deadline.remaining())
+                .wait_timeout(slot, deadline.remaining())
                 .unwrap();
-            busy = guard;
+            slot = guard;
+            slot.waiting -= 1;
         }
-        *busy = true;
+        slot.busy = true;
         Ok(())
     }
 
     fn release_write_slot(&self) {
-        let mut busy = self.write_busy.lock().unwrap();
-        *busy = false;
-        self.write_cv.notify_one();
+        let mut slot = self.write_slot.lock().unwrap();
+        slot.busy = false;
+        // Waking somebody up is a call to the system, whether or not there is
+        // anybody.
+        if slot.waiting > 0 {
+            self.write_cv.notify_one();
+        }
     }
 
     fn lock_db_exclusive(&self, deadline: Deadline) -> Result<()> {
         loop {
-            match self.db_file.try_lock_exclusive() {
+            match self.writer_lock().try_lock_exclusive() {
                 Ok(true) => return Ok(()),
                 Ok(false) => {
                     if deadline.expired() {
@@ -524,9 +596,9 @@ impl<V: Vfs> Pager<V> {
         let deadline = Deadline::after(self.options.busy_timeout);
         self.acquire_write_slot(deadline)?;
 
-        // Acquire inter-process exclusive lock on the database file with busy timeout.
+        // Acquire the inter-process lock of the writers with busy timeout.
         loop {
-            match self.db_file.try_lock_exclusive() {
+            match self.writer_lock().try_lock_exclusive() {
                 Ok(true) => break,
                 Ok(false) => {
                     if deadline.expired() {
@@ -549,7 +621,7 @@ impl<V: Vfs> Pager<V> {
         let (snapshot, header) = match snapshot_and_header {
             Ok(found) => found,
             Err(err) => {
-                let _ = self.db_file.unlock();
+                let _ = self.writer_lock().unlock();
                 self.release_write_slot();
                 return Err(err);
             }
@@ -569,6 +641,8 @@ impl<V: Vfs> Pager<V> {
             touched_since_sp: PageSet::default(),
             undo_pool: Vec::new(),
             set_pool: Vec::new(),
+            shape: 1,
+            taken: 1,
             concurrent: false,
             holds_write_lock: true,
             begin_generation,
@@ -605,6 +679,8 @@ impl<V: Vfs> Pager<V> {
             touched_since_sp: PageSet::default(),
             undo_pool: Vec::new(),
             set_pool: Vec::new(),
+            shape: 1,
+            taken: 1,
             concurrent: true,
             holds_write_lock: false,
             begin_generation,
@@ -615,6 +691,9 @@ impl<V: Vfs> Pager<V> {
 
     /// Exports all committed WAL frames strictly after `after_frame` for
     /// streaming physical replication.
+    ///
+    /// The log keeps every commit only with `wal_autocheckpoint: 0`. With any
+    /// other value, one that fills it is in the database file alone.
     pub fn export_wal_frames_since(&self, after_frame: u32) -> Result<Vec<WalFrameRecord>> {
         self.wal.export_frames_since(after_frame)
     }
@@ -642,6 +721,7 @@ impl<V: Vfs> Pager<V> {
             let _gate = self.snapshot_gate.lock().unwrap();
             self.refresh_wal()?;
             let mut applied_batches = 0u32;
+            let mut end = 0;
             let mut pending: Vec<(PageId, &[u8])> = Vec::new();
             for frame in frames {
                 if frame.page_bytes.len() != self.page_size {
@@ -658,6 +738,14 @@ impl<V: Vfs> Pager<V> {
                 }
                 pending.push((frame.page_id, frame.page_bytes.as_slice()));
                 if frame.db_size_after_commit > 0 {
+                    if applied_batches == 0 {
+                        let before = self.wal.begin_read();
+                        let before = self.read_header_under_snapshot(&before)?;
+                        self.make_base_durable(&before, &pending)?;
+                        end = before.total_pages;
+                    }
+                    new_pages::all_there(&pending, end, frame.db_size_after_commit)?;
+                    end = frame.db_size_after_commit;
                     self.wal
                         .append_commit(&pending, frame.db_size_after_commit)?;
                     pending.clear();
@@ -669,7 +757,7 @@ impl<V: Vfs> Pager<V> {
             }
             Ok(applied_batches)
         })();
-        let _ = self.db_file.unlock();
+        let _ = self.writer_lock().unlock();
         self.release_write_slot();
         result
     }
@@ -688,13 +776,9 @@ impl<V: Vfs> Pager<V> {
         let res = (|| {
             let _gate = self.snapshot_gate.lock().unwrap();
             self.refresh_wal()?;
-            let stats = self.wal.checkpoint(&self.db_file, mode)?;
-            if stats.truncated {
-                self.clear_caches();
-            }
-            Ok(stats)
+            self.checkpoint_with(|wal, db_file| wal.checkpoint(db_file, mode))
         })();
-        let _ = self.db_file.unlock();
+        let _ = self.writer_lock().unlock();
         self.release_write_slot();
         res
     }
@@ -723,38 +807,28 @@ impl<V: Vfs> Pager<V> {
 
         let deadline = Deadline::after(self.options.busy_timeout);
         self.acquire_write_slot(deadline)?;
-        loop {
-            match self.db_file.try_lock_exclusive() {
-                Ok(true) => break,
-                Ok(false) => {
-                    if deadline.expired() {
-                        self.release_write_slot();
-                        return Err(StorageError::Busy);
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(err) => {
-                    self.release_write_slot();
-                    return Err(err.into());
-                }
-            }
+        if let Err(err) = self.lock_db_exclusive(deadline) {
+            self.release_write_slot();
+            return Err(err);
         }
 
         let result = (|| {
             let _gate = self.snapshot_gate.lock().unwrap();
             // Ensure no active readers before overwriting the main DB file & resetting WAL.
-            self.wal.reset_empty()?;
-            self.db_file.write_all_at(0, compacted)?;
-            self.db_file.set_len(compacted.len() as u64)?;
-            if self.options.sync_mode != SyncMode::Off {
-                self.db_file.sync_all()?;
-                let _ = self.vfs.sync_dir(&self.db_path);
-            }
+            self.wal.reset_empty_and(|| {
+                self.db_file.write_all_at(0, compacted)?;
+                self.db_file.set_len(compacted.len() as u64)?;
+                if self.options.sync_mode != SyncMode::Off {
+                    self.db_file.sync_all()?;
+                    let _ = self.vfs.sync_dir(&self.db_path);
+                }
+                Ok(())
+            })?;
             self.clear_caches();
             Ok(())
         })();
 
-        let _ = self.db_file.unlock();
+        let _ = self.writer_lock().unlock();
         self.release_write_slot();
         result
     }
@@ -786,8 +860,8 @@ impl<V: Vfs> Pager<V> {
             let snapshot = {
                 let _gate = self.snapshot_gate.lock().unwrap();
                 self.refresh_wal()?;
-                self.wal
-                    .checkpoint(&self.db_file, CheckpointMode::Passive)?;
+                let mode = CheckpointMode::Passive;
+                self.checkpoint_with(|wal, db_file| wal.checkpoint(db_file, mode))?;
                 self.wal.begin_read()
             };
             let page0 = self.read_page_under_snapshot(&snapshot, 0)?;
@@ -807,7 +881,7 @@ impl<V: Vfs> Pager<V> {
             }
             Ok(())
         })();
-        let _ = self.db_file.unlock();
+        let _ = self.writer_lock().unlock();
         self.release_write_slot();
         result
     }
@@ -828,10 +902,40 @@ impl<V: Vfs> Pager<V> {
         if let Some(hit) = self.pool.lock().unwrap().get(key) {
             return Ok(hit);
         }
+        let arc = self.load_page(snapshot, key)?;
+        self.pool.lock().unwrap().insert(key, Arc::clone(&arc));
+        Ok(arc)
+    }
 
-        // Read into the cache allocation itself. The page remains private
-        // until the header or the page-bound checksum has been verified.
-        let mut arc = zero_page(self.page_size);
+    /// Page `page_id` as [`Pager::read_page_under_snapshot`] gives it, to be
+    /// changed: nobody else has it, in the buffer pool or out of it.
+    fn page_to_change(&self, snapshot: &ReadSnapshot<V>, page_id: PageId) -> Result<Arc<[u8]>> {
+        let key = CacheKey {
+            wal_generation: snapshot.generation(),
+            page_id,
+            wal_frame: snapshot.find_frame(page_id).unwrap_or(0),
+        };
+        let shared = {
+            let mut pool = self.pool.lock().unwrap();
+            if let Some(page) = pool.take(key) {
+                return Ok(page);
+            }
+            pool.get(key)
+        };
+        let Some(shared) = shared else {
+            return self.load_page(snapshot, key);
+        };
+        let mut copy = any_page(shared.len());
+        unshared(&mut copy).copy_from_slice(&shared);
+        Ok(copy)
+    }
+
+    /// Reads a page from the log or the database file, and checks it.
+    fn load_page(&self, snapshot: &ReadSnapshot<V>, key: CacheKey) -> Result<Arc<[u8]>> {
+        let CacheKey {
+            page_id, wal_frame, ..
+        } = key;
+        let mut arc = any_page(self.page_size);
         let buf = Arc::get_mut(&mut arc).expect("fresh page");
         if wal_frame > 0 {
             snapshot.read_frame(wal_frame, buf)?;
@@ -845,14 +949,14 @@ impl<V: Vfs> Pager<V> {
         } else {
             verify_page_checksum(page_id, buf)?;
         }
-
-        self.pool.lock().unwrap().insert(key, Arc::clone(&arc));
         Ok(arc)
     }
 
     /// Returns the number of cached pages currently in the buffer pool (metrics/testing).
     pub fn cached_pages(&self) -> usize {
-        self.pool.lock().unwrap().slots.len()
+        let pool = self.pool.lock().unwrap();
+        let there = pool.slots.iter().filter(|slot| slot.data.is_some());
+        there.count()
     }
 }
 
@@ -918,6 +1022,10 @@ pub struct WriteTx<V: Vfs> {
     touched_since_sp: PageSet,
     undo_pool: Vec<Vec<u8>>,
     set_pool: Vec<PageSet>,
+    /// See [`WriteTx::shape`].
+    shape: u64,
+    /// See [`WriteTx::taken`].
+    taken: u64,
     concurrent: bool,
     holds_write_lock: bool,
     begin_generation: u64,
@@ -941,23 +1049,14 @@ impl<V: Vfs> PageReader for WriteTx<V> {
         if let Some(local) = self.dirty.get(&page_id) {
             return Ok(Arc::clone(local));
         }
-        let snap = self.snapshot.as_ref().expect("snapshot active");
-        self.pager.read_page_under_snapshot(snap, page_id)
+        self.read_clean(page_id)
     }
 
     fn with_page<T, F: FnOnce(&[u8]) -> Result<T>>(&self, page_id: PageId, f: F) -> Result<T>
     where
         Self: Sized,
     {
-        if page_id >= self.header.total_pages {
-            return Err(StorageError::PageOutOfRange(page_id));
-        }
-        if let Some(local) = self.dirty.get(&page_id) {
-            return f(local);
-        }
-        let snap = self.snapshot.as_ref().expect("snapshot active");
-        let page = self.pager.read_page_under_snapshot(snap, page_id)?;
-        f(&page)
+        self.look(page_id, |page, _| f(page))
     }
 }
 
@@ -966,20 +1065,75 @@ impl<V: Vfs> WriteTx<V> {
         &mut self.header
     }
 
+    /// A number that changes whenever a page is made or freed, or changes are
+    /// undone. While it is the same, each page is a page of the tree it was of,
+    /// and the last leaf of each tree is still the last.
+    pub(crate) fn shape(&self) -> u64 {
+        self.shape
+    }
+
+    /// A number, never zero, that changes whenever an entry is taken out of an
+    /// index, or changes are undone. While it is the same, an entry that was
+    /// in an index still is.
+    pub fn taken(&self) -> u64 {
+        self.taken
+    }
+
+    pub(crate) fn entry_taken(&mut self) {
+        self.taken += 1;
+    }
+
+    /// Looks at a page, and tells `f` whether it is in the write set.
+    #[inline]
+    pub(crate) fn look<T>(
+        &self,
+        page_id: PageId,
+        f: impl FnOnce(&[u8], bool) -> Result<T>,
+    ) -> Result<T> {
+        if page_id >= self.header.total_pages {
+            return Err(StorageError::PageOutOfRange(page_id));
+        }
+        if let Some(local) = self.dirty.get(&page_id) {
+            return f(local, true);
+        }
+        f(&self.read_clean(page_id)?, false)
+    }
+
+    /// A page as it was when this transaction began.
+    fn read_clean(&self, page_id: PageId) -> Result<Arc<[u8]>> {
+        let snap = self.snapshot.as_ref().expect("snapshot active");
+        self.pager.read_page_under_snapshot(snap, page_id)
+    }
+
     /// Records the pre-image of `page_id` into the active savepoint's undo log
     /// (at most once per savepoint level).
     fn record_undo(&mut self, page_id: PageId) {
         if !self.savepoints.is_empty() && self.touched_since_sp.insert(page_id) {
             let prior = self.dirty.get(&page_id).map(|src| {
-                let mut buf = self
-                    .undo_pool
-                    .pop()
-                    .unwrap_or_else(|| Vec::with_capacity(src.len()));
+                let mut buf = self.undo_pool.pop().unwrap_or_default();
                 buf.clear();
                 buf.extend_from_slice(src);
                 buf
             });
             self.undo_log.push(PageUndo { page_id, prior });
+        }
+    }
+
+    /// A copy of a page, to change the page while what it had is read. It is
+    /// in a buffer to be given back, so that the next copy needs no memory.
+    pub(crate) fn copy_of(&mut self, page_id: PageId) -> Result<Vec<u8>> {
+        let mut copy = self.undo_pool.pop().unwrap_or_default();
+        copy.clear();
+        self.look(page_id, |page, _| {
+            copy.extend_from_slice(page);
+            Ok(())
+        })?;
+        Ok(copy)
+    }
+
+    pub(crate) fn give_back(&mut self, buffer: Vec<u8>) {
+        if self.undo_pool.len() < 64 {
+            self.undo_pool.push(buffer);
         }
     }
 
@@ -994,8 +1148,16 @@ impl<V: Vfs> WriteTx<V> {
             Entry::Occupied(found) => found.into_mut(),
             Entry::Vacant(place) => {
                 let snap = self.snapshot.as_ref().expect("snapshot active");
-                let clean = self.pager.read_page_under_snapshot(snap, page_id)?;
-                place.insert(Arc::from(&clean[..]))
+                place.insert(match self.concurrent {
+                    // Others may write meanwhile, and this one may be in vain.
+                    true => {
+                        let clean = self.pager.read_page_under_snapshot(snap, page_id)?;
+                        let mut copy = any_page(clean.len());
+                        unshared(&mut copy).copy_from_slice(&clean);
+                        copy
+                    }
+                    false => self.pager.page_to_change(snap, page_id)?,
+                })
             }
         };
         Ok(unshared(page))
@@ -1004,6 +1166,7 @@ impl<V: Vfs> WriteTx<V> {
     /// Allocates a new page (reusing from the freelist if available, otherwise
     /// extending the database file) and initializes it with zeros.
     pub fn allocate_page(&mut self) -> Result<PageId> {
+        self.shape += 1;
         if self.header.freelist_head != NO_PAGE {
             let trunk_id = self.header.freelist_head;
             // Pop a leaf from the trunk, or reuse the trunk itself if empty.
@@ -1038,6 +1201,8 @@ impl<V: Vfs> WriteTx<V> {
 
     /// Returns `page_id` to the freelist for future reuse.
     pub fn free_page(&mut self, page_id: PageId) -> Result<()> {
+        self.shape += 1;
+        self.taken += 1;
         if page_id <= 1 || page_id >= self.header.total_pages {
             return Err(StorageError::PageOutOfRange(page_id));
         }
@@ -1083,6 +1248,8 @@ impl<V: Vfs> WriteTx<V> {
     /// Rolls back all page and header changes made after the most recent
     /// savepoint matching `name` (case-insensitive), keeping the savepoint alive.
     pub fn rollback_to(&mut self, name: &str) -> Result<()> {
+        self.shape += 1;
+        self.taken += 1;
         let pos = self
             .savepoints
             .iter()
@@ -1114,9 +1281,7 @@ impl<V: Vfs> WriteTx<V> {
                             self.dirty.insert(entry.page_id, Arc::from(&bytes[..]));
                         }
                     }
-                    if self.undo_pool.len() < 64 {
-                        self.undo_pool.push(bytes);
-                    }
+                    self.give_back(bytes);
                 }
                 None => {
                     self.dirty.remove(&entry.page_id);
@@ -1182,7 +1347,7 @@ impl<V: Vfs> WriteTx<V> {
         let deadline = Deadline::after(self.pager.options.busy_timeout);
         self.pager.acquire_write_slot(deadline)?;
         loop {
-            match self.pager.db_file.try_lock_exclusive() {
+            match self.pager.writer_lock().try_lock_exclusive() {
                 Ok(true) => break,
                 Ok(false) => {
                     if deadline.expired() {
@@ -1265,8 +1430,12 @@ impl<V: Vfs> WriteTx<V> {
             self.prepare_concurrent_commit()?;
         }
 
-        self.header.change_counter = self.header.change_counter.wrapping_add(1);
-        let page0 = self.header.encode();
+        let before = self.header.clone();
+        let changes_header = self.changes_header()?;
+        if changes_header {
+            self.header.change_counter = self.header.change_counter.wrapping_add(1);
+        }
+        let page0 = changes_header.then(|| self.header.encode());
 
         // Stamp CRC-32C checksums on every modified data page.
         let mut sorted_ids: Vec<PageId> = self.dirty.keys().copied().collect();
@@ -1282,32 +1451,85 @@ impl<V: Vfs> WriteTx<V> {
             batch.push((pid, &self.dirty[&pid][..]));
         }
         // Write Page 0 header as the final commit frame.
-        batch.push((0, page0.as_slice()));
+        if let Some(page0) = &page0 {
+            batch.push((0, page0.as_slice()));
+        }
 
         let total_pages = self.header.total_pages;
-        let _gate = self.pager.snapshot_gate.lock().unwrap();
-        let frames = self.pager.wal.append_commit(&batch, total_pages)?;
+        let pager = &self.pager;
+        let _gate = pager.snapshot_gate.lock().unwrap();
         let committed_hdr = self.header.clone();
 
         // Drop our own read snapshot before attempting auto-checkpoint so we
         // don't block WAL truncation ourselves (writer lock remains held).
-        self.snapshot.take();
-        let threshold = self.pager.options.wal_autocheckpoint;
-        let mut was_truncated = false;
-        if threshold > 0 && frames >= threshold {
-            let stats = self
-                .pager
-                .wal
-                .checkpoint(&self.pager.db_file, CheckpointMode::Truncate)?;
-            if stats.truncated {
-                self.pager.clear_caches();
-                was_truncated = true;
+        let were_at = match self.snapshot.take() {
+            Some(snapshot) if sorted_ids.len() <= MOST_KEPT => snapshot.find_frames(&sorted_ids),
+            _ => Vec::new(),
+        };
+        // Others may have added pages after the ones that a concurrent
+        // transaction found at its start.
+        let direct = match changes_header && !self.concurrent {
+            true => pager.commit_new_pages(&before, self.begin_total_pages, &batch, total_pages)?,
+            false => None,
+        };
+        let (frames, was_truncated) = match direct {
+            Some(stats) => {
+                if stats.truncated {
+                    pager.clear_caches();
+                }
+                (stats.wal_frames, stats.truncated)
             }
-        }
+            None => {
+                pager.make_base_durable(&before, &batch)?;
+                let batch_len = batch.len() as u32;
+                let frames = pager.wal.append_stamped(&batch, total_pages)?;
+                // The next statement most likely reads what this one wrote.
+                if sorted_ids.len() <= MOST_KEPT {
+                    let generation = pager.wal.generation();
+                    let key = |page_id, wal_frame| CacheKey {
+                        wal_generation: generation,
+                        page_id,
+                        wal_frame,
+                    };
+                    let first = frames + 1 - batch_len;
+                    let mut pool = pager.pool.lock().unwrap();
+                    for ((&id, &old), frame) in sorted_ids.iter().zip(&were_at).zip(first..) {
+                        if let Some(page) = self.dirty.remove(&id) {
+                            pool.replace(key(id, old), key(id, frame), page);
+                        }
+                    }
+                }
+                let threshold = pager.options.wal_autocheckpoint;
+                let full = threshold > 0 && frames >= threshold;
+                let started_over = full && pager.checkpoint_with(Wal::checkpoint_full)?.truncated;
+                (frames, started_over)
+            }
+        };
         let gen = self.pager.wal.generation();
         let cur_frames = if was_truncated { 0 } else { frames };
         *self.pager.cached_header.write().unwrap() = Some((gen, cur_frames, committed_hdr));
         Ok(())
+    }
+
+    /// The change counter that the database has once this transaction commits.
+    ///
+    /// It goes up when something of the header or of the catalog changes, which
+    /// is what others keep in memory. A commit that only changes rows where they
+    /// are leaves the header as it is, and does not write it again.
+    pub fn change_counter_after_commit(&self) -> Result<u32> {
+        let counter = self.header.change_counter;
+        Ok(match self.changes_header()? {
+            true => counter.wrapping_add(1),
+            false => counter,
+        })
+    }
+
+    /// Whether the commit has to write the header. The first one of a new
+    /// database does: the counter in it says that there was one.
+    fn changes_header(&self) -> Result<bool> {
+        Ok(self.concurrent
+            || !creation::was_committed(&self.header)
+            || self.header != self.snapshot_header()?)
     }
 
     /// Explicitly aborts the transaction (equivalent to dropping without commit).
@@ -1323,9 +1545,10 @@ impl<V: Vfs> WriteTx<V> {
 
 impl<V: Vfs> Drop for WriteTx<V> {
     fn drop(&mut self) {
+        let_go(self.dirty.drain().map(|(_, page)| page));
         self.snapshot.take();
         if self.holds_write_lock {
-            let _ = self.pager.db_file.unlock();
+            let _ = self.pager.writer_lock().unlock();
             self.pager.release_write_slot();
             self.holds_write_lock = false;
         }
@@ -1472,6 +1695,103 @@ mod tests {
         let mut tx = reopened.begin_write().unwrap();
         tx.allocate_page().unwrap();
         tx.commit().unwrap();
+    }
+
+    /// The writers' lock was on the database file. On Windows that stops the reads
+    /// of everybody else, so while a transaction was open another program failed
+    /// with os error 33 as soon as it read a page it did not have in memory.
+    #[test]
+    fn others_read_during_a_transaction_where_locks_are_mandatory() {
+        let vfs = Arc::new(MemoryVfs::with_mandatory_locks());
+        let open = |read_only| {
+            let options = OpenOptions {
+                busy_timeout: Duration::ZERO,
+                read_only,
+                ..Default::default()
+            };
+            Pager::open(Arc::clone(&vfs), "windows.ferrous", options).unwrap()
+        };
+        let write = |tx: &mut WriteTx<MemoryVfs>, page, cell: &[u8]| {
+            let mut page = SlottedPageMut::init(tx.page_mut(page).unwrap(), PageKind::TableLeaf);
+            page.insert_cell(0, cell).unwrap();
+        };
+        let read = |pager: &Arc<Pager<MemoryVfs>>, page| {
+            let bytes = pager.begin_read().unwrap().read_page(page).unwrap();
+            let page = SlottedPageRef::new(&bytes).unwrap();
+            page.cell(0).unwrap().to_vec()
+        };
+        let writer = open(false);
+        let mut tx = writer.begin_write().unwrap();
+        let page = tx.allocate_page().unwrap();
+        write(&mut tx, page, b"before");
+        tx.commit().unwrap();
+        // The page is in the database file, and not in the log.
+        writer.checkpoint(CheckpointMode::Truncate).unwrap();
+
+        let other = open(false);
+        let mut tx = writer.begin_write().unwrap();
+        write(&mut tx, page, b"after");
+        assert_eq!(read(&other, page), b"before");
+        // One that only reads is opened meanwhile too.
+        assert_eq!(read(&open(true), page), b"before");
+        // There is still one writer at a time.
+        assert!(matches!(other.begin_write(), Err(StorageError::Busy)));
+        let mut late = other.begin_concurrent_write().unwrap();
+        late.allocate_page().unwrap();
+        assert!(matches!(late.commit(), Err(StorageError::Busy)));
+
+        tx.commit().unwrap();
+        assert_eq!(read(&other, page), b"after");
+        // The other one writes now, and the database file only once it is alone.
+        let mut tx = other.begin_write().unwrap();
+        write(&mut tx, page, b"last");
+        tx.commit().unwrap();
+        let stats = other.checkpoint(CheckpointMode::Truncate).unwrap();
+        assert!(!stats.truncated, "{stats:?}");
+        assert_eq!(read(&writer, page), b"last");
+        drop(writer);
+        let stats = other.checkpoint(CheckpointMode::Truncate).unwrap();
+        assert!(stats.truncated, "{stats:?}");
+        assert_eq!(read(&other, page), b"last");
+        assert_eq!(read(&open(true), page), b"last");
+    }
+
+    /// Versions before this one lock the database file to write, on Windows too.
+    #[test]
+    fn who_writes_as_before_waits_where_locks_are_mandatory() {
+        let vfs = Arc::new(MemoryVfs::with_mandatory_locks());
+        let path = Path::new("windows.ferrous");
+        let pager = Pager::open(Arc::clone(&vfs), path, OpenOptions::default()).unwrap();
+        let before = vfs.open(path, OpenFlags::READ_WRITE_CREATE).unwrap();
+        assert!(!before.try_lock_exclusive().unwrap());
+        drop(pager);
+        assert!(before.try_lock_exclusive().unwrap());
+    }
+
+    /// A checkpoint and a `VACUUM` keep the others from the file while they write it.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn who_opens_to_read_waits_for_the_file_to_be_written() {
+        let vfs = Arc::new(MemoryVfs::with_mandatory_locks());
+        let path = Path::new("windows.ferrous");
+        drop(Pager::open(Arc::clone(&vfs), path, OpenOptions::default()).unwrap());
+        let open = |busy_timeout| {
+            let options = OpenOptions {
+                read_only: true,
+                busy_timeout,
+                ..Default::default()
+            };
+            Pager::open(Arc::clone(&vfs), path, options)
+        };
+        let writing = vfs.open(path, OpenFlags::READ_WRITE_CREATE).unwrap();
+        assert!(writing.try_lock_exclusive().unwrap());
+        assert!(open(Duration::ZERO).is_err());
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| open(Duration::from_secs(60)).map(|_| ()));
+            std::thread::sleep(Duration::from_millis(30));
+            writing.unlock().unwrap();
+            reader.join().unwrap().unwrap();
+        });
     }
 
     #[test]

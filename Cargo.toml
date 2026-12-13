@@ -84,3 +84,11 @@ unicode-normalization = "0.1.25"
 # The bytes of RANDOMBLOB, which the standard library has nothing for.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom.workspace = true
+
+# What is published is built as one unit, as SQLite is, which is a single file of
+# C: what runs for each row goes through several modules and crates, and is a
+# tenth faster when they are compiled together. A program that depends on the
+# library has this from a profile of its own.
+[profile.release]
+codegen-units = 1
+lto = "fat"

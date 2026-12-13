@@ -1,0 +1,219 @@
+name: Benchmark
+
+# Times FerrousDB next to SQLite on machines of GitHub, not on a developer's, and
+# writes what the repository shows of it: docs/bench.md, the two GIFs and the
+# numbers in the README. Started by hand, it opens a pull request with them, to be
+# read before they are published. It has no schedule: each time, the GIFs add some
+# 6 MB to the history.
+#
+# On a pull request that changes how it is measured or drawn, it does all of it,
+# leaves the files in the artifact `benchmark` and shows the GIF in a comment.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/bench.yml"
+      - "compat/src/bench.rs"
+      - "compat/tools/**"
+      - "docs/promo/package-lock.json"
+      - "docs/promo/src/bench/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+# On a pull request, its last commit and not the merge that GitHub makes of it with
+# the base, so that the commit the page names is one that can be found.
+env:
+  COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  # Once, so that every machine runs the same program.
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - run: cargo build --locked --release --manifest-path compat/Cargo.toml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program
+          path: compat/target/release/ferrous-compat
+          if-no-files-found: error
+
+  # GitHub gives one processor or another, shared with who knows whom, so one
+  # machine is not enough. An odd number, so that there is one in the middle.
+  measure:
+    name: Measure (machine ${{ matrix.machine }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        machine: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: program
+      - name: Time the same work in both
+        run: |
+          chmod +x ferrous-compat
+          ./ferrous-compat bench --full "$RUNNER_TEMP" > bench.md
+          # "AMD EPYC 7763 64-Core Processor" has four of those cores here.
+          processor=$(awk -F ': ' '/^model name/ { print $2; exit }' /proc/cpuinfo |
+            sed -E 's/\((R|TM)\)//g; s/ CPU @.*//; s/ [0-9]+-Core Processor//')
+          printf '\nMeasured on %s at commit %s, on a GitHub runner: %s, %s cores.\n' \
+            "$(date -u +%F)" "${COMMIT::7}" "$processor" "$(nproc)" >> bench.md
+          cat bench.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: machine-${{ matrix.machine }}
+          path: bench.md
+          if-no-files-found: error
+
+  draw:
+    name: Page and GIFs
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: machine-*
+          path: target/machines
+      - name: Install ffmpeg and Pillow
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ffmpeg python3-pil
+      - name: Write docs/bench.md and the README
+        env:
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          /usr/bin/python3 compat/tools/bench_page.py --run "$RUN" \
+            --comment target/comment.md target/machines/*/bench.md
+          cat docs/bench.md >> "$GITHUB_STEP_SUMMARY"
+      # Remotion downloads the browser it renders with, of the version it was made for.
+      - name: Draw the GIFs
+        run: /usr/bin/python3 compat/tools/bench_gif.py docs/bench.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark
+          path: |
+            README.md
+            docs/bench.md
+            docs/images/bench-light.gif
+            docs/images/bench-dark.gif
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: comment
+          path: target/comment.md
+          if-no-files-found: error
+
+  # A comment cannot show a file of an artifact, so the GIFs go to a ref of their own,
+  # refs/bench/pr-<number>. It is neither a branch nor a tag, so no clone fetches it, and
+  # the next run on the pull request replaces it. Its commit has nothing but the GIFs, as
+  # GitHub refuses one with workflows from this token, and this job runs nothing of the
+  # pull request.
+  #
+  # From a fork the token may only read, so there the GIFs stay in the artifact.
+  comment:
+    name: Comment on the pull request
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    needs: draw
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: benchmark
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: comment
+      - name: Show the GIF in a comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          git init --quiet gifs
+          cp docs/images/bench-light.gif docs/images/bench-dark.gif gifs
+          git -C gifs add .
+          git -C gifs -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --quiet --message "Benchmark of pull request $PR at ${COMMIT::7}"
+          git -C gifs -c credential.helper='!gh auth git-credential' push --force \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "HEAD:refs/bench/pr-$PR"
+          # By commit, as GitHub keeps for minutes what it served under a name.
+          images="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$(git -C gifs rev-parse HEAD)"
+          sed -i "s|docs/images/|$images/|g" comment.md
+
+          # One comment, written again by each run.
+          comment=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --jq '
+            .[] | select(.user.login == "github-actions[bot]" and
+              (.body | startswith("<!-- benchmark -->"))) | .id' | sed -n 1p)
+          if [ -n "$comment" ]; then
+            to=(--method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$comment")
+          else
+            to=(--method POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments")
+          fi
+          gh api "${to[@]}" --field body=@comment.md --jq .html_url
+
+  # Apart from what runs npm packages, as this one may write to the repository.
+  propose:
+    name: Pull request
+    if: github.event_name == 'workflow_dispatch'
+    needs: draw
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: benchmark
+      - name: Open a pull request with the new times
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch="bench/run-$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          title="docs: benchmark measured on GitHub Actions at ${GITHUB_SHA::7}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --create "$branch"
+          git add README.md docs/bench.md docs/images/bench-light.gif docs/images/bench-dark.gif
+          git commit --message "$title"
+          git push origin "$branch"
+          # GitHub refuses it unless Settings > Actions > General > "Allow GitHub Actions to
+          # create and approve pull requests" is on. The branch is there all the same.
+          if ! gh pr create --base "$GITHUB_REF_NAME" --head "$branch" \
+            --title "$title" --body-file docs/bench.md; then
+            link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$GITHUB_REF_NAME...$branch?expand=1"
+            echo "::warning::The pull request could not be opened. The new times are in the branch $branch: $link"
+            echo "Open the pull request by hand: $link" >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -863,10 +863,15 @@ fn schema_and_indexes_show_what_the_library_created() {
     session.assert_ok();
     assert_eq!(
         session.stdout,
-        "strict_a on strict (a)\nt_a on t (a)\nt_b on t (b)\n"
+        "strict_a on strict USING HASH (a)\n\
+         t_a on t USING HASH (a)\n\
+         t_b on t USING HASH (b)\n"
     );
     let session = run(&dir, ".indexes t\n");
-    assert_eq!(session.stdout, "t_a on t (a)\nt_b on t (b)\n");
+    assert_eq!(
+        session.stdout,
+        "t_a on t USING HASH (a)\nt_b on t USING HASH (b)\n"
+    );
     let session = run(&dir, ".schema strict\n");
     assert_eq!(
         session.stdout,
@@ -896,7 +901,7 @@ fn indexes_are_created_listed_and_dropped() {
     session.assert_ok();
     assert_eq!(session.errors(), 1, "{}", session.stdout);
     session.assert_contains("Index 'whatever' created on t.b\n");
-    session.assert_contains("a_b_c on a_b (c)\na_b_c_2 on a (b_c)\nwhatever on t (b)\n");
+    session.assert_contains("a_b_c on a_b (c)\na_b_c_2 on a (b_c)\nwhatever on t USING HASH (b)\n");
     assert!(
         session.stdout.ends_with("Index 'whatever' dropped\n"),
         "{}",

@@ -197,7 +197,9 @@ pub fn sealed(data: &[u8]) -> Vec<u8> {
     out[0..8].copy_from_slice(MAGIC);
     out[8..12].copy_from_slice(&2u32.to_le_bytes());
     out[12..14].copy_from_slice(&(PAGE_SIZE as u16).to_le_bytes());
-    out[14..16].copy_from_slice(&0u16.to_le_bytes());
+    // The one flag there is: whether the leaves have short cells.
+    out[14] &= 2;
+    out[15] = 0;
     out[16..20].copy_from_slice(&total_pages.to_le_bytes());
     let catalog_root = u32::from_le_bytes(out[24..28].try_into().unwrap());
     if catalog_root == 0 || catalog_root >= total_pages {

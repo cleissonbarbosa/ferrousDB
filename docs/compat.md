@@ -8,14 +8,14 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Kind | Statements | What it means |
 |---|---:|---|
-| Same | 607 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
+| Same | 632 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
 | Other names | 12 | The same values, under other column names. SQLite promises names only for columns with `AS`. |
 | Not supported | 38 | SQLite runs it; FerrousDB refuses it as something it does not support. |
 | Stricter | 58 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
 | Different | 37 | Both run it, and the rows, the count or the tables after it differ. |
 | Looser | 7 | FerrousDB runs what SQLite refuses. |
 | Crashed | 0 | FerrousDB panicked. |
-| **All** | **759** | |
+| **All** | **784** | |
 
 | Refusals (SQLite ran) | Total | With hint | Coverage |
 |---|---:|---:|---:|
@@ -27,7 +27,7 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 |---|---:|---:|---:|
 | [Tables and columns](#tables-and-columns) | 72 | 53 | 19 |
 | [Values and types](#values-and-types) | 30 | 12 | 18 |
-| [Constraints](#constraints) | 69 | 60 | 9 |
+| [Constraints](#constraints) | 94 | 85 | 9 |
 | [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 50 | 47 | 3 |
 | [SELECT](#select) | 63 | 57 | 6 |
 | [Joins](#joins) | 25 | 21 | 4 |
@@ -150,6 +150,10 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | ON DELETE CASCADE | Same | 6 | 0 |
 | ON DELETE SET NULL | Same | 6 | 0 |
 | ON UPDATE CASCADE | Same | 6 | 0 |
+| ON UPDATE CASCADE of keys that take the place of others | Same | 6 | 0 |
+| ON UPDATE CASCADE through other tables | Same | 9 | 0 |
+| ON UPDATE CASCADE in a table that points to itself | Same | 4 | 0 |
+| ON UPDATE SET NULL | Same | 6 | 0 |
 | FOREIGN KEY of several columns | Partial | 1 | 1 |
 | Foreign keys as SQLite has them unless asked | Not supported | 2 | 2 |
 | Generated columns | Partial | 6 | 2 |
@@ -160,11 +164,11 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | [64](../compat/cases/03-constraints.sql#L64) | `CREATE TABLE t (a INTEGER UNIQUE ON CONFLICT IGNORE);` | `ran` | **Not supported** `Parse error: sql parser error: Expected: ',' or ')' after column definition, found: ON at Line: 1, Column: 34` |
 | [65](../compat/cases/03-constraints.sql#L65) | `INSERT INTO t VALUES (1);` | `ran, 1 row changed` | **Stricter**, after one above `Table 't' not found` |
 | [66](../compat/cases/03-constraints.sql#L66) | `INSERT INTO t VALUES (1);` | `ran, 0 rows changed` | **Stricter**, after one above `Table 't' not found` |
-| [110](../compat/cases/03-constraints.sql#L110) | `CREATE TABLE child (a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES parent (a, b));` | `ran` | **Not supported** `Parse error: FOREIGN KEY (a, b) over several columns is not supported` |
-| [114](../compat/cases/03-constraints.sql#L114) | `PRAGMA foreign_keys = OFF;` | `ran` | **Not supported** `Parse error: PRAGMA foreign_keys = OFF, as foreign keys are always enforced, is not supported` |
-| [118](../compat/cases/03-constraints.sql#L118) | `INSERT INTO child VALUES (9);` | `ran, 1 row changed` | **Stricter**, after one above `Constraint violation: FOREIGN KEY constraint failed: parent references parent.id`<br>*SQLite checks foreign keys only after PRAGMA foreign_keys = ON.* |
-| [130](../compat/cases/03-constraints.sql#L130) | `CREATE TABLE doubled (a INTEGER, b INTEGER AS (a * 2));` | `ran` | **Not supported** `Parse error: AS (a * 2) on column b is not supported: write STORED or VIRTUAL after the expression`<br>*SQLite makes it VIRTUAL.* |
-| [132](../compat/cases/03-constraints.sql#L132) | `CREATE TABLE labels (net REAL, label TEXT AS ('net ' \|\| net) VIRTUAL);` | `ran` | **Stricter**, after one above `Parse error: \|\| takes TEXT, and net is REAL`<br>*SQLite writes the number as text.* |
+| [147](../compat/cases/03-constraints.sql#L147) | `CREATE TABLE child (a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES parent (a, b));` | `ran` | **Not supported** `Parse error: FOREIGN KEY (a, b) over several columns is not supported` |
+| [151](../compat/cases/03-constraints.sql#L151) | `PRAGMA foreign_keys = OFF;` | `ran` | **Not supported** `Parse error: PRAGMA foreign_keys = OFF, as foreign keys are always enforced, is not supported` |
+| [155](../compat/cases/03-constraints.sql#L155) | `INSERT INTO child VALUES (9);` | `ran, 1 row changed` | **Stricter**, after one above `Constraint violation: FOREIGN KEY constraint failed: parent references parent.id`<br>*SQLite checks foreign keys only after PRAGMA foreign_keys = ON.* |
+| [167](../compat/cases/03-constraints.sql#L167) | `CREATE TABLE doubled (a INTEGER, b INTEGER AS (a * 2));` | `ran` | **Not supported** `Parse error: AS (a * 2) on column b is not supported: write STORED or VIRTUAL after the expression`<br>*SQLite makes it VIRTUAL.* |
+| [169](../compat/cases/03-constraints.sql#L169) | `CREATE TABLE labels (net REAL, label TEXT AS ('net ' \|\| net) VIRTUAL);` | `ran` | **Stricter**, after one above `Parse error: \|\| takes TEXT, and net is REAL`<br>*SQLite writes the number as text.* |
 
 ## INSERT, UPDATE and DELETE
 

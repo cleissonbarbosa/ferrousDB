@@ -1,11 +1,13 @@
 //! `ferrous-compat`: FerrousDB next to SQLite, from the command line.
 
-use std::{collections::BTreeMap, env, fs, path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    collections::BTreeMap, env, fs, path::PathBuf, process::ExitCode, thread, time::Duration,
+};
 
 use ferrous_compat::{
     agent_eval, bench,
     compare::{Kind, Pair},
-    import, random, split,
+    import, random, slt, split,
 };
 
 const USAGE: &str = "\
@@ -32,6 +34,13 @@ Usage:
       difference once, cut down to the fewest statements that show it.
       --show prints every statement, and how the two compare. Build with
       --release for long runs.
+  ferrous-compat sqllogictest [--sqlite] [--jobs N] [--limit SECONDS] [--show] PATH...
+      Runs the .test files of PATH, files or directories, in FerrousDB and
+      counts what gave the answer that the file says, and why the rest did
+      not. compat/tools/sqllogictest.sh gets the files. --sqlite runs them in
+      SQLite, to check the runner. N files are run at a time (as many as the
+      machine has processors), a record is stopped after SECONDS (10), and
+      --show prints every failure. Build with --release.
 
 Exit status: 0 when everything is the same, 1 when something is not, 2 when
 the work could not be done.";
@@ -51,6 +60,8 @@ fn main() -> ExitCode {
             Ok(true)
         }
         ["random", rest @ ..] => random(rest),
+        ["sqllogictest", rest @ ..] => sqllogictest(rest),
+        [slt::run::WORKER, rest @ ..] => slt::run::work(rest).map(|()| true),
         ["help" | "-h" | "--help"] => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -252,4 +263,59 @@ fn random(arguments: &[&str]) -> Result<bool, String> {
         println!("  {count:>4}  {print}");
     }
     Ok(kinds.is_empty())
+}
+
+fn sqllogictest(arguments: &[&str]) -> Result<bool, String> {
+    let mut options = slt::run::Options {
+        engine: slt::Engine::Ferrous,
+        jobs: thread::available_parallelism().map_or(1, usize::from),
+        limit: Duration::from_secs(10),
+    };
+    let mut show = false;
+    let mut paths = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let mut number = || {
+            let value = arguments.next().and_then(|text| text.parse::<u32>().ok());
+            value
+                .filter(|number| *number > 0)
+                .ok_or_else(|| format!("{argument} needs a number, at least 1\n\n{USAGE}"))
+        };
+        match *argument {
+            "--sqlite" => options.engine = slt::Engine::Sqlite,
+            "--show" => show = true,
+            "--jobs" => options.jobs = number()? as usize,
+            "--limit" => options.limit = Duration::from_secs(number()?.into()),
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option {flag}\n\n{USAGE}"))
+            }
+            path => paths.push(PathBuf::from(path)),
+        }
+    }
+    if paths.is_empty() {
+        return Err(format!(
+            "sqllogictest needs a file or a directory\n\n{USAGE}"
+        ));
+    }
+    if cfg!(debug_assertions) {
+        eprintln!("ferrous-compat: built without --release, so more records are too slow");
+    }
+    let report = slt::run::run(&paths, &options, |file, failed, done, files| {
+        if show {
+            for (record, failure) in failed {
+                println!(
+                    "{file}:{}: {}: {}",
+                    record.line,
+                    failure.kind.label(),
+                    failure.reason
+                );
+                println!("    {}", slt::report::one_line(&record.sql));
+            }
+        }
+        if done % 25 == 0 || done == files {
+            eprintln!("{done} of {files} files");
+        }
+    })?;
+    print!("{report}");
+    Ok(report.is_clean())
 }

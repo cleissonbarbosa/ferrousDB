@@ -20,3 +20,9 @@ ferrous_db = { path = ".." }
 # `bundled` builds SQLite from its source, so every machine compares with the
 # same version, whatever the system has.
 rusqlite = { version = "0.43", features = ["bundled"] }
+
+# As the shell is built for a release, so that the benchmark times what is
+# published.
+[profile.release]
+codegen-units = 1
+lto = "fat"
