@@ -885,10 +885,14 @@ impl Connection {
         self.audited(sql, refused, move |conn| conn.run_command(command))
     }
 
+    pub(super) fn audit_enabled(&self) -> bool {
+        self.audit_actor.is_some()
+    }
+
     /// Whether running `command` is recorded in the audit log: when the
     /// audit is on, it changes the database, and it is not a preview.
     pub(crate) fn audits(&self, command: &SQLCommand) -> bool {
-        self.audit_actor.is_some() && !self.capture_events && is_mutating_command(command)
+        self.audit_enabled() && !self.capture_events && is_mutating_command(command)
     }
 
     /// Records the statement `sql`, which [`Connection::audits`], in the

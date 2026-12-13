@@ -44,6 +44,9 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Fixed
 
+- SQLite imports now reuse prepared inserts for groups of up to 32 rows in the
+  shell, Rust API and `ferrous-compat`. Failed groups are retried one row at a
+  time so valid rows are kept and refusals are reported individually.
 - `CREATE VIEW` accepts CTEs, derived tables and scalar or correlated subqueries. It
   validates output types and dependencies against the schema, including empty tables. ([#10])
 - New reads see commits from other processes even while earlier local snapshots are active.

@@ -248,6 +248,9 @@ fn refusal(db: &mut FerrousConn, sql: &str) -> Option<String> {
 /// Copies every row of table `name`, but its generated columns, which
 /// FerrousDB computes itself.
 fn copy_rows(sqlite: &Connection, db: &mut FerrousConn, name: &str) -> Copied {
+    const BATCH_ROWS: usize = 32;
+    const BATCH_BYTES: usize = 1024 * 1024;
+
     let mut copied = Copied::default();
     let mut refused: BTreeMap<String, u64> = BTreeMap::new();
     let columns = match stored_columns(sqlite, name) {
@@ -263,21 +266,65 @@ fn copy_rows(sqlite: &Connection, db: &mut FerrousConn, name: &str) -> Copied {
     let list: Vec<String> = columns.iter().map(|column| quote(column)).collect();
     let list = list.join(", ");
     let select = format!("SELECT {list} FROM {}", quote(name));
-    let marks = vec!["?"; columns.len()].join(", ");
-    let insert = format!("INSERT INTO {} ({list}) VALUES ({marks})", quote(name));
-
-    let read = sqlite.prepare(&select).and_then(|mut statement| {
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let values = (0..columns.len()).map(|index| param(row.get_ref_unwrap(index)));
-            copied.total += 1;
-            match db.execute_with(&insert, values.collect::<Vec<_>>()) {
+    let prefix = format!("INSERT INTO {} ({list}) VALUES", quote(name));
+    let tuple = format!("({})", vec!["?"; columns.len()].join(", "));
+    let insert = format!("{prefix} {tuple}");
+    // A self-reference must not be satisfied by a later row in the batch.
+    let can_batch = db.table_schema(name).ok().flatten().is_some_and(|schema| {
+        !schema
+            .foreign_keys()
+            .iter()
+            .any(|(_, fk)| fk.table.eq_ignore_ascii_case(&schema.name))
+    });
+    let mut batch = None;
+    let mut flush = |values: &mut Vec<Param>, bytes: usize| {
+        if can_batch && bytes <= BATCH_BYTES && values.len() == BATCH_ROWS * columns.len() {
+            let prepared = batch.get_or_insert_with(|| {
+                let tuples = vec![tuple.as_str(); BATCH_ROWS].join(", ");
+                db.prepare(&format!("{prefix} {tuples}"))
+            });
+            if let Ok(stmt) = prepared {
+                if stmt.execute_on(db, values.iter().cloned()).is_ok() {
+                    copied.copied += BATCH_ROWS as u64;
+                    values.clear();
+                    return;
+                }
+            }
+        }
+        // The statement savepoint has undone any partial writes. Retry
+        // individually so each refused row keeps its own error and count.
+        let mut pending = values.drain(..);
+        while pending.len() > 0 {
+            // Consume the full row even if binding rejects an early parameter.
+            let row = pending.by_ref().take(columns.len()).collect::<Vec<_>>();
+            match db.execute_with(&insert, row) {
                 Ok(_) => copied.copied += 1,
                 Err(err) => *refused.entry(err.to_string()).or_default() += 1,
             }
         }
+    };
+
+    let mut values = Vec::new();
+    let mut bytes = 0;
+    let read = sqlite.prepare(&select).and_then(|mut statement| {
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            for index in 0..columns.len() {
+                let value = row.get_ref_unwrap(index);
+                if let ValueRef::Text(data) | ValueRef::Blob(data) = value {
+                    bytes += data.len();
+                }
+                values.push(param(value));
+            }
+            copied.total += 1;
+            if values.len() == BATCH_ROWS * columns.len() || bytes >= BATCH_BYTES {
+                flush(&mut values, bytes);
+                bytes = 0;
+            }
+        }
         Ok(())
     });
+    flush(&mut values, bytes);
     if let Err(err) = read {
         refused.insert(format!("SQLite could not read it: {err}"), 0);
     }

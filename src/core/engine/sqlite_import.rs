@@ -24,6 +24,8 @@ use crate::{
 };
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const BATCH_ROWS: usize = 32;
+const BATCH_BYTES: usize = 1024 * 1024;
 
 /// Structured migration report produced by [`Connection::import_sqlite_file`]
 /// and [`Connection::import_sqlite_bytes`].
@@ -439,6 +441,15 @@ fn take_bytes<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8]
     Ok(slice)
 }
 
+fn row_params<'a>(
+    writable: &'a [(usize, &crate::ColumnSchema, bool)],
+    (rowid, raw): &'a (i64, Vec<SqliteValue>),
+) -> impl Iterator<Item = Param> + 'a {
+    writable
+        .iter()
+        .map(move |(idx, col, ipk)| sqlite_val_to_param(raw.get(*idx), col, *rowid, *ipk))
+}
+
 fn sqlite_val_to_param(
     val: Option<&SqliteValue>,
     col: &crate::ColumnSchema,
@@ -601,24 +612,54 @@ pub(crate) fn import_sqlite_bytes(
             .map(|(_, c, _)| sql_name(&c.name))
             .collect::<Vec<_>>()
             .join(", ");
-        let placeholders = vec!["?"; writable.len()].join(", ");
-        let insert_sql = format!(
-            "INSERT INTO {} ({col_list}) VALUES ({placeholders})",
-            sql_name(&item.name)
-        );
+        let prefix = format!("INSERT INTO {} ({col_list}) VALUES", sql_name(&item.name));
+        let tuple = format!("({})", vec!["?"; writable.len()].join(", "));
+        let insert_sql = format!("{prefix} {tuple}");
+        // Preserve per-row audit history and limits. A self-reference must
+        // never see a parent that comes later in the input.
+        let can_batch = rows.len() >= BATCH_ROWS
+            && !conn.audit_enabled()
+            && conn.limits().max_rows_affected.is_none()
+            && !schema
+                .foreign_keys()
+                .iter()
+                .any(|(_, fk)| fk.table.eq_ignore_ascii_case(&schema.name));
+        let batch = if can_batch {
+            let tuples = vec![tuple.as_str(); BATCH_ROWS].join(", ");
+            conn.prepare(&format!("{prefix} {tuples}")).ok()
+        } else {
+            None
+        };
 
         let mut table_err_samples: HashSet<String> = HashSet::new();
         conn.begin()?;
-        for (rowid, raw_vals) in rows {
-            let params: Vec<Param> = writable
-                .iter()
-                .map(|(col_idx, col, is_ipk)| {
-                    sqlite_val_to_param(raw_vals.get(*col_idx), col, rowid, *is_ipk)
-                })
-                .collect();
-            match conn.execute_with(&insert_sql, params) {
-                Ok(_) => report.rows_copied += 1,
-                Err(err) => {
+        let mut rows = rows.into_iter();
+        while rows.len() > 0 {
+            let group: Vec<_> = rows.by_ref().take(BATCH_ROWS).collect();
+            if let Some(stmt) = batch.as_ref().filter(|_| group.len() == BATCH_ROWS) {
+                // Avoid copying a whole batch of large blobs into parameters.
+                let bytes: usize = group
+                    .iter()
+                    .flat_map(|(_, row)| row)
+                    .map(|v| match v {
+                        SqliteValue::Text(s) => s.len(),
+                        SqliteValue::Blob(b) => b.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                if bytes <= BATCH_BYTES {
+                    let values = group.iter().flat_map(|row| row_params(&writable, row));
+                    if stmt.execute_on(conn, values).is_ok() {
+                        report.rows_copied += BATCH_ROWS as u64;
+                        continue;
+                    }
+                }
+            }
+            // Failed statements roll back atomically. Replay in input order
+            // to retain the original row ids, errors and successful inserts.
+            for row in &group {
+                if let Err(err) = conn.execute_with(&insert_sql, row_params(&writable, row)) {
+                    let rowid = row.0;
                     report.rows_failed += 1;
                     let msg = err.to_string();
                     if table_err_samples.len() < 3 && table_err_samples.insert(msg.clone()) {
@@ -626,6 +667,8 @@ pub(crate) fn import_sqlite_bytes(
                             .warnings
                             .push(format!("table '{}' row {rowid}: {msg}", item.name));
                     }
+                } else {
+                    report.rows_copied += 1;
                 }
             }
         }
