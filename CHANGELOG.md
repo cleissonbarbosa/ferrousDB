@@ -61,6 +61,11 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Added
 
+- `UPDATE` and `DELETE` accept subqueries in their `WHERE`, as in `DELETE FROM n WHERE alert_id IN
+  (SELECT id FROM a WHERE kind = 'old')`: after `IN`, in `EXISTS`, and as one value, also when
+  they read the row that is changed. So do the filter of a table in the desktop app and the
+  conditions given to `FerrousDB::update`, `delete_from` and `get_page_where`. The rows are
+  chosen before any is changed. In `SET` and in triggers a subquery is still refused. ([#17])
 - `Connection::branch_connection` opens an inactive branch independently while the live database
   stays on its current branch. It supports encrypted and read-only connections. ([#12])
 - `AsyncDatabase::connect` and `connect_with_limits` give an `AsyncConnection`: one connection,
@@ -121,6 +126,19 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Fixed
 
+- **The text of a parameter could be read as SQL.** In a query with `WITH`, `UNION`, a subquery
+  or a query in `FROM`, also in an `INSERT ... SELECT`, and in any `UPDATE ... FROM`, a text with
+  a backslash before a quote ended there, and the rest of it was run as part of the statement:
+  with `x\' OR 1=1 --`, `UPDATE t SET a = 1 FROM o WHERE t.name = ?` changed every row. Whoever
+  gives such statements texts that come from outside should update. Two quotes together in a
+  text, `a''b`, became one in the same places.
+- `FETCH`, `FOR UPDATE` and the other clauses that a `SELECT` refuses were left out without a
+  word in a subquery of `WHERE`, `HAVING` or the items of a `SELECT`. They are refused there too.
+- An `UPDATE ... FROM` with parameters failed with a type mismatch when it was prepared, or
+  wrote other bytes in a `BLOB` column.
+- `rowid` was 1 in every row of a `SELECT` with a subquery that is run once for each row.
+- A `WHERE` of thousands of conditions beside a subquery overflowed the stack, which ended the
+  program.
 - On Windows, while a transaction was open nobody else could read the database: any page that
   was not in memory failed with `The process cannot access the file because another process has
   locked a portion of the file` (os error 33). Others read what was last committed, as on the
@@ -239,6 +257,7 @@ All notable changes to FerrousDB are documented in this file.
 [#11]: https://github.com/cleissonbarbosa/ferrousDB/issues/11
 [#12]: https://github.com/cleissonbarbosa/ferrousDB/issues/12
 [#13]: https://github.com/cleissonbarbosa/ferrousDB/issues/13
+[#17]: https://github.com/cleissonbarbosa/ferrousDB/issues/17
 
 ## 0.1.0 — 2026-12-06
 

@@ -35,11 +35,24 @@ fn system_now() -> SystemTime {
 
 /// Starts a statement, or a part of the one that is being run.
 pub(crate) fn start() -> Running {
+    start_at(None)
+}
+
+/// As [`start`], for a part that runs in a thread of its own: at the `moment`
+/// of the statement, if one is being run.
+pub(crate) fn start_at(moment: Option<SystemTime>) -> Running {
     let outermost = MOMENT.get().is_none();
     if outermost {
-        MOMENT.set(Some(system_now()));
+        MOMENT.set(Some(moment.unwrap_or_else(system_now)));
     }
     Running { outermost }
+}
+
+/// The moment of the statement that this thread is running, if it is running
+/// one, for a part of it that runs in another.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn moment() -> Option<SystemTime> {
+    MOMENT.get()
 }
 
 impl Drop for Running {

@@ -601,7 +601,12 @@ fn hint_for_parse(detail: &str, sql: Option<&str>) -> Option<String> {
     }
     if detail.contains("Subqueries are not supported") {
         return Some(
-            "A subquery is read in a SELECT: among its items, in WHERE and HAVING (alone, after IN and after EXISTS) and in FROM. It is not read in ON, GROUP BY or ORDER BY, nor in UPDATE, DELETE, CHECK, generated columns and indexes. In a SELECT, give its value a name in a WITH or in a subquery in FROM and use the name; elsewhere, run the SELECT first and pass the value.".to_string(),
+            "A subquery is read in a SELECT, among its items, in WHERE and HAVING (alone, after IN and after EXISTS) and in FROM, and in the WHERE of UPDATE and DELETE. It is not read in ON, GROUP BY or ORDER BY, nor in SET, CHECK, triggers, generated columns and indexes. In a SELECT, give its value a name in a WITH or in a subquery in FROM and use the name; in SET, take the value from another table with UPDATE t SET a = s.a FROM s WHERE s.id = t.id; elsewhere, run the SELECT first and pass the value.".to_string(),
+        );
+    }
+    if detail.contains("A subquery in a trigger is not supported") {
+        return Some(
+            "Compare with the values of NEW and OLD, as in WHERE id = OLD.id. To delete or let go of the rows of a child table, use REFERENCES parent (id) ON DELETE CASCADE or SET NULL.".to_string(),
         );
     }
     if detail.contains("WITH has two tables named") {

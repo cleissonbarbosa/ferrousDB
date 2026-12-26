@@ -25,6 +25,7 @@ use ferrous_storage::{
 };
 
 use crate::core::{
+    advanced_sql::condition::{self as subqueries, Chosen},
     alter::Alteration,
     cdc::{CdcEvent, CdcHub, CdcSubscription},
     clock,
@@ -4995,6 +4996,21 @@ fn execute_extended_paged<R: PageReader + Sync>(
     let stored = StoredTables { reader, catalog };
     let schema = materialize_schema_only(catalog);
     crate::core::advanced_sql::execute_advanced_sql_stored(schema, &stored, read, sql)
+}
+
+/// The rows of a table that the `WHERE` of an `UPDATE` or a `DELETE` is true
+/// for, if it has subqueries.
+pub(crate) fn choose_rows_paged<R: PageReader + Sync>(
+    reader: &R,
+    catalog: &CatalogState,
+    table: &TableMeta,
+    condition: &str,
+) -> Result<Chosen, FerrousDBError> {
+    let mut read = referenced_tables_in_sql(catalog, condition);
+    read.insert(table.name.clone());
+    let stored = StoredTables { reader, catalog };
+    let schema = materialize_schema_only(catalog);
+    subqueries::choose_stored(schema, &stored, read, table.shell(), condition)
 }
 
 /// The tables of `catalog` as `reader` has them.

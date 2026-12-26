@@ -461,9 +461,9 @@ the items of a `SELECT`, in `WHERE`, `ON`, `GROUP BY`, `HAVING`, `ORDER BY` and 
   in a `CHECK`, in a generated column nor in an index, which have to be the same whenever they are
   looked at.
 - Refused: other functions (`Unknown function SOUNDEX`), functions in `FROM` such as
-  `json_each`, `a::type`, `TRY_CAST` and `^`. [Window functions](#window-functions) and
-  [subqueries](#subqueries) are for a `SELECT`, and are refused in `UPDATE`, `DELETE`, `CHECK`,
-  generated columns and indexes.
+  `json_each`, `a::type`, `TRY_CAST` and `^`. [Window functions](#window-functions) are for a
+  `SELECT`. [Subqueries](#subqueries) are for a `SELECT` and for the `WHERE` of an `UPDATE` or a
+  `DELETE`, and are refused in `SET`, `CHECK`, triggers, generated columns and indexes.
 
 ```sql
 CREATE TABLE cart (id INT PRIMARY KEY, item TEXT, price REAL, n INT);
@@ -784,8 +784,8 @@ Conditions are used by `SELECT`, `UPDATE`, `DELETE` and by `CHECK`.
   `(a < b) IS NULL`: `a < b < c` is refused.
 - Refused: `IS TRUE`, `IS FALSE`, `SIMILAR TO`, `RLIKE`, `REGEXP`, `ANY` and `ALL`
   (`Unsupported condition ... use =, !=, <, ...`). `EXISTS`, `IN (SELECT ...)` and the other
-  [subqueries](#subqueries) are for the `WHERE` and the `HAVING` of a `SELECT`, and are refused
-  in `UPDATE`, `DELETE` and `CHECK`.
+  [subqueries](#subqueries) are for the `WHERE` of a `SELECT`, an `UPDATE` or a `DELETE` and for
+  `HAVING`, and are refused in `ON` and `CHECK`.
 
 ```sql
 CREATE TABLE goods (id INT PRIMARY KEY, name TEXT, price REAL, stock INT, CHECK (price >= 0 AND name NOT LIKE ' %'));
@@ -1173,7 +1173,8 @@ Error: Parse error: Every row of VALUES needs as many values as the first, which
 
 ## Subqueries
 
-A subquery is a query in parentheses inside a `SELECT`.
+A subquery is a query in parentheses inside a `SELECT`, or in the `WHERE` of an `UPDATE` or a
+`DELETE`.
 
 ```text
 (query)                       one value: one column, and one row at most
@@ -1184,8 +1185,11 @@ FROM (query) [[AS] alias]     a table, also after JOIN
 
 - It is read among the items of a `SELECT`, in its `WHERE`, in its `HAVING` and in its `FROM`.
   In `ON`, `GROUP BY` and `ORDER BY` it is refused, `Subqueries are not supported, as in (SELECT 1)`:
-  give its value a name in a `WITH` or in a subquery in `FROM`. It is refused in `UPDATE`,
-  `DELETE`, `CHECK`, generated columns and indexes too.
+  give its value a name in a `WITH` or in a subquery in `FROM`. It is refused in the `SET` of an
+  `UPDATE`, where [`UPDATE ... FROM`](#statements) takes a value from another table, and in `CHECK`,
+  triggers, generated columns and indexes too.
+- In the `WHERE` of an `UPDATE` or a `DELETE` it reads what there was before the statement
+  changed any row, also in the table that is changed.
 - One that is a value is `NULL` when it has no row, and fails when it has more than one,
   `Scalar subquery returned more than one row`, or more than one column,
   `Scalar subquery must return exactly 1 column`.
@@ -1269,6 +1273,28 @@ Rio  |        1
 Sao  |        1
 (2 rows)
 Error: Parse error: Subqueries are not supported, as in (SELECT 1)
+```
+
+In an `UPDATE` and a `DELETE`:
+
+```sql
+DELETE FROM visits WHERE sale NOT IN (SELECT id FROM sales);
+UPDATE visits SET minutes = 0 WHERE sale IN (SELECT id FROM sales WHERE city = 'Rio');
+DELETE FROM visits WHERE EXISTS (SELECT 1 FROM visits v WHERE v.sale = visits.sale AND v.id < visits.id);
+SELECT * FROM visits;
+UPDATE visits SET minutes = (SELECT MAX(id) FROM sales);
+```
+
+```text
+1 row(s) deleted from table 'visits'
+2 row(s) updated in table 'visits'
+1 row(s) deleted from table 'visits'
+id | sale | minutes
+---+------+--------
+ 1 |    1 |       0
+ 3 |    3 |      20
+(2 rows)
+Error: Parse error: Subqueries are not supported, as in (SELECT MAX(id) FROM sales)
 ```
 
 ## Window functions
@@ -2178,8 +2204,9 @@ Error: Parse error: A BEFORE trigger is not supported
   a key, and then takes a time that grows with the square of the rows: 1.0 s for 10,000 of
   10,000 rows without an index and 0.2 s with one, in a test.
 - Refused: `BEFORE`, `INSTEAD OF`, `FOR EACH STATEMENT`, several events, `TEMPORARY`,
-  `OR REPLACE`, `SELECT` (and so `RAISE`) in the body, and parameters. A trigger is refused
-  whole: the statements between its `BEGIN` and its `END;` are not run by themselves.
+  `OR REPLACE`, `SELECT` (and so `RAISE`) in the body, [subqueries](#subqueries) and
+  parameters. A trigger is refused whole: the statements between its `BEGIN` and its `END;` are
+  not run by themselves.
 
 ## Views
 

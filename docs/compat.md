@@ -8,14 +8,14 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Kind | Statements | What it means |
 |---|---:|---|
-| Same | 632 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
+| Same | 645 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
 | Other names | 12 | The same values, under other column names. SQLite promises names only for columns with `AS`. |
 | Not supported | 38 | SQLite runs it; FerrousDB refuses it as something it does not support. |
 | Stricter | 58 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
 | Different | 37 | Both run it, and the rows, the count or the tables after it differ. |
 | Looser | 7 | FerrousDB runs what SQLite refuses. |
 | Crashed | 0 | FerrousDB panicked. |
-| **All** | **784** | |
+| **All** | **797** | |
 
 | Refusals (SQLite ran) | Total | With hint | Coverage |
 |---|---:|---:|---:|
@@ -28,7 +28,7 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | [Tables and columns](#tables-and-columns) | 72 | 53 | 19 |
 | [Values and types](#values-and-types) | 30 | 12 | 18 |
 | [Constraints](#constraints) | 94 | 85 | 9 |
-| [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 50 | 47 | 3 |
+| [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 63 | 60 | 3 |
 | [SELECT](#select) | 63 | 57 | 6 |
 | [Joins](#joins) | 25 | 21 | 4 |
 | [Subqueries, WITH and compound SELECT](#subqueries-with-and-compound-select) | 32 | 30 | 2 |
@@ -187,8 +187,11 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | RETURNING | Same | 3 | 0 |
 | UPDATE | Same | 4 | 0 |
 | UPDATE ... FROM | Same | 2 | 0 |
-| UPDATE with a subquery | Not supported | 0 | 2 |
+| UPDATE with a subquery in SET | Not supported | 0 | 2 |
+| UPDATE with a subquery in WHERE | Same | 4 | 0 |
 | DELETE | Same | 5 | 0 |
+| DELETE with a subquery in WHERE | Same | 6 | 0 |
+| DELETE of the rows that repeat, by rowid | Same | 3 | 0 |
 
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|

@@ -11,8 +11,10 @@ use std::{
 use ferrous_storage::{PageReader, RowId};
 
 use crate::core::{
+    advanced_sql::condition::{self as subqueries, Chosen},
     condition::Condition,
     constraints::references_to,
+    database::choose_rows_paged,
     db::{fitted, fitted_row},
     defaults::Defaults,
     edits::{EditError, EditedRow, RowEdits},
@@ -282,7 +284,7 @@ fn row_with_its_key<R: PageReader>(
 
 /// Finds all rows of `table_name` satisfying `condition` (or all rows if `None`),
 /// using `IndexBTree` lookup whenever possible.
-pub(crate) fn paged_matching_rows<R: PageReader>(
+pub(crate) fn paged_matching_rows<R: PageReader + Sync>(
     reader: &R,
     catalog: &CatalogState,
     table_name: &str,
@@ -295,7 +297,18 @@ pub(crate) fn paged_matching_rows<R: PageReader>(
     let Some(cond_text) = condition else {
         return table_scan_all(reader, table);
     };
-    let filter = Condition::parse(table.shell().as_ref(), cond_text)?;
+    let filter = match Condition::parse(table.shell().as_ref(), cond_text) {
+        Err(_) if subqueries::has_subquery(cond_text) => {
+            match choose_rows_paged(reader, catalog, table, cond_text)? {
+                Chosen::Where(filter) => filter,
+                Chosen::Rows(ids) => {
+                    let rows = ids.into_iter().map(|id| table_get_row(reader, table, id));
+                    return rows.filter_map(Result::transpose).collect();
+                }
+            }
+        }
+        read => read?,
+    };
     if let Some(row) = row_with_its_key(reader, table, &filter)? {
         let matches = filter.matches(&row)?;
         return Ok(Vec::from_iter(matches.then_some(row)));
