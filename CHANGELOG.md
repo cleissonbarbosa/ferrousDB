@@ -238,6 +238,16 @@ All notable changes to FerrousDB are documented in this file.
   A branch made from another branch, merged into `main`, left out what the other had done. A
   merge now starts from the snapshot of the nearest branch that both come from, and a branch that
   is deleted leaves its snapshot to those that were made from it.
+- **A merge could lose rows of branches that were made in the same millisecond**, as a program
+  can make them, or with a clock that was set back in between. It took the later of two
+  snapshots for the earlier one, so a row added between the two was deleted, or left out, and no
+  conflict was told. Branches are now in an order that the clock does not give, kept in
+  `<db>.branches/<name>.meta.json`. Those made by earlier versions have only their times, and
+  are still in the order of them.
+- A merge could lose rows in the same way, whatever the times, after the branch that others were
+  made from was deleted and another one took its name. What is not of the new one is now told
+  from it by when its snapshot was taken, and not by when the branch was made. Where no snapshot
+  in common is left, the merge is refused.
 - What a trigger did on the branch was done again by the merge, for each row that it brought.
 - A merge into a branch where a column was dropped put the values of the others one column over,
   and a table that the active branch had dropped took the changes of its rows on the other with
