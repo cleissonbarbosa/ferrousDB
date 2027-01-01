@@ -61,6 +61,10 @@ pub(crate) type Bounds = (Bound<DataType>, Bound<DataType>);
 /// Rows that a range may have in any table, however few rows that has.
 const FEW_ROWS: usize = 32;
 
+/// How many rows are tested in the time that a value is looked for in an
+/// index.
+const ROWS_PER_VALUE: usize = 8;
+
 /// The rows of a table that an index found for a `WHERE`.
 pub(crate) struct Found<'i> {
     pub(crate) index: &'i Index,
@@ -112,7 +116,7 @@ pub(crate) fn found<'i>(
     }
     let mut best: Option<Found<'i>> = None;
     let fewer = |best: &Option<Found>| best.as_ref().map_or(usize::MAX, |one| one.places.len());
-    for (column, values) in equalities(table, filter) {
+    for (column, values) in equalities(table, table.rows.len(), filter) {
         let Some(index) = index_of(table, indexes, column, false) else {
             continue;
         };
@@ -191,9 +195,20 @@ pub(crate) fn index_of<'i>(
 
 /// The parts of `filter` that say which values a column of `table` is one of,
 /// with where the column is and the values as its index keeps them.
-pub(crate) fn equalities(table: &Table, filter: &Condition) -> Vec<(usize, Vec<DataType>)> {
+///
+/// One with many values for the `rows` that the table has is left out: looking
+/// for each in an index takes longer than testing every row.
+pub(crate) fn equalities(
+    table: &Table,
+    rows: usize,
+    filter: &Condition,
+) -> Vec<(usize, Vec<DataType>)> {
+    let most = (rows / ROWS_PER_VALUE).max(FEW_ROWS);
     let parts = filter.parts().into_iter();
     let parts = parts.filter_map(|part| {
+        if part.sought() > most {
+            return None;
+        }
         let (column, values) = part.one_of()?;
         let (at, kind) = column_of(table, column)?;
         let values = values.into_iter().map(|value| key_of(kind, value));

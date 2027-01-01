@@ -21,16 +21,22 @@ use sqlparser::ast::{
     WindowType,
 };
 
+pub(crate) mod condition;
+mod exists;
 mod tables;
+pub(crate) mod written;
 
 use self::tables::Tables;
 use crate::core::{
     aggregate::is_aggregate,
+    clock,
     db::FerrousDB,
     error_handling::FerrousDBError,
+    list::Given,
     parser::limits,
     query::{refuse, ResultSet, Select},
-    row::{DataType, Real},
+    row::{DataType, Real, ROW_ID},
+    scalar::Scalar,
     table::{ColumnSchema, Table},
 };
 
@@ -379,9 +385,13 @@ fn validate_set_expr(body: &SetExpr, depth: usize) -> Result<(), FerrousDBError>
                         AstSelectItem::UnnamedExpr(e)
                         | AstSelectItem::ExprWithAlias { expr: e, .. } => {
                             validate_expr_windows(e)?;
+                            validate_subqueries_in(e, depth)?;
                         }
                         _ => {}
                     }
+                }
+                for condition in sel.selection.iter().chain(&sel.having) {
+                    validate_subqueries_in(condition, depth)?;
                 }
                 for twj in &sel.from {
                     validate_table_factor(&twj.relation, depth)?;
@@ -406,7 +416,12 @@ fn validate_set_expr(body: &SetExpr, depth: usize) -> Result<(), FerrousDBError>
                 stack.push(right);
                 stack.push(left);
             }
-            SetExpr::Values(values) => validate_values(values)?,
+            SetExpr::Values(values) => {
+                validate_values(values)?;
+                for value in values.rows.iter().flatten() {
+                    validate_subqueries_in(value, depth)?;
+                }
+            }
             _ => {
                 return Err(FerrousDBError::ParseError(
                     "Unsupported query body".to_string(),
@@ -415,6 +430,33 @@ fn validate_set_expr(body: &SetExpr, depth: usize) -> Result<(), FerrousDBError>
         }
     }
     Ok(())
+}
+
+/// Validates the subqueries of an expression in a query at `depth`. One that
+/// is run has no clause that is not looked at.
+fn validate_subqueries_in(expr: &Expr, depth: usize) -> Result<(), FerrousDBError> {
+    let mut subqueries = subqueries_in(expr).into_iter();
+    subqueries.try_for_each(|subquery| validate_query_depth(subquery, depth + 1))
+}
+
+/// The subqueries of an expression, but for those inside one of them, in no
+/// order. What is inside a kind of expression that the engine does not compute
+/// is not looked at: it is refused whole.
+fn subqueries_in(expr: &Expr) -> Vec<&Query> {
+    let mut found = Vec::new();
+    // A chain of operators is as deep as it is long.
+    let mut left = vec![expr];
+    while let Some(expr) = left.pop() {
+        match expr {
+            Expr::Subquery(subquery) | Expr::Exists { subquery, .. } => found.push(&**subquery),
+            Expr::InSubquery { expr, subquery, .. } => {
+                found.push(&**subquery);
+                left.push(expr);
+            }
+            _ => left.extend(inside(expr).unwrap_or_default()),
+        }
+    }
+    found
 }
 
 /// VALUES where a query can be: in a WITH, in FROM, or beside a UNION.
@@ -636,10 +678,10 @@ fn validate_table_factor(tf: &TableFactor, depth: usize) -> Result<(), FerrousDB
     }
 }
 
-/// Executes an advanced SQL query string against an in-memory [`FerrousDB`] snapshot.
+/// Runs an extended query on a database that is in memory.
 pub(crate) fn execute_advanced_sql(db: &FerrousDB, sql: &str) -> Result<ResultSet, FerrousDBError> {
     on_a_deep_stack(sql, || {
-        execute_advanced_sql_inner(Tables::copied(db), sql).map(|found| found.result)
+        execute_advanced_sql_inner(Tables::lent(db), sql).map(|found| found.result)
     })
 }
 
@@ -663,9 +705,15 @@ pub(crate) fn describe_view_query(
     })
 }
 
-/// The tables of a database that is kept in pages, for a query that reads
-/// them only where it has to.
+/// The tables of a database, for a query that reads them only where it has to:
+/// of one that is kept in pages, or of one that is in memory and lent.
 pub(crate) trait Stored: Sync {
+    /// The columns of the table of this name, if there is one.
+    fn columns(&self, name: &str) -> Option<&[ColumnSchema]>;
+
+    /// How many rows that table has.
+    fn rows(&self, name: &str) -> Option<usize>;
+
     /// The table of this name with all its rows and without the indexes of
     /// its keys, or `None` if the database has no such table.
     fn table(&self, name: &str) -> Result<Option<Table>, FerrousDBError>;
@@ -680,6 +728,37 @@ pub(crate) trait Stored: Sync {
     /// The same, where it is read from the pages by reading its tables
     /// whole, a row at a time, without a copy of them being made.
     fn select_whole(&self, select: &Select) -> Option<ResultSet>;
+}
+
+/// Its rows are in memory: what a part of the query reads of the database
+/// alone is read there, with its indexes.
+impl Stored for FerrousDB {
+    fn columns(&self, name: &str) -> Option<&[ColumnSchema]> {
+        self.tables.get(name).map(|table| table.schema.as_slice())
+    }
+
+    fn rows(&self, name: &str) -> Option<usize> {
+        self.tables.get(name).map(|table| table.rows.len())
+    }
+
+    fn table(&self, name: &str) -> Result<Option<Table>, FerrousDBError> {
+        Ok(self.tables.get(name).map(|table| {
+            let mut copy = Table::new(table.name.clone(), table.schema.clone());
+            copy.constraints.clone_from(&table.constraints);
+            copy.rows.clone_from(&table.rows);
+            copy.next_id = table.next_id;
+            copy.is_view = table.is_view;
+            copy
+        }))
+    }
+
+    fn select_part(&self, select: &Select) -> Option<ResultSet> {
+        self.select(select).ok()
+    }
+
+    fn select_whole(&self, _: &Select) -> Option<ResultSet> {
+        None
+    }
 }
 
 /// As [`execute_advanced_sql`], on a database that is kept in pages.
@@ -700,17 +779,23 @@ pub(crate) fn execute_advanced_sql_stored(
     })
 }
 
-/// Runs a query on a stack that fits the tree of a long one.
+/// Runs a query on a stack that fits the tree of a long one, at the moment of
+/// the statement that it is a part of.
 fn on_a_deep_stack<T: Send>(
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] sql: &str,
     run: impl FnOnce() -> Result<T, FerrousDBError> + Send,
 ) -> Result<T, FerrousDBError> {
     #[cfg(not(target_arch = "wasm32"))]
     if sql.len() > 128 {
+        let stack_bytes = limits::stack_bytes(sql)?.max(16 * 1024 * 1024);
+        let moment = clock::moment();
         return std::thread::scope(|s| {
             std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .spawn_scoped(s, run)
+                .stack_size(stack_bytes)
+                .spawn_scoped(s, move || {
+                    let _running = clock::start_at(moment);
+                    run()
+                })
                 .map_err(FerrousDBError::IoError)?
                 .join()
                 .unwrap_or_else(|_| {
@@ -723,303 +808,22 @@ fn on_a_deep_stack<T: Send>(
     run()
 }
 
-/// Rewrites bound parameter tokens (`TripleSingleQuotedString` and synthetic
-/// `Placeholder` values for `NULL`/`TRUE`/`FALSE`) into standard SQL AST values
-/// so stringifying an advanced query never emits unescaped triple quotes or
-/// breaks out of string literals.
-pub(crate) fn normalize_bound_values_in_query(query: &mut Query) {
-    if let Some(with) = &mut query.with {
-        for cte in &mut with.cte_tables {
-            normalize_bound_values_in_query(&mut cte.query);
-        }
-    }
-    normalize_bound_values_in_set_expr(&mut query.body);
-    if let Some(order_by) = &mut query.order_by {
-        for ob in &mut order_by.exprs {
-            normalize_bound_values_in_expr(&mut ob.expr);
-        }
-    }
-    if let Some(limit) = &mut query.limit {
-        normalize_bound_values_in_expr(limit);
-    }
-    if let Some(offset) = &mut query.offset {
-        normalize_bound_values_in_expr(&mut offset.value);
-    }
-}
-
-fn normalize_bound_values_in_set_expr(body: &mut SetExpr) {
-    match body {
-        SetExpr::Select(sel) => {
-            for item in &mut sel.projection {
-                match item {
-                    AstSelectItem::UnnamedExpr(e)
-                    | AstSelectItem::ExprWithAlias { expr: e, .. } => {
-                        normalize_bound_values_in_expr(e);
-                    }
-                    _ => {}
-                }
-            }
-            for twj in &mut sel.from {
-                normalize_bound_values_in_table_factor(&mut twj.relation);
-                for j in &mut twj.joins {
-                    normalize_bound_values_in_table_factor(&mut j.relation);
-                    match &mut j.join_operator {
-                        JoinOperator::Inner(JoinConstraint::On(e))
-                        | JoinOperator::LeftOuter(JoinConstraint::On(e))
-                        | JoinOperator::RightOuter(JoinConstraint::On(e))
-                        | JoinOperator::FullOuter(JoinConstraint::On(e)) => {
-                            normalize_bound_values_in_expr(e);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if let Some(w) = &mut sel.selection {
-                normalize_bound_values_in_expr(w);
-            }
-            if let ast::GroupByExpr::Expressions(exprs, _) = &mut sel.group_by {
-                for e in exprs {
-                    normalize_bound_values_in_expr(e);
-                }
-            }
-            if let Some(h) = &mut sel.having {
-                normalize_bound_values_in_expr(h);
-            }
-            if let Some(q) = &mut sel.qualify {
-                normalize_bound_values_in_expr(q);
-            }
-        }
-        SetExpr::Query(q) => normalize_bound_values_in_query(q),
-        SetExpr::SetOperation { left, right, .. } => {
-            normalize_bound_values_in_set_expr(left);
-            normalize_bound_values_in_set_expr(right);
-        }
-        SetExpr::Values(vals) => {
-            for row in &mut vals.rows {
-                for e in row {
-                    normalize_bound_values_in_expr(e);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn normalize_bound_values_in_table_factor(tf: &mut TableFactor) {
-    match tf {
-        TableFactor::Derived { subquery, .. } => normalize_bound_values_in_query(subquery),
-        TableFactor::NestedJoin {
-            table_with_joins, ..
-        } => {
-            normalize_bound_values_in_table_factor(&mut table_with_joins.relation);
-            for j in &mut table_with_joins.joins {
-                normalize_bound_values_in_table_factor(&mut j.relation);
-                match &mut j.join_operator {
-                    JoinOperator::Inner(JoinConstraint::On(e))
-                    | JoinOperator::LeftOuter(JoinConstraint::On(e))
-                    | JoinOperator::RightOuter(JoinConstraint::On(e))
-                    | JoinOperator::FullOuter(JoinConstraint::On(e)) => {
-                        normalize_bound_values_in_expr(e);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn normalize_bound_values_in_expr(expr: &mut Expr) {
-    match expr {
-        Expr::Value(val) => match val {
-            Value::TripleSingleQuotedString(s) => {
-                let text = std::mem::take(s);
-                *val = Value::SingleQuotedString(text);
-            }
-            Value::Placeholder(name) => match name.as_str() {
-                "NULL" => *val = Value::Null,
-                "TRUE" => *val = Value::Boolean(true),
-                "FALSE" => *val = Value::Boolean(false),
-                _ => {}
-            },
-            _ => {}
-        },
-        Expr::BinaryOp { left, right, .. }
-        | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right) => {
-            normalize_bound_values_in_expr(left);
-            normalize_bound_values_in_expr(right);
-        }
-        Expr::UnaryOp { expr: e, .. }
-        | Expr::Nested(e)
-        | Expr::Cast { expr: e, .. }
-        | Expr::IsNull(e)
-        | Expr::IsNotNull(e)
-        | Expr::IsTrue(e)
-        | Expr::IsNotTrue(e)
-        | Expr::IsFalse(e)
-        | Expr::IsNotFalse(e)
-        | Expr::Collate { expr: e, .. }
-        | Expr::Extract { expr: e, .. }
-        | Expr::JsonAccess { value: e, .. } => normalize_bound_values_in_expr(e),
-        Expr::Between {
-            expr: e, low, high, ..
-        } => {
-            normalize_bound_values_in_expr(e);
-            normalize_bound_values_in_expr(low);
-            normalize_bound_values_in_expr(high);
-        }
-        Expr::InList { expr: e, list, .. } => {
-            normalize_bound_values_in_expr(e);
-            for item in list {
-                normalize_bound_values_in_expr(item);
-            }
-        }
-        Expr::InSubquery {
-            expr: e, subquery, ..
-        } => {
-            normalize_bound_values_in_expr(e);
-            normalize_bound_values_in_query(subquery);
-        }
-        Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {
-            normalize_bound_values_in_query(q);
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(op) = operand {
-                normalize_bound_values_in_expr(op);
-            }
-            for c in conditions {
-                normalize_bound_values_in_expr(c);
-            }
-            for r in results {
-                normalize_bound_values_in_expr(r);
-            }
-            if let Some(er) = else_result {
-                normalize_bound_values_in_expr(er);
-            }
-        }
-        Expr::Like {
-            expr: e, pattern, ..
-        }
-        | Expr::ILike {
-            expr: e, pattern, ..
-        }
-        | Expr::SimilarTo {
-            expr: e, pattern, ..
-        } => {
-            normalize_bound_values_in_expr(e);
-            normalize_bound_values_in_expr(pattern);
-        }
-        Expr::Function(f) => {
-            if let FunctionArguments::List(list) = &mut f.args {
-                for arg in &mut list.args {
-                    match arg {
-                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
-                        | FunctionArg::Named {
-                            arg: FunctionArgExpr::Expr(e),
-                            ..
-                        } => normalize_bound_values_in_expr(e),
-                        _ => {}
-                    }
-                }
-            }
-            if let Some(filter) = &mut f.filter {
-                normalize_bound_values_in_expr(filter);
-            }
-            if let Some(WindowType::WindowSpec(spec)) = &mut f.over {
-                for p in &mut spec.partition_by {
-                    normalize_bound_values_in_expr(p);
-                }
-                for ob in &mut spec.order_by {
-                    normalize_bound_values_in_expr(&mut ob.expr);
-                }
-                if let Some(frame) = &mut spec.window_frame {
-                    if let WindowFrameBound::Preceding(Some(e))
-                    | WindowFrameBound::Following(Some(e)) = &mut frame.start_bound
-                    {
-                        normalize_bound_values_in_expr(e);
-                    }
-                    if let Some(
-                        WindowFrameBound::Preceding(Some(e)) | WindowFrameBound::Following(Some(e)),
-                    ) = &mut frame.end_bound
-                    {
-                        normalize_bound_values_in_expr(e);
-                    }
-                }
-            }
-        }
-        Expr::Trim {
-            expr: e,
-            trim_what,
-            trim_characters,
-            ..
-        } => {
-            normalize_bound_values_in_expr(e);
-            if let Some(w) = trim_what {
-                normalize_bound_values_in_expr(w);
-            }
-            if let Some(chars) = trim_characters {
-                for c in chars {
-                    normalize_bound_values_in_expr(c);
-                }
-            }
-        }
-        Expr::Substring {
-            expr: e,
-            substring_from,
-            substring_for,
-            ..
-        } => {
-            normalize_bound_values_in_expr(e);
-            if let Some(from) = substring_from {
-                normalize_bound_values_in_expr(from);
-            }
-            if let Some(for_) = substring_for {
-                normalize_bound_values_in_expr(for_);
-            }
-        }
-        Expr::Position { expr: e, r#in } => {
-            normalize_bound_values_in_expr(e);
-            normalize_bound_values_in_expr(r#in);
-        }
-        Expr::Tuple(items) => {
-            for item in items {
-                normalize_bound_values_in_expr(item);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn execute_advanced_sql_inner<'s>(
     tables: Tables<'s>,
     sql: &str,
 ) -> Result<Evaluated, FerrousDBError> {
-    let mut stmts = limits::parse_within_limits(sql, |parser| {
+    let stmts = limits::parse_within_limits(sql, |parser| {
         parser
             .parse_statements()
             .map_err(|e| FerrousDBError::ParseError(e.to_string()))
     })?;
-    let [Statement::Query(query)] = stmts.as_mut_slice() else {
+    let [Statement::Query(query)] = stmts.as_slice() else {
         return Err(FerrousDBError::ParseError(
             "Expected a single SELECT query".to_string(),
         ));
     };
-    normalize_bound_values_in_query(query);
     validate_query(query)?;
-    let mut ctx = EvalCtx {
-        tables,
-        temp_seq: 0,
-        depth: 0,
-        max_recursive_steps: MAX_RECURSIVE_STEPS,
-        run_once: true,
-        rows_one_by_one: 0,
-    };
+    let mut ctx = EvalCtx::new(tables);
     let mut found = ctx.eval_query(query)?;
     found.dependencies = ctx.tables.take_dependencies();
     Ok(found)
@@ -1088,6 +892,19 @@ struct EvalCtx<'s> {
     /// For how many rows of an outer table correlated subqueries were run one
     /// by one, which a test counts.
     rows_one_by_one: usize,
+}
+
+impl<'s> EvalCtx<'s> {
+    fn new(tables: Tables<'s>) -> Self {
+        EvalCtx {
+            tables,
+            temp_seq: 0,
+            depth: 0,
+            max_recursive_steps: MAX_RECURSIVE_STEPS,
+            run_once: true,
+            rows_one_by_one: 0,
+        }
+    }
 }
 
 impl EvalCtx<'_> {
@@ -1381,6 +1198,7 @@ impl EvalCtx<'_> {
         outer_query: &Query,
     ) -> Result<Evaluated, FerrousDBError> {
         let mut sel = sel.clone();
+        let mut given = Vec::new();
 
         // 1. Materialize derived tables (`FROM (SELECT ...)`) into temp tables.
         for twj in &mut sel.from {
@@ -1399,7 +1217,20 @@ impl EvalCtx<'_> {
             && sel.having.is_none()
             && has_correlated_subquery(&sel)
         {
-            return self.eval_correlated_select(&sel, outer_query);
+            if let (Some(condition), TableFactor::Table { name, .. }, Some(qualifier)) = (
+                &mut sel.selection,
+                &sel.from[0].relation,
+                table_factor_qual(&sel.from[0].relation),
+            ) {
+                let table = name.0.last().map_or("", |name| &name.value);
+                self.exists_as_lists(condition, table, &qualifier, &mut given);
+            }
+            if has_correlated_subquery(&sel) {
+                return match rows_come_first(&sel, outer_query) {
+                    true => self.eval_on_rows_where(sel, outer_query),
+                    false => self.eval_correlated_select(&sel, outer_query),
+                };
+            }
         }
         // Elsewhere, a subquery knows nothing of the row around it.
         if let Some(qualifier) = row_read_by_subquery(&sel) {
@@ -1412,10 +1243,10 @@ impl EvalCtx<'_> {
         // 2. Rewrite uncorrelated subqueries (`EXISTS`, `IN (SELECT ...)`, scalar `(SELECT ...)`)
         //    in WHERE, HAVING, and projection.
         if let Some(w) = &mut sel.selection {
-            self.rewrite_subqueries_in_expr(w)?;
+            self.rewrite_subqueries_in_expr(w, Some(&mut given))?;
         }
         if let Some(h) = &mut sel.having {
-            self.rewrite_subqueries_in_expr(h)?;
+            self.rewrite_subqueries_in_expr(h, Some(&mut given))?;
         }
         for item in &mut sel.projection {
             self.rewrite_projection(item)?;
@@ -1449,7 +1280,7 @@ impl EvalCtx<'_> {
             settings: None,
             format_clause: None,
         };
-        let parsed = Select::from_ast(&plain_q)?;
+        let parsed = Select::from_ast(&plain_q).map_err(|err| Given::told(&given, err))?;
         self.tables.evaluate(&parsed)
     }
 
@@ -1458,7 +1289,7 @@ impl EvalCtx<'_> {
             AstSelectItem::UnnamedExpr(expr) => {
                 let name =
                     (self.tables.view_mode() && expr_has_advanced(expr)).then(|| expr.to_string());
-                self.rewrite_subqueries_in_expr(expr)?;
+                self.rewrite_subqueries_in_expr(expr, None)?;
                 if let Some(name) = name {
                     *item = AstSelectItem::ExprWithAlias {
                         expr: expr.clone(),
@@ -1466,7 +1297,9 @@ impl EvalCtx<'_> {
                     };
                 }
             }
-            AstSelectItem::ExprWithAlias { expr, .. } => self.rewrite_subqueries_in_expr(expr)?,
+            AstSelectItem::ExprWithAlias { expr, .. } => {
+                self.rewrite_subqueries_in_expr(expr, None)?;
+            }
             _ => {}
         }
         Ok(())
@@ -1501,7 +1334,15 @@ impl EvalCtx<'_> {
         Ok(())
     }
 
-    fn rewrite_subqueries_in_expr(&mut self, expr: &mut Expr) -> Result<(), FerrousDBError> {
+    /// Runs the subqueries of an expression, and puts what they give in their
+    /// place. The values of an `IN` are kept in `given`, if there is one, with
+    /// their mark in the expression, which is then read only while they are
+    /// there. Without, they are written in it.
+    fn rewrite_subqueries_in_expr(
+        &mut self,
+        expr: &mut Expr,
+        mut given: Option<&mut Vec<Given>>,
+    ) -> Result<(), FerrousDBError> {
         match expr {
             Expr::Exists { subquery, negated } => {
                 let rs = self.eval_query(subquery)?;
@@ -1517,7 +1358,7 @@ impl EvalCtx<'_> {
                 subquery,
                 negated,
             } => {
-                self.rewrite_subqueries_in_expr(lhs)?;
+                self.rewrite_subqueries_in_expr(lhs, given.as_deref_mut())?;
                 let rs = self.eval_query(subquery)?;
                 if rs.columns.len() != 1 {
                     return Err(FerrousDBError::ParseError(
@@ -1534,12 +1375,13 @@ impl EvalCtx<'_> {
                     // SQL: `x IN ()` is FALSE; `x NOT IN ()` is TRUE.
                     *expr = Expr::Value(Value::Boolean(*negated));
                 } else {
-                    let list: Vec<Expr> = rs
-                        .result
-                        .rows
-                        .into_iter()
-                        .map(|mut r| datum_to_ast_expr(r.pop().flatten()))
-                        .collect();
+                    let values = rs.result.rows.into_iter().map(|mut r| r.pop().flatten());
+                    // The columns of a view are called what is written.
+                    let given = given.filter(|_| !self.tables.view_mode());
+                    let list = match given {
+                        Some(given) => vec![give(values, given)],
+                        None => values.map(datum_to_ast_expr).collect(),
+                    };
                     *expr = Expr::InList {
                         expr: lhs.clone(),
                         list,
@@ -1572,79 +1414,11 @@ impl EvalCtx<'_> {
                     None => typed_null(kind),
                 };
             }
-            Expr::BinaryOp { left, right, .. }
-            | Expr::IsDistinctFrom(left, right)
-            | Expr::IsNotDistinctFrom(left, right) => {
-                self.rewrite_subqueries_in_expr(left)?;
-                self.rewrite_subqueries_in_expr(right)?;
-            }
-            Expr::UnaryOp { expr: e, .. }
-            | Expr::Nested(e)
-            | Expr::Cast { expr: e, .. }
-            | Expr::IsNull(e)
-            | Expr::IsNotNull(e)
-            | Expr::IsTrue(e)
-            | Expr::IsNotTrue(e)
-            | Expr::IsFalse(e)
-            | Expr::IsNotFalse(e) => {
-                self.rewrite_subqueries_in_expr(e)?;
-            }
-            Expr::Between {
-                expr: e, low, high, ..
-            } => {
-                self.rewrite_subqueries_in_expr(e)?;
-                self.rewrite_subqueries_in_expr(low)?;
-                self.rewrite_subqueries_in_expr(high)?;
-            }
-            Expr::InList { expr: e, list, .. } => {
-                self.rewrite_subqueries_in_expr(e)?;
-                for item in list {
-                    self.rewrite_subqueries_in_expr(item)?;
+            _ => {
+                for one in inside_mut(expr).unwrap_or_default() {
+                    self.rewrite_subqueries_in_expr(one, given.as_deref_mut())?;
                 }
             }
-            Expr::Case {
-                operand,
-                conditions,
-                results,
-                else_result,
-            } => {
-                if let Some(op) = operand {
-                    self.rewrite_subqueries_in_expr(op)?;
-                }
-                for c in conditions {
-                    self.rewrite_subqueries_in_expr(c)?;
-                }
-                for r in results {
-                    self.rewrite_subqueries_in_expr(r)?;
-                }
-                if let Some(el) = else_result {
-                    self.rewrite_subqueries_in_expr(el)?;
-                }
-            }
-            Expr::Function(f) => {
-                if let FunctionArguments::List(list) = &mut f.args {
-                    for arg in &mut list.args {
-                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
-                        | FunctionArg::Named {
-                            arg: FunctionArgExpr::Expr(e),
-                            ..
-                        } = arg
-                        {
-                            self.rewrite_subqueries_in_expr(e)?;
-                        }
-                    }
-                }
-            }
-            Expr::Like {
-                expr: e, pattern, ..
-            }
-            | Expr::ILike {
-                expr: e, pattern, ..
-            } => {
-                self.rewrite_subqueries_in_expr(e)?;
-                self.rewrite_subqueries_in_expr(pattern)?;
-            }
-            _ => {}
         }
         Ok(())
     }
@@ -2231,6 +2005,16 @@ fn rewrite_qualified_cols(expr: &mut Expr, qual_map: &[(String, String, String)]
         }
         _ => {}
     }
+}
+
+/// Keeps values in `given` as a list, and gives the only item of the `IN` that
+/// is read with it.
+fn give(values: impl Iterator<Item = Option<DataType>>, given: &mut Vec<Given>) -> Expr {
+    let list = values.map(|value| value.map_or(Scalar::Null, Scalar::Value));
+    let list = Given::new(list.collect());
+    let mark = Expr::Value(Value::HexStringLiteral(list.digits()));
+    given.push(list);
+    mark
 }
 
 fn datum_to_ast_expr(v: Option<DataType>) -> Expr {
@@ -3603,71 +3387,8 @@ fn expr_has_correlated_subquery(expr: &Expr, outer_qual: &str) -> bool {
             expr_has_correlated_subquery(expr, outer_qual)
                 || query_references_qualifier(subquery, outer_qual)
         }
-        Expr::BinaryOp { left, right, .. }
-        | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right) => {
-            expr_has_correlated_subquery(left, outer_qual)
-                || expr_has_correlated_subquery(right, outer_qual)
-        }
-        Expr::UnaryOp { expr: e, .. }
-        | Expr::Nested(e)
-        | Expr::Cast { expr: e, .. }
-        | Expr::IsNull(e)
-        | Expr::IsNotNull(e)
-        | Expr::IsTrue(e)
-        | Expr::IsNotTrue(e)
-        | Expr::IsFalse(e)
-        | Expr::IsNotFalse(e) => expr_has_correlated_subquery(e, outer_qual),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_has_correlated_subquery(expr, outer_qual)
-                || expr_has_correlated_subquery(low, outer_qual)
-                || expr_has_correlated_subquery(high, outer_qual)
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_has_correlated_subquery(expr, outer_qual)
-                || list
-                    .iter()
-                    .any(|e| expr_has_correlated_subquery(e, outer_qual))
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_deref()
-                .is_some_and(|e| expr_has_correlated_subquery(e, outer_qual))
-                || conditions
-                    .iter()
-                    .any(|e| expr_has_correlated_subquery(e, outer_qual))
-                || results
-                    .iter()
-                    .any(|e| expr_has_correlated_subquery(e, outer_qual))
-                || else_result
-                    .as_deref()
-                    .is_some_and(|e| expr_has_correlated_subquery(e, outer_qual))
-        }
-        Expr::Function(f) => {
-            if let FunctionArguments::List(list) = &f.args {
-                for arg in &list.args {
-                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
-                    | FunctionArg::Named {
-                        arg: FunctionArgExpr::Expr(e),
-                        ..
-                    } = arg
-                    {
-                        if expr_has_correlated_subquery(e, outer_qual) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            false
-        }
-        _ => false,
+        _ => (inside(expr).unwrap_or_default().into_iter())
+            .any(|one| expr_has_correlated_subquery(one, outer_qual)),
     }
 }
 
@@ -3761,34 +3482,6 @@ fn table_factor_qual(tf: &TableFactor) -> Option<String> {
 fn expr_references_qual(expr: &Expr, outer_qual: &str) -> bool {
     match expr {
         Expr::CompoundIdentifier(parts) if parts.len() == 2 => parts[0].value == outer_qual,
-        Expr::BinaryOp { left, right, .. }
-        | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right) => {
-            expr_references_qual(left, outer_qual) || expr_references_qual(right, outer_qual)
-        }
-        Expr::UnaryOp { expr: e, .. }
-        | Expr::Nested(e)
-        | Expr::Cast { expr: e, .. }
-        | Expr::IsNull(e)
-        | Expr::IsNotNull(e)
-        | Expr::IsTrue(e)
-        | Expr::IsNotTrue(e)
-        | Expr::IsFalse(e)
-        | Expr::IsNotFalse(e) => expr_references_qual(e, outer_qual),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_references_qual(expr, outer_qual)
-                || expr_references_qual(low, outer_qual)
-                || expr_references_qual(high, outer_qual)
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_references_qual(expr, outer_qual)
-                || list.iter().any(|e| expr_references_qual(e, outer_qual))
-        }
-        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
-            expr_references_qual(expr, outer_qual) || expr_references_qual(pattern, outer_qual)
-        }
         Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => {
             query_references_qualifier(subquery, outer_qual)
         }
@@ -3796,41 +3489,8 @@ fn expr_references_qual(expr: &Expr, outer_qual: &str) -> bool {
             expr_references_qual(expr, outer_qual)
                 || query_references_qualifier(subquery, outer_qual)
         }
-        Expr::Function(f) => {
-            if let FunctionArguments::List(list) = &f.args {
-                for arg in &list.args {
-                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
-                    | FunctionArg::Named {
-                        arg: FunctionArgExpr::Expr(e),
-                        ..
-                    } = arg
-                    {
-                        if expr_references_qual(e, outer_qual) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            false
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_deref()
-                .is_some_and(|e| expr_references_qual(e, outer_qual))
-                || conditions
-                    .iter()
-                    .any(|e| expr_references_qual(e, outer_qual))
-                || results.iter().any(|e| expr_references_qual(e, outer_qual))
-                || else_result
-                    .as_deref()
-                    .is_some_and(|e| expr_references_qual(e, outer_qual))
-        }
-        _ => false,
+        _ => (inside(expr).unwrap_or_default().into_iter())
+            .any(|one| expr_references_qual(one, outer_qual)),
     }
 }
 
@@ -3870,43 +3530,6 @@ fn subst_outer_in_expr(expr: &mut Expr, outer_qual: &str, row_map: &HashMap<Stri
                 *expr = val.clone();
             }
         }
-        Expr::BinaryOp { left, right, .. }
-        | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right) => {
-            subst_outer_in_expr(left, outer_qual, row_map);
-            subst_outer_in_expr(right, outer_qual, row_map);
-        }
-        Expr::UnaryOp { expr: e, .. }
-        | Expr::Nested(e)
-        | Expr::Cast { expr: e, .. }
-        | Expr::IsNull(e)
-        | Expr::IsNotNull(e)
-        | Expr::IsTrue(e)
-        | Expr::IsNotTrue(e)
-        | Expr::IsFalse(e)
-        | Expr::IsNotFalse(e) => subst_outer_in_expr(e, outer_qual, row_map),
-        Expr::Between {
-            expr: e, low, high, ..
-        } => {
-            subst_outer_in_expr(e, outer_qual, row_map);
-            subst_outer_in_expr(low, outer_qual, row_map);
-            subst_outer_in_expr(high, outer_qual, row_map);
-        }
-        Expr::InList { expr: e, list, .. } => {
-            subst_outer_in_expr(e, outer_qual, row_map);
-            for item in list {
-                subst_outer_in_expr(item, outer_qual, row_map);
-            }
-        }
-        Expr::Like {
-            expr: e, pattern, ..
-        }
-        | Expr::ILike {
-            expr: e, pattern, ..
-        } => {
-            subst_outer_in_expr(e, outer_qual, row_map);
-            subst_outer_in_expr(pattern, outer_qual, row_map);
-        }
         Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => {
             subst_outer_in_query(subquery, outer_qual, row_map);
         }
@@ -3916,40 +3539,11 @@ fn subst_outer_in_expr(expr: &mut Expr, outer_qual: &str, row_map: &HashMap<Stri
             subst_outer_in_expr(e, outer_qual, row_map);
             subst_outer_in_query(subquery, outer_qual, row_map);
         }
-        Expr::Function(f) => {
-            if let FunctionArguments::List(list) = &mut f.args {
-                for arg in &mut list.args {
-                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
-                    | FunctionArg::Named {
-                        arg: FunctionArgExpr::Expr(e),
-                        ..
-                    } = arg
-                    {
-                        subst_outer_in_expr(e, outer_qual, row_map);
-                    }
-                }
+        _ => {
+            for one in inside_mut(expr).unwrap_or_default() {
+                subst_outer_in_expr(one, outer_qual, row_map);
             }
         }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(op) = operand {
-                subst_outer_in_expr(op, outer_qual, row_map);
-            }
-            for c in conditions {
-                subst_outer_in_expr(c, outer_qual, row_map);
-            }
-            for r in results {
-                subst_outer_in_expr(r, outer_qual, row_map);
-            }
-            if let Some(el) = else_result {
-                subst_outer_in_expr(el, outer_qual, row_map);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -3971,7 +3565,15 @@ impl EvalCtx<'_> {
             None
         };
         let schema_only = self.tables.schema_only();
+        // The rows of a table keep their ids, which its `rowid` is.
+        let mut ids: Option<Vec<i64>> = None;
         let outer_rs = if let Some(tbl) = self.tables.table(&outer_table)?.or(view_table.as_ref()) {
+            if !tbl.is_view {
+                ids = Some(match schema_only {
+                    true => Vec::new(),
+                    false => tbl.rows.iter().map(|row| row.id).collect(),
+                });
+            }
             ResultSet {
                 columns: tbl.schema.iter().map(|c| c.name.clone()).collect(),
                 rows: if schema_only {
@@ -4012,22 +3614,34 @@ impl EvalCtx<'_> {
                     .collect()
             };
 
+        // A table made of its rows has those ids, or none, as a view has none.
+        let table_of_rows = |name: &str, schema: Vec<ColumnSchema>| {
+            let mut table = Table::new(name.to_string(), schema);
+            table.is_view = ids.is_none();
+            table
+        };
+        let has_row_id = ids.is_some() && !outer_rs.columns.iter().any(|name| name == ROW_ID);
+
         let mut kinds = Vec::new();
         if self.tables.view_mode() {
-            let nulls = schema
+            let mut nulls: HashMap<String, Expr> = schema
                 .iter()
                 .map(|col| {
                     let kind = crate::core::table::canonical_type(&col.data_type);
                     (col.name.clone(), typed_null(kind))
                 })
                 .collect();
+            if has_row_id {
+                nulls.insert(ROW_ID.to_string(), typed_null(Some("INTEGER")));
+            }
             let only = self.tables.replace_schema_only(true);
             self.tables.put(
                 single_row_table.clone(),
-                Table::new(single_row_table.clone(), schema.clone()),
+                table_of_rows(&single_row_table, schema.clone()),
             );
+            let mut given = Vec::new();
             let result = self
-                .lower_correlated_row(sel, &outer_qual, &single_row_table, &nulls)
+                .lower_correlated_row(sel, &outer_qual, &single_row_table, &nulls, &mut given)
                 .and_then(|select| self.tables.evaluate(&select));
             self.tables.take(&single_row_table);
             self.tables.replace_schema_only(only);
@@ -4071,7 +3685,7 @@ impl EvalCtx<'_> {
         // is then no row left to run them for.
         let mut left: &[Vec<Option<DataType>>] = &outer_rs.rows;
         let once = match self.run_once {
-            true => self.eval_decorrelated(sel, &outer_qual, &outer_rs, &schema),
+            true => self.eval_decorrelated(sel, &outer_qual, &outer_rs, ids.as_deref(), &schema),
             false => None,
         };
         if let Some((columns, rows)) = once {
@@ -4080,16 +3694,45 @@ impl EvalCtx<'_> {
             left = &[];
         }
 
-        for row_vals in left {
+        // Of each row alone it would give an aggregate of that row.
+        let mut computed = sel.projection.iter();
+        if !left.is_empty()
+            && computed.any(|item| match item {
+                AstSelectItem::UnnamedExpr(expr) | AstSelectItem::ExprWithAlias { expr, .. } => {
+                    contains_aggregate(expr)
+                }
+                _ => false,
+            })
+        {
+            return Err(FerrousDBError::ParseError(format!(
+                "A subquery that reads the row of {outer_qual} around it is not computed beside or \
+                 inside an aggregate, unless all it says of the row is what columns of its own are \
+                 equal to"
+            )));
+        }
+
+        for (at, row_vals) in left.iter().enumerate() {
             self.rows_one_by_one += 1;
+            let id = ids.as_ref().map(|ids| ids[at]);
             let mut row_map = HashMap::new();
             for (cname, val) in outer_rs.columns.iter().zip(row_vals.iter()) {
                 row_map.insert(cname.clone(), datum_to_ast_expr(val.clone()));
             }
+            if let Some(id) = id.filter(|_| has_row_id) {
+                let id = datum_to_ast_expr(Some(DataType::Integer(id)));
+                row_map.insert(ROW_ID.to_string(), id);
+            }
 
-            let parsed =
-                self.lower_correlated_row(sel, &outer_qual, &single_row_table, &row_map)?;
-            let mut tmp_tbl = Table::new(single_row_table.clone(), schema.clone());
+            let mut given = Vec::new();
+            let parsed = self.lower_correlated_row(
+                sel,
+                &outer_qual,
+                &single_row_table,
+                &row_map,
+                &mut given,
+            )?;
+            let mut tmp_tbl = table_of_rows(&single_row_table, schema.clone());
+            tmp_tbl.next_id = id.unwrap_or(tmp_tbl.next_id);
             tmp_tbl.add_row(row_vals.clone())?;
             self.tables.put(single_row_table.clone(), tmp_tbl);
 
@@ -4143,12 +3786,60 @@ impl EvalCtx<'_> {
         Ok(Evaluated::typed(out, kinds))
     }
 
+    /// Computes a SELECT whose `WHERE` has correlated subqueries on a table of
+    /// the rows that it is true for.
+    fn eval_on_rows_where(
+        &mut self,
+        mut sel: ast::Select,
+        outer_query: &Query,
+    ) -> Result<Evaluated, FerrousDBError> {
+        let of_select = single_from_target(&sel).zip(sel.selection.take());
+        let Some(((table, alias), condition)) = of_select else {
+            return Err(FerrousDBError::ParseError(
+                "Correlated subquery requires a table in FROM".to_string(),
+            ));
+        };
+        let qualifier = alias.unwrap_or_else(|| table.clone());
+        let view = match self.tables.is_view(&table) {
+            true => Some(self.tables.view_table(&table)?),
+            false => None,
+        };
+        let source = self.next_temp_name("rows");
+        let table = match view {
+            // It is computed once.
+            Some(view) => {
+                self.tables.put(source.clone(), view);
+                source.clone()
+            }
+            None => table,
+        };
+        let chosen = self.rows_where(&table, &qualifier, condition);
+        let chosen = chosen.and_then(|ids| {
+            let stored = self.tables.table(&table)?;
+            let stored = stored.ok_or_else(|| FerrousDBError::TableNotFound(table.clone()))?;
+            let mut chosen = Table::new(source.clone(), stored.schema.clone());
+            chosen.is_view = stored.is_view;
+            chosen.next_id = stored.next_id;
+            let is_chosen = |row: &&crate::core::row::Row| ids.binary_search(&row.id).is_ok();
+            chosen.rows = stored.rows.iter().filter(is_chosen).cloned().collect();
+            Ok(chosen)
+        });
+        let found = chosen.and_then(|chosen| {
+            self.tables.put(source.clone(), chosen);
+            sel.from[0].relation = condition::called(&source, &qualifier);
+            self.eval_select_block(&sel, outer_query)
+        });
+        self.tables.take(&source);
+        found
+    }
+
     fn lower_correlated_row(
         &mut self,
         sel: &ast::Select,
         outer_qual: &str,
         single_row_table: &str,
         row_map: &HashMap<String, Expr>,
+        given: &mut Vec<Given>,
     ) -> Result<Select, FerrousDBError> {
         let mut row_sel = sel.clone();
         // Point outer FROM to our 1-row temp table while keeping its alias!
@@ -4169,7 +3860,7 @@ impl EvalCtx<'_> {
         // then evaluate those subqueries!
         if let Some(w) = &mut row_sel.selection {
             subst_subqueries_outer(w, outer_qual, row_map);
-            self.rewrite_subqueries_in_expr(w)?;
+            self.rewrite_subqueries_in_expr(w, Some(given))?;
         }
         for item in &mut row_sel.projection {
             if self.tables.view_mode() {
@@ -4185,7 +3876,7 @@ impl EvalCtx<'_> {
             match item {
                 AstSelectItem::UnnamedExpr(e) | AstSelectItem::ExprWithAlias { expr: e, .. } => {
                     subst_subqueries_outer(e, outer_qual, row_map);
-                    self.rewrite_subqueries_in_expr(e)?;
+                    self.rewrite_subqueries_in_expr(e, None)?;
                 }
                 _ => {}
             }
@@ -4204,8 +3895,30 @@ impl EvalCtx<'_> {
             settings: None,
             format_clause: None,
         };
-        Select::from_ast(&plain_q)
+        Select::from_ast(&plain_q).map_err(|err| Given::told(given, err))
     }
+}
+
+/// Whether a SELECT with correlated subqueries in its `WHERE` alone gives what
+/// is not told from one row: an aggregate, or rows in the order of something.
+fn rows_come_first(sel: &ast::Select, outer_query: &Query) -> bool {
+    let mut computed = sel.projection.iter().filter_map(|item| match item {
+        AstSelectItem::UnnamedExpr(expr) | AstSelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        _ => None,
+    });
+    let of_rows = |expr: &Expr| {
+        single_from_target(sel).is_some_and(|(table, alias)| {
+            expr_has_correlated_subquery(expr, alias.as_deref().unwrap_or(&table))
+        })
+    };
+    (outer_query.order_by.is_some() || computed.clone().any(contains_aggregate))
+        && !computed.any(of_rows)
+}
+
+/// Whether there is an aggregate function in an expression.
+fn contains_aggregate(expr: &Expr) -> bool {
+    matches!(expr, Expr::Function(function) if is_aggregate_call(function))
+        || inside(expr).is_some_and(|inside| inside.into_iter().any(contains_aggregate))
 }
 
 /// The rows of a SELECT with correlated subqueries, and the names of their
@@ -4287,6 +4000,20 @@ impl ByKey {
         }
     }
 
+    /// Whether what it gives, which `EXISTS` does not compute, is what cannot
+    /// fail.
+    fn gives_without_failing(&self) -> bool {
+        self.rest.projection.iter().all(|item| match item {
+            AstSelectItem::Wildcard(_) | AstSelectItem::QualifiedWildcard(..) => true,
+            AstSelectItem::UnnamedExpr(expr) | AstSelectItem::ExprWithAlias { expr, .. } => {
+                matches!(
+                    expr,
+                    Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+                )
+            }
+        })
+    }
+
     /// The SELECT that gives, for each value that the columns compared have,
     /// that value and then `value` of the rows that have it.
     fn grouped(&self, value: Option<Expr>) -> Query {
@@ -4301,31 +4028,59 @@ impl ByKey {
         query_of(SetExpr::Select(Box::new(grouped)))
     }
 
-    /// What the columns of the outer table that are compared have in a row.
-    /// There is none where one is NULL, which is equal to nothing, and it
-    /// fails where one is not an integer: only those are known to be equal
-    /// when they are the same.
-    fn key_of_outer(&self, row: &[Option<DataType>]) -> Result<Option<Vec<i64>>, NotByKey> {
-        integers(self.keys.iter().map(|(_, of_outer)| &row[*of_outer]))
+    /// The SELECT that gives, for each row, what the columns compared have in
+    /// it and then `value`.
+    fn of_each_row(&self, value: Expr) -> Query {
+        let mut query = self.grouped(Some(value));
+        if let SetExpr::Select(select) = query.body.as_mut() {
+            select.group_by = ast::GroupByExpr::Expressions(Vec::new(), Vec::new());
+        }
+        query
+    }
+
+    /// What the columns of the outer table that are compared have in a row,
+    /// as [`KeyTypes::key`] gives it.
+    fn key_of_outer(
+        &self,
+        row: &[Option<DataType>],
+        types: &mut KeyTypes,
+    ) -> Result<Option<Vec<DataType>>, NotByKey> {
+        types.key(self.keys.iter().map(|(_, of_outer)| &row[*of_outer]))
     }
 }
 
 /// What says that a subquery cannot be run once for all the rows.
 struct NotByKey;
 
-/// The integers that values are. There is none if one of them is NULL.
-fn integers<'a>(
-    values: impl Iterator<Item = &'a Option<DataType>>,
-) -> Result<Option<Vec<i64>>, NotByKey> {
-    let mut key = Vec::new();
-    for value in values {
-        match value {
-            Some(DataType::Integer(integer)) => key.push(*integer),
-            None => return Ok(None),
-            Some(_) => return Err(NotByKey),
+/// The type that each value of the keys of both sides has, once one was seen.
+#[derive(Default)]
+struct KeyTypes(Vec<Option<std::mem::Discriminant<DataType>>>);
+
+impl KeyTypes {
+    /// The values of a key. There is none if one of them is NULL, which is
+    /// equal to nothing. It fails where they are not known to be equal only
+    /// when they are the same: where one is a real, which an integer may be
+    /// equal to, or is not of the type of those before.
+    fn key<'a>(
+        &mut self,
+        values: impl Iterator<Item = &'a Option<DataType>>,
+    ) -> Result<Option<Vec<DataType>>, NotByKey> {
+        let mut key = Vec::new();
+        for (at, value) in values.enumerate() {
+            let Some(value) = value else {
+                return Ok(None);
+            };
+            if self.0.len() <= at {
+                self.0.resize(at + 1, None);
+            }
+            let this = std::mem::discriminant(value);
+            if matches!(value, DataType::Real(_)) || *self.0[at].get_or_insert(this) != this {
+                return Err(NotByKey);
+            }
+            key.push(value.clone());
         }
+        Ok(Some(key))
     }
-    Ok(Some(key))
 }
 
 /// What a condition says with `AND` between, in the order it is written.
@@ -4403,10 +4158,11 @@ impl EvalCtx<'_> {
         sel: &ast::Select,
         qualifier: &str,
         outer: &ResultSet,
+        ids: Option<&[i64]>,
         schema: &[ColumnSchema],
     ) -> Option<Correlated> {
         let table = self.next_temp_name("corr");
-        let found = self.try_decorrelated(sel, qualifier, outer, schema, &table);
+        let found = self.try_decorrelated(sel, qualifier, outer, ids, schema, &table);
         self.tables.take(&table);
         found.ok().flatten()
     }
@@ -4416,6 +4172,7 @@ impl EvalCtx<'_> {
         sel: &ast::Select,
         qualifier: &str,
         outer: &ResultSet,
+        ids: Option<&[i64]>,
         schema: &[ColumnSchema],
         table: &str,
     ) -> Result<Option<Correlated>, FerrousDBError> {
@@ -4445,18 +4202,19 @@ impl EvalCtx<'_> {
         }
 
         // The others give the same for every row.
+        let mut given = Vec::new();
         if let Some(condition) = &mut once.selection {
-            self.rewrite_subqueries_in_expr(condition)?;
+            self.rewrite_subqueries_in_expr(condition, Some(&mut given))?;
         }
         let mut projection = Vec::with_capacity(once.projection.len());
         for item in std::mem::take(&mut once.projection) {
             match item {
                 AstSelectItem::UnnamedExpr(mut expr) => {
-                    self.rewrite_subqueries_in_expr(&mut expr)?;
+                    self.rewrite_subqueries_in_expr(&mut expr, None)?;
                     projection.push(AstSelectItem::UnnamedExpr(expr));
                 }
                 AstSelectItem::ExprWithAlias { mut expr, alias } => {
-                    self.rewrite_subqueries_in_expr(&mut expr)?;
+                    self.rewrite_subqueries_in_expr(&mut expr, None)?;
                     projection.push(AstSelectItem::ExprWithAlias { expr, alias });
                 }
                 // `*` is the columns of the outer table, and not those beside
@@ -4493,9 +4251,11 @@ impl EvalCtx<'_> {
             schema.push(ColumnSchema::new(name.clone(), kind.clone()));
         }
         let mut beside = Table::new(table.to_string(), schema);
+        beside.is_view = ids.is_none();
         for (at, row) in outer.rows.iter().enumerate() {
             let mut values = row.clone();
             values.extend(lifted.columns.iter().map(|(_, _, of)| of[at].clone()));
+            beside.next_id = ids.map_or(beside.next_id, |ids| ids[at]);
             beside.add_row(values)?;
         }
         self.tables.put(table.to_string(), beside);
@@ -4588,17 +4348,7 @@ impl EvalCtx<'_> {
         let Some(by) = ByKey::read(subquery, lifted.qualifier, &lifted.outer.columns) else {
             return Ok(None);
         };
-        // What it gives is not computed, so it has to be what cannot fail.
-        let cannot_fail = |item: &AstSelectItem| match item {
-            AstSelectItem::Wildcard(_) | AstSelectItem::QualifiedWildcard(..) => true,
-            AstSelectItem::UnnamedExpr(expr) | AstSelectItem::ExprWithAlias { expr, .. } => {
-                matches!(
-                    expr,
-                    Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_)
-                )
-            }
-        };
-        if !by.rest.projection.iter().all(cannot_fail) {
+        if !by.gives_without_failing() {
             return Ok(None);
         }
         // With no row of the outer table it is refused as it is for each row,
@@ -4611,9 +4361,10 @@ impl EvalCtx<'_> {
         {
             return Ok(None);
         }
-        let mut found: HashSet<Vec<i64>> = HashSet::new();
+        let mut types = KeyTypes::default();
+        let mut found: HashSet<Vec<DataType>> = HashSet::new();
         for row in self.eval_query(&by.grouped(None))?.result.rows {
-            match integers(row.iter()) {
+            match types.key(row.iter()) {
                 Ok(Some(key)) => found.insert(key),
                 Ok(None) => continue,
                 Err(NotByKey) => return Ok(None),
@@ -4621,7 +4372,7 @@ impl EvalCtx<'_> {
         }
         let mut values = Vec::with_capacity(lifted.outer.rows.len());
         for row in &lifted.outer.rows {
-            let exists = match by.key_of_outer(row) {
+            let exists = match by.key_of_outer(row, &mut types) {
                 Ok(Some(key)) => found.contains(&key),
                 Ok(None) => false,
                 Err(NotByKey) => return Ok(None),
@@ -4631,9 +4382,9 @@ impl EvalCtx<'_> {
         Ok(Some(values))
     }
 
-    /// What a correlated subquery that is an aggregate gives for each row of
-    /// the outer table. There is `None` if it cannot be known by running the
-    /// subquery once.
+    /// What a correlated subquery that is an aggregate, or that finds no more
+    /// than one row, gives for each row of the outer table. There is `None` if
+    /// it cannot be known by running the subquery once.
     fn value_by_key(
         &mut self,
         subquery: &Query,
@@ -4654,28 +4405,39 @@ impl EvalCtx<'_> {
         // With no row of the outer table it is refused as it is for each row.
         // An aggregate then gives one row, of no rows, which is what it gives
         // for an outer row that nothing is equal to; what is no aggregate
-        // gives none.
+        // gives none, which is NULL.
         let none = self.eval_query(&without_outer(subquery, lifted))?;
-        let [none] = none.rows.as_slice() else {
-            return Ok(None);
+        let (none, is_aggregate) = match none.rows.as_slice() {
+            [] if !contains_aggregate(&value) => (&None, false),
+            [row] => match row.as_slice() {
+                [none] => (none, true),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
         };
-        let [none] = none.as_slice() else {
-            return Ok(None);
+        let values = match is_aggregate {
+            true => by.grouped(Some(value)),
+            false => by.of_each_row(value),
         };
-        let mut found: HashMap<Vec<i64>, Option<DataType>> = HashMap::new();
-        for mut row in self.eval_query(&by.grouped(Some(value)))?.result.rows {
+        let mut types = KeyTypes::default();
+        let mut found: HashMap<Vec<DataType>, Option<DataType>> = HashMap::new();
+        for mut row in self.eval_query(&values)?.result.rows {
             let Some(value) = row.pop() else {
                 return Ok(None);
             };
-            match integers(row.iter()) {
+            let before = match types.key(row.iter()) {
                 Ok(Some(key)) => found.insert(key, value),
                 Ok(None) => continue,
                 Err(NotByKey) => return Ok(None),
             };
+            // More than one row is refused, for an outer row that has them.
+            if before.is_some() {
+                return Ok(None);
+            }
         }
         let mut values = Vec::with_capacity(lifted.outer.rows.len());
         for row in &lifted.outer.rows {
-            let key = match by.key_of_outer(row) {
+            let key = match by.key_of_outer(row, &mut types) {
                 Ok(key) => key,
                 Err(NotByKey) => return Ok(None),
             };
@@ -4710,68 +4472,11 @@ fn subst_subqueries_outer(expr: &mut Expr, outer_qual: &str, row_map: &HashMap<S
             subst_subqueries_outer(e, outer_qual, row_map);
             subst_outer_in_query(subquery, outer_qual, row_map);
         }
-        Expr::BinaryOp { left, right, .. }
-        | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right) => {
-            subst_subqueries_outer(left, outer_qual, row_map);
-            subst_subqueries_outer(right, outer_qual, row_map);
-        }
-        Expr::UnaryOp { expr: e, .. }
-        | Expr::Nested(e)
-        | Expr::Cast { expr: e, .. }
-        | Expr::IsNull(e)
-        | Expr::IsNotNull(e)
-        | Expr::IsTrue(e)
-        | Expr::IsNotTrue(e)
-        | Expr::IsFalse(e)
-        | Expr::IsNotFalse(e) => subst_subqueries_outer(e, outer_qual, row_map),
-        Expr::Between {
-            expr: e, low, high, ..
-        } => {
-            subst_subqueries_outer(e, outer_qual, row_map);
-            subst_subqueries_outer(low, outer_qual, row_map);
-            subst_subqueries_outer(high, outer_qual, row_map);
-        }
-        Expr::InList { expr: e, list, .. } => {
-            subst_subqueries_outer(e, outer_qual, row_map);
-            for item in list {
-                subst_subqueries_outer(item, outer_qual, row_map);
+        _ => {
+            for one in inside_mut(expr).unwrap_or_default() {
+                subst_subqueries_outer(one, outer_qual, row_map);
             }
         }
-        Expr::Function(f) => {
-            if let FunctionArguments::List(list) = &mut f.args {
-                for arg in &mut list.args {
-                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
-                    | FunctionArg::Named {
-                        arg: FunctionArgExpr::Expr(e),
-                        ..
-                    } = arg
-                    {
-                        subst_subqueries_outer(e, outer_qual, row_map);
-                    }
-                }
-            }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(op) = operand {
-                subst_subqueries_outer(op, outer_qual, row_map);
-            }
-            for c in conditions {
-                subst_subqueries_outer(c, outer_qual, row_map);
-            }
-            for r in results {
-                subst_subqueries_outer(r, outer_qual, row_map);
-            }
-            if let Some(el) = else_result {
-                subst_subqueries_outer(el, outer_qual, row_map);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -4786,8 +4491,9 @@ mod tests {
         let [Statement::Query(query)] = statements.as_slice() else {
             panic!("{sql} is not a query");
         };
+        let db = FerrousDB::in_memory();
         let mut ctx = EvalCtx {
-            tables: Tables::copied(&FerrousDB::in_memory()),
+            tables: Tables::lent(&db),
             temp_seq: 0,
             depth: 0,
             max_recursive_steps: most,
@@ -4863,7 +4569,7 @@ mod tests {
             panic!("{sql} is not a query");
         };
         let mut ctx = EvalCtx {
-            tables: Tables::copied(db),
+            tables: Tables::lent(db),
             temp_seq: 0,
             depth: 0,
             max_recursive_steps: MAX_RECURSIVE_STEPS,
@@ -4928,6 +4634,44 @@ mod tests {
              FROM active v WHERE EXISTS (SELECT 1 FROM pay p WHERE p.order_id = v.id)",
             "SELECT cust.id FROM cust WHERE (SELECT COUNT(*) FROM ord o \
              WHERE o.customer_id = cust.id) = 0 ORDER BY 1 DESC",
+            // Texts are equal when they are the same.
+            "SELECT c.id, (SELECT COUNT(*) FROM cust o WHERE o.name = c.name) AS n FROM cust c",
+            "SELECT c.id, (SELECT COUNT(*) FROM ord o WHERE o.status = c.name) AS n FROM cust c",
+            "SELECT c.id FROM cust c WHERE NOT EXISTS (SELECT 1 FROM active a \
+             WHERE a.name = c.name AND a.id < 9)",
+            // What is no aggregate gives a row or none.
+            "SELECT c.id, (SELECT o.status FROM ord o WHERE o.customer_id = c.id \
+             AND o.total = 49) AS status FROM cust c",
+            "SELECT c.id, (SELECT o.name FROM cust o WHERE o.id = c.ref) AS name FROM cust c",
+            // Where an EXISTS is a part of the WHERE and where it is not, for
+            // rows that have NULL in what it reads.
+            "SELECT c.id FROM cust c WHERE EXISTS (SELECT 1 FROM ord o WHERE o.total = c.ref)",
+            "SELECT c.id FROM cust c WHERE NOT EXISTS (SELECT 1 FROM ord o WHERE o.total = c.ref)",
+            "SELECT c.id FROM cust c WHERE NOT (EXISTS (SELECT 1 FROM ord o \
+             WHERE o.total = c.ref) AND c.active = 1)",
+            "SELECT c.id FROM cust c WHERE (NOT EXISTS (SELECT 1 FROM ord o \
+             WHERE o.total = c.ref)) = (c.active = 1) OR c.id = 3",
+            "SELECT c.id FROM cust c WHERE EXISTS (SELECT 1 FROM ord o WHERE o.total = c.ref \
+             AND o.total < 0) OR NOT EXISTS (SELECT 1 FROM ord o WHERE o.total = c.ref \
+             AND o.total < 0) AND c.id > 30",
+            // Few rows are looked at, and only what they have is asked for.
+            "SELECT c.id FROM cust c WHERE c.id = 7 AND EXISTS (SELECT 1 FROM ord o \
+             WHERE o.customer_id = c.id AND o.total > 5)",
+            "SELECT c.id FROM cust c WHERE NOT EXISTS (SELECT 1 FROM ord o \
+             WHERE o.customer_id = c.id AND o.total > 5) AND id IN (39, 40)",
+            "SELECT c.id FROM cust c WHERE c.id = 6 AND NOT EXISTS (SELECT 1 FROM ord o \
+             WHERE o.customer_id = c.ref)",
+            "SELECT c.id FROM cust c WHERE c.id = 99 AND EXISTS (SELECT 1 FROM ord o \
+             WHERE o.customer_id = c.id)",
+            // What is of all the rows.
+            "SELECT COUNT(*) FROM cust c WHERE EXISTS (SELECT 1 FROM ord o \
+             WHERE o.customer_id = c.id AND o.total = c.ref)",
+            "SELECT COUNT(*), MAX(c.id), SUM(c.ref) + 1 AS more FROM cust c \
+             WHERE c.ref < (SELECT MAX(o.total) FROM ord o WHERE o.customer_id = c.id)",
+            "SELECT COUNT(*) FROM active c WHERE (SELECT COUNT(*) FROM ord o \
+             WHERE o.customer_id = c.id) > 3",
+            "SELECT c.id FROM cust c WHERE (SELECT COUNT(*) FROM ord o \
+             WHERE o.customer_id = c.id) > 3 ORDER BY c.name DESC, c.score LIMIT 5",
         ] {
             assert_eq!(same_both_ways(&db, sql), 0, "{sql}: was not run once");
         }
@@ -4937,8 +4681,7 @@ mod tests {
     fn a_correlated_subquery_that_cannot_be_run_once_is_run_for_each_row() {
         let db = shop();
         for sql in [
-            // What is compared is not an integer.
-            "SELECT c.id, (SELECT COUNT(*) FROM ord o WHERE o.status = c.name) AS n FROM cust c",
+            // An integer may be equal to a real, which it is not the same as.
             "SELECT c.id, (SELECT COUNT(*) FROM ord o WHERE o.customer_id = c.score) AS n \
              FROM cust c",
             // Nor are they said to be equal.
@@ -4947,9 +4690,6 @@ mod tests {
              FROM cust c",
             "SELECT c.id FROM cust c WHERE EXISTS (SELECT 1 FROM ord o WHERE o.customer_id = c.id \
              OR o.total = c.ref)",
-            // What is no aggregate gives a row or none.
-            "SELECT c.id, (SELECT o.status FROM ord o WHERE o.customer_id = c.id \
-             AND o.total = 49) AS status FROM cust c",
             "SELECT c.id FROM cust c WHERE c.id IN (SELECT o.customer_id FROM ord o \
              WHERE o.total > c.ref)",
             "SELECT c.id, (SELECT COUNT(*) FROM ord o WHERE o.customer_id = c.id LIMIT 1) AS n \
@@ -4968,6 +4708,18 @@ mod tests {
             assert_eq!(same_both_ways(&db, sql), 40, "{sql}: was run once");
         }
 
+        // One row is too many for the customers that have two, and only if
+        // they are asked about.
+        for (which, fails) in [("c.id < 9", true), ("c.id = 40", false)] {
+            let sql = format!(
+                "SELECT c.id, (SELECT o.status FROM ord o WHERE o.customer_id = c.id) AS status \
+                 FROM (SELECT * FROM cust c WHERE {which}) c"
+            );
+            assert!(same_both_ways(&db, &sql) > 0, "{sql}: was run once");
+            let (found, _) = correlated(&db, &sql, true);
+            assert_eq!(found.is_err(), fails, "{sql}: {found:?}");
+        }
+
         // The orders of customer 40 add up to nothing, which is divided by.
         let (failed, _) = correlated(
             &db,
@@ -4976,6 +4728,28 @@ mod tests {
             true,
         );
         assert!(failed.unwrap_err().contains("divides by zero"));
+    }
+
+    #[test]
+    fn an_aggregate_is_never_of_one_row_at_a_time() {
+        let db = shop();
+        let one = |sql: &str| correlated(&db, sql, true).0.map(|found| found.rows);
+        let counted =
+            "SELECT SUM((SELECT COUNT(*) FROM ord o WHERE o.customer_id = c.id)) FROM cust c";
+        let orders = "SELECT COUNT(*) FROM ord WHERE customer_id BETWEEN 1 AND 40";
+        assert_eq!(one(counted), one(orders));
+
+        let of_each =
+            "SELECT SUM((SELECT COUNT(*) FROM ord o WHERE o.customer_id > c.id)) FROM cust c";
+        let refused = one(of_each).unwrap_err();
+        assert!(
+            refused.contains("beside or inside an aggregate"),
+            "{refused}"
+        );
+
+        let nobody = "SELECT COUNT(*), MAX(id) FROM cust c WHERE c.id > 100 \
+                      AND EXISTS (SELECT 1 FROM ord o WHERE o.customer_id > c.id)";
+        assert_eq!(one(nobody).unwrap(), [[Some(DataType::Integer(0)), None]]);
     }
 
     #[test]

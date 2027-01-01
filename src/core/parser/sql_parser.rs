@@ -9,6 +9,7 @@ use sqlparser::ast::{
 
 use super::statements::{self, Words};
 use super::triggers;
+use crate::core::advanced_sql::{self, written};
 use crate::core::condition::Condition;
 use crate::core::constraints::table_from_sql;
 use crate::core::names;
@@ -25,6 +26,17 @@ use sqlparser::{
 
 pub fn parse_sql(sql: &str) -> Result<SQLCommand, FerrousDBError> {
     parse_sql_with(sql, &[])
+}
+
+/// What a statement is read for.
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    /// To run it.
+    Statement,
+    /// To run it many times, with marks in the place of its parameters.
+    Marked,
+    /// To run it in a trigger.
+    Trigger,
 }
 
 /// Reads a statement once, to be run many times with values for its
@@ -48,7 +60,7 @@ pub(crate) fn parse_marked(sql: &str, shape: &Shape) -> Result<SQLCommand, Ferro
         Ok(tokens)
     };
     parse_tokens(sql, mark, |parser| {
-        read_command(parser, sql, !shape.is_empty(), true)
+        read_command(parser, sql, !shape.is_empty(), Origin::Marked)
     })
 }
 
@@ -87,7 +99,7 @@ pub fn parse_sql_with(
     values: &[Option<DataType>],
 ) -> Result<SQLCommand, FerrousDBError> {
     parse_with_values(sql, values, |parser| {
-        read_command(parser, sql, !values.is_empty(), false)
+        read_command(parser, sql, !values.is_empty(), Origin::Statement)
     })
 }
 
@@ -100,7 +112,7 @@ pub(crate) fn parse_sql_for_row(
     parse_tokens(
         sql,
         |tokens| bind_row(tokens, value),
-        |parser| match read_command(parser, sql, false, false)? {
+        |parser| match read_command(parser, sql, false, Origin::Trigger)? {
             SQLCommand::InsertSelect { .. } => Err(FerrousDBError::ParseError(
                 "INSERT ... SELECT in a trigger is not supported".to_string(),
             )),
@@ -140,8 +152,8 @@ pub(crate) fn check_written(sql: &str, has_parameters: bool) -> Result<(), Ferro
                 statements::check_insert_options(insert, &after_with.unwrap_or(words))
             }
             Statement::Query(query) => {
-                if crate::core::advanced_sql::is_advanced_query(query) {
-                    crate::core::advanced_sql::validate_query(query)
+                if advanced_sql::is_advanced_query(query) {
+                    advanced_sql::validate_query(query)
                 } else {
                     supported_select(query).map(|_| ())
                 }
@@ -230,7 +242,7 @@ fn without_marks_in_extended(
     command: SQLCommand,
     marked: bool,
 ) -> Result<SQLCommand, FerrousDBError> {
-    let text = match &command {
+    let has_marks = match &command {
         SQLCommand::ExtendedQuery(text)
         | SQLCommand::InsertSelect {
             query: SourceQuery::Extended(text),
@@ -239,15 +251,34 @@ fn without_marks_in_extended(
         | SQLCommand::CreateView {
             query: SourceQuery::Extended(text),
             ..
-        } => text,
+        } => Marks::are_in(text),
+        // A query is made of its texts when it runs.
+        SQLCommand::UpdateFrom {
+            assignments,
+            from_sql,
+            condition,
+            returning,
+            ..
+        } => {
+            let mut texts = assignments.iter().map(|(_, value)| value);
+            let mut items = returning.iter().flatten();
+            texts.any(|value| Marks::are_in(value))
+                || Marks::are_in(from_sql)
+                || condition.as_deref().is_some_and(Marks::are_in)
+                || items.any(|item| Marks::are_in(&item.to_string()))
+        }
         _ => return Ok(command),
     };
-    match marked && Marks::are_in(text) {
-        true => Err(FerrousDBError::ParseError(
-            "A parameter in a query that is read again as the statement runs".to_string(),
-        )),
+    match marked && has_marks {
+        true => Err(read_again()),
         false => Ok(command),
     }
+}
+
+fn read_again() -> FerrousDBError {
+    FerrousDBError::ParseError(
+        "A parameter in a query that is read again as the statement runs".to_string(),
+    )
 }
 
 /// The words of the statement after a WITH, if `parser` is before one.
@@ -339,13 +370,15 @@ fn explained(ast: &[Statement]) -> Result<&sqlparser::ast::Query, FerrousDBError
     }
 }
 
-/// Reads a statement, which has parameters or, with `marked`, marks for them.
+/// Reads a statement, which has parameters or, read as [`Origin::Marked`],
+/// marks for them.
 fn read_command(
     parser: &mut Parser,
     sql: &str,
     has_parameters: bool,
-    marked: bool,
+    origin: Origin,
 ) -> Result<SQLCommand, FerrousDBError> {
+    let marked = origin == Origin::Marked;
     let words = Words::ahead_of(parser);
     match words.trigger_verb() {
         Some(_) if has_parameters => return Err(no_parameters()),
@@ -463,13 +496,11 @@ fn read_command(
                         "Unsupported option in CREATE TABLE ... AS SELECT".to_string(),
                     ));
                 }
-                let mut normalized = (**query).clone();
-                crate::core::advanced_sql::normalize_bound_values_in_query(&mut normalized);
                 Ok(SQLCommand::CreateTableAs {
                     name: table_name,
                     if_not_exists: create_table.if_not_exists,
                     temporary: create_table.temporary,
-                    query_sql: normalized.to_string(),
+                    query_sql: written::query(query)?,
                 })
             } else {
                 let (columns, constraints) = table_from_sql(create_table, sql)?;
@@ -493,11 +524,9 @@ fn read_command(
             without_marks_in_extended(command, marked)
         }
         Statement::Query(query) => {
-            if crate::core::advanced_sql::is_advanced_query(query) {
-                crate::core::advanced_sql::validate_query(query)?;
-                let mut normalized = (**query).clone();
-                crate::core::advanced_sql::normalize_bound_values_in_query(&mut normalized);
-                let command = SQLCommand::ExtendedQuery(normalized.to_string());
+            if advanced_sql::is_advanced_query(query) {
+                advanced_sql::validate_query(query)?;
+                let command = SQLCommand::ExtendedQuery(written::query(query)?);
                 without_marks_in_extended(command, marked)
             } else {
                 Select::from_ast(query).map(SQLCommand::SelectFrom)
@@ -549,26 +578,27 @@ fn read_command(
                             )))
                         }
                     };
-                    assigns.push((col, a.value.to_string()));
+                    assigns.push((col, written::expression(&a.value)?));
                 }
-                let from_sql = from_tables.to_string();
-                let cond = selection.as_ref().map(ToString::to_string);
+                let from_sql = written::source(from_tables)?;
+                let cond = selection.as_ref().map(written::expression).transpose()?;
                 let ret = returning
                     .as_deref()
                     .map(statements::parse_returning_items)
                     .transpose()?;
-                return Ok(SQLCommand::UpdateFrom {
+                let command = SQLCommand::UpdateFrom {
                     table: table_name,
                     alias,
                     assignments: assigns,
                     from_sql,
                     condition: cond,
                     returning: ret,
-                });
+                };
+                return without_marks_in_extended(command, marked);
             }
             let table_name = statements::plain_table("UPDATE", table, &words, 1)?;
             let assigns = statements::assignments(assignments)?;
-            let cond = where_text(selection.as_ref())?;
+            let cond = where_text(selection.as_ref(), origin)?;
             if let Some(ret) = returning {
                 Ok(SQLCommand::UpdateReturning {
                     table: table_name,
@@ -586,7 +616,7 @@ fn read_command(
         }
         Statement::Delete(delete) => {
             let (table_name, returning) = statements::delete_target(delete, &words)?;
-            let cond = where_text(delete.selection.as_ref())?;
+            let cond = where_text(delete.selection.as_ref(), origin)?;
             if let Some(ret) = returning {
                 Ok(SQLCommand::DeleteReturning {
                     table: table_name,
@@ -797,10 +827,21 @@ fn number(digits: &str) -> Option<DataType> {
 ///
 /// A condition the database cannot evaluate is an error here. Dropping it
 /// would change, delete or return rows that were not asked for.
-fn where_text(selection: Option<&Expr>) -> Result<Option<String>, FerrousDBError> {
-    selection
-        .map(|expr| Condition::unqualified(expr)?.to_sql())
-        .transpose()
+fn where_text(selection: Option<&Expr>, origin: Origin) -> Result<Option<String>, FerrousDBError> {
+    let Some(expr) = selection else {
+        return Ok(None);
+    };
+    let Some(text) = advanced_sql::condition::text_of(expr)? else {
+        return Condition::unqualified(expr)?.to_sql().map(Some);
+    };
+    match origin {
+        Origin::Trigger => Err(FerrousDBError::ParseError(
+            "A subquery in a trigger is not supported".to_string(),
+        )),
+        // As the queries of `without_marks_in_extended`.
+        Origin::Marked if Marks::are_in(&text) => Err(read_again()),
+        Origin::Marked | Origin::Statement => Ok(Some(text)),
+    }
 }
 
 #[cfg(test)]
@@ -1331,7 +1372,6 @@ mod tests {
             "UPDATE t SET a = 1, a = 2",
             "UPDATE t SET a = 1 WHERE b SIMILAR TO 'x%'",
             "UPDATE t SET a = 1 WHERE b ^ 1 = 2",
-            "DELETE FROM t WHERE b IN (SELECT 1)",
             "DELETE FROM t WHERE b = 1 = 2",
             "DELETE FROM t WHERE b = 2 OR c = 1e400",
             "SELECT * FROM t WHERE soundex(b) = 'x'",

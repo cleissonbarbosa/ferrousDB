@@ -733,6 +733,15 @@ impl PagedWriteTx {
         dispatch_tx!(self, tx => TableBTree::delete(tx, root, row_id)).map_err(Into::into)
     }
 
+    /// Deletes rows whose ids are in order, and says how many there were.
+    pub(crate) fn table_delete_in_order(
+        &mut self,
+        root: &mut PageId,
+        row_ids: &[RowId],
+    ) -> Result<usize, FerrousDBError> {
+        dispatch_tx!(self, tx => TableBTree::delete_in_order(tx, root, row_ids)).map_err(Into::into)
+    }
+
     pub(crate) fn create_index_tree(&mut self) -> Result<PageId, FerrousDBError> {
         dispatch_tx!(self, tx => IndexBTree::create(tx)).map_err(Into::into)
     }
@@ -755,6 +764,15 @@ impl PagedWriteTx {
         key: &[u8],
     ) -> Result<bool, FerrousDBError> {
         dispatch_tx!(self, tx => IndexBTree::delete(tx, root, key)).map_err(Into::into)
+    }
+
+    /// Deletes keys that are in order, and says how many there were.
+    pub(crate) fn index_delete_in_order(
+        &mut self,
+        root: &mut PageId,
+        keys: &[&[u8]],
+    ) -> Result<usize, FerrousDBError> {
+        dispatch_tx!(self, tx => IndexBTree::delete_in_order(tx, root, keys)).map_err(Into::into)
     }
 }
 

@@ -542,8 +542,8 @@ fn expression(plain: &str) -> Option<String> {
     if after("Subqueries are not supported").is_some() {
         return Some(
             tr!(
-                "O motor não aceita um SELECT dentro de outro comando.",
-                "The engine does not accept a SELECT inside another statement."
+                "O motor não aceita um SELECT neste lugar do comando.",
+                "The engine does not accept a SELECT in this place of the statement."
             )
             .to_string(),
         );
@@ -1603,7 +1603,7 @@ fn name_place(sql: &str, name: &str) -> Option<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrous_db::FerrousDB;
+    use ferrous_db::{FerrousDB, PageResult};
 
     /// Runs a statement that fails. The message, and what it points to.
     fn fail(sql: &str) -> (String, Option<String>) {
@@ -2310,7 +2310,6 @@ mod tests {
                 "(a = 1) é BOOLEAN, que não se converte para INTEGER",
             ),
             ("a = 1 = 2", "precisa de parênteses"),
-            ("a = (SELECT 1)", "não aceita um SELECT dentro"),
             ("a ^ 2 = 1", "A expressão a ^ 2 não é aceita"),
             ("a::TEXT = '1'", "a::TEXT não é aceito"),
             (
@@ -2347,6 +2346,15 @@ mod tests {
             assert!(said.contains(words), "{filter}: {said}");
         }
         assert!(say("nada = 1").contains("A coluna nada não existe"));
+        // A filter reads other tables, and a SET does not.
+        let filter = "a > (SELECT MIN(a) FROM t) OR a IN (SELECT a FROM t)";
+        let found = db.get_page_where("t", Some(filter), 1, 10, None, None);
+        assert!(matches!(found, Ok(PageResult::Page(rows)) if rows.len() == 1));
+        let refused = db.execute("UPDATE t SET a = (SELECT 1)").unwrap_err();
+        assert!(message(&refused).contains("não aceita um SELECT neste lugar"));
+        let said = english(|| message(&refused));
+        assert!(said.contains("does not accept a SELECT in this place"));
+        assert_english(&said, "SET");
     }
 
     /// Runs `f` with the texts in English.
@@ -3057,10 +3065,6 @@ mod tests {
             (
                 "a = 1 = 2",
                 "A condition inside another one needs parentheses, as in (a = b) IS NULL.",
-            ),
-            (
-                "a = (SELECT 1)",
-                "The engine does not accept a SELECT inside another statement.",
             ),
             (
                 "a::TEXT = '1'",

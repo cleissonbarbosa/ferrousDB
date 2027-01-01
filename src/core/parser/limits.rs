@@ -112,18 +112,25 @@ pub(crate) fn parse_tokens<T: Send>(
         if size.depth <= SMALL_DEPTH && size.nesting <= SMALL_NESTING {
             return run();
         }
-        let stack_bytes =
-            BASE_STACK_BYTES + size.depth * LEVEL_STACK_BYTES + size.nesting * BRACKET_STACK_BYTES;
         thread::scope(|scope| {
             let reader = thread::Builder::new()
                 .name("ferrous_db-parser".to_string())
-                .stack_size(stack_bytes)
+                .stack_size(size.stack_bytes())
                 .spawn_scoped(scope, run)?;
             reader
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         })
     }
+}
+
+/// Bytes of stack that fit what walks the tree of `sql` after it was read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stack_bytes(sql: &str) -> Result<usize, FerrousDBError> {
+    let tokens = Tokenizer::new(&FerrousDialect, sql)
+        .tokenize_with_location()
+        .map_err(|err| parser_error(err.into()))?;
+    Ok(measure(&tokens)?.stack_bytes())
 }
 
 /// Reports an error of the SQL parser.
@@ -147,6 +154,14 @@ struct Size {
     depth: usize,
     /// Most brackets open at the same time.
     nesting: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Size {
+    /// The stack that a statement of this size takes to be read.
+    fn stack_bytes(&self) -> usize {
+        BASE_STACK_BYTES + self.depth * LEVEL_STACK_BYTES + self.nesting * BRACKET_STACK_BYTES
+    }
 }
 
 /// What has been read inside one pair of brackets, or outside of all.

@@ -369,6 +369,20 @@ impl Marks {
         (process == Marks::process()).then(|| u32::from_be_bytes(number) as usize)
     }
 
+    /// The mark of the list with this number, which is of another length.
+    pub(crate) fn of_list(number: u64) -> Box<[u8]> {
+        [&Marks::process()[..], &number.to_be_bytes()]
+            .concat()
+            .into()
+    }
+
+    /// The number of the list that some bytes are the mark of.
+    pub(crate) fn number_of_list(bytes: &[u8]) -> Option<u64> {
+        let (process, number) = bytes.split_at_checked(16)?;
+        let number: [u8; 8] = number.try_into().ok()?;
+        (process == Marks::process()).then(|| u64::from_be_bytes(number))
+    }
+
     /// Whether a text has the mark of a parameter.
     pub(crate) fn are_in(text: &str) -> bool {
         text.contains(&hex::encode(Marks::process()))

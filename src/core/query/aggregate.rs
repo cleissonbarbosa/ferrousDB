@@ -5,7 +5,7 @@ use std::{borrow::Cow, cmp::Ordering, collections::HashSet};
 use sqlparser::ast;
 
 use crate::core::{
-    condition::Condition,
+    condition::{Condition, Writer},
     error_handling::FerrousDBError,
     names,
     parser::sql_parser::literal,
@@ -223,7 +223,7 @@ impl Aggregate {
             }
     }
 
-    pub(crate) fn write(&self, text: &mut String, sql_name: &dyn Fn(&Column) -> String) {
+    pub(crate) fn write(&self, text: &mut String, sql_name: &dyn Writer) {
         text.push_str(self.function.name());
         text.push('(');
         if self.distinct {

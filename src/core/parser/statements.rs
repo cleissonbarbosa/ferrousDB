@@ -528,8 +528,7 @@ fn source_query(with: Option<&With>, source: &Query) -> Result<SourceQuery, Ferr
         query.with = Some(with.clone());
     }
     advanced_sql::validate_query(&query)?;
-    advanced_sql::normalize_bound_values_in_query(&mut query);
-    Ok(SourceQuery::Extended(query.to_string()))
+    advanced_sql::written::query(&query).map(SourceQuery::Extended)
 }
 
 fn rows_of(source: &Query) -> Result<Option<&[Vec<Expr>]>, FerrousDBError> {
@@ -889,9 +888,7 @@ pub(super) fn create_view(statement: &Statement, sql: &str) -> Result<SQLCommand
     })?;
     let query = if crate::core::advanced_sql::is_advanced_query(query) {
         crate::core::advanced_sql::validate_query(query)?;
-        let mut normalized = (**query).clone();
-        crate::core::advanced_sql::normalize_bound_values_in_query(&mut normalized);
-        SourceQuery::Extended(normalized.to_string())
+        SourceQuery::Extended(advanced_sql::written::query(query)?)
     } else {
         SourceQuery::Select(Select::from_ast(query)?)
     };

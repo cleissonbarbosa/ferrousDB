@@ -14,7 +14,7 @@ use crate::core::{
     error_handling::FerrousDBError,
     index::Index,
     query::{ResultSet, Select},
-    table::Table,
+    table::{ColumnSchema, Table},
 };
 
 /// How many `SELECT`s of one query read a table of a database kept in pages
@@ -49,7 +49,7 @@ pub(super) struct Tables<'s> {
     dependencies: Vec<String>,
 }
 
-/// A database that is kept in pages, and what was read of it.
+/// A database that is not copied, as one kept in pages, and what was read of it.
 struct Paged<'s> {
     stored: &'s dyn Stored,
     /// The tables that the query may read.
@@ -67,9 +67,17 @@ struct Paged<'s> {
 }
 
 impl<'s> Tables<'s> {
-    /// The tables of a database that is in memory, which are copied.
-    pub(super) fn copied(db: &FerrousDB) -> Self {
-        Self::new(db.clone())
+    /// The tables of a database that is in memory. What the query reads of it
+    /// alone is read there, and a table is copied only for a part that reads
+    /// one made for the query with it.
+    pub(super) fn lent(db: &'s FerrousDB) -> Self {
+        let mut schema = FerrousDB::in_memory();
+        schema.views.clone_from(&db.views);
+        let indexes = db.indexes.iter();
+        schema.indexes = indexes
+            .map(|(name, index)| (name.clone(), index.emptied()))
+            .collect();
+        Tables::stored(schema, db, db.tables.keys().cloned().collect())
     }
 
     pub(super) fn view(db: &FerrousDB, depth: usize, schema_only: bool) -> Self {
@@ -155,6 +163,16 @@ impl<'s> Tables<'s> {
             view_depth: 0,
             schema_only: false,
             dependencies: Vec::new(),
+        }
+    }
+
+    /// The columns of the table of the database that is read by this name, if
+    /// that is what is, and how many rows it has.
+    pub(super) fn stored_table(&self, name: &str) -> Option<(&'s [ColumnSchema], usize)> {
+        let stored = self.paged.as_ref()?.stored;
+        match self.made.contains(name) {
+            true => None,
+            false => stored.columns(name).zip(stored.rows(name)),
         }
     }
 

@@ -78,9 +78,16 @@ SELECT * FROM t;
 UPDATE t SET n = changes.n FROM changes WHERE changes.id = t.id;
 SELECT * FROM t;
 
--- # UPDATE with a subquery
+-- # UPDATE with a subquery in SET
 
 UPDATE t SET n = (SELECT max(n) FROM t) WHERE id = 1;
+SELECT * FROM t;
+
+-- # UPDATE with a subquery in WHERE
+
+UPDATE t SET n = 0 WHERE id IN (SELECT id FROM changes);
+UPDATE t SET n = n + 1 WHERE n = (SELECT max(n) FROM t);
+UPDATE t SET name = 'z' WHERE EXISTS (SELECT 1 FROM changes WHERE changes.id = t.id);
 SELECT * FROM t;
 
 -- # DELETE
@@ -90,3 +97,18 @@ DELETE FROM t WHERE name IS NULL;
 SELECT * FROM t;
 DELETE FROM t;
 SELECT count(*) FROM t;
+
+-- # DELETE with a subquery in WHERE
+
+DELETE FROM t WHERE id IN (SELECT id FROM changes);
+SELECT * FROM t;
+DELETE FROM t WHERE n < (SELECT max(n) FROM t);
+SELECT * FROM t;
+DELETE FROM t WHERE NOT EXISTS (SELECT 1 FROM changes WHERE changes.id = t.id) RETURNING id;
+SELECT count(*) FROM t;
+
+-- # DELETE of the rows that repeat, by rowid
+
+INSERT INTO u VALUES (1, 'a'), (2, 'b'), (3, 'a'), (4, 'a');
+DELETE FROM u WHERE rowid NOT IN (SELECT min(rowid) FROM u GROUP BY name);
+SELECT * FROM u;

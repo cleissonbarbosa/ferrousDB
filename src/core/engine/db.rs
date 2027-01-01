@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::core::{
+    advanced_sql::condition::{self as subqueries, Chosen},
     changes::{NewValues, PlannedUpdate},
     clock,
     condition::Condition,
@@ -468,8 +469,7 @@ impl FerrousDB {
                 }
             }
         }
-        let indexes = self.indexes_on(table_name);
-        let updated = matching_rows(table, &indexes, condition.as_deref())?;
+        let updated = self.matching_rows(table, condition.as_deref())?;
         if updated.is_empty() {
             return Ok(None);
         }
@@ -526,8 +526,34 @@ impl FerrousDB {
         table_name: &str,
         condition: Option<String>,
     ) -> Result<Vec<usize>, FerrousDBError> {
-        let indexes = self.indexes_on(table_name);
-        matching_rows(self.table(table_name)?, &indexes, condition.as_deref())
+        self.matching_rows(self.table(table_name)?, condition.as_deref())
+    }
+
+    /// The positions of the rows of `table` that satisfy `condition`, or of
+    /// all of them without one, in ascending order.
+    fn matching_rows(
+        &self,
+        table: &Table,
+        condition: Option<&str>,
+    ) -> Result<Vec<usize>, FerrousDBError> {
+        let Some(text) = condition else {
+            return Ok((0..table.rows.len()).collect());
+        };
+        match self.chosen(table, text)? {
+            Chosen::Where(filter) => rows_that_match(table, &self.indexes_on(&table.name), &filter),
+            Chosen::Rows(ids) => {
+                let places = ids.into_iter().filter_map(|id| table.row_with_id(id));
+                Ok(places.collect())
+            }
+        }
+    }
+
+    /// The rows of `table` that the text of a `WHERE` is true for.
+    fn chosen(&self, table: &Table, text: &str) -> Result<Chosen, FerrousDBError> {
+        match Condition::parse(table, text) {
+            Err(_) if subqueries::has_subquery(text) => subqueries::choose(self, table, text),
+            read => read.map(Chosen::Where),
+        }
     }
 
     /// The indexes of a table, which tell where its rows are: those of its keys
@@ -588,9 +614,12 @@ impl FerrousDB {
         let Some(table) = self.tables.get(table_name) else {
             return Ok(PageResult::TableNotFound);
         };
-        let filter = condition
-            .map(|condition| Condition::parse(table, condition))
-            .transpose()?;
+        let (filter, chosen) = match condition.map(|text| self.chosen(table, text)) {
+            None => (None, None),
+            Some(Err(err)) => return Err(err),
+            Some(Ok(Chosen::Where(filter))) => (Some(filter), None),
+            Some(Ok(Chosen::Rows(ids))) => (None, Some(ids)),
+        };
         let group_by = group_by
             .map(|column| query::check_column(table, &column))
             .transpose()?;
@@ -598,6 +627,11 @@ impl FerrousDB {
             .map(|(column, ascending)| Ok((query::check_column(table, &column)?, ascending)))
             .transpose()
             .map_err(|err: FerrousDBError| err)?;
+        if let Some(ids) = chosen {
+            let rows = ids.into_iter().filter_map(|id| table.row_with_id(id));
+            let rows = rows.map(|position| &table.rows[position]);
+            return Ok(page_of(rows, page_number, page_size, group_by, order_by));
+        }
         let indexes = self.indexes_on(table_name);
         let places = filter
             .as_ref()
@@ -1232,17 +1266,13 @@ fn page_of<'a>(
     }
 }
 
-/// The positions of the rows of `table` that satisfy `condition`, or of all of
-/// them without one, in ascending order.
-fn matching_rows(
+/// The positions of the rows of `table` that satisfy `filter`, in ascending
+/// order.
+fn rows_that_match(
     table: &Table,
     indexes: &[&Index],
-    condition: Option<&str>,
+    filter: &Condition,
 ) -> Result<Vec<usize>, FerrousDBError> {
-    let Some(condition) = condition else {
-        return Ok((0..table.rows.len()).collect());
-    };
-    let filter = Condition::parse(table, condition)?;
     let mut matching = Vec::new();
     let mut test = |position: usize, row: &Row| {
         if filter.matches(row)? {
@@ -1250,7 +1280,7 @@ fn matching_rows(
         }
         Ok::<(), FerrousDBError>(())
     };
-    match filter::places(table, indexes, &filter) {
+    match filter::places(table, indexes, filter) {
         // An index tells which rows to read.
         Some(places) => {
             for (position, row) in filter::rows_at(&table.rows, &places) {

@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use ferrous_db::{Connection, DataType, Database, MergeReport, MergeStrategy, RowChange};
+use ferrous_db::{
+    Connection, DataType, Database, MergeReport, MergeStrategy, OpenOptions, RowChange, SyncMode,
+};
 use serde_json::Value;
 
 use super::TempDir;
@@ -24,7 +26,16 @@ impl Branches {
     /// `ours` on `main` after it. It is left on `main`.
     pub fn new(base: &[&str], theirs: &[&str], ours: &[&str]) -> Self {
         let dir = TempDir::in_memory();
-        let conn = Database::open(dir.db_file()).unwrap().connect();
+        // No power is cut here, so nothing waits for the disk. Where there is no
+        // directory in memory, the tens of thousands of waits of these tests
+        // took 15 minutes on the Windows of CI.
+        let options = OpenOptions {
+            sync_mode: SyncMode::Off,
+            ..OpenOptions::default()
+        };
+        let conn = Database::open_with(dir.db_file(), options)
+            .unwrap()
+            .connect();
         let mut branches = Branches { conn, dir };
         branches.run(base);
         branches.conn.branch_create("b").unwrap();

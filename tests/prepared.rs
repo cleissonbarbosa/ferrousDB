@@ -38,7 +38,7 @@ fn outcome(result: Result<ferrous_db::Output, ferrous_db::FerrousDBError>) -> St
 }
 
 /// Statements with values, some of which are wrong for them.
-const CASES: [&str; 40] = [
+const CASES: [&str; 45] = [
     "SELECT * FROM people WHERE id = ?",
     "SELECT * FROM people WHERE id = ?1 OR id = ?1",
     "SELECT name FROM people WHERE name = ? AND score > ?",
@@ -73,6 +73,11 @@ const CASES: [&str; 40] = [
     "DELETE FROM people WHERE id = ?",
     "DELETE FROM pets WHERE kind = ? OR owner = ?",
     "DELETE FROM people WHERE score < ?",
+    "DELETE FROM pets WHERE owner IN (SELECT id FROM people WHERE name = ? OR score > ?)",
+    "DELETE FROM people WHERE NOT EXISTS (SELECT 1 FROM pets WHERE owner = people.id AND kind <> ?)",
+    "UPDATE people SET score = ? WHERE id IN (SELECT owner FROM pets WHERE kind = ?)",
+    "UPDATE people SET name = ? FROM pets WHERE pets.owner = people.id AND pets.kind = ?",
+    "SELECT name FROM people WHERE id IN (SELECT owner FROM pets WHERE kind = ?) AND name <> ?",
     "SELECT name FROM people WHERE id = ?3 OR id = ?1",
     "SELECT name FROM people WHERE id = ? OR id = ?",
     "SELECT name FROM people",

@@ -11,8 +11,10 @@ use std::{
 use ferrous_storage::{PageReader, RowId};
 
 use crate::core::{
+    advanced_sql::condition::{self as subqueries, Chosen},
     condition::Condition,
     constraints::references_to,
+    database::choose_rows_paged,
     db::{fitted, fitted_row},
     defaults::Defaults,
     edits::{EditError, EditedRow, RowEdits},
@@ -22,8 +24,8 @@ use crate::core::{
     index::{IndexType, Place},
     paged::{
         encode_place_key, encode_table_row, index_find_eq, index_find_eq_up_to, index_find_range,
-        index_place_exists, key_place_for_row, table_get_row, table_scan_all, CatalogState,
-        IndexMeta, PagedWriteTx, TableMeta,
+        index_place_exists, key_place_for_row, table_get_row, table_scan_all, table_scan_lent,
+        CatalogState, IndexMeta, PagedWriteTx, TableMeta,
     },
     row::{DataType, Row},
     table::{Action, ColumnSchema, Constraint, Table, TableRule},
@@ -203,7 +205,7 @@ pub(crate) fn indexed_candidate_row_ids<R: PageReader>(
 
     let mut best: Option<Vec<RowId>> = None;
 
-    for (col, values) in filter::equalities(empty_table, filter) {
+    for (col, values) in filter::equalities(empty_table, table.row_count as usize, filter) {
         let Some(idx) = find_index(col, false) else {
             continue;
         };
@@ -261,7 +263,7 @@ fn row_with_its_key<R: PageReader>(
         let mut constraints = table.schema[col].constraints.iter();
         constraints.any(|one| matches!(one, Constraint::PrimaryKey | Constraint::Unique))
     };
-    for (col, values) in filter::equalities(table.shell(), filter) {
+    for (col, values) in filter::equalities(table.shell(), table.row_count as usize, filter) {
         let [DataType::Integer(key)] = values[..] else {
             continue;
         };
@@ -282,7 +284,7 @@ fn row_with_its_key<R: PageReader>(
 
 /// Finds all rows of `table_name` satisfying `condition` (or all rows if `None`),
 /// using `IndexBTree` lookup whenever possible.
-pub(crate) fn paged_matching_rows<R: PageReader>(
+pub(crate) fn paged_matching_rows<R: PageReader + Sync>(
     reader: &R,
     catalog: &CatalogState,
     table_name: &str,
@@ -295,7 +297,18 @@ pub(crate) fn paged_matching_rows<R: PageReader>(
     let Some(cond_text) = condition else {
         return table_scan_all(reader, table);
     };
-    let filter = Condition::parse(table.shell().as_ref(), cond_text)?;
+    let filter = match Condition::parse(table.shell().as_ref(), cond_text) {
+        Err(_) if subqueries::has_subquery(cond_text) => {
+            match choose_rows_paged(reader, catalog, table, cond_text)? {
+                Chosen::Where(filter) => filter,
+                Chosen::Rows(ids) => {
+                    let rows = ids.into_iter().map(|id| table_get_row(reader, table, id));
+                    return rows.filter_map(Result::transpose).collect();
+                }
+            }
+        }
+        read => read?,
+    };
     if let Some(row) = row_with_its_key(reader, table, &filter)? {
         let matches = filter.matches(&row)?;
         return Ok(Vec::from_iter(matches.then_some(row)));
@@ -311,13 +324,13 @@ pub(crate) fn paged_matching_rows<R: PageReader>(
         }
         return Ok(out);
     }
-    let all = table_scan_all(reader, table)?;
     let mut out = Vec::new();
-    for row in all {
-        if filter.matches(&row)? {
-            out.push(row);
+    table_scan_lent(reader, table, None, filter.quick().as_ref(), &mut |row| {
+        if filter.matches(row)? {
+            out.push(row.clone());
         }
-    }
+        Ok(true)
+    })?;
     Ok(out)
 }
 
@@ -823,8 +836,54 @@ pub(crate) fn paged_write_rows(
     Ok(done.lose(moved))
 }
 
+/// Entries of an index, one after the other: a statement may have many, and
+/// each is short.
+#[derive(Default, Clone)]
+struct Entries {
+    bytes: Vec<u8>,
+    /// Where each ends.
+    ends: Vec<usize>,
+}
+
+impl Entries {
+    fn push(&mut self, entry: &[u8]) {
+        self.bytes.extend_from_slice(entry);
+        self.ends.push(self.bytes.len());
+    }
+
+    /// Them in their order.
+    fn sorted(&self) -> Vec<&[u8]> {
+        let starts = std::iter::once(&0).chain(&self.ends);
+        let each = starts.zip(&self.ends);
+        let mut entries: Vec<&[u8]> = each.map(|(from, to)| &self.bytes[*from..*to]).collect();
+        entries.sort_unstable();
+        entries
+    }
+}
+
+/// Takes entries out of an index.
+fn take_entries(
+    tx: &mut PagedWriteTx,
+    index: &mut IndexMeta,
+    entries: &Entries,
+) -> Result<(), FerrousDBError> {
+    let entries = entries.sorted();
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let taken = tx.index_delete_in_order(&mut index.root_page, &entries)?;
+    if taken > 0 {
+        index.entry_count = index.entry_count.saturating_sub(taken as u64);
+        index.dirty = true;
+    }
+    Ok(())
+}
+
 /// Deletes rows by `RowId` from `TableBTree` and removes ONLY their entries from
 /// every derived and named `IndexBTree` (zero cascading reindexing!).
+///
+/// What goes from each tree is found out first, and then taken out of it in its
+/// order: many rows are of few pages, and each page is changed once.
 pub(crate) fn paged_delete_rows(
     tx: &mut PagedWriteTx,
     catalog: &mut CatalogState,
@@ -844,9 +903,20 @@ pub(crate) fn paged_delete_rows(
     };
     let named_readers = catalog.named_readers_of(table_name, &empty_table);
 
+    let mut row_ids: Vec<RowId> = Vec::with_capacity(rows.len());
+    let mut key_entries = vec![Entries::default(); key_places.len()];
+    let mut named_entries = vec![Entries::default(); named_readers.len()];
+    // An id may be asked for twice, and its row is deleted once.
+    let mut asked = HashSet::new();
+    let may_repeat = match &rows {
+        RowsToChange::Ids(ids) => !ids.is_sorted_by(|one, next| one < next),
+        RowsToChange::Read(_) => false,
+    };
+
     for row in rows {
         let row = match row {
             Ok(row) => row,
+            Err(row_id) if may_repeat && !asked.insert(row_id) => continue,
             Err(row_id) => match table_get_row(tx, &catalog.tables[table_name], row_id)? {
                 Some(row) => row,
                 None => continue,
@@ -860,40 +930,19 @@ pub(crate) fn paged_delete_rows(
             }
         }
 
-        // Delete from derived PK/UNIQUE IndexBTrees.
-        for &at in &key_places {
-            if let Some(kidx) = catalog.key_indexes.at_mut(at) {
+        for (&at, entries) in key_places.iter().zip(&mut key_entries) {
+            if let Some(kidx) = catalog.key_indexes.at(at) {
                 if let Some(place) = key_place_for_row(&kidx.key_columns, &row) {
-                    let k = encode_place_key(&place, row_id);
-                    if tx.index_delete(&mut kidx.root_page, &k)? {
-                        kidx.entry_count = kidx.entry_count.saturating_sub(1);
-                        kidx.dirty = true;
-                    }
+                    entries.push(&encode_place_key(&place, row_id));
                 }
             }
         }
-
-        // Delete from named IndexBTrees.
-        for (at, reader) in &named_readers {
-            if let Some(imeta) = catalog.indexes.at_mut(*at) {
-                if let Ok(Some(place)) = reader.place(&row) {
-                    let k = encode_place_key(&place, row_id);
-                    if tx.index_delete(&mut imeta.root_page, &k)? {
-                        imeta.entry_count = imeta.entry_count.saturating_sub(1);
-                        imeta.dirty = true;
-                    }
-                }
+        for ((_, reader), entries) in named_readers.iter().zip(&mut named_entries) {
+            if let Ok(Some(place)) = reader.place(&row) {
+                entries.push(&encode_place_key(&place, row_id));
             }
         }
-
-        // Delete from TableBTree.
-        {
-            let table = catalog.tables.get_mut(table_name).unwrap();
-            if tx.table_delete(&mut table.root_page, row_id)? {
-                table.row_count = table.row_count.saturating_sub(1);
-                table.dirty = true;
-            }
-        }
+        row_ids.push(row_id);
 
         // Remove entries from persisted FTS & Vector indexes attached to this table.
         maintain_special_indexes_delete(tx, catalog, table_name, &empty_table, row_id, &row)?;
@@ -901,6 +950,29 @@ pub(crate) fn paged_delete_rows(
         if fires {
             done.events.push(Event::delete(table_name, &row));
         }
+    }
+
+    // Delete from derived PK/UNIQUE IndexBTrees and from named ones.
+    let of_keys = key_places.iter().copied().zip(key_entries);
+    for (at, entries) in of_keys {
+        if let Some(kidx) = catalog.key_indexes.at_mut(at) {
+            take_entries(tx, kidx, &entries)?;
+        }
+    }
+    let of_named = named_readers.iter().map(|(at, _)| *at).zip(named_entries);
+    for (at, entries) in of_named {
+        if let Some(imeta) = catalog.indexes.at_mut(at) {
+            take_entries(tx, imeta, &entries)?;
+        }
+    }
+
+    // Delete from TableBTree.
+    row_ids.sort_unstable();
+    let table = catalog.tables.get_mut(table_name).unwrap();
+    let deleted = tx.table_delete_in_order(&mut table.root_page, &row_ids)?;
+    if deleted > 0 {
+        table.row_count = table.row_count.saturating_sub(deleted as u64);
+        table.dirty = true;
     }
 
     let moved: Vec<MovedKeys> = moved

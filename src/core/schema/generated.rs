@@ -16,7 +16,7 @@
 use std::{borrow::Cow, collections::HashMap};
 
 use crate::core::{
-    condition,
+    condition::{self, Writer},
     constraints::not_the_same,
     error_handling::FerrousDBError,
     names,
@@ -295,7 +295,7 @@ pub(crate) fn written(expression: &Scalar) -> Result<String, FerrousDBError> {
     // that they need, if that is read as the same.
     let short = |column: &Column| names::sql_name(&column.name);
     let quoted = |column: &Column| condition::sql_column(column, true);
-    let names: [&dyn Fn(&Column) -> String; 2] = [&short, &quoted];
+    let names: [&dyn Writer; 2] = [&short, &quoted];
     let texts = names.map(|names| condition.to_sql_with_names(names));
     texts
         .into_iter()
