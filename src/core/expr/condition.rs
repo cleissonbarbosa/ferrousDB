@@ -5,7 +5,7 @@ use std::{borrow::Cow, cmp::Ordering, collections::HashMap};
 
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
-    UnaryOperator,
+    UnaryOperator, Value,
 };
 use sqlparser::tokenizer::Token;
 
@@ -13,12 +13,13 @@ use crate::core::{
     error_handling::FerrousDBError,
     known,
     like::{is_glob as is_glob_of, is_like},
+    list::List,
     names,
     parser::{
         dialect::{is_written, GLOB},
         limits::{parse_within_limits, parser_error},
     },
-    row::{Real, Slot},
+    row::{hex, Real, Slot},
     scalar::{
         self, AsWritten, Collation, Column, Columns, Kind, Names, Record, Scalar, Unqualified,
     },
@@ -61,7 +62,7 @@ pub(crate) enum Condition {
     },
     In {
         operand: Scalar,
-        list: Vec<Scalar>,
+        list: List,
         negated: bool,
     },
     Between {
@@ -231,10 +232,13 @@ impl Condition {
                 negated,
             } if !list.is_empty() => Ok(Condition::In {
                 operand: operand(inner)?,
-                list: list
-                    .iter()
-                    .map(|one| Scalar::from_expr(one, names))
-                    .collect::<Result<_, _>>()?,
+                list: match marked(list) {
+                    Some(list) => list,
+                    None => list
+                        .iter()
+                        .map(|one| Scalar::from_expr(one, names))
+                        .collect::<Result<_, _>>()?,
+                },
                 negated: *negated,
             }),
             Expr::Between {
@@ -326,6 +330,9 @@ impl Condition {
             // in SQLite.
             Condition::In { operand, list, .. } => {
                 let kind = operand.bind_collated(columns)?;
+                if list.is_of(operand.collation(), kind) {
+                    return Ok(());
+                }
                 let mut items = list.iter_mut();
                 items.try_for_each(|item| bind_with(item, operand, kind, columns))
             }
@@ -353,7 +360,7 @@ impl Condition {
     pub(crate) fn to_sql(&self) -> Result<String, FerrousDBError> {
         // Some names are only read as names when quoted, such as `true`.
         for quote_all_names in [false, true] {
-            let text = self.to_sql_with_names(&|column| sql_column(column, quote_all_names));
+            let text = self.to_sql_with_names(&ToRead { quote_all_names });
             if Condition::read(&text, true).is_ok_and(|condition| condition == *self) {
                 return Ok(text);
             }
@@ -364,13 +371,13 @@ impl Condition {
     }
 
     /// The text of the condition, with the columns written as `sql_name` says.
-    pub(crate) fn to_sql_with_names(&self, sql_name: &dyn Fn(&Column) -> String) -> String {
+    pub(crate) fn to_sql_with_names(&self, sql_name: &dyn Writer) -> String {
         let mut text = String::new();
         self.write(&mut text, sql_name);
         text
     }
 
-    pub(crate) fn write(&self, text: &mut String, sql_name: &dyn Fn(&Column) -> String) {
+    pub(crate) fn write(&self, text: &mut String, sql_name: &dyn Writer) {
         let not = |negated: bool| if negated { " NOT" } else { "" };
         match self {
             Condition::Compare(left, comparison, right) => {
@@ -439,7 +446,15 @@ impl Condition {
                 operand.write(text, sql_name);
                 text.push_str(not(*negated));
                 text.push_str(" IN (");
-                for (position, item) in list.iter().enumerate() {
+                let mark = list.mark().filter(|_| sql_name.marks());
+                let items = match &mark {
+                    Some(mark) => {
+                        text.push_str(&mark.to_sql());
+                        &[]
+                    }
+                    None => &list[..],
+                };
+                for (position, item) in items.iter().enumerate() {
                     if position > 0 {
                         text.push_str(", ");
                     }
@@ -483,12 +498,7 @@ impl Condition {
         }
     }
 
-    fn write_grouped(
-        &self,
-        text: &mut String,
-        sql_name: &dyn Fn(&Column) -> String,
-        grouped: bool,
-    ) {
+    fn write_grouped(&self, text: &mut String, sql_name: &dyn Writer, grouped: bool) {
         if grouped {
             text.push('(');
         }
@@ -541,7 +551,7 @@ impl Condition {
             }
             Condition::In { operand, list, .. } => {
                 operand.visit(visit);
-                for item in list {
+                for item in list.iter() {
                     item.visit(visit);
                 }
             }
@@ -706,7 +716,7 @@ impl Condition {
                 negated: false,
             } => {
                 let mut values = Vec::with_capacity(list.len());
-                for item in list {
+                for item in list.iter() {
                     match item {
                         Scalar::Value(value) => values.push(value),
                         Scalar::Null => {}
@@ -716,6 +726,15 @@ impl Condition {
                 Some((column, values))
             }
             _ => None,
+        }
+    }
+
+    /// For what [`Condition::one_of`] tells of, how many values an index is
+    /// asked for.
+    pub(crate) fn sought(&self) -> usize {
+        match self {
+            Condition::In { list, .. } => list.sought(),
+            _ => 1,
         }
     }
 
@@ -806,8 +825,12 @@ impl Condition {
                 let Some(value) = operand.eval(row)? else {
                     return Ok(None);
                 };
-                let mut unknown = false;
-                for item in list {
+                let (is_in, left) = list.find(collation, &value);
+                if is_in == Some(true) {
+                    return Ok(Some(!negated));
+                }
+                let mut unknown = is_in.is_none();
+                for item in left {
                     let is_equal = item.eval(row)?;
                     let is_equal =
                         is_equal.and_then(|item| Collation::compare(collation, &value, &item));
@@ -934,6 +957,47 @@ fn escape(written: &str) -> Result<char, FerrousDBError> {
     }
 }
 
+/// How what an expression is made of is written in its text.
+pub(crate) trait Writer {
+    /// What a column is called.
+    fn column(&self, column: &Column) -> String;
+
+    /// Whether a list that has a mark is written as its mark, for a text that
+    /// only this process reads, and only while the list has it.
+    fn marks(&self) -> bool {
+        false
+    }
+}
+
+impl<F: Fn(&Column) -> String> Writer for F {
+    fn column(&self, column: &Column) -> String {
+        self(column)
+    }
+}
+
+/// For a text that is read back as the same.
+struct ToRead {
+    quote_all_names: bool,
+}
+
+impl Writer for ToRead {
+    fn column(&self, column: &Column) -> String {
+        sql_column(column, self.quote_all_names)
+    }
+
+    fn marks(&self) -> bool {
+        true
+    }
+}
+
+/// The list that is written as its mark, if this is one.
+fn marked(items: &[Expr]) -> Option<List> {
+    match items {
+        [Expr::Value(Value::HexStringLiteral(digits))] => List::marked(&hex::decode(digits)?),
+        _ => None,
+    }
+}
+
 /// A column as it is written in SQL.
 pub(crate) fn sql_column(column: &Column, always_quoted: bool) -> String {
     let name = sql_name(&column.name, always_quoted);
@@ -997,7 +1061,7 @@ impl Comparison {
 
 /// What a row has to pass for a condition to be true of it, that can be told
 /// from what is stored of the row, before any of it is read: the parts that
-/// compare a column with a number.
+/// compare a column with a number or a text, or look for it in a list.
 pub(crate) struct Quick {
     /// In the order of their columns.
     tests: Vec<QuickTest>,
@@ -1018,9 +1082,22 @@ enum QuickKind {
         number: DataType,
         reversed: bool,
     },
+    /// The same with a text, which is the bytes that it is stored as.
+    Text {
+        comparison: Comparison,
+        text: Box<[u8]>,
+        reversed: bool,
+    },
     Between {
         low: DataType,
         high: DataType,
+    },
+    /// `column IN (values)`, or `column IS NULL OR column NOT IN (values)`
+    /// when `or_null`.
+    In {
+        list: List,
+        negated: bool,
+        or_null: bool,
     },
 }
 
@@ -1041,16 +1118,23 @@ impl QuickTest {
         };
         match part {
             Condition::Compare(left, comparison, right) => {
-                let (column, number, reversed) = match (column(left), column(right)) {
-                    (Some(column), None) => (column, number(right)?, false),
-                    (None, Some(column)) => (column, number(left)?, true),
+                let (column, value, reversed) = match (column(left), column(right)) {
+                    (Some(column), None) => (column, right, false),
+                    (None, Some(column)) => (column, left, true),
                     _ => return None,
                 };
                 let comparison = *comparison;
-                let kind = QuickKind::Compare {
-                    comparison,
-                    number,
-                    reversed,
+                let kind = match value {
+                    Scalar::Value(DataType::Text(text)) => QuickKind::Text {
+                        comparison,
+                        text: text.as_bytes().into(),
+                        reversed,
+                    },
+                    value => QuickKind::Compare {
+                        comparison,
+                        number: number(value)?,
+                        reversed,
+                    },
                 };
                 Some(QuickTest { column, kind })
             }
@@ -1067,12 +1151,74 @@ impl QuickTest {
                     kind,
                 })
             }
+            Condition::In {
+                operand,
+                list,
+                negated,
+            } if list.is_of(None, None) => Some(QuickTest {
+                column: column(operand)?,
+                kind: QuickKind::In {
+                    list: list.clone(),
+                    negated: *negated,
+                    or_null: false,
+                },
+            }),
+            Condition::Or(parts) => {
+                let [Condition::IsNull {
+                    operand,
+                    negated: false,
+                }, not_in] = &parts[..]
+                else {
+                    return None;
+                };
+                let mut test = QuickTest::of(not_in)?;
+                match &mut test.kind {
+                    QuickKind::In {
+                        negated: true,
+                        or_null,
+                        ..
+                    } if column(operand) == Some(test.column) => *or_null = true,
+                    _ => return None,
+                }
+                Some(test)
+            }
             _ => None,
         }
     }
 
-    /// Whether `value` passes it. What is not a number has no order with one.
-    fn passes(&self, value: &DataType) -> bool {
+    /// Whether what is stored in its column passes it.
+    #[inline(always)]
+    fn holds(&self, stored: &mut StoredFields) -> Option<bool> {
+        let value = match &self.kind {
+            QuickKind::Text {
+                comparison,
+                text,
+                reversed,
+            } => {
+                let ordering = stored.text_at(self.column)?.map(|value| match reversed {
+                    true => (**text).cmp(value),
+                    false => value.cmp(text),
+                });
+                return Some(ordering.is_some_and(|ordering| comparison.holds(ordering)));
+            }
+            QuickKind::In { list, negated, .. } => match stored.text_at(self.column)? {
+                Some(text) => {
+                    let is_in = list.has_text(std::str::from_utf8(text).ok()?);
+                    return Some(is_in.is_some_and(|is_in| is_in != *negated));
+                }
+                None => stored.value_at(self.column)?,
+            },
+            QuickKind::Compare { .. } | QuickKind::Between { .. } => stored.at(self.column)?,
+        };
+        Some(self.passes(value.as_ref()))
+    }
+
+    /// Whether `value` passes it: `None` is NULL, or for what compares with a
+    /// number, what has no order with one.
+    fn passes(&self, value: Option<&DataType>) -> bool {
+        let Some(value) = value else {
+            return matches!(self.kind, QuickKind::In { or_null: true, .. });
+        };
         match &self.kind {
             QuickKind::Compare {
                 comparison,
@@ -1089,20 +1235,27 @@ impl QuickTest {
                 compare(value, low).is_some_and(Ordering::is_ge)
                     && compare(value, high).is_some_and(Ordering::is_le)
             }
+            // It is looked at where it is stored.
+            QuickKind::Text { .. } => false,
+            // All of the list is values, and none is left to be compared.
+            QuickKind::In { list, negated, .. } => list
+                .find(None, value)
+                .0
+                .is_some_and(|is_in| is_in != *negated),
         }
     }
 }
 
-/// Read numeric fields in nondecreasing column order. The outer option
+/// Reads stored fields in nondecreasing column order. The outer option
 /// indicates a malformed record, which must go through the full decoder.
-pub(crate) struct StoredNumbers<'a> {
+pub(crate) struct StoredFields<'a> {
     record: &'a [u8],
     count: usize,
     column: usize,
     cursor: usize,
 }
 
-impl<'a> StoredNumbers<'a> {
+impl<'a> StoredFields<'a> {
     #[inline]
     pub(crate) fn new(record: &'a [u8]) -> Option<Self> {
         let mut cursor = 0;
@@ -1115,23 +1268,67 @@ impl<'a> StoredNumbers<'a> {
         })
     }
 
+    /// Goes to a column, and gives what says of what type its value is.
     #[inline(always)]
-    pub(crate) fn at(&mut self, column: usize) -> Option<Option<DataType>> {
-        use ferrous_storage::record::{
-            get_uvarint, skip_record_value, zigzag_decode, REC_BLOB, REC_FALSE, REC_INT, REC_NULL,
-            REC_REAL, REC_TEXT, REC_TRUE,
-        };
+    fn go_to(&mut self, column: usize) -> Option<u8> {
         if column < self.column || column >= self.count {
             return None;
         }
         while self.column < column {
             let tag = *self.record.get(self.cursor)?;
             self.cursor += 1;
-            skip_record_value(tag, self.record, &mut self.cursor).ok()?;
+            ferrous_storage::record::skip_record_value(tag, self.record, &mut self.cursor).ok()?;
             self.column += 1;
         }
+        self.record.get(self.cursor).copied()
+    }
+
+    /// The value of a column whatever it is, which is `None` inside for NULL.
+    #[inline(always)]
+    fn value_at(&mut self, column: usize) -> Option<Option<DataType>> {
+        use ferrous_storage::record::{REC_BLOB, REC_FALSE, REC_NULL, REC_TEXT, REC_TRUE};
+        let value = match self.go_to(column)? {
+            REC_NULL => return Some(None),
+            REC_FALSE => DataType::Boolean(false),
+            REC_TRUE => DataType::Boolean(true),
+            REC_TEXT => DataType::Text(std::str::from_utf8(self.bytes()?).ok()?.to_string()),
+            REC_BLOB => DataType::Blob(self.bytes()?.into()),
+            _ => return self.at(column),
+        };
+        Some(Some(value))
+    }
+
+    /// The bytes of the text or blob where it is.
+    #[inline(always)]
+    fn bytes(&self) -> Option<&'a [u8]> {
         let mut at = self.cursor + 1;
-        let value = match *self.record.get(self.cursor)? {
+        let len = ferrous_storage::record::get_uvarint(self.record, &mut at).ok()? as usize;
+        self.record.get(at..at.checked_add(len)?)
+    }
+
+    /// The text in a column, which is `None` inside for any other value.
+    #[inline(always)]
+    fn text_at(&mut self, column: usize) -> Option<Option<&'a [u8]>> {
+        use ferrous_storage::record::{
+            REC_BLOB, REC_FALSE, REC_INT, REC_NULL, REC_REAL, REC_TEXT, REC_TRUE,
+        };
+        match self.go_to(column)? {
+            REC_TEXT => self.bytes().map(Some),
+            REC_NULL | REC_INT | REC_REAL | REC_FALSE | REC_TRUE | REC_BLOB => Some(None),
+            _ => None,
+        }
+    }
+
+    /// The number in a column, which is `None` inside for any other value.
+    #[inline(always)]
+    pub(crate) fn at(&mut self, column: usize) -> Option<Option<DataType>> {
+        use ferrous_storage::record::{
+            get_uvarint, zigzag_decode, REC_BLOB, REC_FALSE, REC_INT, REC_NULL, REC_REAL, REC_TEXT,
+            REC_TRUE,
+        };
+        let tag = self.go_to(column)?;
+        let mut at = self.cursor + 1;
+        let value = match tag {
             REC_INT => DataType::Integer(zigzag_decode(get_uvarint(self.record, &mut at).ok()?)),
             REC_REAL => {
                 let raw = self.record.get(at..at + 8)?.try_into().ok()?;
@@ -1154,12 +1351,9 @@ impl Quick {
     }
 
     pub(crate) fn holds(&self, record: &[u8]) -> Option<bool> {
-        let mut numbers = StoredNumbers::new(record)?;
+        let mut stored = StoredFields::new(record)?;
         for test in &self.tests {
-            let Some(value) = numbers.at(test.column)? else {
-                return Some(false);
-            };
-            if !test.passes(&value) {
+            if !test.holds(&mut stored)? {
                 return Some(false);
             }
         }

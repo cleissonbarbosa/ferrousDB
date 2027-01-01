@@ -92,6 +92,24 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Changed
 
+- `IN`, `NOT IN`, `EXISTS` and `NOT EXISTS` with a subquery, over whole tables, take from half to
+  twice the time of SQLite, where `IN` took hundreds of times as long. With 20,000 rows and
+  10,000 values, a `SELECT` with `IN (SELECT ...)` went from 1.8 s to 2.2 ms (SQLite: 2.9), and a
+  `DELETE` with `NOT IN` from 1.8 s to 5.6 ms (SQLite: 7.2).
+  - `IN` and `NOT IN`, also with a list of more than 4 values written in the statement, look each
+    row up in the values instead of comparing it with each of them. What a subquery gives is no
+    longer written as SQL and read back.
+  - `EXISTS` and `NOT EXISTS` that compare one column with one of the row around are a lookup of
+    the same kind, of any type. Where the rest of the `WHERE` leaves few rows, only what those
+    have is looked for, in an index if there is one.
+  - A value looked for by its key, `(SELECT k FROM b WHERE b.id = a.b_id)`, is found once for all
+    the rows, and texts are compared as integers were.
+  - `FerrousDB`, the engine in memory, no longer copies the whole database for a query with a
+    subquery, a `WITH` or a `UNION`.
+- A `DELETE` of many rows changes each page of the table and of its indexes once: from 12.6 to
+  4.1 ms for 10,000 of 20,000 rows with two indexes. An `UPDATE` or a `DELETE` that reads the
+  whole table keeps only the rows that it changes.
+- A `WHERE` that compares a column with a text tests the rows without copying the text of each.
 - A prepared `INSERT` of one row, run in a transaction, looks its keys up and writes the row
   where it found that it goes, in one pass over each tree. With the shorter cells and what
   follows, loading 100,000 orders with an index and a foreign key went from 2.1× SQLite's time
@@ -126,6 +144,13 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Fixed
 
+- **An aggregate beside a subquery that reads the row around it could be wrong.** `SELECT COUNT(*)
+  FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.name = t.name)` gave a row for each row of `t`,
+  with 0 or 1, and none at all where `t` was empty. That was so when what is compared was not an
+  integer, or was compared with anything but `=`, and with a value that is no aggregate, as
+  `x < (SELECT ...)`. Now it is of all the rows, as in SQLite. What cannot be computed so, such as
+  `SUM((SELECT COUNT(*) FROM o WHERE o.x > t.x))`, is refused, with how to write it. `ORDER BY`
+  takes any column of the table there, where it took only those of the result.
 - **The text of a parameter could be read as SQL.** In a query with `WITH`, `UNION`, a subquery
   or a query in `FROM`, also in an `INSERT ... SELECT`, and in any `UPDATE ... FROM`, a text with
   a backslash before a quote ended there, and the rest of it was run as part of the statement:

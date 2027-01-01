@@ -20,7 +20,7 @@ use sqlparser::tokenizer::Token;
 use crate::core::{
     aggregate::{is_aggregate, Aggregate},
     clock,
-    condition::{self, Condition},
+    condition::{self, Condition, Writer},
     dates,
     error_handling::FerrousDBError,
     format, json, known, names, params,
@@ -2252,9 +2252,9 @@ impl Scalar {
     }
 
     /// Writes it as SQL, with the columns as `sql_name` says.
-    pub(crate) fn write(&self, text: &mut String, sql_name: &dyn Fn(&Column) -> String) {
+    pub(crate) fn write(&self, text: &mut String, sql_name: &dyn Writer) {
         match self {
-            Scalar::Column(column) => text.push_str(&sql_name(column)),
+            Scalar::Column(column) => text.push_str(&sql_name.column(column)),
             Scalar::Value(value) => text.push_str(&value.to_sql()),
             Scalar::Null => text.push_str("NULL"),
             Scalar::Negative(inner) => {
@@ -2345,12 +2345,7 @@ impl Scalar {
         }
     }
 
-    fn write_grouped(
-        &self,
-        text: &mut String,
-        sql_name: &dyn Fn(&Column) -> String,
-        grouped: bool,
-    ) {
+    fn write_grouped(&self, text: &mut String, sql_name: &dyn Writer, grouped: bool) {
         if grouped {
             text.push('(');
         }
@@ -2363,7 +2358,9 @@ impl Scalar {
     /// It as SQL for a message, cut if it is long.
     pub(crate) fn brief(&self) -> String {
         let mut text = String::new();
-        self.write(&mut text, &|column| condition::sql_column(column, false));
+        self.write(&mut text, &|column: &Column| {
+            condition::sql_column(column, false)
+        });
         cut(&text)
     }
 
@@ -2533,10 +2530,12 @@ impl Scalar {
     /// Its text, which [`Scalar::read`] reads back as the same expression.
     pub(crate) fn to_sql(&self) -> Result<String, FerrousDBError> {
         let mut text = String::new();
-        self.write(&mut text, &|column| condition::sql_column(column, true));
+        self.write(&mut text, &|column: &Column| {
+            condition::sql_column(column, true)
+        });
         // With only the quotes that it needs, if that is read as the same.
         let mut short = String::new();
-        self.write(&mut short, &|column| {
+        self.write(&mut short, &|column: &Column| {
             let name = names::sql_name(&column.name);
             match &column.qualifier {
                 Some(qualifier) => format!("{}.{name}", names::sql_name(qualifier)),
@@ -2642,7 +2641,7 @@ impl Case {
         Ok(self.otherwise.as_deref())
     }
 
-    fn write(&self, text: &mut String, sql_name: &dyn Fn(&Column) -> String) {
+    fn write(&self, text: &mut String, sql_name: &dyn Writer) {
         text.push_str("CASE");
         // What is between keywords needs no brackets.
         let mut part = |word: &str, scalar: &Scalar| {

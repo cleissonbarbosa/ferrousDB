@@ -825,7 +825,7 @@ fn extract_conjunct_pred(table: &Table, cond: &Condition) -> Option<(usize, ColP
                 return None;
             }
             let mut vals = Vec::with_capacity(list.len());
-            for item in list {
+            for item in list.iter() {
                 let Scalar::Value(v) = item else {
                     return None;
                 };
@@ -925,6 +925,10 @@ fn plan_indexed_where(
         return None;
     }
 
+    let table_rows = tmeta.row_count;
+    let scan_cost = PlanCost::table_scan(table_rows);
+    let tree_height = ((table_rows.max(2) as f64).log2() / 6.0).clamp(1.0, 5.0);
+
     // Track per-column predicates + which conjunct indices contributed to them.
     let mut eq_map: std::collections::HashMap<usize, (DataType, Vec<usize>)> =
         std::collections::HashMap::new();
@@ -934,6 +938,10 @@ fn plan_indexed_where(
         std::collections::HashMap::new();
 
     for (ci, c) in conjuncts.iter().enumerate() {
+        // Looking for so many values costs more than reading the table.
+        if tree_height * c.sought() as f64 >= scan_cost.total_cost.max(tree_height * 2.0) {
+            continue;
+        }
         if let Some((col_idx, pred)) = extract_conjunct_pred(empty_table, c) {
             match pred {
                 ColPred::Eq(v) => match eq_map.entry(col_idx) {
@@ -964,10 +972,6 @@ fn plan_indexed_where(
             }
         }
     }
-
-    let table_rows = tmeta.row_count;
-    let scan_cost = PlanCost::table_scan(table_rows);
-    let tree_height = ((table_rows.max(2) as f64).log2() / 6.0).clamp(1.0, 5.0);
 
     let mut best_count: Option<IndexKeyRange> = None;
     let mut best_scan: Option<(Vec<IndexKeyRange>, bool, PlanCost)> = None;
@@ -1029,9 +1033,12 @@ fn plan_indexed_where(
                         trailing_in = Some((col_idx, vals.as_slice(), desc));
                         consumed.extend(cidxs.iter().copied());
                         matched_any = true;
-                        let eq_sel = stats
-                            .map(|st| st.estimate_eq_selectivity(cname))
-                            .unwrap_or(0.05);
+                        let eq_sel = match idx.is_internal_key && key_cols.len() == 1 {
+                            true => 1.0 / (table_rows.max(1) as f64),
+                            false => stats
+                                .map(|st| st.estimate_eq_selectivity(cname))
+                                .unwrap_or(0.05),
+                        };
                         selectivity *= (eq_sel * vals.len() as f64).min(1.0);
                     }
                 }

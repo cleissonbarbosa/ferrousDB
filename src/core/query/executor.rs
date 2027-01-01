@@ -17,7 +17,7 @@ use ferrous_storage::{
 };
 
 use crate::core::{
-    condition::{Condition, StoredNumbers},
+    condition::{Condition, StoredFields},
     error_handling::FerrousDBError,
     generated::Generated,
     join::{Source, Sources},
@@ -371,7 +371,7 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
                         values: Vec::new(),
                     };
                     while let Some((id, bytes)) = scan.next()? {
-                        if StoredNumbers::new(bytes)
+                        if StoredFields::new(bytes)
                             .and_then(|mut fields| fields.at(column))
                             .flatten()
                             .is_some_and(|v| first.past_limit(Some(&v)))

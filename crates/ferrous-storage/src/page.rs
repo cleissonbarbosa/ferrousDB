@@ -580,6 +580,37 @@ impl<'a> SlottedPageMut<'a> {
         Ok(())
     }
 
+    /// Deletes the cells at `indexes`, which are in order and each once, as
+    /// [`SlottedPageMut::delete_cell`] does with one.
+    pub(crate) fn delete_cells(&mut self, indexes: &[usize]) -> Result<()> {
+        debug_assert!(indexes.windows(2).all(|two| two[0] < two[1]));
+        let Some(&first) = indexes.first() else {
+            return Ok(());
+        };
+        let count = self.cell_count();
+        let page = self.as_ref();
+        let mut frag = page.fragmented_bytes();
+        for &index in indexes {
+            frag += CELL_LEN_SIZE + page.cell(index)?.len();
+        }
+        self.set_fragmented_bytes(frag);
+
+        // Shift the slots between them left.
+        let slot = |index: usize| PAGE_HEADER_SIZE + index * SLOT_SIZE;
+        let mut to = slot(first);
+        let ends = indexes[1..].iter().copied().chain([count]);
+        for (index, end) in indexes.iter().zip(ends) {
+            let kept = slot(index + 1)..slot(end);
+            let len = kept.len();
+            self.data.copy_within(kept, to);
+            to += len;
+        }
+        // Zero trailing vacated slots for determinism.
+        self.data[to..slot(count)].fill(0);
+        self.set_cell_count(count - indexes.len());
+        Ok(())
+    }
+
     /// Replaces cell at `index` with `payload`. If it doesn't fit, leaves the
     /// page unchanged and returns `Err(PageFull)`.
     pub fn replace_cell(&mut self, index: usize, payload: &[u8]) -> Result<()> {

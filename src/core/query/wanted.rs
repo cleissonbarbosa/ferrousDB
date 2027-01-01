@@ -185,7 +185,7 @@ impl Prepared {
                 1 => Condition::Compare(column, Comparison::Eq, values.remove(0)),
                 _ => Condition::In {
                     operand: column,
-                    list: values,
+                    list: values.into(),
                     negated: false,
                 },
             }))

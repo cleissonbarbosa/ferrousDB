@@ -3,8 +3,9 @@
 //! It is kept as text, as any other is, and read when the statement runs. The
 //! subqueries that do not read the row around them are then run once, before
 //! any row is changed, and what they give takes their place: what is left is
-//! a condition as any other, which an index may answer. One that reads the
-//! row is run as it is in the `WHERE` of a `SELECT` of the same table.
+//! a condition as any other, which an index may answer. So is an `EXISTS` that
+//! reads the row only as what a column of its own is equal to. Another that
+//! reads the row is run as it is in the `WHERE` of a `SELECT` of the same table.
 
 use std::{collections::HashSet, mem};
 
@@ -21,6 +22,7 @@ use crate::core::{
     condition::Condition,
     db::FerrousDB,
     error_handling::FerrousDBError,
+    list::Given,
     parser::limits::{parse_within_limits, parser_error},
     row::{DataType, Row},
     table::{ColumnSchema, Table},
@@ -53,7 +55,7 @@ pub(crate) fn has_subquery(text: &str) -> bool {
 
 /// The rows of a table of `db` that a condition with subqueries is true for.
 pub(crate) fn choose(db: &FerrousDB, table: &Table, text: &str) -> Result<Chosen, FerrousDBError> {
-    on_a_deep_stack(text, || choose_among(Tables::copied(db), table, text))
+    on_a_deep_stack(text, || choose_among(Tables::lent(db), table, text))
 }
 
 /// As [`choose`], in a database that is kept in pages, of which `schema`,
@@ -76,11 +78,19 @@ fn choose_among(tables: Tables, table: &Table, text: &str) -> Result<Chosen, Fer
     // What is not of the table is told of before anything is run.
     around_subqueries(&expr)?.bind(table)?;
     let mut ctx = EvalCtx::new(tables);
-    if expr_has_correlated_subquery(&expr, &table.name) {
-        return ctx.rows_where(&table.name, expr).map(Chosen::Rows);
+    let mut given = Vec::new();
+    let reads_the_row = |expr: &Expr| expr_has_correlated_subquery(expr, &table.name);
+    if reads_the_row(&expr) {
+        ctx.exists_as_lists(&mut expr, &table.name, &table.name, &mut given);
     }
-    ctx.rewrite_subqueries_in_expr(&mut expr)?;
-    let mut condition = Condition::unqualified(&expr)?;
+    if reads_the_row(&expr) {
+        return ctx
+            .rows_where(&table.name, &table.name, expr)
+            .map(Chosen::Rows);
+    }
+    ctx.rewrite_subqueries_in_expr(&mut expr, Some(&mut given))?;
+    let condition = Condition::unqualified(&expr);
+    let mut condition = condition.map_err(|err| Given::told(&given, err))?;
     condition.bind(table)?;
     Ok(Chosen::Where(condition))
 }
@@ -135,12 +145,17 @@ fn around_subqueries(expr: &Expr) -> Result<Condition, FerrousDBError> {
 
 impl EvalCtx<'_> {
     /// The ids of the rows of a table that a condition is true for whose
-    /// subqueries read the row.
+    /// subqueries read the row, in order. They call the table `qualifier`.
     ///
     /// They are asked for in a `SELECT` of a copy of the table that has the
     /// ids in a column of its own, as a table may call one of its columns
     /// `rowid`. The subqueries read the table itself.
-    fn rows_where(&mut self, table: &str, condition: Expr) -> Result<Vec<i64>, FerrousDBError> {
+    pub(super) fn rows_where(
+        &mut self,
+        table: &str,
+        qualifier: &str,
+        condition: Expr,
+    ) -> Result<Vec<i64>, FerrousDBError> {
         let copy = self.next_temp_name("target");
         let mut id = "__ferrous_id".to_string();
         let stored = self.tables.table(table)?;
@@ -164,7 +179,7 @@ impl EvalCtx<'_> {
 
         let mut select = select_of_values(&[Expr::Identifier(ast::Ident::new(id))]);
         select.from = vec![TableWithJoins {
-            relation: called(&copy, table),
+            relation: called(&copy, qualifier),
             joins: Vec::new(),
         }];
         select.selection = Some(condition);
@@ -187,7 +202,7 @@ impl EvalCtx<'_> {
 }
 
 /// A table in `FROM`, with another name.
-fn called(table: &str, name: &str) -> TableFactor {
+pub(super) fn called(table: &str, name: &str) -> TableFactor {
     TableFactor::Table {
         name: ObjectName(vec![ast::Ident::new(table)]),
         alias: Some(TableAlias {

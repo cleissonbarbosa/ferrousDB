@@ -772,6 +772,11 @@ fn hint_for_parse(detail: &str, sql: Option<&str>) -> Option<String> {
             "Do the JOIN or the GROUP BY first, in a WITH or in a subquery in FROM, and put the subquery beside its rows: WITH j AS (SELECT a.id, b.n FROM a JOIN b ON b.a = a.id) SELECT * FROM j WHERE EXISTS (SELECT 1 FROM c WHERE c.a = j.id).".to_string(),
         );
     }
+    if detail.contains("is not computed beside or inside an aggregate") {
+        return Some(
+            "Give each row its value first, in a subquery in FROM, and aggregate outside: SELECT SUM(n) FROM (SELECT (SELECT COUNT(*) FROM b WHERE b.x > a.x) AS n FROM a).".to_string(),
+        );
+    }
     if detail.contains("is not a column of the result, which has") {
         return Some(
             "After UNION, INTERSECT and EXCEPT, and beside a window function or a subquery that reads the row around it, ORDER BY takes a column of the result, by its name or by its place (ORDER BY 2). Give what you sort by a name in the SELECT list (AS), or sort outside: SELECT a FROM (SELECT a, b, ROW_NUMBER() OVER (ORDER BY a) AS n FROM t) ORDER BY b.".to_string(),

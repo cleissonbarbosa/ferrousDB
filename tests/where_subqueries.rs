@@ -699,6 +699,153 @@ fn a_long_condition_beside_a_subquery_is_computed() {
     }
 }
 
+/// What is of all the rows that a subquery which reads the row chose, and not
+/// of each of them: these once gave a row for each.
+#[test]
+fn an_aggregate_or_an_order_is_of_all_the_rows_chosen() {
+    let mut db = Both::new(&[
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, x INTEGER)",
+        "CREATE TABLE o (id INTEGER PRIMARY KEY, name TEXT, x INTEGER)",
+        "CREATE TABLE none (id INTEGER PRIMARY KEY, name TEXT)",
+        "INSERT INTO t VALUES (1, 'a', 5), (2, 'b', 4), (3, 'a', 3), (4, NULL, 2), (5, 'c', 9)",
+        "INSERT INTO o VALUES (1, 'a', 1), (2, 'c', 8), (3, 'd', 4)",
+        "CREATE VIEW counted AS SELECT COUNT(*) AS n, MAX(x) AS most FROM t \
+         WHERE EXISTS (SELECT 1 FROM o WHERE o.x < t.x AND o.id > 1)",
+        "CREATE VIEW odd AS SELECT * FROM t WHERE id % 2 = 1",
+    ]);
+    for (sql, rows) in [
+        (
+            "SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.name = t.name)",
+            "3",
+        ),
+        (
+            "SELECT COUNT(*), SUM(x) FROM t WHERE NOT EXISTS (SELECT 1 FROM o WHERE o.name = t.name)",
+            "2|6",
+        ),
+        (
+            "SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.x > t.x)",
+            "4",
+        ),
+        (
+            "SELECT MIN(x), COUNT(*) FROM t WHERE x > (SELECT MIN(x) FROM o WHERE o.id < t.id)",
+            "2|4",
+        ),
+        ("SELECT * FROM counted", "2|9"),
+        (
+            "SELECT COUNT(*) FROM odd WHERE EXISTS (SELECT 1 FROM o WHERE o.x > odd.x)",
+            "2",
+        ),
+        (
+            "SELECT COUNT(*), MAX(name) FROM none \
+             WHERE EXISTS (SELECT 1 FROM o WHERE o.x > none.id)",
+            "0|NULL",
+        ),
+        (
+            "SELECT COUNT(*) FROM none WHERE EXISTS (SELECT 1 FROM o WHERE o.name = none.name)",
+            "0",
+        ),
+        (
+            "SELECT group_concat(CAST(id AS TEXT)) FROM (SELECT id FROM t \
+             WHERE EXISTS (SELECT 1 FROM o WHERE o.x > t.x) ORDER BY x)",
+            "4,3,2,1",
+        ),
+        (
+            "SELECT group_concat(CAST(id AS TEXT)) FROM (SELECT id FROM t \
+             WHERE NOT EXISTS (SELECT 1 FROM none WHERE none.id < t.id) ORDER BY x DESC LIMIT 2)",
+            "5,1",
+        ),
+    ] {
+        assert_eq!(db.rows(sql), [rows], "{sql}");
+    }
+
+    let sql = "SELECT SUM((SELECT COUNT(*) FROM o WHERE o.x > t.x)) FROM t";
+    let refused = db.memory.query(sql).unwrap_err().to_string();
+    assert!(
+        refused.contains("beside or inside an aggregate"),
+        "{refused}"
+    );
+    assert_eq!(db.paged.query(sql).unwrap_err().to_string(), refused);
+    assert_eq!(
+        db.run("DELETE FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.x > t.x)"),
+        Ok(4)
+    );
+}
+
+/// Many rows are taken out of the pages of a table and of its indexes at once.
+#[test]
+fn the_indexes_have_no_row_that_was_deleted_with_many_others() {
+    let mut rng = Rng::new(seed(0x1d));
+    for round in 0..rounds(6) {
+        let mut db = Both::new(&[
+            "CREATE TABLE big (id INTEGER PRIMARY KEY, code TEXT UNIQUE, a INTEGER, b TEXT, r REAL)",
+            "CREATE INDEX of_a ON big (a)",
+            "CREATE INDEX of_both ON big (a, b DESC)",
+            "CREATE INDEX of_some ON big (r) WHERE a > 3",
+            "CREATE INDEX of_lower ON big (LOWER(b))",
+            "CREATE TABLE gone (id INTEGER PRIMARY KEY, big_id INTEGER, code TEXT)",
+        ]);
+        const ROWS: usize = 900;
+        let (mut rows, mut gone) = (Vec::new(), Vec::new());
+        let nth = [2, 10, 1][round % 3];
+        for id in 0..ROWS {
+            let text = "Long ".repeat(rng.below(if id % 97 == 0 { 1_500 } else { 12 }));
+            let a = rng.below(9);
+            let a = if a == 8 {
+                "NULL".to_string()
+            } else {
+                a.to_string()
+            };
+            let real = rng.below(50) as f64 / 4.0;
+            rows.push(format!("({id}, 'c{id}', {a}, '{text}{a}', {real:?})"));
+            if rng.below(nth) == 0 {
+                gone.push(format!("({id}, {id}, 'c{id}')"));
+            }
+        }
+        for (table, rows) in [("big", &rows), ("gone", &gone)] {
+            for some in rows.chunks(100) {
+                db.run(&format!("INSERT INTO {table} VALUES {}", some.join(", ")))
+                    .unwrap();
+            }
+        }
+        let which = [
+            "id IN (SELECT big_id FROM gone)",
+            "code IN (SELECT code FROM gone)",
+            "EXISTS (SELECT 1 FROM gone WHERE gone.big_id = big.id)",
+            "EXISTS (SELECT 1 FROM gone WHERE gone.code = big.code)",
+        ][round % 4];
+        let deleted = db.run(&format!("DELETE FROM big WHERE {which}"));
+        assert_eq!(deleted, Ok(gone.len()), "{which}");
+
+        db.paged.check_physical_integrity().unwrap();
+        assert!(db.paged.check_integrity().unwrap().problems.is_empty());
+        let left = (ROWS - gone.len()).to_string();
+        for sql in [
+            "SELECT COUNT(*) FROM big",
+            "SELECT COUNT(*) FROM big WHERE id >= 0",
+            "SELECT COUNT(*) FROM big WHERE code > 'c'",
+        ] {
+            assert_eq!(db.rows(sql), [left.as_str()], "{sql}");
+        }
+        for value in 0..9 {
+            for sql in [
+                format!("SELECT id FROM big WHERE a = {value} ORDER BY id"),
+                format!("SELECT id FROM big WHERE a = {value} AND b < 'Long M' ORDER BY id"),
+                format!("SELECT id FROM big WHERE r = {value}.25 AND a > 3 ORDER BY id"),
+                format!("SELECT id FROM big WHERE LOWER(b) = 'long {value}' ORDER BY id"),
+            ] {
+                db.rows(&sql);
+            }
+        }
+        // The rows can be put back where they were.
+        let back: Vec<&String> = rows.iter().take(300).collect();
+        for row in back {
+            let _ = db.run(&format!("INSERT INTO big VALUES {row}"));
+        }
+        assert!(db.paged.check_integrity().unwrap().problems.is_empty());
+        db.rows("SELECT * FROM big ORDER BY id");
+    }
+}
+
 /// Conditions made of these, at random, change the rows that they give.
 #[test]
 fn a_change_is_of_the_rows_that_a_select_gives() {

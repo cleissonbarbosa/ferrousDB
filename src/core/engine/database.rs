@@ -5020,6 +5020,16 @@ struct StoredTables<'a, R> {
 }
 
 impl<R: PageReader + Sync> crate::core::advanced_sql::Stored for StoredTables<'_, R> {
+    fn columns(&self, name: &str) -> Option<&[ColumnSchema]> {
+        let table = self.catalog.tables.get(name)?;
+        Some(table.shell().schema.as_slice())
+    }
+
+    fn rows(&self, name: &str) -> Option<usize> {
+        let table = self.catalog.tables.get(name)?;
+        usize::try_from(table.row_count).ok()
+    }
+
     fn table(&self, name: &str) -> Result<Option<Table>, FerrousDBError> {
         if let Some(tmeta) = self.catalog.tables.get(name) {
             let mut table = tmeta.empty_table();

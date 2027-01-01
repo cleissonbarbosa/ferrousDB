@@ -339,6 +339,62 @@ fn table_interior_child(page: &SlottedPageRef<'_>, slot: usize) -> Result<PageId
     }
 }
 
+/// How many cells after the last one that was found are looked at one by one.
+const NEAR: usize = 8;
+
+/// Calls `found` with where each of `wanted` is among the `count` cells of a
+/// leaf, for those that are there. Both are in order: `compare` says how the
+/// cell at a place is to one, and `search` looks for one among them all.
+fn each_in_leaf<T>(
+    count: usize,
+    wanted: &[T],
+    compare: impl Fn(usize, &T) -> Result<std::cmp::Ordering>,
+    search: impl Fn(&T) -> Result<std::result::Result<usize, usize>>,
+    mut found: impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    // Every cell before it is below the next one.
+    let mut at = 0;
+    for (nth, one) in wanted.iter().enumerate() {
+        // Where many are taken out, the next is one of the first after.
+        let near = if nth == 0 { 0 } else { count.min(at + NEAR) };
+        let mut is_there = None;
+        while at < near && is_there.is_none() {
+            match compare(at, one)? {
+                std::cmp::Ordering::Less => at += 1,
+                other => is_there = Some(other.is_eq()),
+            }
+        }
+        if is_there.is_none() && at < count {
+            let place = search(one)?;
+            is_there = Some(place.is_ok());
+            at = place.unwrap_or_else(|place| place);
+        }
+        if is_there == Some(true) {
+            found(at)?;
+            at += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Takes `cells` out of a leaf, and frees `chains`, the pages where they go on.
+/// Leaves both empty, and returns how many cells and how many free bytes the
+/// leaf has then.
+fn take_cells<V: Vfs>(
+    tx: &mut WriteTx<V>,
+    leaf: PageId,
+    cells: &mut Vec<usize>,
+    chains: &mut Vec<PageId>,
+) -> Result<(usize, usize)> {
+    for chain in chains.drain(..) {
+        free_overflow_chain(tx, chain)?;
+    }
+    let mut page = SlottedPageMut::from_existing(tx.page_mut(leaf)?)?;
+    page.delete_cells(cells)?;
+    cells.clear();
+    Ok((page.cell_count(), page.as_ref().total_free()))
+}
+
 /// Operations on a `TableBTree` (`RowId -> RecordBytes`).
 pub struct TableBTree;
 
@@ -594,58 +650,85 @@ impl TableBTree {
     /// Deletes `row_id`. Returns `true` if found and deleted.
     /// Frees overflow pages and reclaims empty leaves/roots to the freelist.
     pub fn delete<V: Vfs>(tx: &mut WriteTx<V>, root: &mut PageId, row_id: RowId) -> Result<bool> {
-        let mut path: Vec<(PageId, usize)> = Vec::new();
-        let mut cur = *root;
-        loop {
-            let bytes = tx.read_page(cur)?;
-            let sp = SlottedPageRef::new(&bytes)?;
-            match sp.kind()? {
-                PageKind::TableLeaf => break,
-                PageKind::TableInterior => {
-                    let slot = search_table_interior(&sp, row_id)?;
-                    let next = table_interior_child(&sp, slot)?;
-                    path.push((cur, slot));
-                    cur = next;
+        Ok(Self::delete_in_order(tx, root, &[row_id])? > 0)
+    }
+
+    /// Deletes rows as [`TableBTree::delete`] does, whose ids are given in
+    /// ascending order. Returns how many were found.
+    ///
+    /// Those of one leaf are taken out of it together: it is looked for once,
+    /// and its cells are moved once.
+    pub fn delete_in_order<V: Vfs>(
+        tx: &mut WriteTx<V>,
+        root: &mut PageId,
+        row_ids: &[RowId],
+    ) -> Result<usize> {
+        debug_assert!(row_ids.is_sorted());
+        let mut deleted = 0;
+        let mut left = row_ids;
+        let (mut cells, mut chains) = (Vec::new(), Vec::new());
+        while let Some(&first) = left.first() {
+            let mut path: Vec<(PageId, usize)> = Vec::new();
+            // The highest row that the page may have, where one after is in
+            // another.
+            let mut most = None;
+            let mut cur = *root;
+            let here = loop {
+                let bytes = tx.read_page(cur)?;
+                let page = SlottedPageRef::new(&bytes)?;
+                match page.kind()? {
+                    PageKind::TableLeaf => {
+                        let here = match most {
+                            Some(most) => left.partition_point(|&row| row <= most).max(1),
+                            None => left.len(),
+                        };
+                        each_in_leaf(
+                            page.cell_count(),
+                            &left[..here],
+                            |at, row_id| Ok(row_at(&page, at)?.0.cmp(row_id)),
+                            |row_id| search_table_leaf(&page, *row_id),
+                            |at| {
+                                cells.push(at);
+                                let overflow = row_at(&page, at)?.1.overflow;
+                                chains.extend((overflow != NO_PAGE).then_some(overflow));
+                                Ok(())
+                            },
+                        )?;
+                        break here;
+                    }
+                    PageKind::TableInterior => {
+                        let slot = search_table_interior(&page, first)?;
+                        if slot < page.cell_count() {
+                            most = Some(table_interior_cell(page.cell(slot)?)?.1);
+                        }
+                        path.push((cur, slot));
+                        cur = table_interior_child(&page, slot)?;
+                    }
+                    other => {
+                        return Err(StorageError::Corrupt(format!(
+                            "unexpected page kind {other:?} in TableBTree"
+                        )));
+                    }
                 }
-                other => {
-                    return Err(StorageError::Corrupt(format!(
-                        "unexpected page kind {other:?} in TableBTree"
-                    )));
+            };
+            left = &left[here..];
+            if cells.is_empty() {
+                continue;
+            }
+            deleted += cells.len();
+            let (remaining, total_free) = take_cells(tx, cur, &mut cells, &mut chains)?;
+
+            // Reclaim empty non-root leaves or coalesce underfull leaves with their
+            // right sibling to prevent long-term page fragmentation on sparse deletes.
+            if !path.is_empty() {
+                if remaining == 0 {
+                    reclaim_empty_child(tx, root, path, cur, PageKind::TableInterior)?;
+                } else if total_free > (tx.page_size() * 3) / 4 {
+                    try_coalesce_table_leaf(tx, root, path, cur)?;
                 }
             }
         }
-
-        let (idx, old_overflow) = {
-            let bytes = tx.read_page(cur)?;
-            let sp = SlottedPageRef::new(&bytes)?;
-            match search_table_leaf(&sp, row_id)? {
-                Ok(idx) => (idx, row_at(&sp, idx)?.1.overflow),
-                Err(_) => return Ok(false),
-            }
-        };
-
-        if old_overflow != NO_PAGE {
-            free_overflow_chain(tx, old_overflow)?;
-        }
-
-        let (remaining, total_free) = {
-            let buf = tx.page_mut(cur)?;
-            let mut sp = SlottedPageMut::from_existing(buf)?;
-            sp.delete_cell(idx)?;
-            (sp.cell_count(), sp.as_ref().total_free())
-        };
-
-        // Reclaim empty non-root leaves or coalesce underfull leaves with their
-        // right sibling to prevent long-term page fragmentation on sparse deletes.
-        if !path.is_empty() {
-            if remaining == 0 {
-                reclaim_empty_child(tx, root, path, cur, PageKind::TableInterior)?;
-            } else if total_free > (tx.page_size() * 3) / 4 {
-                try_coalesce_table_leaf(tx, root, path, cur)?;
-            }
-        }
-
-        Ok(true)
+        Ok(deleted)
     }
 
     /// Frees every page belonging to the `TableBTree` (interior, leaves, overflows).
@@ -1781,58 +1864,90 @@ impl IndexBTree {
 
     /// Removes `key` from the index tree. Returns `true` if it existed.
     pub fn delete<V: Vfs>(tx: &mut WriteTx<V>, root: &mut PageId, key: &[u8]) -> Result<bool> {
+        Ok(Self::delete_in_order(tx, root, &[key])? > 0)
+    }
+
+    /// Removes keys as [`IndexBTree::delete`] does, which are given in
+    /// ascending order. Returns how many existed.
+    ///
+    /// Those of one leaf are taken out of it together: it is looked for once,
+    /// and its cells are moved once.
+    pub fn delete_in_order<V: Vfs, K: AsRef<[u8]>>(
+        tx: &mut WriteTx<V>,
+        root: &mut PageId,
+        keys: &[K],
+    ) -> Result<usize> {
+        debug_assert!(keys
+            .windows(2)
+            .all(|two| two[0].as_ref() <= two[1].as_ref()));
         tx.entry_taken();
-        let mut path: Vec<(PageId, usize)> = Vec::new();
-        let mut cur = *root;
-        loop {
-            let bytes = tx.read_page(cur)?;
-            let sp = SlottedPageRef::new(&bytes)?;
-            match sp.kind()? {
-                PageKind::IndexLeaf => break,
-                PageKind::IndexInterior => {
-                    let slot = search_index_interior(tx, &sp, key)?;
-                    let next = index_interior_child(&sp, slot)?;
-                    path.push((cur, slot));
-                    cur = next;
+        let mut deleted = 0;
+        let mut left = keys;
+        let (mut cells, mut chains) = (Vec::new(), Vec::new());
+        while let Some(first) = left.first() {
+            let first = first.as_ref();
+            let mut path: Vec<(PageId, usize)> = Vec::new();
+            // The highest key that the page may have, where one after is in
+            // another.
+            let mut most: Option<Vec<u8>> = None;
+            let mut cur = *root;
+            let here = loop {
+                let bytes = tx.read_page(cur)?;
+                let page = SlottedPageRef::new(&bytes)?;
+                match page.kind()? {
+                    PageKind::IndexLeaf => {
+                        let is_here = |key: &K, most: &[u8]| cmp_inline(key.as_ref(), most).is_le();
+                        let here = match &most {
+                            Some(most) => left.partition_point(|key| is_here(key, most)).max(1),
+                            None => left.len(),
+                        };
+                        each_in_leaf(
+                            page.cell_count(),
+                            &left[..here],
+                            |at, key| cmp_index_leaf_key(tx, key_at(&page, at)?, key.as_ref()),
+                            |key| search_index_leaf(tx, &page, key.as_ref()),
+                            |at| {
+                                cells.push(at);
+                                let overflow = key_at(&page, at)?.overflow();
+                                chains.extend((overflow != NO_PAGE).then_some(overflow));
+                                Ok(())
+                            },
+                        )?;
+                        break here;
+                    }
+                    PageKind::IndexInterior => {
+                        let slot = search_index_interior(tx, &page, first)?;
+                        // It is not looked at for a single key.
+                        if slot < page.cell_count() && left.len() > 1 {
+                            most = Some(read_index_interior_key(tx, page.cell(slot)?)?);
+                        }
+                        path.push((cur, slot));
+                        cur = index_interior_child(&page, slot)?;
+                    }
+                    other => {
+                        return Err(StorageError::Corrupt(format!(
+                            "unexpected page kind {other:?} in IndexBTree"
+                        )));
+                    }
                 }
-                other => {
-                    return Err(StorageError::Corrupt(format!(
-                        "unexpected page kind {other:?} in IndexBTree"
-                    )));
+            };
+            left = &left[here..];
+            if cells.is_empty() {
+                continue;
+            }
+            deleted += cells.len();
+            let (remaining, total_free) = take_cells(tx, cur, &mut cells, &mut chains)?;
+
+            if !path.is_empty() {
+                if remaining == 0 {
+                    // Note: if an interior separator had overflow pages, free them before deleting the cell.
+                    reclaim_empty_index_child(tx, root, path, cur)?;
+                } else if total_free > (tx.page_size() * 3) / 4 {
+                    try_coalesce_index_leaf(tx, root, path, cur)?;
                 }
             }
         }
-
-        let (idx, overflow) = {
-            let bytes = tx.read_page(cur)?;
-            let sp = SlottedPageRef::new(&bytes)?;
-            match search_index_leaf(tx, &sp, key)? {
-                Ok(idx) => (idx, key_at(&sp, idx)?.overflow()),
-                Err(_) => return Ok(false),
-            }
-        };
-
-        if overflow != NO_PAGE {
-            free_overflow_chain(tx, overflow)?;
-        }
-
-        let (remaining, total_free) = {
-            let buf = tx.page_mut(cur)?;
-            let mut sp = SlottedPageMut::from_existing(buf)?;
-            sp.delete_cell(idx)?;
-            (sp.cell_count(), sp.as_ref().total_free())
-        };
-
-        if !path.is_empty() {
-            if remaining == 0 {
-                // Note: if an interior separator had overflow pages, free them before deleting the cell.
-                reclaim_empty_index_child(tx, root, path, cur)?;
-            } else if total_free > (tx.page_size() * 3) / 4 {
-                try_coalesce_index_leaf(tx, root, path, cur)?;
-            }
-        }
-
-        Ok(true)
+        Ok(deleted)
     }
 
     /// Frees every page (interior, leaf, and overflow) of this index tree.
@@ -2542,6 +2657,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        page::FreelistTrunk,
         pager::{OpenOptions, Pager},
         record::{encode_index_entry, StorageValue},
         vfs::MemoryVfs,
@@ -2661,6 +2777,89 @@ mod tests {
                     let found = TableBTree::get(&tx, table, id).unwrap();
                     assert_eq!(found.as_ref(), rows.get(&id));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_deleted_together_is_what_would_be_one_by_one() {
+        for (pager, start) in pagers().into_iter().zip([3u64, 17]) {
+            let mut seed = start;
+            let mut random = move |below: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % below) as i64
+            };
+            const ROWS: i64 = 4_000;
+            const HEADER_AND_CATALOG: usize = 2;
+            // Some are longer than a page, and some keys are the same but for
+            // their row.
+            let key = |id: i64| {
+                let value = match id % 9 {
+                    0 => StorageValue::Integer(id % 40),
+                    1 => StorageValue::Text(format!("{:05}{}", id * 7 % ROWS, "k".repeat(5_000))),
+                    _ => StorageValue::Text(format!("{:05}{}", id * 7 % ROWS, "k".repeat(60))),
+                };
+                encode_index_entry(&[(&value, false)], id)
+            };
+            let row = |id: i64| vec![id as u8; if id % 50 == 0 { 9_000 } else { 200 }];
+            let mut tx = pager.begin_write().unwrap();
+            let mut table = TableBTree::create(&mut tx).unwrap();
+            let mut index = IndexBTree::create(&mut tx).unwrap();
+            let mut there = BTreeSet::new();
+            for step in 0..30 {
+                if step % 6 == 0 {
+                    for id in (0..ROWS).filter(|id| step == 0 || id % 3 != 0) {
+                        if there.insert(id) {
+                            TableBTree::put(&mut tx, &mut table, id, &row(id)).unwrap();
+                            IndexBTree::insert(&mut tx, &mut index, &key(id)).unwrap();
+                        }
+                    }
+                }
+                // All of a range, some of all of them, or a few: also some that
+                // are not there, and some that are asked for twice.
+                let gone: Vec<i64> = match step % 5 {
+                    0 => {
+                        let from = random(ROWS as u64);
+                        (from..from + random(3_000)).collect()
+                    }
+                    1 => (-20..ROWS + 20).filter(|_| random(2) == 0).collect(),
+                    2 => (0..ROWS).filter(|_| random(10) != 0).collect(),
+                    3 => (0..random(6)).map(|_| random(ROWS as u64)).collect(),
+                    _ => (0..ROWS).collect(),
+                };
+                let mut ids = gone.clone();
+                ids.extend(gone.first());
+                ids.sort_unstable();
+                let mut keys: Vec<Vec<u8>> = ids.iter().map(|id| key(*id)).collect();
+                keys.sort_unstable();
+                let deleted = gone.iter().filter(|id| there.remove(id)).count();
+                let rows = TableBTree::delete_in_order(&mut tx, &mut table, &ids).unwrap();
+                let entries = IndexBTree::delete_in_order(&mut tx, &mut index, &keys).unwrap();
+                assert_eq!((rows, entries), (deleted, deleted), "step {step}");
+
+                let mut seen = HashSet::new();
+                let rows = TableBTree::verify(&tx, table, &mut seen).unwrap();
+                let keys = IndexBTree::verify(&tx, index, &mut seen).unwrap();
+                assert_eq!((rows, keys), (there.len() as u64, there.len() as u64));
+                // The pages of what is gone are free: none is lost.
+                let mut free = 0;
+                let mut trunk = tx.header().freelist_head;
+                while trunk != NO_PAGE {
+                    let page = tx.read_page(trunk).unwrap();
+                    free += 1 + FreelistTrunk::count(&page).unwrap();
+                    trunk = FreelistTrunk::next_trunk(&page).unwrap();
+                }
+                let (all, own) = (tx.header().total_pages as usize, seen.len());
+                assert_eq!(all, HEADER_AND_CATALOG + own + free, "step {step}");
+
+                let mut rows = TableScan::new(&tx, table).unwrap();
+                for &id in &there {
+                    assert_eq!(rows.next().unwrap(), Some((id, &row(id)[..])));
+                    assert!(IndexBTree::contains(&tx, index, &key(id)).unwrap());
+                }
+                assert_eq!(rows.next().unwrap(), None);
             }
         }
     }
