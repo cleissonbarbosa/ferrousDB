@@ -90,7 +90,7 @@ flowchart LR
 
 ## 4. Full-Text & Vector Search (`src/core/search/`)
 
-- **Full-Text Search (`fts.rs`):** `CREATE FULLTEXT INDEX` persists an inverted `IndexBTree` with document lengths and per-term frequencies for zero-table-fetch Okapi BM25 ranking (`FTS_MATCH`, `FTS_SCORE`), supporting prefix (`term*`) and exclusion (`-term`) queries.
+- **Full-Text Search (`fts.rs`):** `CREATE FULLTEXT INDEX` persists an inverted `IndexBTree` with document lengths and per-term frequencies for Okapi BM25 ranking (`FTS_MATCH`, `FTS_SCORE`), supporting prefix (`term*`), exclusion (`-term`) and phrase (`"two words"`) queries. Terms are ranked without fetching a row; the index keeps no positions, so a phrase reads the text of the rows that have all its words.
 - **Vector Search (`vector.rs`):** `VECTOR` columns store compact `f32` vectors; `CREATE VECTOR INDEX ... [USING cosine|l2]` maintains an incremental per-node persisted HNSW graph ($O(M \log N)$ paged insert/delete and lazy paged KNN search).
 - **Hybrid Search:** Combines BM25 and HNSW results using Reciprocal Rank Fusion (`Connection::hybrid_search` or SQL CTEs).
 

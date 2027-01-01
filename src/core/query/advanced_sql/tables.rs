@@ -15,6 +15,7 @@ use crate::core::{
     index::Index,
     query::{ResultSet, Select},
     table::{ColumnSchema, Table},
+    view::without_rows,
 };
 
 /// How many `SELECT`s of one query read a table of a database kept in pages
@@ -90,6 +91,39 @@ impl<'s> Tables<'s> {
             view_depth: depth,
             schema_only,
             ..Self::new(db)
+        }
+    }
+
+    /// The same tables and views, without a row, for a part of the query that
+    /// is only asked for the types of what it gives.
+    pub(super) fn without_rows(&self) -> Tables<'static> {
+        let mut db = self.db.schema_for_query();
+        let hidden = self.hidden.iter();
+        let mut hidden: HashMap<_, _> = hidden
+            .map(|(name, (table, _))| (name.clone(), (without_rows(table), Vec::new())))
+            .collect();
+        if let Some(paged) = &self.paged {
+            for name in &paged.names {
+                let is_hidden = self.made.contains(name);
+                if !is_hidden && db.tables.contains_key(name) {
+                    continue;
+                }
+                let Some(columns) = paged.stored.columns(name) else {
+                    continue;
+                };
+                let table = Table::new(name.clone(), columns.to_vec());
+                match is_hidden {
+                    true => drop(hidden.insert(name.clone(), (table, Vec::new()))),
+                    false => drop(db.tables.insert(name.clone(), table)),
+                }
+            }
+        }
+        Tables {
+            made: self.made.clone(),
+            hidden,
+            view_depth: self.view_depth.max(1),
+            schema_only: true,
+            ..Tables::new(db)
         }
     }
 

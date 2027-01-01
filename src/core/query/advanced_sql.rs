@@ -37,6 +37,7 @@ use crate::core::{
     query::{refuse, ResultSet, Select},
     row::{DataType, Real, ROW_ID},
     scalar::Scalar,
+    stop,
     table::{ColumnSchema, Table},
 };
 
@@ -780,7 +781,7 @@ pub(crate) fn execute_advanced_sql_stored(
 }
 
 /// Runs a query on a stack that fits the tree of a long one, at the moment of
-/// the statement that it is a part of.
+/// the statement that it is a part of, and for as long as that may run.
 fn on_a_deep_stack<T: Send>(
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] sql: &str,
     run: impl FnOnce() -> Result<T, FerrousDBError> + Send,
@@ -789,12 +790,13 @@ fn on_a_deep_stack<T: Send>(
     if sql.len() > 128 {
         let stack_bytes = limits::stack_bytes(sql)?.max(16 * 1024 * 1024);
         let moment = clock::moment();
+        let watch = stop::watch();
         return std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(stack_bytes)
                 .spawn_scoped(s, move || {
                     let _running = clock::start_at(moment);
-                    run()
+                    stop::go_on(watch).ended(run())
                 })
                 .map_err(FerrousDBError::IoError)?
                 .join()
@@ -946,10 +948,49 @@ impl EvalCtx<'_> {
             .collect();
         let mut table = Table::new(name.to_string(), schema);
         for row_vals in &rs.rows {
+            stop::tick()?;
             table.add_row(row_vals.clone())?;
         }
         self.tables.put(name.to_string(), table);
         Ok(())
+    }
+
+    /// Gives a type to the columns of `found` that have no value to tell it
+    /// by, as all do when there are no rows: the one that how it is written
+    /// says. A table made of it then refuses what it refuses with rows, and
+    /// nothing else. What `describe` evaluates is what gave `found`.
+    fn type_columns(
+        &self,
+        found: &mut Evaluated,
+        describe: impl FnOnce(&mut EvalCtx) -> Result<Evaluated, FerrousDBError>,
+    ) {
+        // There all columns have their types.
+        if self.tables.view_mode() {
+            return;
+        }
+        let untyped = columns_without_values(&found.result.rows, found.result.columns.len());
+        if untyped.is_empty() {
+            return;
+        }
+        let described = self.kinds(describe);
+        found.kinds.resize(found.result.columns.len(), None);
+        for column in untyped {
+            found.kinds[column] = described.get(column).cloned().flatten();
+        }
+    }
+
+    /// The types of the columns that a part of the query gives, whatever the
+    /// rows are. There are none if it is not read without its rows.
+    fn kinds(
+        &self,
+        describe: impl FnOnce(&mut EvalCtx) -> Result<Evaluated, FerrousDBError>,
+    ) -> Vec<Option<String>> {
+        let mut ctx = EvalCtx {
+            temp_seq: self.temp_seq,
+            depth: self.depth,
+            ..EvalCtx::new(self.tables.without_rows())
+        };
+        describe(&mut ctx).map_or_else(|_| Vec::new(), |described| described.kinds)
     }
 
     fn eval_query(&mut self, query: &Query) -> Result<Evaluated, FerrousDBError> {
@@ -979,7 +1020,8 @@ impl EvalCtx<'_> {
                 let prev = self.tables.made(&name);
                 saved_tables.push((name.clone(), prev));
 
-                let rs = self.eval_cte(&name, &aliases, &cte.query)?;
+                let mut rs = self.eval_cte(&name, &aliases, &cte.query)?;
+                self.type_columns(&mut rs, |ctx| ctx.eval_cte(&name, &aliases, &cte.query));
                 self.insert_temp_table(&name, &rs, Some(&aliases))?;
             }
         }
@@ -1065,6 +1107,7 @@ impl EvalCtx<'_> {
             first,
         )))))?;
         for row in rows {
+            stop::tick()?;
             let select = SetExpr::Select(Box::new(select_of_values(row)));
             let found = self.eval_query(&query_of(select))?;
             merge_view_kinds(&mut out.kinds, found.kinds)?;
@@ -1136,23 +1179,37 @@ impl EvalCtx<'_> {
             _ => None,
         };
 
+        // The types of its columns, once a step starts from rows that do not
+        // tell them all: one that goes up a tree reaches its root.
+        let mut described: Option<Vec<Option<String>>> = None;
         let mut steps = 0usize;
         while (self.tables.schema_only() && steps == 0)
             || (!working.is_empty() && enough.is_none_or(|enough| accumulated.len() < enough))
         {
             steps += 1;
+            stop::tick()?;
             if steps > self.max_recursive_steps {
                 return Err(FerrousDBError::ParseError(format!(
                     "Recursive WITH '{name}' did not end after {} steps",
                     self.max_recursive_steps
                 )));
             }
+            let mut work_kinds = kinds.clone();
+            if !self.tables.view_mode() {
+                work_kinds = vec![None; cols.len()];
+                for column in columns_without_values(&working, cols.len()) {
+                    let described = described.get_or_insert_with(|| {
+                        self.kinds(|ctx| ctx.eval_cte(name, aliases, cte_query))
+                    });
+                    work_kinds[column] = described.get(column).cloned().flatten();
+                }
+            }
             let work_rs = Evaluated::typed(
                 ResultSet {
                     columns: cols.clone(),
                     rows: working,
                 },
-                kinds.clone(),
+                work_kinds,
             );
             self.insert_temp_table(name, &work_rs, Some(aliases))?;
             let next_rs = match &step {
@@ -1310,7 +1367,8 @@ impl EvalCtx<'_> {
             subquery, alias, ..
         } = tf
         {
-            let rs = self.eval_query(subquery)?;
+            let mut rs = self.eval_query(subquery)?;
+            self.type_columns(&mut rs, |ctx| ctx.eval_query(subquery));
             let temp = self.next_temp_name("subq");
             let col_aliases: Vec<String> = alias
                 .as_ref()
@@ -1524,6 +1582,7 @@ impl EvalCtx<'_> {
             for lrow in &cur_table.rows {
                 let mut lmatched = false;
                 for (ri, rrow) in right_table.rows.iter().enumerate() {
+                    stop::tick()?;
                     let mut vals = Vec::with_capacity(left_len + right_len);
                     vals.extend_from_slice(&lrow.values);
                     vals.extend_from_slice(&rrow.values);
@@ -1813,6 +1872,7 @@ impl EvalCtx<'_> {
         let name = self.next_temp_name("win");
         let mut table = Table::new(name.clone(), schema);
         for row in 0..count {
+            stop::tick()?;
             let mut values = Vec::with_capacity(plan.read.len() + 1);
             values.push(Some(DataType::Integer(row as i64)));
             values.extend(plan.read.iter().map(|(_, read)| value(*read, row).clone()));
@@ -2057,6 +2117,15 @@ fn datum_to_ast_expr(v: Option<DataType>) -> Expr {
     }
 }
 
+/// The columns, of as many as there are, in which no row has a value.
+fn columns_without_values(rows: &[Vec<Option<DataType>>], columns: usize) -> Vec<usize> {
+    let has_value = |column: &usize| {
+        rows.iter()
+            .any(|row| matches!(row.get(*column), Some(Some(_))))
+    };
+    (0..columns).filter(|column| !has_value(column)).collect()
+}
+
 fn infer_col_type(rows: &[Vec<Option<DataType>>], col: usize) -> &'static str {
     for r in rows {
         if let Some(Some(v)) = r.get(col) {
@@ -2118,6 +2187,7 @@ fn combine_set_op(
                 let mut seen = HashSet::new();
                 let mut out = Vec::new();
                 for r in left.rows.into_iter().chain(right.rows) {
+                    stop::tick()?;
                     if seen.insert(r.clone()) {
                         out.push(r);
                     }
@@ -2128,11 +2198,13 @@ fn combine_set_op(
         SetOperator::Intersect => {
             let mut right_counts: HashMap<Vec<Option<DataType>>, usize> = HashMap::new();
             for r in right.rows {
+                stop::tick()?;
                 *right_counts.entry(r).or_insert(0) += 1;
             }
             let mut seen = HashSet::new();
             let mut out = Vec::new();
             for r in left.rows {
+                stop::tick()?;
                 if let Some(cnt) = right_counts.get_mut(&r) {
                     if *cnt > 0 {
                         if all {
@@ -2149,11 +2221,13 @@ fn combine_set_op(
         SetOperator::Except => {
             let mut right_counts: HashMap<Vec<Option<DataType>>, usize> = HashMap::new();
             for r in right.rows {
+                stop::tick()?;
                 *right_counts.entry(r).or_insert(0) += 1;
             }
             let mut seen = HashSet::new();
             let mut out = Vec::new();
             for r in left.rows {
+                stop::tick()?;
                 if let Some(cnt) = right_counts.get_mut(&r) {
                     if *cnt > 0 {
                         if all {
@@ -2215,7 +2289,7 @@ fn apply_result_order_by(
         keys.push((col_idx, asc, nulls_first));
     }
 
-    rs.rows.sort_by(|a, b| {
+    stop::sort_by(&mut rs.rows, |a, b| {
         for &(col, asc, nf) in &keys {
             let ord = cmp_opt_datum(a[col].as_ref(), b[col].as_ref(), asc, nf);
             if ord != Ordering::Equal {
@@ -2223,7 +2297,7 @@ fn apply_result_order_by(
             }
         }
         Ordering::Equal
-    });
+    })?;
     Ok(())
 }
 
@@ -2939,6 +3013,7 @@ fn compute_window_column(
     let mut part_map: HashMap<Vec<Option<DataType>>, usize> = HashMap::new();
     let mut partitions: Vec<Vec<usize>> = Vec::new();
     for (ri, row) in rows.iter().enumerate() {
+        stop::tick()?;
         let key: Vec<Option<DataType>> = spec
             .partition_cols
             .iter()
@@ -2955,7 +3030,7 @@ fn compute_window_column(
 
     for mut part in partitions {
         if !spec.order_cols.is_empty() {
-            part.sort_by(|&a, &b| {
+            stop::sort_by(&mut part, |&a, &b| {
                 for &(ci, asc, nf) in &spec.order_cols {
                     let ord = cmp_opt_datum(rows[a][ci].as_ref(), rows[b][ci].as_ref(), asc, nf);
                     if ord != Ordering::Equal {
@@ -2963,7 +3038,7 @@ fn compute_window_column(
                     }
                 }
                 a.cmp(&b)
-            });
+            })?;
         }
 
         let is_peer = |a: usize, b: usize| -> bool {
@@ -2976,12 +3051,14 @@ fn compute_window_column(
         match &spec.kind {
             WindowKind::RowNumber => {
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     out[ri] = Some(DataType::Integer((pos + 1) as i64));
                 }
             }
             WindowKind::Rank => {
                 let mut rank = 1i64;
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     if pos > 0 && !is_peer(part[pos - 1], ri) {
                         rank = (pos + 1) as i64;
                     }
@@ -2991,6 +3068,7 @@ fn compute_window_column(
             WindowKind::DenseRank => {
                 let mut rank = 1i64;
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     if pos > 0 && !is_peer(part[pos - 1], ri) {
                         rank += 1;
                     }
@@ -3003,6 +3081,7 @@ fn compute_window_column(
             } => {
                 let ac = spec.arg_col.unwrap();
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     if pos >= *offset {
                         out[ri] = rows[part[pos - *offset]][ac].clone();
                     } else if *has_default {
@@ -3016,6 +3095,7 @@ fn compute_window_column(
             } => {
                 let ac = spec.arg_col.unwrap();
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     if pos + *offset < plen {
                         out[ri] = rows[part[pos + *offset]][ac].clone();
                     } else if *has_default {
@@ -3028,6 +3108,7 @@ fn compute_window_column(
                 let frame = effective_window_frame(spec);
                 let mut peers = Peers::new(frame, !spec.order_cols.is_empty());
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     let peers = peers.of(pos, &part, is_peer);
                     out[ri] = match compute_frame_slice(frame, pos, plen, peers) {
                         Some((s, e)) if s < e => rows[part[s]][ac].clone(),
@@ -3040,6 +3121,7 @@ fn compute_window_column(
                 let frame = effective_window_frame(spec);
                 let mut peers = Peers::new(frame, !spec.order_cols.is_empty());
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     let peers = peers.of(pos, &part, is_peer);
                     out[ri] = match compute_frame_slice(frame, pos, plen, peers) {
                         Some((s, e)) if s < e => rows[part[e - 1]][ac].clone(),
@@ -3059,6 +3141,7 @@ fn compute_window_column(
                 let mut fold = WindowFold::new(&spec.kind);
                 let mut folded = (0, 0);
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     let peers = peers.of(pos, &part, is_peer);
                     let (start, end) =
                         compute_frame_slice(frame, pos, plen, peers).unwrap_or((0, 0));
@@ -3071,6 +3154,7 @@ fn compute_window_column(
                         folded = (start, start);
                     }
                     for &at in &part[folded.1.min(end)..end] {
+                        stop::tick()?;
                         fold.add(spec.arg_col.and_then(|ac| rows[at][ac].as_ref()))?;
                     }
                     folded = (start, end);
@@ -3713,6 +3797,7 @@ impl EvalCtx<'_> {
 
         for (at, row_vals) in left.iter().enumerate() {
             self.rows_one_by_one += 1;
+            stop::tick()?;
             let id = ids.as_ref().map(|ids| ids[at]);
             let mut row_map = HashMap::new();
             for (cname, val) in outer_rs.columns.iter().zip(row_vals.iter()) {
@@ -4253,6 +4338,7 @@ impl EvalCtx<'_> {
         let mut beside = Table::new(table.to_string(), schema);
         beside.is_view = ids.is_none();
         for (at, row) in outer.rows.iter().enumerate() {
+            stop::tick()?;
             let mut values = row.clone();
             values.extend(lifted.columns.iter().map(|(_, _, of)| of[at].clone()));
             beside.next_id = ids.map_or(beside.next_id, |ids| ids[at]);

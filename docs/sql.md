@@ -2362,6 +2362,8 @@ Each savepoint copies the full database contents in memory, including indexes, v
 | `Evaluation error: ...` | Something in an expression has no value, such as `1 / 0`. `Column 'c' cannot be generated: ...` is the expression of a generated column, and `Index 'i' has no place for a row: ...` that of an index. |
 | `... (in trigger 'g')` | The error is of a statement of that trigger. |
 | `Parse error: ...` | The SQL is not accepted. The rest of the message says why, or quotes the SQL parser. |
+| `Execution limit exceeded: ...` | The connection does not allow the statement, or not for that long ([limits](#engine-enforced-execution-limits)). |
+| `The statement was interrupted` | It was [told to stop](#time-limit-and-interruption) while it ran. It changed nothing. |
 | `IO error: ...` | The file could not be read or written. |
 | `Database '...' is already open in another session` | Another process has the file open. |
 | `'...' is not a valid FerrousDB file: ...` | The file is not a database, or it is damaged: every byte of it is covered by a checksum. |
@@ -2434,8 +2436,45 @@ Connection limits (`ExecutionLimits`) are enforced inside the engine across the 
 - `--require-where` (`allow_unfiltered_write = false`): refuses `UPDATE` and `DELETE` without a `WHERE` clause.
 - `--no-drop` (`allow_drop = false`): refuses `DROP TABLE`, `DROP INDEX`, `DROP VIEW`, and `DROP TRIGGER`.
 - `--max-rows <N>` (`max_rows_affected = Some(N)`): rolls back any statement whose total row changes (including foreign-key cascades and triggers) exceed `N`.
+- `--timeout <MS>` (`timeout_ms = Some(MS)`): stops any statement that runs for longer than `MS` milliseconds.
 
 Any violation fails with `FerrousDBError::LimitExceeded` (`FERROUS_ERR_LIMIT`, code `10`).
+
+### Time limit and interruption
+
+A statement that runs for longer than `--timeout` fails and changes nothing:
+
+```sh
+ferrousdb --timeout 200 app.ferrous -c "SELECT COUNT(*) FROM numbers AS a CROSS JOIN numbers AS b CROSS JOIN numbers AS c"
+```
+
+```text
+Error: Execution limit exceeded: the statement ran for longer than timeout_ms (200)
+Hint: It changed nothing. Read fewer rows with a WHERE, a LIMIT or an index (EXPLAIN QUERY PLAN tells what is read), join tables ON a column, split the work into smaller statements, or allow more time with --timeout / timeout_ms.
+```
+
+A running statement can also be told to stop. It then fails with `The statement was interrupted`
+(`FerrousDBError::Interrupted`, `FERROUS_ERR_INTERRUPT`, code `11`):
+
+| Way in | Time limit | How to interrupt |
+|--------|------------|------------------|
+| Shell | `--timeout MS` | Ctrl-C while a statement runs. It also leaves out the rest of the line, or of the file of `.read`. At the prompt, or a second time, Ctrl-C ends the shell, as it does in a script and with `-c` |
+| MCP server | `--timeout MS` | The notification `notifications/cancelled`, with the `requestId`. The call cancelled is not answered |
+| PostgreSQL server | `--timeout MS`, and `SET statement_timeout` for less than that | The cancel request of the protocol: Ctrl-C in `psql`. Both are SQLSTATE `57014` |
+| Rust | `ExecutionLimits::timeout_ms` | `Connection::interrupt_handle`, and `interrupt` on it from any thread |
+| C | `ferrous_conn_set_timeout_ms` | `ferrous_interrupt_handle` and `ferrous_interrupt` |
+| Python | `ExecutionLimits(timeout_ms=MS)` | `interrupt()` of the connection, from another thread |
+| WebAssembly | `setLimits({ timeoutMs: MS })` | It has one thread, so there is nothing to interrupt it from |
+
+- The time is that of each statement, with its triggers and cascades, and not that of a
+  transaction. A statement that fails leaves the transaction open as it was before it.
+- There is no time limit unless one is given.
+- A statement that had already been written is not stopped, and neither is a `COMMIT`.
+- `interrupt` is about the statement that runs at that moment. With none running it does nothing.
+- The time spent waiting for another connection to write counts.
+- It is a limit of time, and not of memory: a query can fill the memory before its time is up.
+- `FerrousDB`, the engine in memory of the desktop app, has no `ExecutionLimits`, and so no time
+  limit.
 
 ### Preview, restore points and branches
 
@@ -2597,6 +2636,56 @@ Error: Constraint violation: UNIQUE constraint failed: one_email
 Full-text search folds Unicode accents in both documents and queries, including search prefixes
 and exclusions. For example, `acao` matches `ação`. Indexes built before accent folding use
 the original document text for searches. Run `VACUUM` to rebuild their postings for indexed search.
+
+A query is made of what a text has to have, in any order:
+
+| In the query | The text has |
+|--------------|--------------|
+| `big red` | Both words, anywhere |
+| `"big red"` | The phrase: the words one right after the other. What is between them, and the case, do not matter |
+| `dat*`, `"big re"*` | A word that starts with it. In a phrase it is the last one |
+| `-red`, `-"big red"`, `-re*` | None of it. Something else has to be looked for too |
+
+```sql
+CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+INSERT INTO notes VALUES (1, 'A big red dog'), (2, 'Red, big dogs'), (3, 'A big redwood');
+CREATE FULLTEXT INDEX notes_body ON notes (body);
+SELECT id FROM notes WHERE FTS_MATCH(body, 'big red');
+SELECT id FROM notes WHERE FTS_MATCH(body, '"big red"');
+SELECT id FROM notes WHERE FTS_MATCH(body, '"big red"*');
+SELECT id FROM notes WHERE FTS_MATCH(body, 'big -"big red"');
+```
+
+```text
+Table 'notes' created successfully
+3 row(s) inserted into table 'notes'
+Full-text index 'notes_body' created on 'notes(body)'
+id
+--
+ 1
+ 2
+(2 rows)
+id
+--
+ 1
+(1 row)
+id
+--
+ 1
+ 3
+(2 rows)
+id
+--
+ 2
+ 3
+(2 rows)
+```
+
+- A phrase with no `"` to close it goes on to the end of the query.
+- `FTS_MATCH` gives the same with a full-text index and without one. The index finds the rows that
+  have all the words of a phrase, and their text says whether they are in order.
+- `FTS_SCORE` and `Connection::fts_search` score a text that has any of what is looked for, and
+  nothing of what is left out. A phrase counts as one thing.
 
 Full-text BM25 (`FTS_MATCH` / `FTS_SCORE`) and vector similarity (`VEC_COSINE_DISTANCE` / `VEC_L2_DISTANCE`) can be fused in one SQL query using Reciprocal Rank Fusion (`1.0 / (60.0 + rank)`):
 

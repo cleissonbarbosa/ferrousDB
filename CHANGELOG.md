@@ -54,6 +54,18 @@ All notable changes to FerrousDB are documented in this file.
   struct literal must set it (`None` outside a transaction). It is left out of the JSON of the
   audit log when `None`, and logs written before it read back with `None`.
 - `PRAGMA audit_log` has one more column, `transaction`, after the others.
+- `ExecutionLimits` has a new public field, `timeout_ms: Option<u64>`: code that builds one with a
+  struct literal and without `..ExecutionLimits::default()` must set it (`None` for no limit).
+- `FerrousDBError::Interrupted`, `StorageError::Interrupted` and `ErrorCode::Interrupt`
+  (`FERROUS_ERR_INTERRUPT`, `11`) are new variants: a statement was told to stop while it ran. A
+  `match` on one of these types without `_` must handle it.
+- `ferrous_wasm.wasm` imports a function, `ferrous.now_ms`, which gives the time in milliseconds.
+  Code that instantiates it without the runtime of `@ferrousdb/wasm` must pass it, as in
+  `WebAssembly.instantiate(bytes, wasmImports)`.
+- `McpServer::serve_stdio` takes a reader that is `Send + 'static`, by value, and no longer a
+  borrowed one: it reads on a thread of its own, to hear of a cancellation while a call runs.
+- In a query of `FTS_MATCH`, `FTS_SCORE` or `fts_search`, `"` begins and ends a phrase (see
+  `Fixed`), and `-word*` leaves out every word that starts so, and not only `word`.
 - `FerrousDBError` has a new variant, `WrongKey { path }`: the key given does not open an
   encrypted file (it is not the key it was written with, or the file was changed). A `match` on
   `FerrousDBError` without `_` must handle it. `Database::open_encrypted` with a wrong key gives
@@ -61,6 +73,19 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Added
 
+- **A limit on how long a statement may run.** `--timeout MS` in the shell, in the MCP server and
+  in the PostgreSQL server, `ExecutionLimits::timeout_ms`, `ferrous_conn_set_timeout_ms` in C,
+  `timeout_ms` in Python and `timeoutMs` in JavaScript. The engine stops a statement that takes
+  longer, which then fails with `FERROUS_ERR_LIMIT` and changes nothing. There is none unless one
+  is given. It does not limit memory, and `FerrousDB`, the engine in memory, does not have it.
+- **A statement that is running can be stopped**: with Ctrl-C in the shell, which ended it
+  before; `Connection::interrupt_handle` and `AsyncConnection::interrupt_handle`, for another
+  thread; `ferrous_interrupt` in C; `interrupt()` of a connection in Python;
+  `notifications/cancelled` of MCP; and the cancel request of the PostgreSQL protocol, which is
+  Ctrl-C in `psql`. It fails with `FERROUS_ERR_INTERRUPT` and changes nothing. See `Time limit
+  and interruption` in `docs/sql.md`.
+- The PostgreSQL server reads `SET`, `SHOW` and `RESET` of `statement_timeout`. A client cannot
+  ask for more time than the `--timeout` of the server.
 - `UPDATE` and `DELETE` accept subqueries in their `WHERE`, as in `DELETE FROM n WHERE alert_id IN
   (SELECT id FROM a WHERE kind = 'old')`: after `IN`, in `EXISTS`, and as one value, also when
   they read the row that is changed. So do the filter of a table in the desktop app and the
@@ -144,6 +169,16 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Fixed
 
+- **`FTS_MATCH` left the quotes of a phrase out without a word.** `"big red"` also found `red,
+  big dogs`. It now finds the words one right after the other, with a full-text index and without
+  one, and so do `FTS_SCORE` and `fts_search`. A phrase can end in `*` and be left out with `-`.
+- An `UPDATE ... FROM` failed with `Type mismatch for column` when the table to change had no
+  rows, or had only `NULL` in a column that was compared. So did a query that compared or computed
+  with a column of a subquery in `FROM` or of a `WITH` that had no value in it, and a `WITH
+  RECURSIVE` that came to a row with a `NULL`, as the one that goes up a tree does at its root.
+- `--mcp-config` left `--require-where`, `--no-drop`, `--max-rows` and the other limits out of
+  the snippets that it prints, so the server that they start had none of them.
+- `CURRENT_TIMESTAMP` and the other functions of the time gave 1970 in WebAssembly.
 - **An aggregate beside a subquery that reads the row around it could be wrong.** `SELECT COUNT(*)
   FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.name = t.name)` gave a row for each row of `t`,
   with 0 or 1, and none at all where `t` was empty. That was so when what is compared was not an

@@ -15,7 +15,12 @@ export interface ExecutionLimits {
   allowUnfilteredWrite?: boolean;
   allowDrop?: boolean;
   maxRowsAffected?: number | null;
+  /** Milliseconds a statement may run before it fails and changes nothing. */
+  timeoutMs?: number | null;
 }
+
+/** What `WebAssembly.instantiate` needs to load `ferrous_wasm.wasm`. */
+export const wasmImports: { ferrous: { now_ms: () => number } };
 
 export interface QueryResult {
   columns: string[];

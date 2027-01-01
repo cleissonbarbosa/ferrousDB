@@ -11,18 +11,20 @@
 //! MCP, and `pgwire`.
 
 use std::{
-    collections::HashMap,
+    collections::{hash_map::RandomState, HashMap},
+    hash::{BuildHasher, Hasher},
     io::{self, BufReader, BufWriter, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicI32, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
     },
     thread,
 };
 
 use ferrous_db::{
-    Connection, DataType, Database, Diagnostic, ExecutionLimits, Output, Param, ResultSet,
+    Connection, DataType, Database, Diagnostic, ExecutionLimits, InterruptHandle, Output, Param,
+    ResultSet,
 };
 
 const PG_PROTOCOL_V3: u32 = 196_608; // 3.0
@@ -60,6 +62,60 @@ pub struct PgWireServer {
     listener: TcpListener,
     config: PgWireConfig,
     shutdown: Arc<AtomicBool>,
+    sessions: Arc<Sessions>,
+}
+
+/// The sessions that are open, for a `CancelRequest` to find the one it names.
+/// It comes in a connection of its own, with the two numbers that the session
+/// was given when it started.
+#[derive(Default)]
+struct Sessions {
+    last: AtomicI32,
+    open: Mutex<HashMap<i32, (i32, InterruptHandle)>>,
+}
+
+impl Sessions {
+    fn open(&self) -> MutexGuard<'_, HashMap<i32, (i32, InterruptHandle)>> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds a session. It is there until what this gives is dropped.
+    fn add(self: &Arc<Self>, handle: InterruptHandle) -> Session {
+        let id = self.last.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        // The keys of a `RandomState` are random, and so is what it makes of
+        // any number for who does not know them.
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_i32(id);
+        let secret = hasher.finish() as i32;
+        self.open().insert(id, (secret, handle));
+        Session {
+            sessions: Arc::clone(self),
+            id,
+            secret,
+        }
+    }
+
+    /// Stops what the session with these numbers is running. Nothing is said
+    /// of whether there is one, as in PostgreSQL.
+    fn cancel(&self, id: i32, secret: i32) {
+        if let Some((of_session, handle)) = self.open().get(&id) {
+            if *of_session == secret {
+                handle.interrupt();
+            }
+        }
+    }
+}
+
+struct Session {
+    sessions: Arc<Sessions>,
+    id: i32,
+    secret: i32,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.sessions.open().remove(&self.id);
+    }
 }
 
 impl PgWireServer {
@@ -71,6 +127,7 @@ impl PgWireServer {
             listener,
             config,
             shutdown: Arc::new(AtomicBool::new(false)),
+            sessions: Arc::default(),
         })
     }
 
@@ -97,8 +154,9 @@ impl PgWireServer {
             };
             let db = self.db.clone();
             let cfg = self.config.clone();
+            let sessions = Arc::clone(&self.sessions);
             thread::spawn(move || {
-                let _ = handle_client(stream, db, cfg);
+                let _ = handle_client(stream, db, cfg, &sessions);
             });
         }
         Ok(())
@@ -107,7 +165,7 @@ impl PgWireServer {
     /// Serves a single accepted connection synchronously (handy for tests).
     pub fn serve_one(&self) -> io::Result<()> {
         let (stream, _) = self.listener.accept()?;
-        handle_client(stream, self.db.clone(), self.config.clone())
+        handle_client(stream, self.db.clone(), self.config.clone(), &self.sessions)
     }
 }
 
@@ -121,13 +179,19 @@ struct Portal {
     params: Vec<Param>,
 }
 
-fn handle_client(stream: TcpStream, db: Database, cfg: PgWireConfig) -> io::Result<()> {
+fn handle_client(
+    stream: TcpStream,
+    db: Database,
+    cfg: PgWireConfig,
+    sessions: &Arc<Sessions>,
+) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = BufWriter::new(stream);
 
     // 1. Startup / SSL negotiation loop.
     let mut client_db = cfg.database_name.clone();
+    let mut asked_timeout = None;
     loop {
         let mut len_buf = [0u8; 4];
         if reader.read_exact(&mut len_buf).is_err() {
@@ -147,6 +211,10 @@ fn handle_client(stream: TcpStream, db: Database, cfg: PgWireConfig) -> io::Resu
             continue;
         }
         if code == PG_CANCEL_REQUEST {
+            let mut at = 4;
+            if let (Some(id), Some(secret)) = (read_i32(&body, &mut at), read_i32(&body, &mut at)) {
+                sessions.cancel(id, secret);
+            }
             return Ok(());
         }
         if code != PG_PROTOCOL_V3 {
@@ -168,9 +236,23 @@ fn handle_client(stream: TcpStream, db: Database, cfg: PgWireConfig) -> io::Resu
             if pair.len() == 2 && pair[0] == "database" && !pair[1].is_empty() {
                 client_db = pair[1].to_string();
             }
+            // Some drivers ask for it here, and not in a SET.
+            if pair.len() == 2 && pair[0] == STATEMENT_TIMEOUT {
+                asked_timeout = Some(pair[1].to_string());
+            }
         }
         break;
     }
+
+    let mut conn = db.connect_with_limits(cfg.limits.clone());
+    if let Some(asked) = asked_timeout {
+        if let Err(refused) = set_statement_timeout(&mut conn, &asked, cfg.limits.timeout_ms) {
+            refused.send(&mut writer)?;
+            writer.flush()?;
+            return Ok(());
+        }
+    }
+    let session = sessions.add(conn.interrupt_handle());
 
     // 2. Send startup handshake messages.
     send_auth_ok(&mut writer)?;
@@ -180,11 +262,10 @@ fn handle_client(stream: TcpStream, db: Database, cfg: PgWireConfig) -> io::Resu
     send_param_status(&mut writer, "standard_conforming_strings", "on")?;
     send_param_status(&mut writer, "DateStyle", "ISO, MDY")?;
     send_param_status(&mut writer, "TimeZone", "UTC")?;
-    send_backend_key(&mut writer, std::process::id() as i32, 1)?;
+    send_backend_key(&mut writer, session.id, session.secret)?;
     send_ready(&mut writer, b'I')?;
     writer.flush()?;
 
-    let mut conn = db.connect_with_limits(cfg.limits.clone());
     if cfg.enable_audit && cfg.limits.allow_write {
         conn.enable_audit("pgwire", 50);
     }
@@ -215,7 +296,8 @@ fn handle_client(stream: TcpStream, db: Database, cfg: PgWireConfig) -> io::Resu
             b'Q' => {
                 // Simple Query
                 let query = cstr_at(&payload, 0).0;
-                handle_simple_query(&mut conn, &client_db, query, &mut writer)?;
+                let most = cfg.limits.timeout_ms;
+                handle_simple_query(&mut conn, &client_db, most, query, &mut writer)?;
                 send_ready(&mut writer, tx_status(&conn))?;
                 writer.flush()?;
             }
@@ -327,6 +409,7 @@ fn handle_client(stream: TcpStream, db: Database, cfg: PgWireConfig) -> io::Resu
                     execute_one(
                         &mut conn,
                         &client_db,
+                        cfg.limits.timeout_ms,
                         &portal.sql,
                         &portal.params,
                         &mut writer,
@@ -388,6 +471,7 @@ fn tx_status(conn: &Connection) -> u8 {
 fn handle_simple_query(
     conn: &mut Connection,
     client_db: &str,
+    most_timeout: Option<u64>,
     query: &str,
     writer: &mut impl Write,
 ) -> io::Result<()> {
@@ -398,7 +482,7 @@ fn handle_simple_query(
     }
     for stmt in stmts {
         let translated = translate_pg_placeholders(&stmt);
-        if !execute_one(conn, client_db, &translated, &[], writer)? {
+        if !execute_one(conn, client_db, most_timeout, &translated, &[], writer)? {
             break;
         }
     }
@@ -406,9 +490,11 @@ fn handle_simple_query(
 }
 
 /// Runs one statement (or Postgres handshake shim), returning `false` if it errored.
+/// `most_timeout` is the time limit that the server was started with.
 fn execute_one(
     conn: &mut Connection,
     client_db: &str,
+    most_timeout: Option<u64>,
     sql: &str,
     params: &[Param],
     writer: &mut impl Write,
@@ -416,6 +502,21 @@ fn execute_one(
     let trimmed = sql.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() {
         send_frame(writer, b'I', &[])?;
+        return Ok(true);
+    }
+
+    if let Some(done) = handle_statement_timeout(conn, trimmed, most_timeout) {
+        match done {
+            Ok(Some(rs)) => {
+                send_result_set(writer, &rs)?;
+                send_command_complete(writer, "SHOW")?;
+            }
+            Ok(None) => send_command_complete(writer, "SET")?,
+            Err(refused) => {
+                refused.send(writer)?;
+                return Ok(false);
+            }
+        }
         return Ok(true);
     }
 
@@ -479,6 +580,131 @@ fn execute_one(
     }
 }
 
+/// The setting of PostgreSQL that is [`ExecutionLimits::timeout_ms`] here.
+const STATEMENT_TIMEOUT: &str = "statement_timeout";
+
+/// A `SET` that is refused, with what it can be instead.
+struct Refused {
+    sqlstate: &'static str,
+    message: String,
+    hint: String,
+}
+
+impl Refused {
+    fn send(&self, writer: &mut impl Write) -> io::Result<()> {
+        send_error(writer, self.sqlstate, &self.message, Some(&self.hint))
+    }
+}
+
+/// Runs a `SET`, `RESET` or `SHOW` of `statement_timeout`, if `sql` is one,
+/// and gives the row of a `SHOW`.
+fn handle_statement_timeout(
+    conn: &mut Connection,
+    sql: &str,
+    most: Option<u64>,
+) -> Option<Result<Option<ResultSet>, Refused>> {
+    let spaced = sql.replace('=', " = ");
+    let words: Vec<&str> = spaced.split_whitespace().collect();
+    let is = |at: usize, word: &str| words.get(at).is_some_and(|w| w.eq_ignore_ascii_case(word));
+    if is(0, "SHOW") && is(1, STATEMENT_TIMEOUT) && words.len() == 2 {
+        let ms = conn.limits().timeout_ms.unwrap_or(0);
+        let text = if ms == 0 {
+            ms.to_string()
+        } else {
+            format!("{ms}ms")
+        };
+        return Some(Ok(Some(ResultSet {
+            columns: vec![STATEMENT_TIMEOUT.to_string()],
+            rows: vec![vec![Some(DataType::Text(text))]],
+        })));
+    }
+    if is(0, "RESET") && is(1, STATEMENT_TIMEOUT) && words.len() == 2 {
+        set_timeout(conn, most);
+        return Some(Ok(None));
+    }
+    if !is(0, "SET") {
+        return None;
+    }
+    let scoped = is(1, "SESSION") || is(1, "LOCAL");
+    let name = 1 + usize::from(scoped);
+    if !is(name, STATEMENT_TIMEOUT) {
+        return None;
+    }
+    if is(1, "LOCAL") {
+        return Some(Err(Refused {
+            sqlstate: "0A000",
+            message: "SET LOCAL statement_timeout is not supported".to_string(),
+            hint: "Use SET statement_timeout, and RESET statement_timeout after it.".to_string(),
+        }));
+    }
+    let asked = match is(name + 1, "=") || is(name + 1, "TO") {
+        true => words[name + 2..].join(" "),
+        false => String::new(),
+    };
+    if asked.eq_ignore_ascii_case("DEFAULT") {
+        set_timeout(conn, most);
+        return Some(Ok(None));
+    }
+    Some(set_statement_timeout(conn, &asked, most).map(|()| None))
+}
+
+/// Gives the statements of a session as long as `asked` says, which cannot be
+/// longer than `most`, the time that whoever started the server gives them.
+fn set_statement_timeout(
+    conn: &mut Connection,
+    asked: &str,
+    most: Option<u64>,
+) -> Result<(), Refused> {
+    let ms = timeout_in_ms(asked).ok_or_else(|| Refused {
+        sqlstate: "22023",
+        message: format!("invalid value for statement_timeout: {asked}"),
+        hint: "Use a number of milliseconds, or text such as '500ms', '30s' or '5min'. \
+               0 is no limit."
+            .to_string(),
+    })?;
+    // 0 is no limit, as in PostgreSQL.
+    let asked = (ms > 0).then_some(ms);
+    if let Some(most) = most {
+        if asked.is_none_or(|asked| asked > most) {
+            return Err(Refused {
+                sqlstate: "42501",
+                message: format!(
+                    "statement_timeout cannot be more than the {most} ms that the server allows"
+                ),
+                hint: format!(
+                    "Use a value from 1 to {most}, or start the server with a higher --timeout."
+                ),
+            });
+        }
+    }
+    set_timeout(conn, asked);
+    Ok(())
+}
+
+fn set_timeout(conn: &mut Connection, timeout_ms: Option<u64>) {
+    let mut limits = conn.limits().clone();
+    limits.timeout_ms = timeout_ms;
+    conn.set_limits(limits);
+}
+
+/// The milliseconds in `text`, a number with or without a unit, which may be
+/// in quotes.
+fn timeout_in_ms(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let quoted = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\''));
+    let text = quoted.unwrap_or(text).trim();
+    let digits = text.trim_end_matches(|c: char| !c.is_ascii_digit());
+    let times = match text[digits.len()..].trim() {
+        "" | "ms" => 1,
+        "s" => 1_000,
+        "min" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    digits.parse::<u64>().ok()?.checked_mul(times)
+}
+
 fn handle_pg_compat_shim(trimmed: &str, client_db: &str) -> Option<Output> {
     let upper = trimmed.to_ascii_uppercase();
     if upper.starts_with("SET ") || upper == "DISCARD ALL" || upper == "DEALLOCATE ALL" {
@@ -524,6 +750,9 @@ fn handle_pg_compat_shim(trimmed: &str, client_db: &str) -> Option<Output> {
 
 fn diagnostic_sqlstate(diag: &Diagnostic) -> &'static str {
     match diag.code.as_str() {
+        // What PostgreSQL gives for both: query_canceled.
+        "FERROUS_ERR_INTERRUPT" => "57014",
+        "FERROUS_ERR_LIMIT" if diag.message.contains("ran for longer than timeout_ms") => "57014",
         "FERROUS_ERR_SYNTAX" => "42601",
         "FERROUS_ERR_CONSTRAINT" => "23000",
         "FERROUS_ERR_TYPE" => "42804",
@@ -1013,5 +1242,156 @@ mod tests {
         send_frame(&mut stream, b'X', &[]).unwrap();
         stream.flush().unwrap();
         srv_handle.join().unwrap();
+    }
+
+    /// Reads the answers to one query: its rows as text, and the error if it
+    /// ended in one.
+    fn answers(stream: &mut TcpStream) -> (Vec<String>, Option<String>) {
+        let (mut rows, mut error) = (Vec::new(), None);
+        loop {
+            let (tag, body) = read_pg_msg(stream);
+            let text = String::from_utf8_lossy(&body).into_owned();
+            match tag {
+                b'D' => rows.push(text),
+                b'E' => error = Some(text),
+                b'Z' => return (rows, error),
+                _ => {}
+            }
+        }
+    }
+
+    fn ask(stream: &mut TcpStream, sql: &str) -> (Vec<String>, Option<String>) {
+        send_simple_query(stream, sql);
+        answers(stream)
+    }
+
+    const NUMBERS: &str = "CREATE TABLE n (i INTEGER); INSERT INTO n WITH RECURSIVE up (i) AS \
+         (SELECT 1 UNION ALL SELECT i + 1 FROM up WHERE i < 500) SELECT i FROM up";
+    const EVERY: &str = "SELECT COUNT(*) FROM n a CROSS JOIN n b CROSS JOIN n c CROSS JOIN n d";
+
+    /// Starts a server whose threads end with the program.
+    fn serve(timeout_ms: Option<u64>) -> SocketAddr {
+        let limits = ExecutionLimits {
+            timeout_ms,
+            ..ExecutionLimits::default()
+        };
+        let cfg = PgWireConfig {
+            limits,
+            ..PgWireConfig::default()
+        };
+        let server = PgWireServer::bind(Database::in_memory(), "127.0.0.1:0", cfg).unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || server.serve());
+        addr
+    }
+
+    /// Opens a session. Gives the numbers to cancel what it runs with.
+    fn connect(addr: SocketAddr) -> (TcpStream, [u8; 8]) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        send_startup(&mut stream);
+        let mut key = [0; 8];
+        loop {
+            let (tag, body) = read_pg_msg(&mut stream);
+            match tag {
+                b'K' => key.copy_from_slice(&body),
+                b'Z' => return (stream, key),
+                _ => {}
+            }
+        }
+    }
+
+    fn cancel(addr: SocketAddr, key: [u8; 8]) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(&16u32.to_be_bytes()).unwrap();
+        stream.write_all(&PG_CANCEL_REQUEST.to_be_bytes()).unwrap();
+        stream.write_all(&key).unwrap();
+        // It is closed without an answer once it was done.
+        assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_cancel_request_stops_the_session_that_it_names() {
+        let addr = serve(None);
+        let (mut one, key_of_one) = connect(addr);
+        let (mut other, key_of_other) = connect(addr);
+        assert_ne!(key_of_one[..4], key_of_other[..4]);
+        assert_ne!(key_of_one[4..], key_of_other[4..]);
+        assert_eq!(ask(&mut one, NUMBERS).1, None);
+
+        send_simple_query(&mut one, EVERY);
+        thread::sleep(std::time::Duration::from_millis(100));
+        // One with the secret of another session does nothing.
+        let mut wrong = key_of_one;
+        wrong[4..].copy_from_slice(&key_of_other[4..]);
+        cancel(addr, wrong);
+        cancel(addr, key_of_other);
+        one.set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
+        assert!(one.peek(&mut [0; 1]).is_err(), "it was stopped");
+        one.set_read_timeout(None).unwrap();
+        cancel(addr, key_of_one);
+        let error = answers(&mut one).1.unwrap();
+        assert!(error.contains("C57014\0"), "{error:?}");
+
+        // Both go on, and what was asked with nothing running stops nothing.
+        cancel(addr, key_of_one);
+        for session in [&mut one, &mut other] {
+            let (rows, error) = ask(session, "SELECT COUNT(*) FROM n");
+            assert_eq!((rows.len(), error), (1, None));
+        }
+    }
+
+    #[test]
+    fn statement_timeout_is_the_time_limit_of_the_session() {
+        let (mut session, _) = connect(serve(None));
+        assert_eq!(ask(&mut session, NUMBERS).1, None);
+        let shown = |session: &mut TcpStream| ask(session, "SHOW statement_timeout").0.remove(0);
+        assert!(shown(&mut session).ends_with('0'));
+        for (sql, expected) in [
+            ("SET statement_timeout = 50", "50ms"),
+            ("SET SESSION statement_timeout TO '2s'", "2000ms"),
+            ("set statement_timeout='1min'", "60000ms"),
+            ("RESET statement_timeout", "0"),
+            ("SET statement_timeout TO 50", "50ms"),
+        ] {
+            assert_eq!(ask(&mut session, sql).1, None, "{sql}");
+            let shown = shown(&mut session);
+            assert!(shown.ends_with(expected), "{sql}: {shown:?}");
+        }
+        let error = ask(&mut session, EVERY).1.unwrap();
+        assert!(error.contains("C57014\0"), "{error:?}");
+        for (sql, state) in [
+            ("SET statement_timeout = soon", "C22023\0"),
+            ("SET statement_timeout", "C22023\0"),
+            ("SET LOCAL statement_timeout = 5", "C0A000\0"),
+        ] {
+            let error = ask(&mut session, sql).1.unwrap();
+            assert!(error.contains(state), "{sql}: {error:?}");
+        }
+        assert!(shown(&mut session).ends_with("50ms"));
+        assert_eq!(ask(&mut session, "SET statement_timeout = 0").1, None);
+        assert!(shown(&mut session).ends_with('0'));
+    }
+
+    /// Who starts the server says how long a statement may run, and a client
+    /// only makes it less.
+    #[test]
+    fn a_client_does_not_raise_the_time_limit_of_the_server() {
+        let (mut session, _) = connect(serve(Some(200)));
+        assert_eq!(ask(&mut session, NUMBERS).1, None);
+        for asked in ["0", "201", "'1s'"] {
+            let sql = format!("SET statement_timeout = {asked}");
+            let error = ask(&mut session, &sql).1.unwrap();
+            assert!(error.contains("C42501\0"), "{sql}: {error:?}");
+        }
+        assert_eq!(ask(&mut session, "SET statement_timeout = 100").1, None);
+        assert_eq!(
+            ask(&mut session, "SET statement_timeout TO DEFAULT").1,
+            None
+        );
+        let shown = ask(&mut session, "SHOW statement_timeout").0.remove(0);
+        assert!(shown.ends_with("200ms"), "{shown:?}");
+        let error = ask(&mut session, EVERY).1.unwrap();
+        assert!(error.contains("timeout_ms (200)"), "{error:?}");
     }
 }

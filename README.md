@@ -149,8 +149,8 @@ The GIFs are made with Remotion, in `docs/promo`, and need node, ffmpeg and Pill
 
 <!-- compat-summary:start -->
 The compatibility suite runs each of its statements in SQLite and in FerrousDB and
-compares the rows, the counts and the tables after each. It currently covers 797
-statements: 645 gave the same result and 12 more differed only in column names. 96 were
+compares the rows, the counts and the tables after each. It currently covers 803
+statements: 651 gave the same result and 12 more differed only in column names. 96 were
 refused: 38 used something FerrousDB does not support (100% with an actionable hint), and
 58 broke a rule FerrousDB is stricter about, such as storing text in an `INTEGER` column.
 37 gave another result, 7 ran in FerrousDB where SQLite refuses them, and 0 crashed.
@@ -168,8 +168,10 @@ local time (`'localtime'`), `ATTACH` and schema names (`main.t`).
   prints the command that registers it (also `codex`, `cursor`, `gemini` or `all`); it
   edits no file.
 - `--json` prints one JSON object per statement.
-- `--read-only`, `--no-write`, `--no-schema`, `--no-drop`, `--require-where` and
-  `--max-rows N` set limits on the connection, which the engine enforces.
+- `--read-only`, `--no-write`, `--no-schema`, `--no-drop`, `--require-where`,
+  `--max-rows N` and `--timeout MS` set limits on the connection, which the engine
+  enforces. A statement that is running can be
+  [stopped](docs/sql.md#time-limit-and-interruption) in every way in but WebAssembly.
 - `.preview` shows what a statement would change without keeping it. `.history` lists the
   last writes, `.undo` goes back before one of them, and `.restore` saves and returns to
   named restore points. `.branch` and `.diff` try a change on a branch of the database

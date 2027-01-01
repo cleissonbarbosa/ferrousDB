@@ -13,6 +13,7 @@ use crate::core::{
     query::{ambiguous, no_from, Join, JoinKind},
     row::{DataType, Row, Slot, ROW_ID},
     scalar::{Column, Columns, Kind, Record, Scalar},
+    stop,
     table::{canonical_type, Table},
 };
 
@@ -331,6 +332,7 @@ impl<'a> Sources<'a> {
             if joined.len() >= enough {
                 break;
             }
+            stop::tick()?;
             let record = JoinedRow {
                 parts: row,
                 columns,
@@ -340,6 +342,7 @@ impl<'a> Sources<'a> {
             }
             let mut is_alone = true;
             finder.each(row, rows.len(), &mut |position| {
+                stop::tick()?;
                 one.clear();
                 one.extend(row);
                 one.push(rows.get(position));

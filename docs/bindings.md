@@ -58,6 +58,7 @@ let mut conn = db.connect_with_limits(ExecutionLimits {
     allow_unfiltered_write: false,
     allow_drop: false,
     max_rows_affected: Some(100),
+    timeout_ms: Some(5_000), // for each statement
     ..ExecutionLimits::default()
 });
 
@@ -77,6 +78,19 @@ drop(scenario);
 conn.branch_merge("exp", MergeStrategy::Fail, false)?;
 conn.branch_delete("exp")?;
 ```
+
+A running statement is stopped from another thread. It fails with `FerrousDBError::Interrupted` and changes nothing:
+
+```rust
+let handle = conn.interrupt_handle(); // take it before the statement starts
+std::thread::spawn(move || {
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    handle.interrupt(); // does nothing if no statement is running
+});
+let report = conn.query("SELECT COUNT(*) FROM events AS a CROSS JOIN events AS b");
+```
+
+See [time limit and interruption](sql.md#time-limit-and-interruption) for what it does in each way in.
 
 ### Encryption-at-Rest, Optimistic MVCC, CDC & Async I/O
 
@@ -135,8 +149,8 @@ insert.run("Write docs", true);
 const preview = db.preview("UPDATE tasks SET done = FALSE WHERE id = ?", 1);
 console.log(preview.changes);
 
-// Engine-enforced guardrails
-db.setLimits({ allowUnfilteredWrite: false, allowDrop: false });
+// Engine-enforced guardrails, with at most 2 s for each statement
+db.setLimits({ allowUnfilteredWrite: false, allowDrop: false, timeoutMs: 2000 });
 
 console.log(db.prepare("SELECT id, title, done FROM tasks").all());
 db.close();
@@ -164,6 +178,8 @@ db.execute("INSERT INTO notes VALUES (1, 'Stored in WASM Format v2')");
 console.log(db.query("SELECT id, body FROM notes"));
 db.close();
 ```
+
+To instantiate `ferrous_wasm.wasm` without `FerrousWasmRuntime`, give it the clock that it imports, `ferrous.now_ms`: `WebAssembly.instantiate(bytes, wasmImports)`, with `wasmImports` from `@ferrousdb/wasm`.
 
 ---
 
@@ -197,10 +213,14 @@ with connect("app.ferrous") as conn:  # or ":memory:"
     preview = conn.preview("DELETE FROM items WHERE id = ?", (2,))
     print("Preview changes:", preview["changes"])
 
-    conn.set_limits(ExecutionLimits(allow_unfiltered_write=False, allow_drop=False))
+    conn.set_limits(
+        ExecutionLimits(allow_unfiltered_write=False, allow_drop=False, timeout_ms=5000)
+    )
     cur.execute("SELECT id, name FROM items ORDER BY id")
     print(cur.fetchall())
 ```
+
+`conn.interrupt()`, from another thread, stops the statement that is running.
 
 ### LangGraph Checkpointer (`FerrousSaver`)
 
@@ -252,6 +272,8 @@ int main(void) {
 }
 ```
 
+`ferrous_conn_set_timeout_ms(conn, ms)` stops a statement that runs for longer. To stop one from another thread, take a handle with `ferrous_interrupt_handle(conn)` before it starts, call `ferrous_interrupt(handle)`, and free it with `ferrous_interrupt_handle_free(handle)`; the handle may outlive the connection.
+
 All FFI entry points wrap calls in `catch_unwind` so Rust panics never cross the FFI boundary.
 
 ---
@@ -273,3 +295,5 @@ psql "host=127.0.0.1 port=5432 dbname=app sslmode=disable"
 - Supports both Simple Query (`Q`) and Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`), translating `$1, $2` placeholders to `?1, ?2`.
 - Maps FerrousDB `Diagnostic` codes and hints to PostgreSQL `ErrorResponse` `SQLSTATE` + `Hint` fields.
 - Enforces the same engine `ExecutionLimits` configured on startup.
+- `SET statement_timeout` (`'5s'`, `2000`), `SHOW` and `RESET` are read, also as an option of the connection. With `--timeout` on the server a client can ask for less time, and not for more.
+- A cancel request (Ctrl-C in `psql`) stops the statement that the session is running, with SQLSTATE `57014`, which is also that of one that took too long.

@@ -21,6 +21,7 @@ FERROUS_ERR_READONLY = 7
 FERROUS_ERR_CONFLICT = 8
 FERROUS_ERR_IO = 9
 FERROUS_ERR_LIMIT = 10
+FERROUS_ERR_INTERRUPT = 11
 
 FERROUS_TYPE_NULL = 0
 FERROUS_TYPE_INTEGER = 1
@@ -47,6 +48,8 @@ class ExecutionLimits:
     allow_unfiltered_write: bool = True
     allow_drop: bool = True
     max_rows_affected: Optional[int] = None
+    timeout_ms: Optional[int] = None
+    """Milliseconds a statement may run before it fails and changes nothing."""
 
 
 def _default_lib_name() -> str:
@@ -118,6 +121,14 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_int64,
     ]
     lib.ferrous_conn_set_limits.restype = c_int32
+    lib.ferrous_conn_set_timeout_ms.argtypes = [c_void_p, c_int64]
+    lib.ferrous_conn_set_timeout_ms.restype = c_int32
+    lib.ferrous_interrupt_handle.argtypes = [c_void_p]
+    lib.ferrous_interrupt_handle.restype = c_void_p
+    lib.ferrous_interrupt.argtypes = [c_void_p]
+    lib.ferrous_interrupt.restype = None
+    lib.ferrous_interrupt_handle_free.argtypes = [c_void_p]
+    lib.ferrous_interrupt_handle_free.restype = None
 
     lib.ferrous_execute.argtypes = [c_void_p, c_char_p, ctypes.POINTER(c_int64)]
     lib.ferrous_execute.restype = c_int32
@@ -174,10 +185,30 @@ def _raise_last_error(lib: ctypes.CDLL) -> None:
     raise FerrousError(code, msg, diag)
 
 
+class _Interrupt:
+    """What stops the statements of a connection. It is freed when nothing
+    refers to it any more, and not when the connection is closed, which another
+    thread may do while it is being used."""
+
+    def __init__(self, lib: ctypes.CDLL, connection: Any) -> None:
+        self._lib = lib
+        self._handle = lib.ferrous_interrupt_handle(connection)
+        if not self._handle:
+            _raise_last_error(lib)
+
+    def ask(self) -> None:
+        self._lib.ferrous_interrupt(self._handle)
+
+    def __del__(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.ferrous_interrupt_handle_free(self._handle)
+
+
 class Connection:
     def __init__(self, lib: ctypes.CDLL, handle: Any) -> None:
         self._lib = lib
         self._handle = handle
+        self._interrupt = _Interrupt(lib, handle)
 
     def close(self) -> None:
         if self._handle:
@@ -190,7 +221,22 @@ class Connection:
     def __exit__(self, *args: Any) -> None:
         self.close()
 
+    def interrupt(self) -> None:
+        """Stop the statement that this connection is running in another thread.
+
+        It fails with ``FERROUS_ERR_INTERRUPT`` and changes nothing, unless it
+        ends first. Does nothing if none is running. This is the one method
+        that may be called while another thread is using the connection.
+        """
+        self._interrupt.ask()
+
     def set_limits(self, limits: ExecutionLimits) -> None:
+        timeout = limits.timeout_ms
+        if timeout is not None and timeout <= 0:
+            raise ValueError(
+                f"timeout_ms is {timeout}: use a number of milliseconds above 0, "
+                "or None for no limit"
+            )
         cap = -1 if limits.max_rows_affected is None else int(limits.max_rows_affected)
         rc = self._lib.ferrous_conn_set_limits(
             self._handle,
@@ -200,6 +246,11 @@ class Connection:
             int(limits.allow_unfiltered_write),
             int(limits.allow_drop),
             cap,
+        )
+        if rc != FERROUS_OK:
+            _raise_last_error(self._lib)
+        rc = self._lib.ferrous_conn_set_timeout_ms(
+            self._handle, -1 if timeout is None else int(timeout)
         )
         if rc != FERROUS_OK:
             _raise_last_error(self._lib)

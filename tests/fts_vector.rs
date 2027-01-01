@@ -243,3 +243,81 @@ fn planner_routes_sql_fts_match_and_vector_knn_and_supports_prefix_negation() {
     assert_eq!(after_rs.rows.len(), 2);
     assert_ne!(after_rs.rows[0][0], Some(DataType::Text("x_axis".into())));
 }
+
+/// The quotes of a phrase were left out without a word, and `"big red"` found
+/// every text with both words, wherever they were.
+#[test]
+fn a_phrase_is_looked_for_as_it_is_written_with_an_index_and_without() {
+    let db = Database::in_memory();
+    let mut conn = db.connect();
+    for table in ["plain", "indexed"] {
+        conn.execute(&format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, body TEXT)"
+        ))
+        .unwrap();
+        conn.execute(&format!(
+            "INSERT INTO {table} VALUES (1, 'a big red dog'), (2, 'red big dogs'), \
+             (3, 'Big, RED and big red'), (4, 'big dogs are not red'), (5, NULL), \
+             (6, 'a small red cat'), (7, 'big redwood')"
+        ))
+        .unwrap();
+    }
+    conn.execute("CREATE FULLTEXT INDEX idx_body ON indexed (body)")
+        .unwrap();
+
+    for (query, expected) in [
+        ("big red", vec![1, 2, 3, 4]),
+        ("\"big red\"", vec![1, 3]),
+        ("\"red big\"", vec![2]),
+        ("\"big red\" dog", vec![1]),
+        ("\"big red\"*", vec![1, 3, 7]),
+        ("red -\"big red\"", vec![2, 4, 6]),
+        ("big -red*", vec![]),
+        ("\"big dogs\" \"not red\"", vec![4]),
+        ("\"dog big\"", vec![]),
+        // One that is not closed goes on to the end.
+        ("\"big red", vec![1, 3]),
+        ("\"\"", vec![]),
+    ] {
+        let of = |conn: &mut ferrous_db::Connection, table: &str| -> Vec<i64> {
+            let sql =
+                format!("SELECT id FROM {table} WHERE FTS_MATCH(body, '{query}') ORDER BY id");
+            let found = conn.query(&sql).unwrap().rows;
+            (found.iter())
+                .map(|row| match row[0] {
+                    Some(DataType::Integer(id)) => id,
+                    ref other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            of(&mut conn, "plain"),
+            expected,
+            "{query}, without an index"
+        );
+        assert_eq!(of(&mut conn, "indexed"), expected, "{query}, with an index");
+
+        // A search ranks the rows that have any of what is sought, so those
+        // that match are all there, and with one thing sought there are no
+        // others.
+        let mut hits: Vec<i64> = (conn.fts_search("idx_body", query, 10).unwrap().iter())
+            .map(|(id, _)| *id)
+            .collect();
+        hits.sort_unstable();
+        assert!(
+            expected.iter().all(|id| hits.contains(id)),
+            "{query}: {hits:?}"
+        );
+        if !["big red", "\"big red\" dog", "\"big dogs\" \"not red\""].contains(&query) {
+            assert_eq!(hits, expected, "{query}");
+        }
+    }
+
+    // The one with the phrase twice is the first.
+    let hits = conn.fts_search("idx_body", "\"big red\"", 10).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(
+        conn.fts_search("idx_body", "\"big red\"", 1).unwrap().len(),
+        1
+    );
+}

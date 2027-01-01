@@ -278,6 +278,22 @@ impl WasmDatabase {
         Ok(())
     }
 
+    /// Sets for how many milliseconds a statement may run, or `None` for as
+    /// long as it takes, and leaves the other limits as they are.
+    pub fn set_timeout_ms(&self, timeout_ms: Option<u64>) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|_| "connection lock poisoned")?;
+        let mut limits = conn.limits().clone();
+        limits.timeout_ms = timeout_ms;
+        conn.set_limits(limits);
+        Ok(())
+    }
+
+    /// For how many milliseconds a statement may run, if there is a limit.
+    pub fn timeout_ms(&self) -> Option<u64> {
+        let conn = self.conn.lock().ok()?;
+        conn.limits().timeout_ms
+    }
+
     /// Previews a SQL statement inside a savepoint and returns JSON without persisting.
     pub fn preview_json(&self, sql: &str) -> Result<String, String> {
         self.record_diagnostic(None);
@@ -482,6 +498,32 @@ pub mod wasm_abi {
     use ferrous_db::ErrorCode;
     use std::{cell::RefCell, ptr, slice};
 
+    // What the host of the module has to give it: the milliseconds since the
+    // start of 1970, as `Date.now()` does. There is no other clock here, for
+    // CURRENT_TIMESTAMP and for the time that a statement takes.
+    #[link(wasm_import_module = "ferrous")]
+    extern "C" {
+        #[link_name = "now_ms"]
+        fn host_now_ms() -> f64;
+    }
+
+    fn now_ms() -> f64 {
+        // SAFETY: it takes nothing and gives a number.
+        unsafe { host_now_ms() }
+    }
+
+    /// Opens a database, whose engine has the clock of the host.
+    fn open(open: impl FnOnce() -> Result<WasmDatabase, String>) -> *mut WasmDatabase {
+        ferrous_db::set_host_clock(now_ms);
+        match open() {
+            Ok(db) => Box::into_raw(Box::new(db)),
+            Err(e) => {
+                set_err(e);
+                ptr::null_mut()
+            }
+        }
+    }
+
     thread_local! {
         static LAST_ERR: RefCell<Option<String>> = const { RefCell::new(None) };
         static LAST_DIAG: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -595,13 +637,7 @@ pub mod wasm_abi {
     #[no_mangle]
     pub extern "C" fn ferrous_wasm_open_memory() -> *mut WasmDatabase {
         clear_err();
-        match WasmDatabase::open_memory() {
-            Ok(db) => Box::into_raw(Box::new(db)),
-            Err(e) => {
-                set_err(e);
-                ptr::null_mut()
-            }
-        }
+        open(WasmDatabase::open_memory)
     }
 
     /// Opens a database from a Format v2 image slice in linear memory.
@@ -619,13 +655,7 @@ pub mod wasm_abi {
             return ptr::null_mut();
         }
         let bytes = unsafe { slice::from_raw_parts(ptr_in, len) };
-        match WasmDatabase::open_from_bytes(bytes) {
-            Ok(db) => Box::into_raw(Box::new(db)),
-            Err(e) => {
-                set_err(e);
-                ptr::null_mut()
-            }
-        }
+        open(|| WasmDatabase::open_from_bytes(bytes))
     }
 
     /// Opens a database from a Format v2 image slice in strict read-only mode.
@@ -643,13 +673,7 @@ pub mod wasm_abi {
             return ptr::null_mut();
         }
         let bytes = unsafe { slice::from_raw_parts(ptr_in, len) };
-        match WasmDatabase::open_from_bytes_read_only(bytes) {
-            Ok(db) => Box::into_raw(Box::new(db)),
-            Err(e) => {
-                set_err(e);
-                ptr::null_mut()
-            }
-        }
+        open(|| WasmDatabase::open_from_bytes_read_only(bytes))
     }
 
     /// Closes a database handle opened via `ferrous_wasm_open_*`.
@@ -756,8 +780,35 @@ pub mod wasm_abi {
             } else {
                 Some(max_rows_affected as usize)
             },
+            timeout_ms: db.timeout_ms(),
         };
         match db.set_limits(limits) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_err(e);
+                1
+            }
+        }
+    }
+
+    /// Sets for how many milliseconds a statement of `handle` may run. One
+    /// that runs for longer fails and changes nothing. `timeout_ms <= 0` lets
+    /// them run for as long as they take.
+    ///
+    /// # Safety
+    /// `handle` must be a valid database handle.
+    #[no_mangle]
+    pub unsafe extern "C" fn ferrous_wasm_set_timeout_ms(
+        handle: *mut WasmDatabase,
+        timeout_ms: i64,
+    ) -> i32 {
+        clear_err();
+        if handle.is_null() {
+            set_err("null handle".into());
+            return -1;
+        }
+        let db = unsafe { &*handle };
+        match db.set_timeout_ms(u64::try_from(timeout_ms).ok().filter(|most| *most > 0)) {
             Ok(()) => 0,
             Err(e) => {
                 set_err(e);

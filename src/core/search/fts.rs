@@ -9,7 +9,7 @@ use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 use crate::core::{
     error_handling::FerrousDBError,
-    paged::{table_scan_all, PagedWriteTx, TableMeta},
+    paged::{table_get_row, table_scan_all, PagedWriteTx, TableMeta},
     row::DataType,
 };
 
@@ -120,70 +120,131 @@ fn frequencies(tokens: Vec<String>) -> (BTreeMap<String, u32>, usize) {
     (freq, len)
 }
 
-/// Parses a search query into `(required_terms, required_prefixes, excluded_terms)`.
-/// Supports `prefix*` wildcard matching and `-excluded` negation.
-pub(crate) fn parse_fts_query(query: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut required = BTreeSet::new();
-    let mut prefixes = BTreeSet::new();
-    let mut excluded = BTreeSet::new();
-    for raw in query.split_whitespace() {
-        if let Some(rest) = raw.strip_prefix('-') {
-            for tok in tokenize(rest) {
-                excluded.insert(tok);
-            }
-        } else if let Some(rest) = raw.strip_suffix('*') {
-            for tok in tokenize(rest) {
-                prefixes.insert(tok);
-            }
-        } else {
-            for tok in tokenize(raw) {
-                required.insert(tok);
-            }
-        }
-    }
-    (
-        required.into_iter().collect(),
-        prefixes.into_iter().collect(),
-        excluded.into_iter().collect(),
-    )
+/// One thing that a query looks for: a word, or a phrase, which is the words
+/// between two `"`, one right after the other.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Sought {
+    /// There is at least one.
+    words: Vec<String>,
+    /// Whether the last of them is only how the word starts (`data*`).
+    prefix: bool,
 }
 
-/// Returns `true` if `text` matches `query` (supports plain terms, `prefix*`,
-/// and `-excluded` negation).
+impl Sought {
+    /// What it is called in a count by what is sought.
+    fn key(&self) -> String {
+        self.words.join(" ")
+    }
+
+    /// How many times it is in a text, by its words.
+    fn times_in(&self, text: &[String]) -> u32 {
+        let Some((last, before)) = self.words.split_last() else {
+            return 0;
+        };
+        let is_last = |word: &String| match self.prefix {
+            true => word.starts_with(last),
+            false => word == last,
+        };
+        let places = text.windows(self.words.len());
+        let found = places
+            .filter(|words| words.last().is_some_and(is_last) && words[..before.len()] == *before);
+        u32::try_from(found.count()).unwrap_or(u32::MAX)
+    }
+
+    /// The word, if it is one alone. An index knows which rows have it, and
+    /// of a phrase only which ones have all of its words.
+    fn is_one_word(&self) -> bool {
+        self.words.len() == 1
+    }
+}
+
+/// What a query says, read by [`FtsQuery::read`].
+#[derive(Debug, Default, PartialEq)]
+struct FtsQuery {
+    /// What a text has to have to match. None is there twice.
+    required: BTreeSet<Sought>,
+    /// What it must not have.
+    excluded: BTreeSet<Sought>,
+}
+
+impl FtsQuery {
+    /// Reads a query: words, phrases in `"`, either with a `-` before it if a
+    /// text must not have it and with a `*` after it if its last word is only
+    /// how one starts. A phrase that is not closed goes on to the end, as the
+    /// query may be what a person typed in a search box.
+    fn read(query: &str) -> Self {
+        let mut read = Self::default();
+        let mut left = query.trim_start();
+        while !left.is_empty() {
+            let after_sign = left.strip_prefix('-');
+            let text = after_sign.unwrap_or(left);
+            let (sought, rest) = match text.strip_prefix('"') {
+                Some(quoted) => {
+                    let (phrase, rest) = quoted.split_once('"').unwrap_or((quoted, ""));
+                    let after_star = rest.strip_prefix('*');
+                    let phrase = Sought {
+                        words: tokenize(phrase),
+                        prefix: after_star.is_some(),
+                    };
+                    (vec![phrase], after_star.unwrap_or(rest))
+                }
+                None => {
+                    let end = text.find(|ch: char| ch.is_whitespace() || ch == '"');
+                    let (word, rest) = text.split_at(end.unwrap_or(text.len()));
+                    // There may be several words in it, as in `b-tree`.
+                    let words = tokenize(word).into_iter().map(|word| vec![word]);
+                    let prefix = word.ends_with('*');
+                    (words.map(|words| Sought { words, prefix }).collect(), rest)
+                }
+            };
+            let sought = sought.into_iter().filter(|sought| !sought.words.is_empty());
+            match after_sign {
+                Some(_) => read.excluded.extend(sought),
+                None => read.required.extend(sought),
+            }
+            left = rest.trim_start();
+        }
+        read
+    }
+
+    /// Whether a text of these words has none of what it must not have.
+    fn allows(&self, text: &[String]) -> bool {
+        self.excluded
+            .iter()
+            .all(|sought| sought.times_in(text) == 0)
+    }
+}
+
+/// Returns `true` if `text` matches `query`: it has all its words, phrases
+/// (`"big red"`) and prefixes (`data*`), and none of those after a `-`.
 pub fn fts_matches(text: &str, query: &str) -> bool {
-    let (required, prefixes, excluded) = parse_fts_query(query);
-    if required.is_empty() && prefixes.is_empty() {
+    let query = FtsQuery::read(query);
+    if query.required.is_empty() {
         return false;
     }
-    let doc_terms: BTreeSet<String> = tokenize(text).into_iter().collect();
-    if excluded.iter().any(|t| doc_terms.contains(t)) {
-        return false;
-    }
-    let req_ok = required.iter().all(|t| doc_terms.contains(t));
-    let pref_ok = prefixes
-        .iter()
-        .all(|p| doc_terms.iter().any(|dt| dt.starts_with(p)));
-    req_ok && pref_ok
+    let text = tokenize(text);
+    query.allows(&text)
+        && query
+            .required
+            .iter()
+            .all(|sought| sought.times_in(&text) > 0)
 }
 
 /// Computes a standalone BM25-inspired relevance score for a single document
 /// text against `query` (used by SQL `FTS_SCORE(text, query)`).
 pub fn fts_relevance_score(text: &str, query: &str) -> f64 {
-    let (required, prefixes, excluded) = parse_fts_query(query);
-    let q_terms: BTreeSet<String> = required.into_iter().chain(prefixes).collect();
-    if q_terms.is_empty() {
-        return 0.0;
-    }
-    let (tf_map, doc_len) = term_frequencies(text);
-    if doc_len == 0 || excluded.iter().any(|t| tf_map.contains_key(t)) {
+    let query = FtsQuery::read(query);
+    let text = tokenize(text);
+    if text.is_empty() || !query.allows(&text) {
         return 0.0;
     }
     let avg_dl = 32.0;
-    let dl = doc_len as f64;
+    let dl = text.len() as f64;
     let mut matched = 0usize;
     let mut score = 0.0f64;
-    for term in &q_terms {
-        if let Some(&tf) = tf_map.get(term) {
+    for sought in &query.required {
+        let tf = sought.times_in(&text);
+        if tf > 0 {
             matched += 1;
             let tf_f = f64::from(tf);
             let denom = tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avg_dl));
@@ -193,7 +254,7 @@ pub fn fts_relevance_score(text: &str, query: &str) -> f64 {
     if matched == 0 {
         0.0
     } else {
-        let coverage = (matched as f64) / (q_terms.len() as f64);
+        let coverage = (matched as f64) / (query.required.len() as f64);
         score * (0.5 + 0.5 * coverage)
     }
 }
@@ -341,86 +402,91 @@ pub(crate) fn remove_document(
     Ok(())
 }
 
-/// Probes the persisted FTS inverted `IndexBTree` and returns all matching
-/// `RowId`s that satisfy every required term/prefix and contain no excluded
-/// term (used by `CostBasedPlanner` for `WHERE FTS_MATCH(col, '...')`).
+/// The rows whose text has a word, or one that starts with it if `prefix`,
+/// and how many times each has it.
+fn postings<R: PageReader>(
+    reader: &R,
+    fts_root: PageId,
+    word: &str,
+    prefix: bool,
+) -> Result<BTreeMap<RowId, u32>, FerrousDBError> {
+    let start = match prefix {
+        true => posting_wildcard_prefix(word),
+        false => posting_exact_prefix(word),
+    };
+    let mut cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &start)?;
+    let mut rows = BTreeMap::new();
+    while let Some(key) = cursor.current(reader)? {
+        if !key.starts_with(&start) {
+            break;
+        }
+        if let Some((row_id, tf)) = decode_posting_tail(&key) {
+            *rows.entry(row_id).or_insert(0) += tf;
+        }
+        if !cursor.next(reader)? {
+            break;
+        }
+    }
+    Ok(rows)
+}
+
+/// The rows whose text has all the words of `sought`. Of a word alone they are
+/// those that have what is sought, with how many times; of a phrase, only
+/// those that may.
+fn rows_with_the_words<R: PageReader>(
+    reader: &R,
+    fts_root: PageId,
+    sought: &Sought,
+) -> Result<BTreeMap<RowId, u32>, FerrousDBError> {
+    let mut found: Option<BTreeMap<RowId, u32>> = None;
+    for (at, word) in sought.words.iter().enumerate() {
+        let prefix = sought.prefix && at + 1 == sought.words.len();
+        let mut rows = postings(reader, fts_root, word, prefix)?;
+        if let Some(found) = &found {
+            rows.retain(|row_id, _| found.contains_key(row_id));
+        }
+        found = Some(rows);
+    }
+    Ok(found.unwrap_or_default())
+}
+
+/// Probes the persisted FTS inverted `IndexBTree` and returns the `RowId`s
+/// that may match a query (used by `CostBasedPlanner` for
+/// `WHERE FTS_MATCH(col, '...')`).
+///
+/// The index does not know where in a text a word is. All the rows that match
+/// are there, but a row may have the words of a phrase, one to look for or one
+/// to leave out, apart from each other: the `WHERE` is to be tested on them.
 pub(crate) fn match_fts_index_row_ids<R: PageReader>(
     reader: &R,
     fts_root: PageId,
     query: &str,
 ) -> Result<Vec<RowId>, FerrousDBError> {
-    let (required, prefixes, excluded) = parse_fts_query(query);
-    if required.is_empty() && prefixes.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut matched: Option<BTreeSet<RowId>> = None;
-    for term in &required {
-        let pref = posting_exact_prefix(term);
-        let mut cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &pref)?;
-        let mut set = BTreeSet::new();
-        while let Some(key) = cursor.current(reader)? {
-            if !key.starts_with(&pref) {
-                break;
-            }
-            if let Some((rid, _)) = decode_posting_tail(&key) {
-                set.insert(rid);
-            }
-            if !cursor.next(reader)? {
-                break;
-            }
+    let query = FtsQuery::read(query);
+    let mut matched: Option<BTreeMap<RowId, u32>> = None;
+    for sought in &query.required {
+        let mut rows = rows_with_the_words(reader, fts_root, sought)?;
+        if let Some(matched) = &matched {
+            rows.retain(|row_id, _| matched.contains_key(row_id));
         }
-        matched = Some(match matched {
-            None => set,
-            Some(prev) => prev.intersection(&set).copied().collect(),
-        });
+        matched = Some(rows);
     }
-
-    for p in &prefixes {
-        let pref = posting_wildcard_prefix(p);
-        let mut cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &pref)?;
-        let mut set = BTreeSet::new();
-        while let Some(key) = cursor.current(reader)? {
-            if !key.starts_with(&pref) {
-                break;
-            }
-            if let Some((rid, _)) = decode_posting_tail(&key) {
-                set.insert(rid);
-            }
-            if !cursor.next(reader)? {
-                break;
-            }
+    let mut matched = matched.unwrap_or_default();
+    for sought in query.excluded.iter().filter(|sought| sought.is_one_word()) {
+        if matched.is_empty() {
+            break;
         }
-        matched = Some(match matched {
-            None => set,
-            Some(prev) => prev.intersection(&set).copied().collect(),
-        });
-    }
-
-    let mut result = matched.unwrap_or_default();
-    if !result.is_empty() && !excluded.is_empty() {
-        for term in &excluded {
-            let pref = posting_exact_prefix(term);
-            let mut cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &pref)?;
-            while let Some(key) = cursor.current(reader)? {
-                if !key.starts_with(&pref) {
-                    break;
-                }
-                if let Some((rid, _)) = decode_posting_tail(&key) {
-                    result.remove(&rid);
-                }
-                if !cursor.next(reader)? {
-                    break;
-                }
-            }
+        for row_id in rows_with_the_words(reader, fts_root, sought)?.keys() {
+            matched.remove(row_id);
         }
     }
-    Ok(result.into_iter().collect())
+    Ok(matched.into_keys().collect())
 }
 
-/// Queries a persisted FTS inverted `IndexBTree` and ranks matching rows by
-/// Okapi BM25 descending — **scoring 100% from index postings (`df`, `tf`,
-/// `doc_len`) without fetching or re-tokenizing table rows!**
+/// Queries a persisted FTS inverted `IndexBTree` and ranks the rows that have
+/// anything that is sought by Okapi BM25 descending. The scores come from the
+/// index (`df`, `tf`, `doc_len`), and a text is read only to find a phrase in
+/// it.
 pub(crate) fn search_fts_index<R: PageReader>(
     reader: &R,
     index: &FullTextIndexMeta,
@@ -429,84 +495,50 @@ pub(crate) fn search_fts_index<R: PageReader>(
     query: &str,
     limit: usize,
 ) -> Result<Vec<(RowId, f64)>, FerrousDBError> {
-    let (required, prefixes, excluded) = parse_fts_query(query);
-    if (required.is_empty() && prefixes.is_empty()) || limit == 0 {
+    let query = FtsQuery::read(query);
+    if query.required.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
     if !index.folded {
-        return search_legacy_index(
-            reader, table, col_idx, &required, &prefixes, &excluded, limit,
-        );
+        return search_legacy_index(reader, table, col_idx, &query, limit);
     }
     let fts_root = index.root_page;
+    let times_in_row = |sought: &Sought, row_id: RowId| -> Result<u32, FerrousDBError> {
+        let row = table_get_row(reader, table, row_id)?;
+        Ok(match row.as_ref().and_then(|row| row.get(col_idx)) {
+            Some(DataType::Text(text)) => sought.times_in(&tokenize(text)),
+            _ => 0,
+        })
+    };
 
-    // 1. Probe persisted inverted B+Tree for each term/prefix to collect exact
-    //    `(row_id -> term -> tf)` and `df` directly from index keys!
+    // 1. Probe persisted inverted B+Tree for each thing that is sought to
+    //    collect `(row_id -> sought -> tf)` and `df`.
     let mut df_map: BTreeMap<String, usize> = BTreeMap::new();
     let mut per_doc_tf: BTreeMap<RowId, BTreeMap<String, u32>> = BTreeMap::new();
     let mut query_keys: Vec<String> = Vec::new();
-
-    for term in &required {
-        let pref = posting_exact_prefix(term);
-        let mut cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &pref)?;
-        let mut df = 0usize;
-        while let Some(key) = cursor.current(reader)? {
-            if !key.starts_with(&pref) {
-                break;
+    for sought in &query.required {
+        let mut rows = rows_with_the_words(reader, fts_root, sought)?;
+        if !sought.is_one_word() {
+            for (row_id, tf) in &mut rows {
+                *tf = times_in_row(sought, *row_id)?;
             }
-            if let Some((row_id, tf)) = decode_posting_tail(&key) {
-                df += 1;
-                *per_doc_tf
-                    .entry(row_id)
-                    .or_default()
-                    .entry(term.clone())
-                    .or_insert(0) += tf;
-            }
-            if !cursor.next(reader)? {
-                break;
-            }
+            rows.retain(|_, tf| *tf > 0);
         }
-        df_map.insert(term.clone(), df);
-        query_keys.push(term.clone());
-    }
-
-    for p in &prefixes {
-        let pref = posting_wildcard_prefix(p);
-        let mut cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &pref)?;
-        let mut seen_docs = BTreeSet::new();
-        while let Some(key) = cursor.current(reader)? {
-            if !key.starts_with(&pref) {
-                break;
-            }
-            if let Some((row_id, tf)) = decode_posting_tail(&key) {
-                seen_docs.insert(row_id);
-                *per_doc_tf
-                    .entry(row_id)
-                    .or_default()
-                    .entry(p.clone())
-                    .or_insert(0) += tf;
-            }
-            if !cursor.next(reader)? {
-                break;
-            }
+        df_map.insert(sought.key(), rows.len());
+        query_keys.push(sought.key());
+        for (row_id, tf) in rows {
+            let of_row = per_doc_tf.entry(row_id).or_default();
+            *of_row.entry(sought.key()).or_insert(0) += tf;
         }
-        df_map.insert(p.clone(), seen_docs.len());
-        query_keys.push(p.clone());
     }
 
     // Remove excluded documents directly via inverted index probe.
-    for ex in &excluded {
-        let pref = posting_exact_prefix(ex);
-        let mut cursor = IndexBTree::cursor_seek_ge(reader, fts_root, &pref)?;
-        while let Some(key) = cursor.current(reader)? {
-            if !key.starts_with(&pref) {
-                break;
-            }
-            if let Some((row_id, _)) = decode_posting_tail(&key) {
+    for sought in &query.excluded {
+        for row_id in rows_with_the_words(reader, fts_root, sought)?.into_keys() {
+            if per_doc_tf.contains_key(&row_id)
+                && (sought.is_one_word() || times_in_row(sought, row_id)? > 0)
+            {
                 per_doc_tf.remove(&row_id);
-            }
-            if !cursor.next(reader)? {
-                break;
             }
         }
     }
@@ -518,7 +550,7 @@ pub(crate) fn search_fts_index<R: PageReader>(
     let total_docs = (table.row_count as usize).max(per_doc_tf.len());
 
     // 2. Read persisted per-document token lengths from `[0x00, row_id, len]`
-    //    entries in the FTS B+Tree (zero TableBTree reads or re-tokenization!).
+    //    entries in the FTS B+Tree.
     let mut doc_lens: Vec<(RowId, BTreeMap<String, u32>, usize)> =
         Vec::with_capacity(per_doc_tf.len());
     for (row_id, tf_map) in per_doc_tf {
@@ -541,43 +573,29 @@ fn search_legacy_index<R: PageReader>(
     reader: &R,
     table: &TableMeta,
     col_idx: usize,
-    required: &[String],
-    prefixes: &[String],
-    excluded: &[String],
+    query: &FtsQuery,
     limit: usize,
 ) -> Result<Vec<(RowId, f64)>, FerrousDBError> {
-    let query_keys: Vec<_> = required.iter().chain(prefixes).cloned().collect();
+    let query_keys: Vec<String> = query.required.iter().map(Sought::key).collect();
     let mut docs = Vec::new();
     let mut df = BTreeMap::new();
-    let mut prefix_df = BTreeMap::new();
     for row in table_scan_all(reader, table)? {
         let Some(DataType::Text(text)) = &row.values[col_idx] else {
             continue;
         };
-        let (terms, len) = term_frequencies(text);
+        let text = tokenize(text);
         let mut matches = BTreeMap::new();
-        for term in required {
-            if let Some(tf) = terms.get(term) {
-                *matches.entry(term.clone()).or_insert(0) += tf;
-                *df.entry(term.clone()).or_insert(0) += 1;
-            }
-        }
-        for prefix in prefixes {
-            let tf = terms
-                .range(prefix.clone()..)
-                .take_while(|(term, _)| term.starts_with(prefix))
-                .map(|(_, tf)| tf)
-                .sum::<u32>();
+        for sought in &query.required {
+            let tf = sought.times_in(&text);
             if tf > 0 {
-                *matches.entry(prefix.clone()).or_insert(0) += tf;
-                *prefix_df.entry(prefix.clone()).or_insert(0) += 1;
+                *matches.entry(sought.key()).or_insert(0) += tf;
+                *df.entry(sought.key()).or_insert(0) += 1;
             }
         }
-        if !matches.is_empty() && !excluded.iter().any(|term| terms.contains_key(term)) {
-            docs.push((row.id, matches, len));
+        if !matches.is_empty() && query.allows(&text) {
+            docs.push((row.id, matches, text.len()));
         }
     }
-    df.extend(prefix_df);
     Ok(rank_documents(
         docs,
         &query_keys,
@@ -631,5 +649,73 @@ mod tests {
         let s1 = fts_relevance_score("rust rust embedded database", "rust database");
         let s2 = fts_relevance_score("python script with rust mention", "rust database");
         assert!(s1 > s2 && s2 > 0.0);
+    }
+
+    #[test]
+    fn a_query_is_words_phrases_and_prefixes() {
+        let sought = |words: &[&str], prefix| Sought {
+            words: words.iter().map(|word| word.to_string()).collect(),
+            prefix,
+        };
+        let read = FtsQuery::read(
+            "Rust \"Big  Red\" b-tree data* -python -\"old, slow\" \"big re\"* -jav* \"one\"",
+        );
+        assert_eq!(
+            read.required,
+            BTreeSet::from([
+                sought(&["rust"], false),
+                sought(&["big", "red"], false),
+                sought(&["b"], false),
+                sought(&["tree"], false),
+                sought(&["data"], true),
+                sought(&["big", "re"], true),
+                sought(&["one"], false),
+            ])
+        );
+        assert_eq!(
+            read.excluded,
+            BTreeSet::from([
+                sought(&["python"], false),
+                sought(&["old", "slow"], false),
+                sought(&["jav"], true),
+            ])
+        );
+        // One that is not closed goes on to the end, and one of nothing is
+        // nothing.
+        let read = FtsQuery::read("5\" steel pipe");
+        let expected = [sought(&["5"], false), sought(&["steel", "pipe"], false)];
+        assert_eq!(read.required, BTreeSet::from(expected));
+        for nothing in ["", "  ", "\"\"", "\"", "-", "*", "-\"\"*", "\" - \" !"] {
+            assert_eq!(FtsQuery::read(nothing), FtsQuery::default(), "{nothing:?}");
+        }
+    }
+
+    #[test]
+    fn a_phrase_is_its_words_one_right_after_the_other() {
+        for (text, query, expected) in [
+            ("a big red dog", "\"big red\"", true),
+            ("a BIG, réd dog", "\"big red\"", true),
+            ("red big dogs", "\"big red\"", false),
+            ("big and red", "\"big red\"", false),
+            ("big big red", "\"big red\"", true),
+            ("big", "\"big red\"", false),
+            ("a big red dog", "\"big re\"*", true),
+            ("a big red dog", "\"big re\"", false),
+            ("a big red dog", "dog \"big red\"", true),
+            ("a big red dog", "cat \"big red\"", false),
+            ("a big red dog", "dog -\"big red\"", false),
+            ("a red big dog", "dog -\"big red\"", true),
+            ("a big red dog", "dog -re*", false),
+            ("a big red dog", "-\"big red\"", false),
+        ] {
+            assert_eq!(fts_matches(text, query), expected, "{text:?}, {query:?}");
+            let scores = fts_relevance_score(text, query) > 0.0;
+            assert!(scores || !expected, "{text:?}, {query:?}");
+        }
+        // It says how much of what is sought there is.
+        let all = fts_relevance_score("big red dog", "dog \"big red\"");
+        let some = fts_relevance_score("red big dog", "dog \"big red\"");
+        assert!(all > some && some > 0.0);
+        assert!(fts_relevance_score("databases", "data*") > 0.0);
     }
 }

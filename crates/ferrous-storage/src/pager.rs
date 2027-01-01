@@ -88,6 +88,13 @@ use crate::{
 };
 use buffers::{any_page, let_go, zero_page};
 
+/// What tells a wait for a lock to end before its time.
+type Stop<'s> = Option<&'s dyn Fn() -> bool>;
+
+/// How long a wait for another transaction of this process goes on before it
+/// asks its [`Stop`] again.
+const ASK_EVERY: Duration = Duration::from_millis(5);
+
 /// Configuration for opening a paged database.
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
@@ -545,16 +552,24 @@ impl<V: Vfs> Pager<V> {
     }
 
     fn acquire_write_slot(&self, deadline: Deadline) -> Result<()> {
+        self.acquire_write_slot_unless(deadline, None)
+    }
+
+    fn acquire_write_slot_unless(&self, deadline: Deadline, stop: Stop<'_>) -> Result<()> {
         let mut slot = self.write_slot.lock().unwrap();
         while slot.busy {
+            if stop.is_some_and(|stop| stop()) {
+                return Err(StorageError::Interrupted);
+            }
             if deadline.expired() {
                 return Err(StorageError::Busy);
             }
+            let wait = match stop {
+                Some(_) => deadline.remaining().min(ASK_EVERY),
+                None => deadline.remaining(),
+            };
             slot.waiting += 1;
-            let (guard, _) = self
-                .write_cv
-                .wait_timeout(slot, deadline.remaining())
-                .unwrap();
+            let (guard, _) = self.write_cv.wait_timeout(slot, wait).unwrap();
             slot = guard;
             slot.waiting -= 1;
         }
@@ -590,17 +605,31 @@ impl<V: Vfs> Pager<V> {
 
     /// Starts an exclusive write transaction (waits up to `busy_timeout`).
     pub fn begin_write(self: &Arc<Self>) -> Result<WriteTx<V>> {
+        self.begin_write_with(None)
+    }
+
+    /// As [`Pager::begin_write`], but for the wait, which also ends, with
+    /// [`StorageError::Interrupted`], once `stop` says so.
+    pub fn begin_write_unless(self: &Arc<Self>, stop: &dyn Fn() -> bool) -> Result<WriteTx<V>> {
+        self.begin_write_with(Some(stop))
+    }
+
+    fn begin_write_with(self: &Arc<Self>, stop: Stop<'_>) -> Result<WriteTx<V>> {
         if self.options.read_only {
             return Err(StorageError::ReadOnly);
         }
         let deadline = Deadline::after(self.options.busy_timeout);
-        self.acquire_write_slot(deadline)?;
+        self.acquire_write_slot_unless(deadline, stop)?;
 
         // Acquire the inter-process lock of the writers with busy timeout.
         loop {
             match self.writer_lock().try_lock_exclusive() {
                 Ok(true) => break,
                 Ok(false) => {
+                    if stop.is_some_and(|stop| stop()) {
+                        self.release_write_slot();
+                        return Err(StorageError::Interrupted);
+                    }
                     if deadline.expired() {
                         self.release_write_slot();
                         return Err(StorageError::Busy);
@@ -1792,6 +1821,35 @@ mod tests {
             writing.unlock().unwrap();
             reader.join().unwrap().unwrap();
         });
+    }
+
+    /// Whoever waits for its turn to write can give up, and then is not in the
+    /// way of the next one.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_wait_to_write_ends_when_it_is_asked_to() {
+        let vfs = Arc::new(MemoryVfs::new());
+        let open = || Pager::open(Arc::clone(&vfs), "wait.ferrous", OpenOptions::default());
+        // The writer is of the same pager, and then of another program.
+        for others in [false, true] {
+            let pager = open().unwrap();
+            let waits = match others {
+                true => open().unwrap(),
+                false => Arc::clone(&pager),
+            };
+            let writer = pager.begin_write().unwrap();
+            let asked = std::cell::Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                asked.get() > 3
+            };
+            let started = Instant::now();
+            let gave_up = waits.begin_write_unless(&stop);
+            assert!(matches!(gave_up, Err(StorageError::Interrupted)));
+            assert!(started.elapsed() < Duration::from_secs(4));
+            drop(writer);
+            waits.begin_write_unless(&|| false).unwrap();
+        }
     }
 
     #[test]

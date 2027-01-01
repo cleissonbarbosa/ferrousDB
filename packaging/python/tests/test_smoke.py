@@ -1,11 +1,14 @@
 import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
 from ferrousdb import (
     Database,
     ExecutionLimits,
+    FERROUS_ERR_INTERRUPT,
     FERROUS_ERR_LIMIT,
     FERROUS_ERR_READONLY,
     FerrousError,
@@ -57,6 +60,38 @@ class SmokeTest(unittest.TestCase):
                     conn.execute("INSERT INTO kv VALUES ('b', 2)")
                 self.assertEqual(ctx.exception.code, FERROUS_ERR_READONLY)
                 self.assertEqual(ctx.exception.diagnostic["code"], "FERROUS_ERR_READONLY")
+
+    def test_a_statement_is_stopped_by_time_and_by_another_thread(self) -> None:
+        every = "SELECT COUNT(*) FROM n a CROSS JOIN n b CROSS JOIN n c CROSS JOIN n d"
+        with Database.in_memory() as db, db.connect() as conn:
+            conn.execute("CREATE TABLE n (i INTEGER)")
+            conn.execute(
+                "INSERT INTO n WITH RECURSIVE up (i) AS "
+                "(SELECT 1 UNION ALL SELECT i + 1 FROM up WHERE i < 500) SELECT i FROM up"
+            )
+            conn.set_limits(ExecutionLimits(timeout_ms=50))
+            with self.assertRaises(FerrousError) as ctx:
+                conn.query(every)
+            self.assertEqual(ctx.exception.code, FERROUS_ERR_LIMIT)
+            self.assertIn("timeout_ms (50)", str(ctx.exception))
+            with self.assertRaises(ValueError):
+                conn.set_limits(ExecutionLimits(timeout_ms=0))
+
+            conn.set_limits(ExecutionLimits())
+            conn.interrupt()  # Nothing is running, and the next one is not stopped.
+            self.assertEqual(conn.query("SELECT COUNT(*) FROM n")[1], [[500]])
+
+            def stop() -> None:
+                time.sleep(0.1)
+                conn.interrupt()
+
+            other = threading.Thread(target=stop)
+            other.start()
+            with self.assertRaises(FerrousError) as ctx:
+                conn.query(every)
+            other.join()
+            self.assertEqual(ctx.exception.code, FERROUS_ERR_INTERRUPT)
+            self.assertEqual(ctx.exception.diagnostic["code"], "FERROUS_ERR_INTERRUPT")
 
 
 if __name__ == "__main__":

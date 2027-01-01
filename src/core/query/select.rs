@@ -33,6 +33,7 @@ use crate::core::{
     names,
     row::{keep, DataType, Row, Slot},
     scalar::{AsWritten, Collation, Column, Columns, Kind, Names, Record, Scalar},
+    stop,
     table::{Constraint, Table},
     wanted::Wanted,
 };
@@ -895,7 +896,8 @@ pub(crate) fn matching<'a, 'f, I: Iterator<Item = &'a Row>>(
     failed: &'f mut Result<(), FerrousDBError>,
 ) -> impl Iterator<Item = &'a Row> + use<'a, 'f, I> {
     let tested = rows.map_while(move |row| {
-        let matches = filter.map_or(Ok(true), |filter| filter.matches(row));
+        let tested = stop::tick().map_err(FerrousDBError::from);
+        let matches = tested.and_then(|()| filter.map_or(Ok(true), |filter| filter.matches(row)));
         match matches {
             Ok(matches) => Some(matches.then_some(row)),
             Err(err) => {
@@ -1030,7 +1032,7 @@ impl Prepared {
         }
         let mut first = First::new(&plan.order, limit.saturating_add(plan.offset));
         read(*at, &mut first)?;
-        let records = first.in_order();
+        let records = first.in_order()?;
         Ok(Some(ResultSet {
             columns: self
                 .query
@@ -1816,6 +1818,7 @@ impl Ordered<'_> {
                     .iter()
                     .filter(|row| row.get(self.column).is_none())
                 {
+                    stop::tick()?;
                     if is_kept(row)? {
                         first.push(row);
                     }
@@ -1839,6 +1842,7 @@ impl Ordered<'_> {
             };
             for row in filter::rows_at(&table.rows, positions).map(|(_, row)| row) {
                 filter::count_read(1);
+                stop::tick()?;
                 // An index that is out of date may tell of another row.
                 if row.get(self.column) == Some(value) && is_kept(row)? {
                     first.push(row);
@@ -1893,19 +1897,20 @@ impl Plan {
         let width = self.order.len();
         let mut values = Vec::with_capacity(records.len() * width);
         for record in &records {
+            stop::tick()?;
             for key in &self.order {
                 values.push(key.scalar.eval(*record)?);
             }
         }
         let mut sorted: Vec<usize> = (0..records.len()).collect();
         // A stable sort, so that equal records stay in insertion order.
-        sorted.sort_by(|&a, &b| {
+        stop::sort_by(&mut sorted, |&a, &b| {
             let keys = self.order.iter().enumerate();
             let value = |record: usize, n: usize| values[record * width + n].as_deref();
             keys.map(|(n, key)| key.direction.compare(value(a, n), value(b, n)))
                 .find(|ordering| ordering.is_ne())
                 .unwrap_or(Ordering::Equal)
-        });
+        })?;
         self.slice(sorted.into_iter().map(|index| records[index]))
     }
 
@@ -1977,7 +1982,7 @@ impl Plan {
             }
             Ok(true)
         })?;
-        let records = first.in_order();
+        let records = first.in_order()?;
         self.slice(records.iter())
     }
 
@@ -2000,6 +2005,7 @@ impl Plan {
             let Some(mut row) = rows.next() else {
                 break;
             };
+            stop::tick()?;
             if matches!(filter, Some(filter) if !filter.matches(&row)?) {
                 continue;
             }
@@ -2030,6 +2036,7 @@ impl Plan {
             let Some(record) = records.next() else {
                 break;
             };
+            stop::tick()?;
             // Only to tell equal rows are those that are left out computed.
             if !self.distinct && left_out > 0 {
                 left_out -= 1;
@@ -2183,11 +2190,12 @@ impl<'p> First<'p> {
     }
 
     /// The rows that were kept, in the order.
-    fn in_order(mut self) -> Vec<Row> {
+    fn in_order(mut self) -> Result<Vec<Row>, FerrousDBError> {
         let order = self.order;
-        self.kept
-            .sort_by(|left, right| Self::compare(order, left, right));
-        self.kept.into_iter().map(|kept| kept.row).collect()
+        stop::sort_by(&mut self.kept, |left, right| {
+            Self::compare(order, left, right)
+        })?;
+        Ok(self.kept.into_iter().map(|kept| kept.row).collect())
     }
 }
 
@@ -2269,6 +2277,7 @@ impl Grouping {
         }
 
         for row in rows {
+            stop::tick()?;
             let mut values = Group::with_capacity(self.keys.len() + self.aggregates.len());
             for key in &self.keys {
                 values.push(match key.simple(row) {

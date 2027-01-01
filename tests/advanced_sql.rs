@@ -1428,3 +1428,98 @@ fn an_aggregate_window_function_gives_for_each_row_what_its_frame_has() {
         }
     }
 }
+
+/// A part of a query that gives no rows, or a column of it that gives only
+/// NULLs, has no value to tell its types by, and was read as TEXT: what joined
+/// it to a number, or changed a table from it, failed until it had a row.
+#[test]
+fn a_part_of_a_query_has_its_types_whatever_the_rows_are() {
+    let queries = [
+        "SELECT x.id FROM (SELECT id FROM t) x JOIN u ON x.id = u.id",
+        "SELECT x.id FROM (SELECT id FROM t) x CROSS JOIN u WHERE x.id = u.id",
+        "WITH x AS (SELECT id, a FROM t) SELECT x.a FROM x JOIN u ON x.a = u.id",
+        "SELECT a + 1 FROM (SELECT a FROM t) x",
+        "SELECT SUM(a) FROM (SELECT a FROM t) x",
+        "SELECT SUM(x.r) FROM (SELECT r FROM t) x CROSS JOIN u",
+        "SELECT x.n + 1 FROM (SELECT COUNT(a) AS n FROM t GROUP BY a) x CROSS JOIN u",
+        "SELECT x.id + 1 FROM (SELECT id FROM v) x JOIN u ON x.id = u.id",
+        "SELECT x.id FROM (SELECT id FROM t UNION SELECT a FROM t) x JOIN u ON x.id = u.id",
+        "SELECT x.n FROM (SELECT a, ROW_NUMBER() OVER (ORDER BY id) AS n FROM t) x \
+         JOIN u ON x.a = u.id",
+        "SELECT y.a + 1 FROM (SELECT x.a FROM (SELECT a FROM t) x) y JOIN u ON y.a = u.id",
+        // One named as a table is not the table.
+        "WITH t AS (SELECT a AS n FROM t) SELECT t.n + 1 FROM t JOIN u ON t.n = u.id",
+        "WITH RECURSIVE x (i) AS (SELECT a FROM t UNION ALL SELECT i + 1 FROM x WHERE i < 3) \
+         SELECT x.i + u.id FROM x JOIN u ON x.i = u.id",
+    ];
+    // No rows, one that has only a key, and one with everything.
+    for row in ["", "(1, NULL, NULL)", "(1, 1, 0.5)"] {
+        let db = Database::in_memory();
+        let mut conn = db.connect();
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, r REAL)",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER)",
+            "CREATE VIEW v AS SELECT id, a FROM t",
+            "INSERT INTO u VALUES (1, 7), (2, NULL)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        if !row.is_empty() {
+            conn.execute(&format!("INSERT INTO t VALUES {row}"))
+                .unwrap();
+        }
+        for sql in queries {
+            if let Err(error) = conn.query(sql) {
+                panic!("{sql}, with t of {row:?}: {error}");
+            }
+        }
+        // What is refused with rows is refused without them.
+        for sql in [
+            "SELECT a || 'x' FROM (SELECT a FROM t) x",
+            "SELECT x.a FROM (SELECT a FROM t) x JOIN u ON x.a = 'one'",
+        ] {
+            assert!(conn.query(sql).is_err(), "{sql}, with t of {row:?}");
+        }
+
+        let changed = usize::from(!row.is_empty());
+        for sql in [
+            "UPDATE t SET a = u.a FROM u WHERE t.id = u.id",
+            "UPDATE t SET a = u.a + t.a, r = t.r + 1 FROM u WHERE t.id = u.id",
+            "UPDATE t AS mine SET a = x.a FROM (SELECT * FROM u) AS x WHERE mine.id = x.id",
+        ] {
+            let done = conn.execute(sql).unwrap();
+            let told = done.to_string();
+            assert!(
+                told.contains(&format!("{changed} row(s) updated")),
+                "{sql}, with t of {row:?}: {told}"
+            );
+        }
+        let found = rows(&db, "SELECT a FROM t");
+        assert_eq!(found, vec![vec![Some(DataType::Integer(7))]; changed]);
+    }
+}
+
+/// A step of a `WITH RECURSIVE` starts from the rows of the one before it, in
+/// which a column may have only NULLs: that of the root of a tree, its parent.
+#[test]
+fn a_recursive_query_goes_up_a_tree_to_its_root() {
+    let db = Database::in_memory();
+    let mut conn = db.connect();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, parent INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2), (4, 1)")
+        .unwrap();
+    for (from, expected) in [
+        (3, vec![3, 2, 1]),
+        (4, vec![4, 1]),
+        (1, vec![1]),
+        (9, vec![]),
+    ] {
+        let up = format!(
+            "WITH RECURSIVE up AS (SELECT id, parent FROM t WHERE id = {from} \
+             UNION ALL SELECT t.id, t.parent FROM t JOIN up ON t.id = up.parent) \
+             SELECT id FROM up"
+        );
+        assert_eq!(ints(&db, &up), expected, "from {from}");
+    }
+}

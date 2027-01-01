@@ -28,6 +28,7 @@ use crate::core::{
         CatalogState, IndexMeta, PagedWriteTx, TableMeta,
     },
     row::{DataType, Row},
+    stop,
     table::{Action, ColumnSchema, Constraint, Table, TableRule},
     trigger::Event,
 };
@@ -914,6 +915,7 @@ pub(crate) fn paged_delete_rows(
     };
 
     for row in rows {
+        stop::tick()?;
         let row = match row {
             Ok(row) => row,
             Err(row_id) if may_repeat && !asked.insert(row_id) => continue,
@@ -1407,6 +1409,7 @@ fn check_columns<R: PageReader>(
                 Constraint::Check(text) => {
                     let cond = Condition::parse(table.shell().as_ref(), text)?;
                     for row in rows {
+                        stop::tick()?;
                         if cond.is_false(row)? {
                             return Err(violation("CHECK", text));
                         }
@@ -1533,6 +1536,7 @@ pub(crate) fn paged_check_constraints<R: PageReader>(
                 TableRule::Check(text) => {
                     let cond = Condition::parse(empty_table, text)?;
                     for row in rows {
+                        stop::tick()?;
                         if cond.is_false(row)? {
                             return Err(violation("CHECK", tc.told()));
                         }

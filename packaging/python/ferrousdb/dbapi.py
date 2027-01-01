@@ -8,6 +8,7 @@ from . import (
     FERROUS_ERR_BUSY,
     FERROUS_ERR_CONFLICT,
     FERROUS_ERR_CONSTRAINT,
+    FERROUS_ERR_INTERRUPT,
     FERROUS_ERR_IO,
     FERROUS_ERR_LIMIT,
     FERROUS_ERR_NOT_FOUND,
@@ -85,6 +86,7 @@ def _translate_error(err: FerrousError) -> Error:
         FERROUS_ERR_CONFLICT: OperationalError,
         FERROUS_ERR_IO: OperationalError,
         FERROUS_ERR_LIMIT: OperationalError,
+        FERROUS_ERR_INTERRUPT: OperationalError,
     }.get(err.code, DatabaseError)
     return cls(str(err), code=err.code, diagnostic=err.diagnostic)
 
@@ -341,6 +343,12 @@ class DBAPIConnection:
             self._raw_conn.set_limits(limits)
         except FerrousError as err:
             raise _translate_error(err) from err
+
+    def interrupt(self) -> None:
+        """Stop the statement that another thread is running on this connection,
+        as ``sqlite3.Connection.interrupt`` does."""
+        self._check_open()
+        self._raw_conn.interrupt()
 
     def preview(self, sql: str, parameters: Sequence[Any] = ()) -> dict:
         self._check_open()

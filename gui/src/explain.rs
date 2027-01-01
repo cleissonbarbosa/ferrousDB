@@ -32,6 +32,10 @@ pub fn message(err: &FerrousDBError) -> String {
             format!("Conflito de escrita concorrente: outra transação alterou os mesmos dados ({detail}). Tente novamente."),
             format!("Concurrent write conflict: another transaction changed the same data ({detail}). Try again.")
         ),
+        FerrousDBError::Interrupted => tr!(
+            "O comando foi interrompido. Nada mudou.".to_string(),
+            "The statement was interrupted. Nothing changed.".to_string()
+        ),
         FerrousDBError::LimitExceeded(detail) => tr!(
             format!("O comando excedeu um limite de segurança da conexão: {detail}."),
             format!("The statement went over a safety limit of the connection: {detail}.")
@@ -3133,6 +3137,10 @@ mod tests {
             (
                 FerrousDBError::Conflict("t".to_string()),
                 "Concurrent write conflict: another transaction changed the same data (t). Try again.",
+            ),
+            (
+                FerrousDBError::Interrupted,
+                "The statement was interrupted. Nothing changed.",
             ),
             (
                 FerrousDBError::LimitExceeded("10 rows".to_string()),

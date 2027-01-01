@@ -33,6 +33,7 @@ use crate::core::{
     index::{Field, Index, IndexKey, IndexType, IndexedValue, Place, Reader as IndexReader},
     row::{DataType, Real, Row},
     stats::{decode_stats_entry, encode_stats_entry, TableStats},
+    stop,
     table::{
         canonical_type, Action, ColumnSchema, Constraint, Reference, Table, TableConstraint,
         TableRule,
@@ -187,29 +188,30 @@ impl PagedBackend {
 
     pub(crate) fn begin_write(&self) -> Result<PagedWriteTx, FerrousDBError> {
         let name = self.display_name();
+        let has_to_stop = || stop::check().is_err();
         match self {
             Self::Os(p) => p
-                .begin_write()
+                .begin_write_unless(&has_to_stop)
                 .map(PagedWriteTx::Os)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
             Self::OsEncrypted(p) => p
-                .begin_write()
+                .begin_write_unless(&has_to_stop)
                 .map(PagedWriteTx::OsEncrypted)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
             Self::Memory { pager, .. } => pager
-                .begin_write()
+                .begin_write_unless(&has_to_stop)
                 .map(PagedWriteTx::Memory)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
             Self::Fault { pager, .. } => pager
-                .begin_write()
+                .begin_write_unless(&has_to_stop)
                 .map(PagedWriteTx::Fault)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
             Self::FaultEncrypted { pager, .. } => pager
-                .begin_write()
+                .begin_write_unless(&has_to_stop)
                 .map(PagedWriteTx::FaultEncrypted)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
             Self::Custom(p) => p
-                .begin_write()
+                .begin_write_unless(&has_to_stop)
                 .map(PagedWriteTx::Custom)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
         }
@@ -585,6 +587,7 @@ impl PageReader for PagedReadView {
     }
 
     fn read_page(&self, page_id: PageId) -> ferrous_storage::Result<Arc<[u8]>> {
+        stop::tick()?;
         match self {
             Self::Os(v) => v.read_page(page_id),
             Self::OsEncrypted(v) => v.read_page(page_id),
@@ -629,6 +632,7 @@ impl PageReader for PagedWriteTx {
     }
 
     fn read_page(&self, page_id: PageId) -> ferrous_storage::Result<Arc<[u8]>> {
+        stop::tick()?;
         match self {
             Self::Os(tx) => tx.read_page(page_id),
             Self::OsEncrypted(tx) => tx.read_page(page_id),
@@ -722,6 +726,7 @@ impl PagedWriteTx {
         row_id: RowId,
         payload: &[u8],
     ) -> Result<bool, FerrousDBError> {
+        stop::tick()?;
         dispatch_tx!(self, tx => TableBTree::put(tx, root, row_id, payload)).map_err(Into::into)
     }
 
@@ -730,6 +735,7 @@ impl PagedWriteTx {
         root: &mut PageId,
         row_id: RowId,
     ) -> Result<bool, FerrousDBError> {
+        stop::tick()?;
         dispatch_tx!(self, tx => TableBTree::delete(tx, root, row_id)).map_err(Into::into)
     }
 
@@ -739,7 +745,12 @@ impl PagedWriteTx {
         root: &mut PageId,
         row_ids: &[RowId],
     ) -> Result<usize, FerrousDBError> {
-        dispatch_tx!(self, tx => TableBTree::delete_in_order(tx, root, row_ids)).map_err(Into::into)
+        let mut deleted = 0;
+        for row_ids in stop::parts(row_ids) {
+            stop::tick()?;
+            deleted += dispatch_tx!(self, tx => TableBTree::delete_in_order(tx, root, row_ids))?;
+        }
+        Ok(deleted)
     }
 
     pub(crate) fn create_index_tree(&mut self) -> Result<PageId, FerrousDBError> {
@@ -755,6 +766,7 @@ impl PagedWriteTx {
         root: &mut PageId,
         key: &[u8],
     ) -> Result<bool, FerrousDBError> {
+        stop::tick()?;
         dispatch_tx!(self, tx => IndexBTree::insert(tx, root, key)).map_err(Into::into)
     }
 
@@ -763,6 +775,7 @@ impl PagedWriteTx {
         root: &mut PageId,
         key: &[u8],
     ) -> Result<bool, FerrousDBError> {
+        stop::tick()?;
         dispatch_tx!(self, tx => IndexBTree::delete(tx, root, key)).map_err(Into::into)
     }
 
@@ -772,7 +785,12 @@ impl PagedWriteTx {
         root: &mut PageId,
         keys: &[&[u8]],
     ) -> Result<usize, FerrousDBError> {
-        dispatch_tx!(self, tx => IndexBTree::delete_in_order(tx, root, keys)).map_err(Into::into)
+        let mut deleted = 0;
+        for keys in stop::parts(keys) {
+            stop::tick()?;
+            deleted += dispatch_tx!(self, tx => IndexBTree::delete_in_order(tx, root, keys))?;
+        }
+        Ok(deleted)
     }
 }
 

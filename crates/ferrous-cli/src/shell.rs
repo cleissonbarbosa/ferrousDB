@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::{
     commands::{self, Command},
+    interrupt,
     output::{error_line, shorten, Output},
     statement::{self, Nesting, Readiness, Span, MAX_OPERATORS},
 };
@@ -214,6 +215,7 @@ impl Shell {
         let interactive = !self.json && stdin.is_terminal();
         if interactive {
             self.out.print(greeting)?;
+            interrupt::listen(self.db.interrupt_handle());
         }
         let mut source = Source::new(Mode::Lines { interactive }, None);
         self.run(&mut stdin.lock(), &mut source)?;
@@ -265,8 +267,16 @@ impl Shell {
             }
             if !bytes.is_empty() {
                 source.line += 1;
-                if self.feed(source, &bytes)? == Flow::Quit {
+                let flow = match source.is_interactive() {
+                    true => interrupt::while_running(|| self.feed(source, &bytes)),
+                    false => self.feed(source, &bytes),
+                };
+                if flow? == Flow::Quit {
                     return Ok(Flow::Quit);
+                }
+                // A file that is read ends where it was stopped.
+                if interrupt::was_asked() && !source.is_interactive() {
+                    return Ok(Flow::Continue);
                 }
             }
             if ended {
@@ -345,6 +355,10 @@ impl Shell {
             if self.run_statement(source, &text, span)? == Flow::Quit {
                 source.clear();
                 return Ok(Flow::Quit);
+            }
+            if interrupt::was_asked() {
+                source.clear();
+                return Ok(Flow::Continue);
             }
         }
 

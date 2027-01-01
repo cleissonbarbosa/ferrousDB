@@ -18,7 +18,7 @@ fn render_llms_txt(sql_md: &str, compat_md: &str) -> String {
 
     out.push_str("## Quick start for AI agents\n\n");
     out.push_str("- Inspect read-only with structured NDJSON: `ferrousdb --read-only --json app.ferrous -c \".tables\" -c \".schema\"`\n");
-    out.push_str("- Start the MCP stdio server (MCP 2026-07-28 stateless & legacy handshake): `ferrousdb --mcp app.ferrous [--read-only] [--require-where] [--no-drop] [--max-rows 100]`\n");
+    out.push_str("- Start the MCP stdio server (MCP 2026-07-28 stateless & legacy handshake): `ferrousdb --mcp app.ferrous [--read-only] [--require-where] [--no-drop] [--max-rows 100] [--timeout 30000]`\n");
     out.push_str("- Print client setup snippets (Claude Code, Codex, Cursor, Gemini CLI): `ferrousdb --mcp-config all app.ferrous`\n");
     out.push_str(
         "- Preview any change before running it: `.preview <SQL>` (CLI) or `preview` tool (MCP)\n",

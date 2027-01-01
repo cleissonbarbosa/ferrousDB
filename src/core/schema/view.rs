@@ -549,7 +549,7 @@ impl Reading<'_> {
 }
 
 /// A table with the columns of another.
-fn without_rows(table: &Table) -> Table {
+pub(crate) fn without_rows(table: &Table) -> Table {
     Table {
         is_view: table.is_view,
         ..Table::new(table.name.clone(), table.schema.clone())

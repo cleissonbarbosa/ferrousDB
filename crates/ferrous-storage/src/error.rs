@@ -47,6 +47,10 @@ pub enum StorageError {
 
     #[error("buffer pool exhausted: all frames are pinned")]
     BufferPoolExhausted,
+
+    /// What asked for it has to stop, as `Pager::begin_write_unless` was told.
+    #[error("the operation was asked to stop")]
+    Interrupted,
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;

@@ -28,6 +28,7 @@ pub enum ErrorCode {
     Conflict,
     Io,
     Limit,
+    Interrupt,
 }
 
 impl ErrorCode {
@@ -44,6 +45,7 @@ impl ErrorCode {
             ErrorCode::Conflict => "FERROUS_ERR_CONFLICT",
             ErrorCode::Io => "FERROUS_ERR_IO",
             ErrorCode::Limit => "FERROUS_ERR_LIMIT",
+            ErrorCode::Interrupt => "FERROUS_ERR_INTERRUPT",
         }
     }
 
@@ -60,6 +62,7 @@ impl ErrorCode {
             ErrorCode::Conflict => 8,
             ErrorCode::Io => 9,
             ErrorCode::Limit => 10,
+            ErrorCode::Interrupt => 11,
         }
     }
 }
@@ -103,6 +106,7 @@ impl Diagnostic {
             FerrousDBError::ReadOnly => ErrorCode::ReadOnly,
             FerrousDBError::Conflict(_) => ErrorCode::Conflict,
             FerrousDBError::LimitExceeded(_) => ErrorCode::Limit,
+            FerrousDBError::Interrupted => ErrorCode::Interrupt,
             FerrousDBError::IoError(_)
             | FerrousDBError::CorruptDatabase { .. }
             | FerrousDBError::NewerDatabase { .. }
@@ -133,6 +137,7 @@ impl Diagnostic {
             FerrousDBError::ReadOnly => "ReadOnly",
             FerrousDBError::Conflict(_) => "Conflict",
             FerrousDBError::LimitExceeded(_) => "LimitExceeded",
+            FerrousDBError::Interrupted => "Interrupted",
             FerrousDBError::WrongKey { .. } => "WrongKey",
         }
     }
@@ -398,6 +403,9 @@ fn build_hint(err: &FerrousDBError, sql: Option<&str>, suggestions: &[String]) -
             "A concurrent transaction modified overlapping data; retry the BEGIN CONCURRENT transaction from a fresh snapshot.".to_string(),
         ),
         FerrousDBError::LimitExceeded(detail) => Some(hint_for_limit(detail)),
+        FerrousDBError::Interrupted => Some(
+            "It was asked to stop while it ran and changed nothing; run it again, or run one that reads less.".to_string(),
+        ),
         FerrousDBError::CorruptDatabase { .. } => Some(
             "Verify the file is a FerrousDB Format v2 database (Format v1 files are not automatically migrated) and run PRAGMA integrity_check.".to_string(),
         ),
@@ -420,7 +428,9 @@ fn build_hint(err: &FerrousDBError, sql: Option<&str>, suggestions: &[String]) -
 }
 
 fn hint_for_limit(detail: &str) -> String {
-    if detail.contains("WHERE") {
+    if detail.contains("timeout_ms") {
+        "It changed nothing. Read fewer rows with a WHERE, a LIMIT or an index (EXPLAIN QUERY PLAN tells what is read), join tables ON a column, split the work into smaller statements, or allow more time with --timeout / timeout_ms.".to_string()
+    } else if detail.contains("WHERE") {
         "Add a WHERE clause to restrict which rows are modified, or relax allow_unfiltered_write if a full-table mutation is intended.".to_string()
     } else if detail.contains("DROP") {
         "DROP statements are disabled on this connection; inspect objects first or enable allow_drop.".to_string()

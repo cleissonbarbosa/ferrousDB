@@ -8,14 +8,14 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 
 | Kind | Statements | What it means |
 |---|---:|---|
-| Same | 645 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
+| Same | 651 | The same rows, the same number of changed rows and the same tables after it, or an error in both. |
 | Other names | 12 | The same values, under other column names. SQLite promises names only for columns with `AS`. |
 | Not supported | 38 | SQLite runs it; FerrousDB refuses it as something it does not support. |
 | Stricter | 58 | SQLite runs it; FerrousDB refuses it for another reason: a type, a constraint, a value, a name it does not have. |
 | Different | 37 | Both run it, and the rows, the count or the tables after it differ. |
 | Looser | 7 | FerrousDB runs what SQLite refuses. |
 | Crashed | 0 | FerrousDB panicked. |
-| **All** | **797** | |
+| **All** | **803** | |
 
 | Refusals (SQLite ran) | Total | With hint | Coverage |
 |---|---:|---:|---:|
@@ -28,10 +28,10 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | [Tables and columns](#tables-and-columns) | 72 | 53 | 19 |
 | [Values and types](#values-and-types) | 30 | 12 | 18 |
 | [Constraints](#constraints) | 94 | 85 | 9 |
-| [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 63 | 60 | 3 |
+| [INSERT, UPDATE and DELETE](#insert-update-and-delete) | 66 | 63 | 3 |
 | [SELECT](#select) | 63 | 57 | 6 |
 | [Joins](#joins) | 25 | 21 | 4 |
-| [Subqueries, WITH and compound SELECT](#subqueries-with-and-compound-select) | 32 | 30 | 2 |
+| [Subqueries, WITH and compound SELECT](#subqueries-with-and-compound-select) | 35 | 33 | 2 |
 | [Expressions](#expressions) | 63 | 46 | 17 |
 | [Functions](#functions) | 116 | 83 | 33 |
 | [Indexes](#indexes) | 30 | 27 | 3 |
@@ -186,7 +186,7 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | INSERT ... ON CONFLICT | Same | 4 | 0 |
 | RETURNING | Same | 3 | 0 |
 | UPDATE | Same | 4 | 0 |
-| UPDATE ... FROM | Same | 2 | 0 |
+| UPDATE ... FROM | Same | 5 | 0 |
 | UPDATE with a subquery in SET | Not supported | 0 | 2 |
 | UPDATE with a subquery in WHERE | Same | 4 | 0 |
 | DELETE | Same | 5 | 0 |
@@ -196,8 +196,8 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
 | [35](../compat/cases/04-changes.sql#L35) | `WITH one AS (SELECT 1) INSERT INTO u VALUES (9, 'z');` | `ran` | **Stricter** `Parse error: WITH before INSERT needs a SELECT to read its tables: INSERT INTO t SELECT ... FROM one of them`<br>*The tables of a WITH are for a SELECT.* |
-| [83](../compat/cases/04-changes.sql#L83) | `UPDATE t SET n = (SELECT max(n) FROM t) WHERE id = 1;` | `ran, 1 row changed` | **Not supported** `Parse error: Subqueries are not supported, as in (SELECT max(n) FROM t)` |
-| [84](../compat/cases/04-changes.sql#L84) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 30), (2, 'b', 20), (3, 'c', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
+| [87](../compat/cases/04-changes.sql#L87) | `UPDATE t SET n = (SELECT max(n) FROM t) WHERE id = 1;` | `ran, 1 row changed` | **Not supported** `Parse error: Subqueries are not supported, as in (SELECT max(n) FROM t)` |
+| [88](../compat/cases/04-changes.sql#L88) | `SELECT * FROM t;` | `[id, name, n] (1, 'a', 30), (2, 'b', 20), (3, 'c', 30)` | **Different**, after one above `[id, name, n] (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)` |
 
 ## SELECT
 
@@ -269,9 +269,9 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | IN (SELECT ...) | Same | 2 | 0 |
 | EXISTS | Same | 2 | 0 |
 | Correlated subqueries | Same | 5 | 0 |
-| Subqueries in FROM | Same | 2 | 0 |
+| Subqueries in FROM | Same | 4 | 0 |
 | WITH | Same | 2 | 0 |
-| WITH RECURSIVE | Same | 6 | 0 |
+| WITH RECURSIVE | Same | 7 | 0 |
 | VALUES as a query | Partial | 3 | 1 |
 | UNION and UNION ALL | Same | 3 | 0 |
 | INTERSECT and EXCEPT | Same | 2 | 0 |
@@ -279,7 +279,7 @@ Rows are compared in their order when the statement has `ORDER BY`, and as a set
 | Line | Statement | SQLite | FerrousDB |
 |---|---|---|---|
 | [8](../compat/cases/07-subqueries.sql#L8) | `SELECT id, (SELECT max(n) FROM t) FROM t;` | `[id, (SELECT max(n) FROM t)] (1, 30), (2, 30), (3, 30) and 1 more` | **Other names** `[id, 30] (1, 30), (2, 30), (3, 30) and 1 more` |
-| [58](../compat/cases/07-subqueries.sql#L58) | `VALUES (1), (2);` | `[column1] (1), (2)` | **Not supported** `Parse error: Unsupported query type` |
+| [63](../compat/cases/07-subqueries.sql#L63) | `VALUES (1), (2);` | `[column1] (1), (2)` | **Not supported** `Parse error: Unsupported query type` |
 
 ## Expressions
 

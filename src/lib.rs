@@ -113,8 +113,11 @@ pub use core::query::planner::{LogicalPlan, PhysicalPlan, PlanCost};
 pub use core::query::prepared::Statement;
 pub use core::query::select::{self as query, Output, ResultSet};
 pub use core::query::stats::{ColumnStats, TableStats};
+#[cfg(target_arch = "wasm32")]
+pub use core::runtime::clock::set_host_clock;
 pub use core::runtime::diagnostic::{Diagnostic, ErrorCode, ErrorLocation};
 pub use core::runtime::error_handling::*;
+pub use core::runtime::stop::InterruptHandle;
 pub use core::schema::alter::{Alteration, Place};
 pub use core::schema::generated::{columns_in_expression, rename_in_expression};
 pub use core::schema::index::{Index, IndexKey, IndexType, IndexedValue};

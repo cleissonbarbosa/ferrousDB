@@ -28,6 +28,7 @@ use crate::core::{
     planner::PhysicalPlan,
     query::{Prepared, ResultSet, Select, Sink},
     row::{keep, DataType, Row},
+    stop,
 };
 
 /// Pull-based streaming row operator (Volcano iterator interface).
@@ -484,6 +485,7 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
                         return sink(&both);
                     };
                     for hit in hits {
+                        stop::tick()?;
                         let right_values = &mut both.values[left_width..];
                         for (held, value) in right_values.iter_mut().zip(hit) {
                             keep(held, value.as_ref());

@@ -11,6 +11,13 @@ export class FerrousError extends Error {
   }
 }
 
+/**
+ * What the module needs from who instantiates it: the time, which there is no
+ * other way to know inside of it.
+ * `WebAssembly.instantiate(bytes, wasmImports)`.
+ */
+export const wasmImports = { ferrous: { now_ms: () => Date.now() } };
+
 export class FerrousWasmRuntime {
   constructor(instance) {
     this.exports = instance.exports;
@@ -104,8 +111,14 @@ export class FerrousDatabase {
     allowUnfilteredWrite = true,
     allowDrop = true,
     maxRowsAffected = -1,
+    timeoutMs = null,
   } = {}) {
     this._checkOpen();
+    if (timeoutMs !== null && !(Number.isSafeInteger(timeoutMs) && timeoutMs > 0)) {
+      throw new FerrousError(
+        `timeoutMs is ${timeoutMs}: use a whole number of milliseconds above 0, or null for no limit`,
+      );
+    }
     const rc = this.runtime.exports.ferrous_wasm_set_limits(
       this.handle,
       allowRead ? 1 : 0,
@@ -116,6 +129,11 @@ export class FerrousDatabase {
       BigInt(maxRowsAffected === null ? -1 : maxRowsAffected),
     );
     if (rc !== 0) throw this.runtime._lastError();
+    const timed = this.runtime.exports.ferrous_wasm_set_timeout_ms(
+      this.handle,
+      BigInt(timeoutMs ?? -1),
+    );
+    if (timed !== 0) throw this.runtime._lastError();
   }
 
   execute(sql) {

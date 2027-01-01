@@ -59,6 +59,7 @@ use crate::core::{
     query::{self, Output, ResultSet, Select, SelectItem},
     row::{DataType, Row},
     scalar::Scalar,
+    stop,
     table::{ColumnSchema, Table, TableConstraint},
     trigger::{read_condition, Event, Trigger},
 };
@@ -383,6 +384,7 @@ impl Database {
             active_tx: None,
             firing_triggers: Vec::new(),
             limits: crate::ExecutionLimits::default(),
+            interrupt: crate::InterruptHandle::default(),
             capture_events: false,
             audit_actor: None,
             audit_max_steps: 0,
@@ -397,6 +399,7 @@ impl Database {
             active_tx: None,
             firing_triggers: Vec::new(),
             limits,
+            interrupt: crate::InterruptHandle::default(),
             capture_events: false,
             audit_actor: None,
             audit_max_steps: 0,
@@ -647,6 +650,7 @@ pub struct Connection {
     active_tx: Option<ActiveTx>,
     firing_triggers: Vec<String>,
     limits: crate::ExecutionLimits,
+    interrupt: crate::InterruptHandle,
     capture_events: bool,
     audit_actor: Option<String>,
     audit_max_steps: usize,
@@ -685,6 +689,46 @@ impl Connection {
     pub fn with_limits(mut self, limits: crate::ExecutionLimits) -> Self {
         self.limits = limits;
         self
+    }
+
+    /// What another thread stops the statement that this connection is running
+    /// with, as Ctrl-C does in the shell.
+    ///
+    /// It is for what starts after it was given: take it before running what
+    /// it may have to stop.
+    ///
+    /// ```
+    /// use ferrous_db::{Database, FerrousDBError};
+    /// use std::{thread, time::Duration};
+    ///
+    /// let mut conn = Database::in_memory().connect();
+    /// conn.execute("CREATE TABLE t (n INTEGER)")?;
+    /// for n in 0..1000 {
+    ///     conn.execute(&format!("INSERT INTO t VALUES ({n})"))?;
+    /// }
+    /// let handle = conn.interrupt_handle();
+    /// thread::spawn(move || {
+    ///     thread::sleep(Duration::from_millis(50));
+    ///     handle.interrupt();
+    /// });
+    /// let all = conn.query("SELECT COUNT(*) FROM t a CROSS JOIN t b CROSS JOIN t c");
+    /// assert!(matches!(all, Err(FerrousDBError::Interrupted)));
+    /// # Ok::<(), FerrousDBError>(())
+    /// ```
+    pub fn interrupt_handle(&self) -> crate::InterruptHandle {
+        self.interrupt.clone()
+    }
+
+    /// Makes `handle`, which was there before the connection, the one that
+    /// stops its statements.
+    pub(crate) fn share_interrupt_handle(&mut self, handle: crate::InterruptHandle) {
+        self.interrupt = handle;
+    }
+
+    /// Starts a statement, or a part of the one that is running. It stops when
+    /// the time that the limits give it runs out, or when it is asked to.
+    fn start_to_run(&self) -> stop::Running {
+        stop::start(self.limits.timeout_ms, &self.interrupt)
     }
 
     /// Enables step-level audit logging and automatic pre-step restore points
@@ -1233,8 +1277,9 @@ impl Connection {
     /// Commits the open transaction, and writes the statements audited in it
     /// to the audit log: as they ran when it is committed, with the restore
     /// point of the state before it on the first, and as rolled back when it
-    /// cannot be.
+    /// cannot be. Nothing stops it from here on.
     fn commit_active_tx(&mut self) -> Result<(), FerrousDBError> {
+        stop::keep();
         let audit = match self.active_tx.as_mut() {
             Some(active) => std::mem::take(&mut active.audit),
             None => Vec::new(),
@@ -1456,6 +1501,12 @@ impl Connection {
         only_rows: bool,
         op: impl FnOnce(&mut Connection) -> Result<T, FerrousDBError>,
     ) -> Result<T, FerrousDBError> {
+        let change = stop::start_change();
+        let run = |conn: &mut Connection| {
+            let done = op(conn)?;
+            stop::finish_change(&change)?;
+            Ok(done)
+        };
         /// The catalog as it was before a statement.
         enum Saved {
             Marks(crate::core::paged::CatalogMarks),
@@ -1475,7 +1526,7 @@ impl Connection {
                 };
                 (saved, active.pending_cdc.len())
             };
-            let res = op(self);
+            let res = run(self);
             match res {
                 Ok(val) => {
                     if let Some(active) = self.active_tx.as_mut() {
@@ -1514,7 +1565,7 @@ impl Connection {
                 bound_inserts: BoundInserts::default(),
                 concurrent_base: None,
             });
-            let res = op(self);
+            let res = run(self);
             match res {
                 Ok(val) => {
                     self.commit_active_tx()?;
@@ -1558,6 +1609,16 @@ impl Connection {
     pub fn preview(&mut self, sql: &str) -> Result<crate::PreviewResult, FerrousDBError> {
         let command = parse_sql(sql)?;
         self.limits.check_command(&command)?;
+        let running = self.start_to_run();
+        let previewed = self.preview_command(sql, command);
+        running.ended(previewed)
+    }
+
+    fn preview_command(
+        &mut self,
+        sql: &str,
+        command: SQLCommand,
+    ) -> Result<crate::PreviewResult, FerrousDBError> {
         match &command {
             SQLCommand::Begin
             | SQLCommand::BeginConcurrent
@@ -1922,7 +1983,8 @@ impl Connection {
     ) -> Result<Output, FerrousDBError> {
         let _running = clock::start();
         self.audited(told, None, |conn| {
-            let rows = conn.with_atomic_write(|conn| {
+            let running = conn.start_to_run();
+            let rows = running.ended(conn.with_atomic_write(|conn| {
                 let mut done = PagedDone::with_cdc(conn.should_record_events());
                 let active = conn.active_tx.as_mut().unwrap();
                 active.stmt_rows_changed = 0;
@@ -1932,7 +1994,7 @@ impl Connection {
                 conn.fire_triggers_but(quiet, done.events)?;
                 conn.fire_triggers(followed)?;
                 Ok(merged.rows)
-            })?;
+            }))?;
             Ok(Output::Affected {
                 rows,
                 message: format!("{rows} row(s) merged"),
@@ -2059,6 +2121,7 @@ impl Connection {
     /// Batch atomic row edits by `RowId` (used by GUI).
     pub fn edit_rows(&mut self, edits: &[(&str, &RowEdits)]) -> Result<(), EditError> {
         let _running = clock::start();
+        let running = self.start_to_run();
         // Run inside atomic write; capture EditError cleanly.
         let mut captured: Option<EditError> = None;
         let res = self.with_atomic_write(|conn| {
@@ -2075,6 +2138,13 @@ impl Connection {
             conn.fire_triggers(done.events)?;
             Ok(())
         });
+        if let Err(error) = running.ended(Ok(())) {
+            return Err(EditError {
+                table: None,
+                row: None,
+                error,
+            });
+        }
         match (res, captured) {
             (Ok(()), _) => Ok(()),
             (Err(_), Some(edit_err)) => Err(edit_err),
@@ -2176,6 +2246,16 @@ impl Connection {
         query: &str,
         limit: usize,
     ) -> Result<Vec<(RowId, f64)>, FerrousDBError> {
+        let running = self.start_to_run();
+        running.ended(self.fts_search_running(index_name, query, limit))
+    }
+
+    fn fts_search_running(
+        &self,
+        index_name: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(RowId, f64)>, FerrousDBError> {
         if let Some(active) = &self.active_tx {
             let fts = active
                 .catalog
@@ -2223,6 +2303,16 @@ impl Connection {
         query: &[f32],
         k: usize,
     ) -> Result<Vec<(RowId, f64)>, FerrousDBError> {
+        let running = self.start_to_run();
+        running.ended(self.vector_search_running(index_name, query, k))
+    }
+
+    fn vector_search_running(
+        &self,
+        index_name: &str,
+        query: &[f32],
+        k: usize,
+    ) -> Result<Vec<(RowId, f64)>, FerrousDBError> {
         let ef = (k.saturating_mul(4)).max(64);
         if let Some(active) = &self.active_tx {
             let vidx = active
@@ -2253,6 +2343,26 @@ impl Connection {
     /// Queries both persisted indexes directly and returns the top-`limit`
     /// `(row_id, rrf_score)` pairs sorted by descending RRF score.
     pub fn hybrid_search(
+        &self,
+        fts_index: &str,
+        vector_index: &str,
+        text_query: &str,
+        vector_query: &[f32],
+        limit: usize,
+        rrf_k: f64,
+    ) -> Result<Vec<(RowId, f64)>, FerrousDBError> {
+        let running = self.start_to_run();
+        running.ended(self.hybrid_search_running(
+            fts_index,
+            vector_index,
+            text_query,
+            vector_query,
+            limit,
+            rrf_k,
+        ))
+    }
+
+    fn hybrid_search_running(
         &self,
         fts_index: &str,
         vector_index: &str,
@@ -2308,6 +2418,12 @@ impl Connection {
 
     pub(crate) fn run_command(&mut self, command: SQLCommand) -> Result<Output, FerrousDBError> {
         let _running = clock::start();
+        let running = self.start_to_run();
+        let done = self.dispatch(command);
+        running.ended(done)
+    }
+
+    fn dispatch(&mut self, command: SQLCommand) -> Result<Output, FerrousDBError> {
         if self.firing_triggers.is_empty() {
             self.limits.check_command(&command)?;
             if let Some(active) = self.active_tx.as_mut() {
@@ -2504,14 +2620,15 @@ impl Connection {
     ) -> Result<ResultSet, FerrousDBError> {
         let _running = clock::start();
         self.limits.check_command(command)?;
-        match command {
+        let running = self.start_to_run();
+        running.ended(match command {
             SQLCommand::SelectFrom(select) => self.run_select(select),
             SQLCommand::ExtendedQuery(sql) => self.run_extended_query(sql),
             SQLCommand::ExplainQueryPlan(select) => self.run_explain(select),
             _ => Err(FerrousDBError::ParseError(
                 "Only SELECT queries are allowed in query()".to_string(),
             )),
-        }
+        })
     }
 
     /// Zero-reparse fast path for prepared point lookups
@@ -2527,12 +2644,15 @@ impl Connection {
                 "read queries are disallowed by connection limits".to_string(),
             ));
         }
-        if let Some(active) = &self.active_tx {
-            return exec_fast_point_select(&active.tx, &active.catalog, spec, values);
-        }
-        let view = self.db.backend.begin_read()?;
-        let cat = self.db.load_catalog_shared(&view)?;
-        exec_fast_point_select(&view, &cat, spec, values)
+        let running = self.start_to_run();
+        running.ended((|| {
+            if let Some(active) = &self.active_tx {
+                return exec_fast_point_select(&active.tx, &active.catalog, spec, values);
+            }
+            let view = self.db.backend.begin_read()?;
+            let cat = self.db.load_catalog_shared(&view)?;
+            exec_fast_point_select(&view, &cat, spec, values)
+        })())
     }
 
     // -----------------------------------------------------------------------
@@ -2647,7 +2767,9 @@ impl Connection {
                 active.stmt_rows_changed = 0;
             }
         }
-        self.exec_insert_values(table_name, columns, rows)
+        let running = self.start_to_run();
+        let done = self.exec_insert_values(table_name, columns, rows);
+        running.ended(done)
     }
 
     fn exec_insert_values(
@@ -2982,6 +3104,7 @@ impl Connection {
             }
         }
         for event in events {
+            stop::tick()?;
             let matching_triggers: Vec<Trigger> = {
                 let active = self.active_tx.as_ref().unwrap();
                 let Some(tmeta) = active.catalog.tables.get(event.table()) else {
@@ -4102,6 +4225,8 @@ impl Connection {
             fresh.to_bytes()?
         };
 
+        stop::check()?;
+        stop::keep();
         self.db.backend.replace_from_bytes(&compacted)?;
         self.db.invalidate_catalog_cache();
         Ok(())

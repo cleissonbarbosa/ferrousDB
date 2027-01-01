@@ -23,6 +23,7 @@ FerrousDB is an embedded SQL database with PostgreSQL-strict typing and a Format
      - `--require-where` — refuses `UPDATE` / `DELETE` without `WHERE`
      - `--no-drop` — refuses `DROP TABLE` / `DROP INDEX` / `DROP VIEW` / `DROP TRIGGER`
      - `--max-rows N` — rolls back any statement touching more than `N` rows (including FK cascades and triggers)
+     - `--timeout MS` — stops any statement that runs for longer than `MS` milliseconds; it changes nothing
      - `--no-schema` / `--no-write` — restrict statement classes
    - These limits live in the engine and apply identically to the shell, MCP, C API, and WASM.
 5. **Experiment on a branch, diff, and 3-way merge when ready.**
@@ -56,6 +57,6 @@ FerrousDB is an embedded SQL database with PostgreSQL-strict typing and a Format
 ## Quick CLI & MCP Reference
 
 - Structured JSON output: `ferrousdb --json app.ferrous -c "SELECT * FROM users"`
-- MCP server: `ferrousdb --mcp app.ferrous [--read-only] [--require-where] [--no-drop] [--max-rows 100]`
+- MCP server: `ferrousdb --mcp app.ferrous [--read-only] [--require-where] [--no-drop] [--max-rows 100] [--timeout 30000]`
 - Print MCP client setup snippets: `ferrousdb --mcp-config all app.ferrous`
 - Exit statuses: `0` success, `1` SQL/database/I/O error, `2` invalid CLI arguments.

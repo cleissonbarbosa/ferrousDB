@@ -19,6 +19,7 @@ typedef struct FerrousDbHandle FerrousDbHandle;
 typedef struct FerrousConnHandle FerrousConnHandle;
 typedef struct FerrousResultHandle FerrousResultHandle;
 typedef struct FerrousStmtHandle FerrousStmtHandle;
+typedef struct FerrousInterruptHandle FerrousInterruptHandle;
 
 /* Status & granular error codes */
 #define FERROUS_OK             0
@@ -32,6 +33,7 @@ typedef struct FerrousStmtHandle FerrousStmtHandle;
 #define FERROUS_ERR_CONFLICT   8
 #define FERROUS_ERR_IO         9
 #define FERROUS_ERR_LIMIT      10
+#define FERROUS_ERR_INTERRUPT  11
 
 /* Cell value types */
 #define FERROUS_TYPE_NULL    0
@@ -69,6 +71,13 @@ int32_t ferrous_conn_set_limits(
     int32_t allow_drop,
     int64_t max_rows_affected
 );
+/* Milliseconds a statement may run before it fails with FERROUS_ERR_LIMIT; <= 0 for no limit */
+int32_t ferrous_conn_set_timeout_ms(FerrousConnHandle *conn, int64_t timeout_ms);
+/* Stops, from another thread, a statement that starts after the handle was taken: it fails
+ * with FERROUS_ERR_INTERRUPT. Does nothing if none is running. */
+FerrousInterruptHandle *ferrous_interrupt_handle(const FerrousConnHandle *conn);
+void ferrous_interrupt(const FerrousInterruptHandle *handle);
+void ferrous_interrupt_handle_free(FerrousInterruptHandle *handle);
 char *ferrous_preview_json(FerrousConnHandle *conn, const char *sql);
 int32_t ferrous_restore_point_create(const FerrousConnHandle *conn, const char *name);
 int32_t ferrous_restore_point_undo(FerrousConnHandle *conn, const char *name);

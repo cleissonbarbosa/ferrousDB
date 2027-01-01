@@ -2,6 +2,7 @@
 
 mod args;
 mod commands;
+mod interrupt;
 mod output;
 mod shell;
 mod statement;
@@ -35,7 +36,10 @@ fn main() -> ExitCode {
             client,
             database,
             read_only,
-        } => print(&args::mcp_config_snippet(&client, &database, read_only)),
+            limits,
+        } => print(&args::mcp_config_snippet(
+            &client, &database, read_only, &limits,
+        )),
         Invocation::Run {
             database,
             commands,
@@ -125,11 +129,8 @@ fn run_mcp(database: &Path, read_only: bool, limits: ExecutionLimits) -> ExitCod
         }
     };
     let mut server = ferrous_mcp::McpServer::new(conn, Some(database.to_path_buf()), read_only);
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = stdin.lock();
-    let mut writer = stdout.lock();
-    match server.serve_stdio(&mut reader, &mut writer) {
+    let reader = io::BufReader::new(io::stdin());
+    match server.serve_stdio(reader, &mut io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error_line(&format!("Error: {}", err));

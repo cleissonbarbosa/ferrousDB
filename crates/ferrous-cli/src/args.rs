@@ -36,6 +36,8 @@ Options:
       --require-where  Refuse UPDATE and DELETE without a WHERE clause
       --no-drop        Refuse DROP TABLE, DROP INDEX, DROP VIEW, DROP TRIGGER
       --max-rows <N>   Cap total rows changed by one statement (rolls back if exceeded)
+      --timeout <MS>   Stop a statement that runs for longer than MS milliseconds
+                       (it fails and changes nothing)
   -h, --help           Print this help
   -V, --version        Print the version
 
@@ -53,6 +55,7 @@ pub enum Invocation {
         client: String,
         database: PathBuf,
         read_only: bool,
+        limits: ExecutionLimits,
     },
     Run {
         database: PathBuf,
@@ -149,6 +152,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Str
                     .map_err(|_| "'--max-rows' needs a non-negative integer".to_string())?;
                 limits.max_rows_affected = Some(val);
             }
+            "--timeout" => {
+                let raw = args.next().ok_or(TIMEOUT_NEEDS)?;
+                limits.timeout_ms = Some(timeout(&raw.to_string_lossy())?);
+            }
             "-c" | "--command" => {
                 let sql = args
                     .next()
@@ -177,6 +184,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Str
                         .parse::<usize>()
                         .map_err(|_| "'--max-rows' needs a non-negative integer".to_string())?;
                     limits.max_rows_affected = Some(val);
+                } else if let Some(rest) = text.strip_prefix("--timeout=") {
+                    limits.timeout_ms = Some(timeout(rest)?);
                 } else if text.starts_with("--command=") {
                     // Not `text`, where bytes that are not UTF-8 were replaced.
                     let sql = command_text(arg)?;
@@ -193,6 +202,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Str
             client,
             database: database.unwrap_or_else(|| PathBuf::from(DEFAULT_DATABASE)),
             read_only,
+            limits,
         });
     }
 
@@ -212,6 +222,42 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Str
     })
 }
 
+const TIMEOUT_NEEDS: &str = "'--timeout' needs a number of milliseconds above 0";
+
+/// The milliseconds that `--timeout` says. With 0 no statement would run, and
+/// without the option there is no limit.
+fn timeout(text: &str) -> Result<u64, String> {
+    match text.parse() {
+        Ok(ms) if ms > 0 => Ok(ms),
+        _ => Err(TIMEOUT_NEEDS.to_string()),
+    }
+}
+
+/// The options that say `limits`, as they are read here.
+fn limit_options(limits: &ExecutionLimits) -> Vec<String> {
+    let ExecutionLimits {
+        // No option refuses what only reads.
+        allow_read: _,
+        allow_write,
+        allow_schema,
+        allow_unfiltered_write,
+        allow_drop,
+        max_rows_affected,
+        timeout_ms,
+    } = limits;
+    let refused = [
+        (allow_write, "--no-write"),
+        (allow_schema, "--no-schema"),
+        (allow_unfiltered_write, "--require-where"),
+        (allow_drop, "--no-drop"),
+    ];
+    let refused = refused.into_iter().filter(|(allowed, _)| !**allowed);
+    let mut options: Vec<String> = refused.map(|(_, option)| option.to_string()).collect();
+    options.extend(max_rows_affected.map(|most| format!("--max-rows={most}")));
+    options.extend(timeout_ms.map(|most| format!("--timeout={most}")));
+    options
+}
+
 fn validate_mcp_client(client: &str) -> Result<(), String> {
     match client {
         "claude" | "codex" | "cursor" | "gemini" | "all" => Ok(()),
@@ -224,20 +270,32 @@ fn validate_mcp_client(client: &str) -> Result<(), String> {
 
 /// Renders copy-pasteable MCP registration snippets for AI coding clients
 /// without modifying any external configuration files.
-pub fn mcp_config_snippet(client: &str, database: &std::path::Path, read_only: bool) -> String {
+pub fn mcp_config_snippet(
+    client: &str,
+    database: &std::path::Path,
+    read_only: bool,
+    limits: &ExecutionLimits,
+) -> String {
     let db = database.display();
-    let ro_arg = if read_only { " --read-only" } else { "" };
-    let ro_json = if read_only { r#", "--read-only""# } else { "" };
+    let mut options = limit_options(limits);
+    if read_only {
+        options.insert(0, "--read-only".to_string());
+    }
+    let in_shell: String = options.iter().map(|option| format!(" {option}")).collect();
+    let in_list: String = options
+        .iter()
+        .map(|option| format!(", \"{option}\""))
+        .collect();
     let claude =
-        format!("# Claude Code\nclaude mcp add ferrousdb -- ferrousdb --mcp{ro_arg} {db}\n");
+        format!("# Claude Code\nclaude mcp add ferrousdb -- ferrousdb --mcp{in_shell} {db}\n");
     let codex = format!(
-        "# Codex (~/.codex/config.toml)\n[mcp_servers.ferrousdb]\ncommand = \"ferrousdb\"\nargs = [\"--mcp\"{ro_json}, \"{db}\"]\n"
+        "# Codex (~/.codex/config.toml)\n[mcp_servers.ferrousdb]\ncommand = \"ferrousdb\"\nargs = [\"--mcp\"{in_list}, \"{db}\"]\n"
     );
     let cursor = format!(
-        "# Cursor (.cursor/mcp.json)\n{{\n  \"mcpServers\": {{\n    \"ferrousdb\": {{\n      \"command\": \"ferrousdb\",\n      \"args\": [\"--mcp\"{ro_json}, \"{db}\"]\n    }}\n  }}\n}}\n"
+        "# Cursor (.cursor/mcp.json)\n{{\n  \"mcpServers\": {{\n    \"ferrousdb\": {{\n      \"command\": \"ferrousdb\",\n      \"args\": [\"--mcp\"{in_list}, \"{db}\"]\n    }}\n  }}\n}}\n"
     );
     let gemini = format!(
-        "# Gemini CLI (~/.gemini/settings.json)\n{{\n  \"mcpServers\": {{\n    \"ferrousdb\": {{\n      \"command\": \"ferrousdb\",\n      \"args\": [\"--mcp\"{ro_json}, \"{db}\"]\n    }}\n  }}\n}}\n"
+        "# Gemini CLI (~/.gemini/settings.json)\n{{\n  \"mcpServers\": {{\n    \"ferrousdb\": {{\n      \"command\": \"ferrousdb\",\n      \"args\": [\"--mcp\"{in_list}, \"{db}\"]\n    }}\n  }}\n}}\n"
     );
     match client {
         "claude" => claude,

@@ -29,7 +29,64 @@ fn system_now() -> SystemTime {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        UNIX_EPOCH
+        UNIX_EPOCH + std::time::Duration::from_millis(host::now_ms().unwrap_or(0))
+    }
+}
+
+/// What time it is, for what runs WebAssembly to say: there is no clock in it.
+#[cfg(target_arch = "wasm32")]
+mod host {
+    use std::sync::OnceLock;
+
+    static CLOCK: OnceLock<fn() -> f64> = OnceLock::new();
+
+    /// Gives the engine a clock, which says how many milliseconds went by since
+    /// the start of 1970. Without one it is always that moment, and a statement
+    /// with a limit of time is refused. The first one given stays.
+    pub fn set_host_clock(now_ms: fn() -> f64) {
+        let _ = CLOCK.set(now_ms);
+    }
+
+    pub(super) fn now_ms() -> Option<u64> {
+        CLOCK.get().map(|now_ms| now_ms() as u64)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use host::set_host_clock;
+
+/// A moment to count time from.
+#[derive(Clone, Copy)]
+pub(crate) struct Steady {
+    #[cfg(not(target_arch = "wasm32"))]
+    at: std::time::Instant,
+    #[cfg(target_arch = "wasm32")]
+    at: u64,
+}
+
+impl Steady {
+    /// Now, if there is a clock.
+    pub(crate) fn now() -> Option<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let at = std::time::Instant::now();
+            Some(Self { at })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            host::now_ms().map(|at| Self { at })
+        }
+    }
+
+    pub(crate) fn elapsed_ms(self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            u64::try_from(self.at.elapsed().as_millis()).unwrap_or(u64::MAX)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            host::now_ms().map_or(u64::MAX, |now| now.saturating_sub(self.at))
+        }
     }
 }
 
