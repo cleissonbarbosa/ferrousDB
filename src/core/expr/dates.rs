@@ -701,7 +701,7 @@ impl Moment {
     /// The seconds of its minute.
     fn seconds(self) -> f64 {
         self.seconds
-            .unwrap_or_else(|| (self.parts().millis % 60_000) as f64 / 1000.0)
+            .unwrap_or((self.parts().millis % 60_000) as f64 / 1000.0)
     }
 
     /// The seconds as `TIME` writes them: whole, or with milliseconds after
