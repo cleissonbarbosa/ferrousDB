@@ -81,6 +81,15 @@ impl<'a> Payload<'a> {
         read_overflow_chain(reader, self.overflow, self.total_len, out)
     }
 
+    /// Gives the payload to `read`, where it is if it is all in the cell.
+    #[inline]
+    pub fn lend<R: PageReader, T>(self, reader: &R, read: impl FnOnce(&[u8]) -> T) -> Result<T> {
+        Ok(match self.whole()? {
+            Some(whole) => read(whole),
+            None => read(&self.read(reader)?),
+        })
+    }
+
     pub fn read<R: PageReader>(&self, reader: &R) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         self.read_into(reader, &mut out)?;
@@ -395,7 +404,7 @@ pub(super) fn keys_before(page: &SlottedPageRef<'_>, key: &[u8]) -> Option<usize
     if !page.short_cells() {
         return numbers_before::<WIDE>(page, key, goes_on_nowhere);
     }
-    let (tag, wanted) = numbers_of(key)?;
+    let (tag, wanted) = first_of(key)?;
     count_before(page, |slot| {
         let (len, cell) = page.cell_at(slot)?;
         let (mark, rest) = cell.split_first()?;

@@ -17,6 +17,8 @@
 //!   with `*`, `/` and `%`. SQLite applies those three before `*`, which no
 //!   expression of FerrousDB's types can tell apart: `*` takes numbers and they
 //!   give `TEXT`.
+//! - Commas in the `FROM` of an `UPDATE`, where the parser reads joins only.
+//!   They become a `CROSS JOIN`, which is what they are in a `SELECT`.
 //!
 //! A statement that is written with none of them is read as the generic
 //! dialect reads it: the parser asks which dialect it reads in many places,
@@ -27,7 +29,8 @@ use std::any::TypeId;
 use sqlparser::{
     ast::{
         BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
-        FunctionArguments, Ident, ObjectName, UnaryOperator,
+        FunctionArguments, Ident, Join, JoinOperator, ObjectName, Statement, TableWithJoins,
+        UnaryOperator,
     },
     dialect::{Dialect, GenericDialect, Precedence},
     keywords::Keyword,
@@ -120,6 +123,11 @@ impl Dialect for FerrousDialect {
 
     fn supports_create_index_with_clause(&self) -> bool {
         GenericDialect.supports_create_index_with_clause()
+    }
+
+    fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
+        let is_update = parser.parse_keyword(Keyword::UPDATE);
+        is_update.then(|| update(parser))
     }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
@@ -219,6 +227,47 @@ impl Dialect for FerrousDialect {
         };
         Some(Ok(self.prec_value(precedence)))
     }
+}
+
+/// Reads what follows `UPDATE`, as [`Parser::parse_update`] does but for the
+/// commas in its `FROM`.
+fn update(parser: &mut Parser) -> Result<Statement, ParserError> {
+    let table = parser.parse_table_and_joins()?;
+    parser.expect_keyword(Keyword::SET)?;
+    let assignments = parser.parse_comma_separated(Parser::parse_assignment)?;
+    let from = match parser.parse_keyword(Keyword::FROM) {
+        true => Some(joined_by_commas(parser)?),
+        false => None,
+    };
+    let selection = match parser.parse_keyword(Keyword::WHERE) {
+        true => Some(parser.parse_expr()?),
+        false => None,
+    };
+    let returning = match parser.parse_keyword(Keyword::RETURNING) {
+        true => Some(parser.parse_comma_separated(Parser::parse_select_item)?),
+        false => None,
+    };
+    Ok(Statement::Update {
+        table,
+        assignments,
+        from,
+        selection,
+        returning,
+    })
+}
+
+fn joined_by_commas(parser: &mut Parser) -> Result<TableWithJoins, ParserError> {
+    let mut tables = parser.parse_table_and_joins()?;
+    while parser.consume_token(&Token::Comma) {
+        let next = parser.parse_table_and_joins()?;
+        tables.joins.push(Join {
+            relation: next.relation,
+            global: false,
+            join_operator: JoinOperator::CrossJoin,
+        });
+        tables.joins.extend(next.joins);
+    }
+    Ok(tables)
 }
 
 /// An operator of SQLite that the parser does not read as SQLite does.

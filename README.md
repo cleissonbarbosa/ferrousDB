@@ -149,10 +149,10 @@ The GIFs are made with Remotion, in `docs/promo`, and need node, ffmpeg and Pill
 
 <!-- compat-summary:start -->
 The compatibility suite runs each of its statements in SQLite and in FerrousDB and
-compares the rows, the counts and the tables after each. It currently covers 803
-statements: 651 gave the same result and 12 more differed only in column names. 96 were
+compares the rows, the counts and the tables after each. It currently covers 860
+statements: 705 gave the same result and 14 more differed only in column names. 97 were
 refused: 38 used something FerrousDB does not support (100% with an actionable hint), and
-58 broke a rule FerrousDB is stricter about, such as storing text in an `INTEGER` column.
+59 broke a rule FerrousDB is stricter about, such as storing text in an `INTEGER` column.
 37 gave another result, 7 ran in FerrousDB where SQLite refuses them, and 0 crashed.
 <!-- compat-summary:end -->
 [docs/compat.md](docs/compat.md) has every statement, with the current counts, and a test

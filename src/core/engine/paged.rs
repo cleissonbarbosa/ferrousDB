@@ -20,7 +20,7 @@ use ferrous_storage::{
     CheckpointMode, CheckpointStats, DbHeader, DynVfs, DynVfsBackend, EncryptedVfs, FaultInjectVfs,
     IndexBTree, IndexScan, MemoryVfs, OpenFlags, OpenOptions, OsVfs, PageId, PageReader, Pager,
     PhysicalIntegrityReport, ReadView, RowId, StackKeyBuf, StorageError, StorageValue,
-    SystemCatalog, TableBTree, TableScan, Vfs, VfsFile, WriteTx, NO_PAGE,
+    SystemCatalog, TableBTree, TableLoad, TableScan, Vfs, VfsFile, WriteTx, NO_PAGE,
 };
 
 use crate::core::{
@@ -157,32 +157,33 @@ impl PagedBackend {
     }
 
     pub(crate) fn begin_read(&self) -> Result<PagedReadView, FerrousDBError> {
-        let name = self.display_name();
+        // It is a copy, which is of use only to say what went wrong.
+        let name = || self.display_name();
         match self {
             Self::Os(p) => p
                 .begin_read()
                 .map(PagedReadView::Os)
-                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+                .map_err(|e| FerrousDBError::from_storage(e, name().display())),
             Self::OsEncrypted(p) => p
                 .begin_read()
                 .map(PagedReadView::OsEncrypted)
-                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+                .map_err(|e| FerrousDBError::from_storage(e, name().display())),
             Self::Memory { pager, .. } => pager
                 .begin_read()
                 .map(PagedReadView::Memory)
-                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+                .map_err(|e| FerrousDBError::from_storage(e, name().display())),
             Self::Fault { pager, .. } => pager
                 .begin_read()
                 .map(PagedReadView::Fault)
-                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+                .map_err(|e| FerrousDBError::from_storage(e, name().display())),
             Self::FaultEncrypted { pager, .. } => pager
                 .begin_read()
                 .map(PagedReadView::FaultEncrypted)
-                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+                .map_err(|e| FerrousDBError::from_storage(e, name().display())),
             Self::Custom(p) => p
                 .begin_read()
                 .map(PagedReadView::Custom)
-                .map_err(|e| FerrousDBError::from_storage(e, name.display())),
+                .map_err(|e| FerrousDBError::from_storage(e, name().display())),
         }
     }
 
@@ -563,6 +564,20 @@ pub(crate) enum PagedReadView {
     Custom(ReadView<DynVfs>),
 }
 
+impl PagedReadView {
+    /// What its pages are as of: see [`ReadView::version`].
+    pub(crate) fn version(&self) -> (u64, u32) {
+        match self {
+            Self::Os(v) => v.version(),
+            Self::OsEncrypted(v) => v.version(),
+            Self::Memory(v) => v.version(),
+            Self::Fault(v) => v.version(),
+            Self::FaultEncrypted(v) => v.version(),
+            Self::Custom(v) => v.version(),
+        }
+    }
+}
+
 impl PageReader for PagedReadView {
     fn page_size(&self) -> usize {
         match self {
@@ -714,6 +729,16 @@ impl PagedWriteTx {
 
     pub(crate) fn create_table_tree(&mut self) -> Result<PageId, FerrousDBError> {
         dispatch_tx!(self, tx => TableBTree::create(tx)).map_err(Into::into)
+    }
+
+    /// Gives `rows` to the tree that starts at `root`, which has none, and says
+    /// where it starts then.
+    pub(crate) fn load_table_tree(
+        &mut self,
+        root: PageId,
+        rows: TableLoad,
+    ) -> Result<PageId, FerrousDBError> {
+        dispatch_tx!(self, tx => rows.finish(tx, root)).map_err(Into::into)
     }
 
     pub(crate) fn drop_table_tree(&mut self, root: PageId) -> Result<(), FerrousDBError> {
@@ -1951,22 +1976,6 @@ pub(crate) fn table_scan_lent<R: PageReader>(
         }
     }
     Ok(())
-}
-
-/// Reads the row with `row_id` into `row`, whose buffers are used again, with
-/// the columns that `wanted` says when it is given. Says whether there is one.
-pub(crate) fn table_get_row_into<R: PageReader>(
-    reader: &R,
-    meta: &TableMeta,
-    row_id: RowId,
-    wanted: Option<&[bool]>,
-    virtual_gen: Option<&Generated>,
-    row: &mut Row,
-) -> Result<bool, FerrousDBError> {
-    let read = TableBTree::get_with(reader, meta.root_page, row_id, |bytes| {
-        decode_table_row_into(meta, row_id, bytes, wanted, virtual_gen, row)
-    })?;
-    read.transpose().map(|read| read.is_some())
 }
 
 /// Encodes a [`Place`] (produced by [`IndexReader::place`]) + `RowId` into the

@@ -1000,6 +1000,16 @@ pub struct ReadView<V: Vfs> {
     header: DbHeader,
 }
 
+impl<V: Vfs> ReadView<V> {
+    /// What its pages are as of: two views of a pager with the same one read
+    /// the same bytes, as the buffer pool also counts on. The change counter
+    /// of the header does not tell it: see
+    /// [`WriteTx::change_counter_after_commit`].
+    pub fn version(&self) -> (u64, u32) {
+        (self.snapshot.generation(), self.snapshot.max_frame())
+    }
+}
+
 impl<V: Vfs> PageReader for ReadView<V> {
     fn page_size(&self) -> usize {
         self.pager.page_size
@@ -1226,6 +1236,17 @@ impl<V: Vfs> WriteTx<V> {
         self.record_undo(new_id);
         self.dirty.insert(new_id, zero_page(self.pager.page_size));
         Ok(new_id)
+    }
+
+    /// Makes `page` what a page that was allocated has.
+    pub(crate) fn put_page(&mut self, page_id: PageId, page: Arc<[u8]>) -> Result<()> {
+        if page_id == 0 || page_id >= self.header.total_pages || page.len() != self.page_size() {
+            return Err(StorageError::PageOutOfRange(page_id));
+        }
+        self.shape += 1;
+        self.record_undo(page_id);
+        self.dirty.insert(page_id, page);
+        Ok(())
     }
 
     /// Returns `page_id` to the freelist for future reuse.

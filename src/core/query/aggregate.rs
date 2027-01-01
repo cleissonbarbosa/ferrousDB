@@ -46,7 +46,11 @@ enum AggregateFunction {
 
 impl AggregateFunction {
     fn named(name: &str) -> Option<Self> {
-        Some(match name.to_uppercase().as_str() {
+        names::in_capitals(name, AggregateFunction::named_in_capitals)
+    }
+
+    fn named_in_capitals(name: &str) -> Option<Self> {
+        Some(match name {
             "COUNT" => AggregateFunction::Count,
             "SUM" => AggregateFunction::Sum,
             "AVG" => AggregateFunction::Avg,
@@ -191,6 +195,44 @@ impl Aggregate {
         })
     }
 
+    /// The aggregate `name` of `arguments`, of which there is none in
+    /// `COUNT(*)`, as [`Aggregate::from_function`] reads it. There is `None`
+    /// where that fails.
+    pub(crate) fn read(name: &str, distinct: bool, arguments: Vec<Scalar>) -> Option<Aggregate> {
+        let function = AggregateFunction::named(name)?;
+        let mut arguments = arguments.into_iter();
+        let (on, separator, more) = (arguments.next(), arguments.next(), arguments.next());
+        let separator = match (&on, separator, more) {
+            (None, None, None) if function == AggregateFunction::Count && !distinct => None,
+            (Some(_), None, None) if function != AggregateFunction::StringAgg => None,
+            (Some(_), Some(Scalar::Value(DataType::Text(separator))), None)
+                if function.joins() && !distinct =>
+            {
+                Some(separator)
+            }
+            _ => return None,
+        };
+        Some(Aggregate {
+            function,
+            distinct,
+            on: on.map(Box::new),
+            separator,
+            filter: None,
+        })
+    }
+
+    /// Its value for a group that has only `row`, or that has none.
+    pub(crate) fn of_one<'r, R: Record<'r>>(
+        &self,
+        row: Option<R>,
+    ) -> Result<Option<DataType>, FerrousDBError> {
+        let mut total = Total::new(self);
+        if let Some(row) = row {
+            total.add(row)?;
+        }
+        Ok(total.finish()?.map(Cow::into_owned))
+    }
+
     /// What it is computed on, unless that is all the rows.
     pub(crate) fn on(&self) -> Option<&Scalar> {
         self.on.as_deref()
@@ -208,6 +250,53 @@ impl Aggregate {
         self.filter.as_deref_mut()
     }
 
+    /// Whether it counts the rows, whatever is in them.
+    pub(crate) fn counts_rows(&self) -> bool {
+        let is_any = match self.on() {
+            None => true,
+            Some(on) => matches!(on, Scalar::Value(_)) && !self.distinct,
+        };
+        self.function == AggregateFunction::Count && is_any && self.filter.is_none()
+    }
+
+    /// Whether it may not be the same when the rows come in another order:
+    /// it puts texts one after the other, or numbers that are rounded when
+    /// they are added.
+    pub(crate) fn tells_order(&self, columns: &dyn Columns) -> bool {
+        match self.function {
+            AggregateFunction::Count => false,
+            // Texts that a collation says are equal may not be the same one.
+            AggregateFunction::Min | AggregateFunction::Max => {
+                !matches!(self.on(), Some(Scalar::Column(_)))
+            }
+            AggregateFunction::GroupConcat | AggregateFunction::StringAgg => true,
+            AggregateFunction::Sum | AggregateFunction::Avg | AggregateFunction::Total => {
+                !self.is_of_whole_numbers(columns)
+            }
+        }
+    }
+
+    /// What it is computed on for a row, unless the row is left out of it or
+    /// has no value for it.
+    #[inline]
+    pub(crate) fn value<'a, 'r: 'a>(
+        &'a self,
+        row: &'r crate::core::row::Row,
+    ) -> Result<Option<Cow<'a, DataType>>, FerrousDBError> {
+        if let Some(filter) = &self.filter {
+            if !filter.matches(row)? {
+                return Ok(None);
+            }
+        }
+        let Some(on) = &self.on else {
+            return Ok(None);
+        };
+        match on.simple(row) {
+            Some(value) => Ok(value),
+            None => on.eval(row),
+        }
+    }
+
     /// Whether it has a value, or NULL, for every group there can be. A total
     /// may not fit. See [`Scalar::never_fails`].
     pub(crate) fn never_fails(&self) -> bool {
@@ -221,6 +310,26 @@ impl Aggregate {
                     self.on().is_none_or(Scalar::never_fails)
                 }
             }
+    }
+
+    /// The same with the types of the columns: the average of whole numbers is
+    /// no larger than they are, and a REAL has room for any total of them.
+    pub(crate) fn never_fails_with(&self, columns: &dyn Columns) -> bool {
+        let is_real = matches!(
+            self.function,
+            AggregateFunction::Avg | AggregateFunction::Total
+        );
+        let filter_ok = self.filter.as_deref().is_none_or(Condition::never_fails);
+        self.never_fails()
+            || (is_real
+                && filter_ok
+                && self.on().is_some_and(Scalar::never_fails)
+                && self.is_of_whole_numbers(columns))
+    }
+
+    fn is_of_whole_numbers(&self, columns: &dyn Columns) -> bool {
+        let kind = self.on.as_deref().map(|on| on.clone().bind(columns));
+        matches!(kind, Some(Ok(Some("INTEGER"))))
     }
 
     pub(crate) fn write(&self, text: &mut String, sql_name: &dyn Writer) {
@@ -405,6 +514,22 @@ impl<'a> Total<'a> {
         let Some(value) = value else {
             return Ok(());
         };
+        self.add_value(value)
+    }
+
+    /// Adds `count` rows to an aggregate that [counts
+    /// rows](Aggregate::counts_rows).
+    #[inline]
+    pub(crate) fn add_rows(&mut self, count: u64) {
+        if let TotalValue::Count(rows) = &mut self.value {
+            *rows = rows.saturating_add_unsigned(count);
+        }
+    }
+
+    /// Adds what [`Aggregate::value`] gives for a row. Called for each row of
+    /// an aggregate: the time of a `SUM` tells whether it is inlined.
+    #[inline(always)]
+    pub(crate) fn add_value(&mut self, value: Cow<'_, DataType>) -> Result<(), FerrousDBError> {
         if self.aggregate.distinct && !self.seen.insert(Cow::Owned(value.clone().into_owned())) {
             return Ok(());
         }
@@ -413,8 +538,10 @@ impl<'a> Total<'a> {
             (TotalValue::Sum(sum), DataType::Integer(number)) => sum.add_whole(*number),
             (TotalValue::Sum(sum), DataType::Real(number)) => sum.add_real(number.get()),
             (TotalValue::Sum(_), _) => {
-                return Err(match &**on {
-                    Scalar::Column(column) => FerrousDBError::TypeMismatch(column.name.clone()),
+                return Err(match self.aggregate.on() {
+                    Some(Scalar::Column(column)) => {
+                        FerrousDBError::TypeMismatch(column.name.clone())
+                    }
                     _ => FerrousDBError::Evaluation(format!(
                         "{} was given a value of the wrong type",
                         self.aggregate.plain()

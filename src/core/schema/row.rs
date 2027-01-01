@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     cmp::Ordering,
-    fmt::Display,
+    fmt::{Display, Write},
     hash::{Hash, Hasher},
     str::FromStr,
 };
@@ -188,9 +188,28 @@ impl DataType {
 impl DataType {
     /// The value as it is written in SQL.
     pub fn to_sql(&self) -> String {
+        let mut text = String::new();
+        self.write_sql(&mut text);
+        text
+    }
+
+    /// Writes the value as SQL has it at the end of `text`.
+    pub(crate) fn write_sql(&self, text: &mut String) {
         match self {
-            DataType::Text(value) => format!("'{}'", value.replace('\'', "''")),
-            other => other.get_value(),
+            DataType::Integer(value) => {
+                let _ = write!(text, "{value}");
+            }
+            DataType::Text(value) => {
+                text.reserve(value.len() + 2);
+                text.push('\'');
+                // A quote is written twice.
+                for (at, part) in value.split('\'').enumerate() {
+                    text.push_str(if at > 0 { "''" } else { "" });
+                    text.push_str(part);
+                }
+                text.push('\'');
+            }
+            other => text.push_str(&other.get_value()),
         }
     }
 }
@@ -243,6 +262,10 @@ pub struct Row {
 pub(crate) enum Slot {
     Column(usize),
     RowId,
+    /// The value of a parameter, by its place among them, in what is planned
+    /// once for any values. A plan puts them after the columns that it reads,
+    /// so nothing that is run has one.
+    Given(usize),
 }
 
 /// Puts a copy of `value` in `held`. A text takes the place of the one that
@@ -270,6 +293,7 @@ impl Row {
         match slot {
             Slot::Column(position) => self.get(position).map(Cow::Borrowed),
             Slot::RowId => Some(Cow::Owned(DataType::Integer(self.id))),
+            Slot::Given(_) => None,
         }
     }
 }

@@ -929,10 +929,6 @@ fn parse(detail: &str) -> String {
     }
     if let Some(what) = after("SELECT does not support ") {
         let advice = match what {
-            _ if what.starts_with("RIGHT JOIN") => Some(tr!(
-                ("RIGHT JOIN", "LEFT JOIN, com as tabelas trocadas"),
-                ("RIGHT JOIN", "LEFT JOIN, with the tables swapped")
-            )),
             _ if what.starts_with("USING in JOIN") => Some(("USING", "ON")),
             _ if what.starts_with("NATURAL JOIN") => Some(tr!(
                 ("NATURAL JOIN", "JOIN com ON"),
@@ -941,10 +937,6 @@ fn parse(detail: &str) -> String {
             _ if what.starts_with("JOIN without ON") => Some(tr!(
                 ("JOIN sem ON", "CROSS JOIN"),
                 ("JOIN without ON", "CROSS JOIN")
-            )),
-            _ if what.starts_with("more than one table in FROM") => Some(tr!(
-                ("mais de uma tabela no FROM com vírgula", "JOIN"),
-                ("more than one table in FROM with a comma", "JOIN")
             )),
             _ => None,
         };

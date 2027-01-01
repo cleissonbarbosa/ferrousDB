@@ -302,6 +302,65 @@ fn a_key_of_several_columns_is_not_read_for_the_rows_it_does_not_have() {
     assert_eq!(by_id(sql), [10, 20]);
 }
 
+/// The range of a column after others that are equal to a value does not have
+/// the rows without a value there, which an index keeps beside it.
+#[test]
+fn a_range_after_what_is_equal_has_no_row_without_a_value() {
+    for (b, c) in [("", ""), ("", " DESC"), (" DESC", ""), (" DESC", " DESC")] {
+        let mut conn = Database::in_memory().connect();
+        let mut plain = Database::in_memory().connect();
+        for conn in [&mut conn, &mut plain] {
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c REAL)")
+                .unwrap();
+            // Each value of `b`, and none, goes with each of `c` in two of `a`.
+            let value = |at: i64, of: &str| match at {
+                0 => "NULL".to_string(),
+                at => format!("{}{of}", at - 3),
+            };
+            let rows: Vec<String> = (0..3 * 5 * 5)
+                .map(|at| {
+                    let (a, b, c) = (at % 3, at / 3 % 5, at / 15);
+                    format!(
+                        "({at}, {}, {}, {})",
+                        value(a, ""),
+                        value(b, ""),
+                        value(c, ".5")
+                    )
+                })
+                .collect();
+            conn.execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
+                .unwrap();
+        }
+        conn.execute(&format!("CREATE INDEX t_abc ON t (a, b{b}, c{c})"))
+            .unwrap();
+        for range in [
+            "a = -1 AND b < 1",
+            "a = -1 AND b <= 1",
+            "a = -1 AND b > -1",
+            "a = -1 AND b >= -1",
+            "a = -1 AND b > -2 AND b < 1",
+            "a = -1 AND b BETWEEN -2 AND 0",
+            "a = -1 AND b < -2",
+            "a = -1 AND b > 1",
+            "a = -1 AND b = 0 AND c < 0.5",
+            "a = -1 AND b = 0 AND c <= 0.5",
+            "a = -1 AND b = 0 AND c > -1.5",
+            "a = -1 AND b = 0 AND c >= -1.5",
+            "a = -1 AND b IS NULL",
+            "a = -1",
+            "a < -1",
+            "a > -2",
+        ] {
+            let count = format!("SELECT COUNT(*) FROM t WHERE {range}");
+            let ids = format!("SELECT id FROM t WHERE {range} ORDER BY id");
+            let found = integers(&conn, &ids);
+            assert_eq!(found, integers(&plain, &ids), "b{b}, c{c}: {ids}");
+            let count = integers(&conn, &count);
+            assert_eq!(count, [found.len() as i64], "b{b}, c{c}: {range}");
+        }
+    }
+}
+
 #[test]
 fn count_on_stored_values_matches_filtering_rows() {
     let mut conn = Database::in_memory().connect();
@@ -390,6 +449,65 @@ fn limited_numeric_order_keeps_ties_nulls_aliases_and_offsets() {
                 all.rows[offset..(offset + 2).min(7)],
                 "{sql} offset {offset}"
             );
+        }
+    }
+}
+
+/// The key of a row is looked at where it is stored, and only a row that may
+/// be of the first is read: it has to be the same as all of them sorted.
+#[test]
+fn the_first_rows_are_those_of_the_whole_table_in_order() {
+    let mut rng = common::Rng::new(common::seed(0x70b0));
+    let db = Database::in_memory();
+    let mut conn = db.connect();
+    conn.execute("CREATE TABLE t (id INT PRIMARY KEY, s TEXT, n INT, r REAL, b BOOLEAN, x BLOB)")
+        .unwrap();
+    conn.execute("CREATE TABLE v (id INT PRIMARY KEY, s TEXT, u TEXT AS (UPPER(s)) VIRTUAL)")
+        .unwrap();
+    conn.begin().unwrap();
+    for id in 1..=400 {
+        let mut one = |value: String| match rng.below(6) {
+            0 => "NULL".to_string(),
+            _ => value,
+        };
+        let s = one(format!(
+            "'{}'",
+            ["", "a", "ab", "B", "é", "z"][id % 6].repeat(id % 4)
+        ));
+        let n = one(format!("{}", (id as i64 * 7919) % 41 - 20));
+        let r = one(format!("{}.5", (id as i64 * 31) % 23 - 11));
+        let b = one(["TRUE", "FALSE"][id % 2].to_string());
+        let x = one(format!("x'{:02x}'", id * 13 % 29));
+        conn.execute(&format!(
+            "INSERT INTO t VALUES ({id}, {s}, {n}, {r}, {b}, {x})"
+        ))
+        .unwrap();
+        conn.execute(&format!("INSERT INTO v (id, s) VALUES ({id}, {s})"))
+            .unwrap();
+    }
+    conn.commit().unwrap();
+
+    for (table, column) in [
+        ("t", "s"),
+        ("t", "n"),
+        ("t", "r"),
+        ("t", "b"),
+        ("t", "x"),
+        ("v", "s"),
+        ("v", "u"),
+    ] {
+        for way in ["", "DESC", "NULLS LAST", "DESC NULLS FIRST"] {
+            for filter in ["", "WHERE s > 'a'", "WHERE s IS NULL OR id > 200"] {
+                let sorted = format!("SELECT * FROM {table} {filter} ORDER BY {column} {way}");
+                let all = conn.query(&sorted).unwrap().rows;
+                for (limit, offset) in [(1, 0), (10, 0), (7, 30), (4000, 3)] {
+                    let sql = format!("{sorted} LIMIT {limit} OFFSET {offset}");
+                    let plan = conn.plan_select(&sql).unwrap();
+                    assert!(matches!(plan, PhysicalPlan::TopNTableScan { .. }), "{sql}");
+                    let first: Vec<_> = all.iter().skip(offset).take(limit).cloned().collect();
+                    assert_eq!(conn.query(&sql).unwrap().rows, first, "{sql}");
+                }
+            }
         }
     }
 }

@@ -22,7 +22,8 @@ pub(crate) use engine::{
 };
 pub(crate) use expr::{condition, dates, format, json, known, like, list, names, params, scalar};
 pub(crate) use query::{
-    advanced_sql, aggregate, executor, explain, filter, join, planner, prepared, stats, wanted,
+    advanced_sql, aggregate, executor, explain, filter, hashed, join, join_order, no_table,
+    paged_join, planner, prepared, stats, wanted,
 };
 pub(crate) use runtime::{
     clock, error_handling, lock, log_rotation, permissions, stop, write_ahead_log,

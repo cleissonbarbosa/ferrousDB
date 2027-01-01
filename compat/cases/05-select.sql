@@ -13,6 +13,16 @@ INSERT INTO sales VALUES
 
 SELECT 1, 'a', NULL, 2 * 3;
 
+-- # Aggregates without FROM
+
+SELECT count(*), max(4), count(DISTINCT 5), - 27 * count(*) + sum(3);
+SELECT total(1), avg(6), group_concat('x'), sum(NULL);
+SELECT count(*), max(4) WHERE 1 = 2;
+SELECT count(*) AS n HAVING n > 1;
+SELECT 1 AS one, count(*) GROUP BY one;
+SELECT id FROM sales WHERE id = (SELECT max(4));
+SELECT count(*) UNION ALL SELECT max(2) ORDER BY 1;
+
 -- # Columns, * and aliases
 
 SELECT * FROM sales;

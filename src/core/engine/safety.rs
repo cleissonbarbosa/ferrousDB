@@ -54,19 +54,23 @@ impl Default for ExecutionLimits {
 }
 
 impl ExecutionLimits {
+    /// Whether a query is permitted under these connection limits.
+    pub(crate) fn check_read(&self) -> Result<(), FerrousDBError> {
+        match self.allow_read {
+            true => Ok(()),
+            false => Err(FerrousDBError::LimitExceeded(
+                "read queries are disallowed by connection limits".to_string(),
+            )),
+        }
+    }
+
     /// Validates whether `command` is permitted under these connection limits.
     pub(crate) fn check_command(&self, command: &SQLCommand) -> Result<(), FerrousDBError> {
         match command {
             SQLCommand::SelectFrom(_)
             | SQLCommand::ExtendedQuery(_)
             | SQLCommand::ExplainQueryPlan(_)
-            | SQLCommand::PragmaForeignKeys { set: false } => {
-                if !self.allow_read {
-                    return Err(FerrousDBError::LimitExceeded(
-                        "read queries are disallowed by connection limits".to_string(),
-                    ));
-                }
-            }
+            | SQLCommand::PragmaForeignKeys { set: false } => self.check_read()?,
             SQLCommand::Pragma { name, arg } => {
                 let lower = name.to_ascii_lowercase();
                 let is_write_pragma = lower == "user_version" && arg.is_some();

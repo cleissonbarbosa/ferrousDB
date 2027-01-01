@@ -339,6 +339,15 @@ const NUMBERS: &str = "INSERT INTO n WITH RECURSIVE up (i) AS \
 const EVERY: &str = "INSERT INTO n SELECT a.i FROM n a CROSS JOIN n b CROSS JOIN n c";
 
 fn serve(options: &[&str], db: &PathBuf) -> (Server, impl Write, impl BufRead) {
+    // Without the options: a limit of time is not for this.
+    for sql in ["CREATE TABLE n (i INTEGER)", NUMBERS] {
+        let made = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
+            .arg(db)
+            .args(["-c", sql])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
     let mut child = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
         .arg("--mcp")
         .args(options)
@@ -347,12 +356,8 @@ fn serve(options: &[&str], db: &PathBuf) -> (Server, impl Write, impl BufRead) {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    for sql in ["CREATE TABLE n (i INTEGER)", NUMBERS] {
-        let reply = send_recv(&mut stdin, &mut stdout, call(0, "execute", sql));
-        assert_eq!(reply["result"]["isError"], false, "{reply}");
-    }
+    let stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
     (Server(child), stdin, stdout)
 }
 

@@ -70,6 +70,11 @@ All notable changes to FerrousDB are documented in this file.
   encrypted file (it is not the key it was written with, or the file was changed). A `match` on
   `FerrousDBError` without `_` must handle it. `Database::open_encrypted` with a wrong key gives
   it in the place of an `IoError`; its `ErrorCode` is still `Io`.
+- `PhysicalPlan::PagedHashJoin` and `PhysicalPlan::PagedIndexNestedLoopJoin` are gone. A join of
+  any number of tables is `PhysicalPlan::PagedJoin { plan }`. `PhysicalPlan::IndexOnlyRangeCount`
+  has `ranges`, a list, in the place of `range`.
+- `-(-9223372036854775808)` fails with `-(-9223372036854775808) does not fit an INTEGER`, as the
+  other operators do, in the place of `... has no value`.
 
 ### Added
 
@@ -114,9 +119,46 @@ All notable changes to FerrousDB are documented in this file.
   not open the file is told in the dialog, and nothing is changed. Nothing of an encrypted
   database is kept outside its file: its tabs, saved queries and history last only while it is
   open.
+- Aggregates in a `SELECT` without `FROM`, as in SQLite: `SELECT MAX(4)`, `SELECT COUNT(*)`, and
+  in views, subqueries, `WITH`, compound queries and `INSERT ... SELECT`.
+- Tables with commas between them in `FROM`, as in `SELECT o.id, c.name FROM orders o, customers c
+  WHERE c.id = o.customer`, in every `SELECT` and in `UPDATE ... FROM`. A comma is a `CROSS JOIN`,
+  read from left to right with the `JOIN`s as in SQLite. Brackets around tables are accepted
+  where they change nothing. Of the 5.9 million records of sqllogictest, FerrousDB gives the
+  answer of SQLite for 99.7%, where it gave it for 88.6%.
 
 ### Changed
 
+- A `SELECT` that reads no table, such as `SELECT 1` or `SELECT MAX(4)`, is read and run in about
+  a fifteenth of the time, and less than in SQLite. So is the text of most expressions wherever
+  the engine reads them.
+- `CREATE TABLE ... AS SELECT` takes a third to a tenth of the time.
+- **Joins of any number of tables are read from the pages, in the order that costs the least.**
+  Only joins of two tables by one column of each were; the others copied their tables whole into
+  memory, and a `CROSS JOIN` with its condition in the `WHERE` tried every pair of rows. With
+  20,000 orders and 60,000 items, a `GROUP BY` over five tables went from 55 s to 9 ms (SQLite:
+  27), and finding an order and its customer from 7.8 ms to 0.7 µs (SQLite: 3.6). The rows still
+  come in the order of the `FROM` as it is written. `EXPLAIN QUERY PLAN` tells the order that the
+  tables are read in.
+- A `SELECT` or an `INSERT` of one row that a connection is given again is read once, also with
+  other values in its `WHERE` or its row, and it keeps up to 32. A `SELECT` that is run again,
+  prepared or as text, is not planned again either, whatever the values of its parameters are.
+  The text `SELECT ... WHERE id = 777` takes a third of the time of SQLite, where it took 1.5
+  times as long.
+- `WHERE id >= 777 ORDER BY id LIMIT 10` reads 10 rows, and not all those from 777 on. So does
+  any `WHERE` with an `ORDER BY` of an indexed column and a `LIMIT` where that costs less.
+- A `WITH` or a subquery in `FROM` that only picks rows and columns of tables is run as a part of
+  the `SELECT` that reads it, so it uses the indexes of its tables. What another makes is joined
+  with the tables of the database by their indexes, where those were copied whole: a `WITH
+  RECURSIVE` that goes down a tree of 20,000 rows by its keys takes a sixtieth of the time.
+- A connection keeps the last 16 queries with `WITH`, `UNION`, a subquery or a window function
+  that it was given, and does not read the same text again.
+- `ORDER BY` of a column without an index and a `LIMIT` reads only the rows that may be among the
+  first. Over 20,000 rows and a column of text, it takes half the time of SQLite, where it took
+  four times as long.
+- `RIGHT JOIN` is read from the pages, by the indexes of its tables, as a `LEFT JOIN` is.
+- A `GROUP BY` of a table of 256 rows or more reads an index in the place of the table, if the
+  index has all that is asked.
 - `IN`, `NOT IN`, `EXISTS` and `NOT EXISTS` with a subquery, over whole tables, take from half to
   twice the time of SQLite, where `IN` took hundreds of times as long. With 20,000 rows and
   10,000 values, a `SELECT` with `IN (SELECT ...)` went from 1.8 s to 2.2 ms (SQLite: 2.9), and a
@@ -169,6 +211,23 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Fixed
 
+- **A `COMMIT` that could not write the catalog left the transaction open with half of it
+  written, and a second `COMMIT` took that half for all.** So did `RELEASE` of the savepoint
+  that began the transaction. A single statement whose change could not be written, such as
+  `ANALYZE`, left open a transaction that nobody began: it held the lock on writing, and what
+  came after it was never written. Now the transaction ends and nothing of it is left, as when
+  its pages cannot be written, also when a statement panics.
+- `CREATE TABLE ... AS SELECT` made every column `TEXT` when the query gave no row, or only
+  `NULL`s in a column, so the table refused the values it was made for. A column has the type
+  that the query tells. See `A table made of a query` in `docs/sql.md`.
+- `CREATE TEMP TABLE IF NOT EXISTS t`, where `t` was a permanent table, dropped it when the
+  connection closed.
+- A `WITH RECURSIVE` with `UNION` kept the rows that its first part gave twice: `VALUES (1), (1)
+  UNION SELECT ...` began with 1 and 1, and SQLite's with 1.
+- `RIGHT JOIN` and `FULL JOIN` gave columns of the same name as `cities__name`, and `SELECT p.*`
+  failed with `Table 'p' not found`. They are named as in the other joins: `cities.name`.
+- **`SELECT COUNT(*)` could count rows with a `NULL` that the `WHERE` leaves out.** With an index
+  on `(a, b)` or `(a, b DESC)`, `WHERE a = 1 AND b < 5` counted the rows where `b` is `NULL` too.
 - **`FTS_MATCH` left the quotes of a phrase out without a word.** `"big red"` also found `red,
   big dogs`. It now finds the words one right after the other, with a full-text index and without
   one, and so do `FTS_SCORE` and `fts_search`. A phrase can end in `*` and be left out with `-`.

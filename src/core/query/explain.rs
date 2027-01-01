@@ -27,6 +27,7 @@ use crate::core::{
     index::Index,
     join::{HowFound, Source, Sources},
     paged::{CatalogState, IndexMeta, TableMeta},
+    paged_join::Told as By,
     planner::{IndexKeyRange, PhysicalPlan, Then},
     query::{Ordered, ResultSet, Select},
     row::DataType,
@@ -258,8 +259,10 @@ pub(crate) fn of_plan<R: PageReader>(
         PhysicalPlan::O1TableCount { table, .. } => {
             vec![format!("STORED ROW COUNT OF {}", first(table))]
         }
-        PhysicalPlan::IndexOnlyRangeCount { table, range, .. } => {
-            let search = stored.search(&first(table), table, range);
+        PhysicalPlan::IndexOnlyRangeCount { table, ranges, .. } => {
+            let search = ranges.first().map_or_else(String::new, |range| {
+                stored.search(&first(table), table, range)
+            });
             vec![format!("{search}, COUNTING ITS ENTRIES")]
         }
         PhysicalPlan::IndexPrefixScan {
@@ -298,43 +301,49 @@ pub(crate) fn of_plan<R: PageReader>(
         | PhysicalPlan::StreamingTableScan {
             table, qualifier, ..
         } => vec![format!("SCAN {}", named(table, qualifier))],
-        PhysicalPlan::PagedHashJoin {
-            left_table,
-            left_qualifier,
-            right_table,
-            right_qualifier,
-            right_col,
-            ..
-        } => {
-            let right = catalog.tables.get(right_table);
-            let column = right.and_then(|right| right.schema.get(*right_col));
-            vec![
-                format!("SCAN {}", named(left_table, left_qualifier)),
-                format!(
-                    "SEARCH {} USING A HASH TABLE OF ITS ROWS ({} = ?)",
-                    named(right_table, right_qualifier),
-                    column.map_or("?", |column| &column.name)
-                ),
-            ]
-        }
-        PhysicalPlan::PagedIndexNestedLoopJoin {
-            left_table,
-            left_qualifier,
-            right_table,
-            right_qualifier,
-            right_index_root,
-            ..
-        } => {
-            let index = stored.index(right_table, *right_index_root);
-            let columns = stored.columns(*right_index_root);
-            vec![
-                format!("SCAN {}", named(left_table, left_qualifier)),
-                format!(
-                    "SEARCH {} USING {index} ({} = ?)",
-                    named(right_table, right_qualifier),
-                    columns.first().map_or("?", |column| column)
-                ),
-            ]
+        PhysicalPlan::PagedJoin { plan } => {
+            let steps = plan.told().map(|(table, qualifier, by)| {
+                let name = named(table, qualifier);
+                let equal = |columns: &[String]| {
+                    let asked: Vec<String> =
+                        columns.iter().map(|one| format!("{one} = ?")).collect();
+                    asked.join(" AND ")
+                };
+                match by {
+                    By::All => format!("SCAN {name}"),
+                    By::Entries(root) => {
+                        format!("SCAN {name} USING {}", stored.index(table, root))
+                    }
+                    By::Sorted(root, range, backwards) => {
+                        in_order = true;
+                        let order = match backwards {
+                            true => "IN REVERSE ORDER",
+                            false => "IN ORDER",
+                        };
+                        match range {
+                            Some(range) => {
+                                format!("{}, {order}", stored.search(&name, table, range))
+                            }
+                            None => {
+                                let index = stored.index(table, root);
+                                format!("SCAN {name} USING {index}, {order}")
+                            }
+                        }
+                    }
+                    By::Range(range) => stored.search(&name, table, range),
+                    By::Index(root, count) => {
+                        let index = stored.index(table, root);
+                        let columns = stored.columns(root).into_iter().take(count);
+                        let columns: Vec<String> = columns.map(str::to_string).collect();
+                        format!("SEARCH {name} USING {index} ({})", equal(&columns))
+                    }
+                    By::Values(columns) => format!(
+                        "SEARCH {name} USING A HASH TABLE OF ITS ROWS ({})",
+                        equal(columns)
+                    ),
+                }
+            });
+            steps.collect()
         }
         PhysicalPlan::FullTextIndexScan {
             table,

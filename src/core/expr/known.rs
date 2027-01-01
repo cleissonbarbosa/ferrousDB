@@ -11,8 +11,13 @@
 use std::{cell::RefCell, sync::Arc, sync::OnceLock};
 
 use crate::core::{
-    condition::Condition, error_handling::FerrousDBError, params::Marks, row::DataType,
-    scalar::Scalar,
+    condition::Condition,
+    error_handling::FerrousDBError,
+    paged_join::Remembered,
+    params::Marks,
+    query::Select,
+    row::{DataType, Slot},
+    scalar::{Column, Scalar},
 };
 
 /// A text of a statement that is read once, and what was read of it.
@@ -39,6 +44,11 @@ impl KnownText {
 struct Bound {
     texts: Arc<[KnownText]>,
     values: Vec<Option<DataType>>,
+    /// Whether a text has where the values are, and not what they are, in the
+    /// place of their marks: see [`for_any_values`].
+    any_values: bool,
+    /// Where it is, if it is a `SELECT`, and how it was run the last time.
+    select: Option<(*const Select, Arc<Remembered>)>,
 }
 
 thread_local! {
@@ -53,7 +63,33 @@ pub(crate) struct Running(());
 
 impl Running {
     pub(crate) fn with(texts: Arc<[KnownText]>, values: Vec<Option<DataType>>) -> Running {
-        RUNNING.with(|running| running.borrow_mut().push(Bound { texts, values }));
+        Running::start(texts, values, None)
+    }
+
+    /// The same for a `SELECT`, which is run where it is kept, with how it was
+    /// run the last time: see [`plan_of`].
+    pub(crate) fn select(
+        texts: Arc<[KnownText]>,
+        values: Vec<Option<DataType>>,
+        select: &Select,
+        plans: &Arc<Remembered>,
+    ) -> Running {
+        Running::start(texts, values, Some((select, Arc::clone(plans))))
+    }
+
+    fn start(
+        texts: Arc<[KnownText]>,
+        values: Vec<Option<DataType>>,
+        select: Option<(*const Select, Arc<Remembered>)>,
+    ) -> Running {
+        RUNNING.with(|running| {
+            running.borrow_mut().push(Bound {
+                texts,
+                values,
+                any_values: false,
+                select,
+            })
+        });
         Running(())
     }
 
@@ -76,6 +112,45 @@ impl Drop for Running {
     fn drop(&mut self) {
         RUNNING.with(|running| running.borrow_mut().pop());
     }
+}
+
+/// What `take` makes of how `select` was run the last time, and of the values
+/// of its parameters, if it is the statement that is running and not a part of
+/// it or of a view.
+pub(crate) fn plan_of<T>(
+    select: &Select,
+    take: impl FnOnce(&Remembered, &[Option<DataType>]) -> T,
+) -> Option<T> {
+    let (plans, values) = RUNNING.with(|running| {
+        let running = running.borrow();
+        let bound = running.last()?;
+        let (is, plans) = bound.select.as_ref()?;
+        std::ptr::eq(*is, select).then(|| (Arc::clone(plans), bound.values.clone()))
+    })?;
+    Some(take(&plans, &values))
+}
+
+/// What `make` makes of the texts of the statement that is running when they
+/// have [`Slot::Given`] in the place of each parameter, if they can: they were
+/// read before, and only those of its conditions have parameters.
+pub(crate) fn for_any_values<T>(make: impl FnOnce() -> Option<T>) -> Option<T> {
+    let set = |any_values: bool| {
+        RUNNING.with(|running| {
+            let mut running = running.borrow_mut();
+            let bound = running.last_mut()?;
+            let is_condition = |text: &KnownText| {
+                let scalar = text.scalar.get();
+                scalar.is_none() && matches!(text.condition.get(), Some(Some(_)))
+            };
+            let mut texts = bound.texts.iter();
+            let can = texts.all(|text| is_condition(text) || !Marks::are_in(&text.sql));
+            bound.any_values = any_values;
+            can.then_some(())
+        })
+    };
+    let made = set(true).and_then(|()| make());
+    set(false);
+    made
 }
 
 /// The condition that `sql` is, where it was read before for the statement that
@@ -132,12 +207,20 @@ fn of_text<T: Clone>(
     let put = RUNNING.with(|running| {
         let running = running.borrow();
         let values = running.last().map_or(&[][..], |bound| &bound.values);
+        let any_values = running.last().is_some_and(|bound| bound.any_values);
         change(&mut filled, &mut |scalar| {
             let Scalar::Value(DataType::Blob(bytes)) = scalar else {
                 return Ok(false);
             };
             let number = Marks::number(bytes).and_then(|number| number.checked_sub(1));
-            if let Some(value) = number.and_then(|at| values.get(at)) {
+            let at = number.filter(|&at| at < values.len());
+            if let Some(at) = at.filter(|_| any_values) {
+                *scalar = Scalar::Column(Column {
+                    qualifier: None,
+                    name: format!("?{}", at + 1),
+                    slot: Some(Slot::Given(at)),
+                });
+            } else if let Some(value) = at.map(|at| &values[at]) {
                 *scalar = match value {
                     None => Scalar::Null,
                     Some(value) => Scalar::Value(value.clone()),

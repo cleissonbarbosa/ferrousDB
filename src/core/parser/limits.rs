@@ -41,12 +41,15 @@ const TYPE_LEVELS: usize = 2;
 /// limit for the parts of it that have one.
 pub(crate) const MAX_NESTING: usize = 50;
 
-/// Statements up to this size are read on the stack of the caller. Measured
-/// without optimizations, they take up to 768 KiB of it.
+/// Statements up to this size are read, and run, on the stack of the caller,
+/// as starting a thread takes longer than most of them do. Measured without
+/// optimizations, those of 20 levels and 2 brackets take up to 768 KiB of it.
+/// With them a level takes up to 5 KiB and a bracket 60, so that larger ones
+/// fit in less: 60 levels and 5 brackets in 600 KiB.
 #[cfg(not(target_arch = "wasm32"))]
-const SMALL_DEPTH: usize = 20;
+const SMALL_DEPTH: usize = if cfg!(debug_assertions) { 20 } else { 60 };
 #[cfg(not(target_arch = "wasm32"))]
-const SMALL_NESTING: usize = 2;
+const SMALL_NESTING: usize = if cfg!(debug_assertions) { 2 } else { 5 };
 
 /// Stack for larger statements. Measured without optimizations, a level costs
 /// up to 12 KiB, a bracket 220 KiB more, and the parts of the parser that may
@@ -109,7 +112,7 @@ pub(crate) fn parse_tokens<T: Send>(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if size.depth <= SMALL_DEPTH && size.nesting <= SMALL_NESTING {
+        if size.is_small() {
             return run();
         }
         thread::scope(|scope| {
@@ -125,12 +128,14 @@ pub(crate) fn parse_tokens<T: Send>(
 }
 
 /// Bytes of stack that fit what walks the tree of `sql` after it was read.
+/// `None` if the stack of the caller does, as it did to read it.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn stack_bytes(sql: &str) -> Result<usize, FerrousDBError> {
+pub(crate) fn stack_bytes(sql: &str) -> Result<Option<usize>, FerrousDBError> {
     let tokens = Tokenizer::new(&FerrousDialect, sql)
         .tokenize_with_location()
         .map_err(|err| parser_error(err.into()))?;
-    Ok(measure(&tokens)?.stack_bytes())
+    let size = measure(&tokens)?;
+    Ok((!size.is_small()).then(|| size.stack_bytes()))
 }
 
 /// Reports an error of the SQL parser.
@@ -158,6 +163,11 @@ struct Size {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Size {
+    /// Whether it is read on the stack of the caller.
+    fn is_small(&self) -> bool {
+        self.depth <= SMALL_DEPTH && self.nesting <= SMALL_NESTING
+    }
+
     /// The stack that a statement of this size takes to be read.
     fn stack_bytes(&self) -> usize {
         BASE_STACK_BYTES + self.depth * LEVEL_STACK_BYTES + self.nesting * BRACKET_STACK_BYTES

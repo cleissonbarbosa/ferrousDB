@@ -38,7 +38,8 @@ pub use async_io::{
     ThreadedAsyncVfs,
 };
 pub use btree::{
-    IndexBTree, IndexCursor, IndexScan, Room, Spot, TableBTree, TableCursor, TableScan, Tail, Trail,
+    IndexBTree, IndexCursor, IndexScan, Near, Room, Spot, TableBTree, TableCursor, TableLoad,
+    TableScan, Tail, Trail,
 };
 pub use catalog::{
     verify_physical_integrity, verify_physical_integrity_of, CatalogEntry, CatalogKind,

@@ -14,7 +14,12 @@
 //! parameter as it is read (`VALUES (? + 1)`), or that needs a number where a
 //! parameter is (`LIMIT ?`).
 
-use std::{fmt, sync::Arc};
+use std::{
+    collections::hash_map::RandomState,
+    fmt,
+    hash::BuildHasher,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use sqlparser::{
     ast::{self, BinaryOperator, Expr},
@@ -27,15 +32,19 @@ use crate::core::{
     db::FerrousDB,
     error_handling::FerrousDBError,
     known::{KnownText, Running},
+    no_table::NoTable,
+    paged_join::Remembered,
     params::{self, Marks, Param, Shape},
     parser::{
         command::{Assignment, ConflictAction, Inserted, SQLCommand, SourceQuery},
         dialect::FerrousDialect,
         limits::parser_error,
+        literals::Written,
         sql_parser::{check_written, parse_marked, parse_sql_with},
     },
     query::{Key, Output, ResultSet, Select, SelectItem, Term},
     row::DataType,
+    stop,
 };
 
 /// Pre-analyzed projection item for zero-parse prepared point lookups.
@@ -73,6 +82,157 @@ pub struct Statement {
     fast_point: Option<FastPointSpec>,
     /// One VALUES tuple made of the parameters in binding order.
     direct_insert: bool,
+    /// A `SELECT` that reads no table. Without parameters it is not kept as a
+    /// command.
+    no_table: Option<Arc<Given>>,
+    /// How it was run the last time, if it is a `SELECT`.
+    plans: Arc<Remembered>,
+}
+
+/// What a `SELECT` that reads no table gives each time.
+#[derive(Default)]
+struct Given {
+    /// Whether it is the same each time: it has neither parameters nor
+    /// anything volatile.
+    is_same: bool,
+    /// What it gave the first time, if that is the same and little.
+    rows: OnceLock<Option<ResultSet>>,
+}
+
+/// The most bytes of texts in the rows of a statement that it keeps.
+const KEPT_BYTES: usize = 1024;
+
+/// Whether the rows are so few and small that they can be kept.
+fn are_few(rows: &ResultSet) -> bool {
+    let names = rows.columns.iter().map(String::len);
+    let values = rows.rows.iter().flatten().map(|value| match value {
+        Some(DataType::Text(text)) => text.len(),
+        Some(DataType::Blob(bytes)) => bytes.len(),
+        _ => 8,
+    });
+    names.chain(values).sum::<usize>() <= KEPT_BYTES
+}
+
+/// The `SELECT`s and the `INSERT`s of values that a connection was given as text
+/// more than once, which are read once: reading one takes longer than finding a
+/// few rows by their keys. Those that differ only in the values written in them
+/// are one: see [`literals`](crate::core::parser::literals).
+#[derive(Default)]
+pub(crate) struct ReadBefore(Mutex<Texts>);
+
+#[derive(Default)]
+struct Texts {
+    /// What the texts given last hash to, each in the place that it says. One
+    /// that is never given again costs no more than this.
+    seen: [u64; ReadBefore::SEEN],
+    /// The ones given again, each with when it was given last.
+    kept: Vec<(u64, u64, Arc<Statement>)>,
+    times: u64,
+    /// The very texts given last, in the same way, and what those that were
+    /// given again are: taking their values out takes time too.
+    same: [(u64, Option<Box<Same>>); ReadBefore::SEEN],
+    hasher: RandomState,
+}
+
+/// A `SELECT` with the values written in it.
+struct Same {
+    sql: String,
+    statement: Arc<Statement>,
+    values: Vec<Option<DataType>>,
+}
+
+impl ReadBefore {
+    const SEEN: usize = 32;
+    const KEPT: usize = 32;
+    /// The longest text that is kept, in bytes.
+    const LONGEST: usize = 16 * 1024;
+
+    /// The `SELECT` that `sql` is, and the values written in it, if this very
+    /// text was given before. Otherwise what it hashes to, for
+    /// [`Self::note_same`].
+    pub(crate) fn same(&self, sql: &str) -> Result<(Arc<Statement>, Vec<Option<DataType>>), u64> {
+        let Ok(texts) = self.0.lock() else {
+            return Err(0);
+        };
+        let hash = texts.hasher.hash_one(sql);
+        match &texts.same[hash as usize % Self::SEEN] {
+            (of, Some(same)) if *of == hash && same.sql == sql => {
+                Ok((Arc::clone(&same.statement), same.values.clone()))
+            }
+            _ => Err(hash),
+        }
+    }
+
+    /// Takes note that `sql`, which hashes to `hash`, is `statement` with these
+    /// values, and keeps that if it was given before.
+    pub(crate) fn note_same(
+        &self,
+        hash: u64,
+        sql: &str,
+        statement: &Arc<Statement>,
+        values: &[Option<DataType>],
+    ) {
+        if let Ok(mut texts) = self.0.lock() {
+            let (seen, same) = &mut texts.same[hash as usize % Self::SEEN];
+            *same = (std::mem::replace(seen, hash) == hash).then(|| {
+                Box::new(Same {
+                    sql: sql.to_string(),
+                    statement: Arc::clone(statement),
+                    values: values.to_vec(),
+                })
+            });
+        }
+    }
+
+    /// What was given before with these values or others.
+    pub(crate) fn find(&self, given: &Written<'_>) -> Option<Arc<Statement>> {
+        let mut texts = self.0.lock().ok()?;
+        if texts.kept.is_empty() {
+            return None;
+        }
+        let hash = texts.hasher.hash_one(&*given.sql);
+        texts.times += 1;
+        let now = texts.times;
+        let (_, last, statement) = texts.kept.iter_mut().find(|(of, _, one)| {
+            *of == hash && one.sql == given.sql && one.shape.count() == given.values.len()
+        })?;
+        *last = now;
+        Some(Arc::clone(statement))
+    }
+
+    /// Takes note of what was given and is not [known](Self::find), which is
+    /// `command`, and keeps it if it was given before: in the place of the one
+    /// that was not given for the longest time if there are too many.
+    pub(crate) fn note(&self, given: &Written<'_>, command: &SQLCommand) {
+        let is_one = match command {
+            SQLCommand::SelectFrom(_) => true,
+            // One with parameters is read again each time.
+            SQLCommand::ExtendedQuery(_) => given.values.is_empty(),
+            SQLCommand::InsertInto { rows, .. } => rows.len() == 1 && !given.values.is_empty(),
+            _ => false,
+        };
+        if !is_one || given.sql.len() > Self::LONGEST {
+            return;
+        }
+        let Ok(mut texts) = self.0.lock() else {
+            return;
+        };
+        let hash = texts.hasher.hash_one(&*given.sql);
+        let seen = &mut texts.seen[hash as usize % Self::SEEN];
+        if std::mem::replace(seen, hash) != hash {
+            return;
+        }
+        let Ok(statement) = Statement::new(&given.sql) else {
+            return;
+        };
+        texts.times += 1;
+        let one = (hash, texts.times, Arc::new(statement));
+        if texts.kept.len() < Self::KEPT {
+            texts.kept.push(one);
+        } else if let Some(oldest) = texts.kept.iter_mut().min_by_key(|one| one.1) {
+            *oldest = one;
+        }
+    }
 }
 
 /// What it was read from, and not the marks of its parameters, which stand
@@ -82,7 +242,10 @@ impl fmt::Debug for Statement {
         f.debug_struct("Statement")
             .field("sql", &self.sql)
             .field("parameters", &self.parameter_count())
-            .field("read_once", &self.command.is_some())
+            .field(
+                "read_once",
+                &(self.command.is_some() || self.no_table.is_some()),
+            )
             .finish()
     }
 }
@@ -119,6 +282,21 @@ impl Statement {
     }
 
     fn new(sql: &str) -> Result<Statement, FerrousDBError> {
+        if let Some(select) = NoTable::read(sql, &[]) {
+            return Ok(Statement {
+                sql: sql.to_string(),
+                shape: Shape::default(),
+                command: None,
+                texts: Arc::default(),
+                fast_point: None,
+                direct_insert: false,
+                no_table: Some(Arc::new(Given {
+                    is_same: !select.is_volatile,
+                    rows: OnceLock::new(),
+                })),
+                plans: Arc::default(),
+            });
+        }
         let shape = shape_of(sql)?;
         let command = match parse_marked(sql, &shape) {
             Ok(command) => Some(command),
@@ -129,6 +307,11 @@ impl Statement {
                 None
             }
         };
+        Ok(Statement::of(sql, shape, command))
+    }
+
+    /// The statement `sql`, which `command` is, if it can be read once.
+    fn of(sql: &str, shape: Shape, command: Option<SQLCommand>) -> Statement {
         let mut texts = Vec::new();
         let mut fast_point = None;
         if let Some(command) = &command {
@@ -149,13 +332,51 @@ impl Statement {
             }
             _ => false,
         };
-        Ok(Statement {
+        // With values for its parameters it may be a SELECT of them, which is
+        // read again each time: that takes no longer than a copy of what was
+        // read.
+        let no_table = match shape.is_empty() {
+            true => None,
+            false => NoTable::read(sql, &vec![None; shape.count()]).map(|_| Arc::default()),
+        };
+        Statement {
             sql: sql.to_string(),
             shape,
             command: command.map(Arc::new),
             texts: texts.into(),
             fast_point,
             direct_insert,
+            no_table,
+            plans: Arc::default(),
+        }
+    }
+
+    /// The rows it gives, if it is a `SELECT` that reads no table and does not
+    /// fail: see [`NoTable`].
+    fn of_no_table(
+        &self,
+        values: &[Option<DataType>],
+    ) -> Option<Result<ResultSet, FerrousDBError>> {
+        let given = self.no_table.as_ref()?;
+        let rows = NoTable::read(&self.sql, values)?.run()?;
+        if let (Ok(rows), true) = (&rows, given.is_same) {
+            given
+                .rows
+                .get_or_init(|| are_few(rows).then(|| rows.clone()));
+        }
+        Some(rows)
+    }
+
+    /// The rows that it gave before, if it kept them. They are not copied
+    /// before they are where they go: most of the time is in that.
+    fn kept(&self, values: &[Option<DataType>]) -> Option<Result<&ResultSet, FerrousDBError>> {
+        let rows = self.no_table.as_ref()?.rows.get()?.as_ref()?;
+        if !values.is_empty() {
+            return None;
+        }
+        Some(match stop::tick() {
+            Ok(()) => Ok(rows),
+            Err(stopped) => Err(stopped.into()),
         })
     }
 
@@ -169,6 +390,19 @@ impl Statement {
         self.shape.count()
     }
 
+    /// Whether it is a query that is read once.
+    pub(crate) fn is_select(&self) -> bool {
+        matches!(
+            self.command.as_deref(),
+            Some(SQLCommand::SelectFrom(_) | SQLCommand::ExtendedQuery(_))
+        )
+    }
+
+    /// Whether it is an `INSERT` of one row that is its parameters.
+    pub(crate) fn is_insert_of_values(&self) -> bool {
+        self.direct_insert
+    }
+
     /// Runs this prepared statement on a [`Connection`] with parameter values.
     pub fn execute_on<P: Into<Param>>(
         &self,
@@ -176,6 +410,14 @@ impl Statement {
         params: impl IntoIterator<Item = P>,
     ) -> Result<Output, FerrousDBError> {
         let values = params::values_of(params)?;
+        if self.no_table.is_some() {
+            if let Some(rows) = conn.run_no_table(|| self.kept(&values)) {
+                return rows.cloned().map(Output::Rows);
+            }
+            if let Some(rows) = conn.run_no_table(|| self.of_no_table(&values)) {
+                return rows.map(Output::Rows);
+            }
+        }
         let Some(command) = &self.command else {
             return conn.run_audited(&self.sql, parse_sql_with(&self.sql, &values)?);
         };
@@ -196,10 +438,9 @@ impl Statement {
         mut values: Vec<Option<DataType>>,
     ) -> Result<Output, FerrousDBError> {
         self.shape.check(values.len())?;
-        if let (Some(spec), SQLCommand::SelectFrom(_)) = (&self.fast_point, command.as_ref()) {
-            if let Some(rs) = conn.try_fast_point_select(spec, &values)? {
-                return Ok(Output::Rows(rs));
-            }
+        if let SQLCommand::SelectFrom(select) = command.as_ref() {
+            let rows = self.select_on(conn, command, select, values);
+            return rows.map(Output::Rows);
         }
         // The rows of an INSERT are made with their values in them, and the
         // rest of the statement is not copied.
@@ -237,6 +478,15 @@ impl Statement {
         conn.run_command(command)
     }
 
+    /// What `command`, which is its own, finds of it while it runs.
+    fn running(&self, command: &SQLCommand, values: Vec<Option<DataType>>) -> Running {
+        let texts = Arc::clone(&self.texts);
+        match command {
+            SQLCommand::SelectFrom(select) => Running::select(texts, values, select, &self.plans),
+            _ => Running::with(texts, values),
+        }
+    }
+
     /// Runs this prepared `SELECT` / `EXPLAIN QUERY PLAN` statement on a
     /// read-only [`Connection`].
     pub fn query_on<P: Into<Param>>(
@@ -245,16 +495,46 @@ impl Statement {
         params: impl IntoIterator<Item = P>,
     ) -> Result<ResultSet, FerrousDBError> {
         let values = params::values_of(params)?;
+        if self.no_table.is_some() {
+            if let Some(rows) = conn.run_no_table(|| self.kept(&values)) {
+                return rows.cloned();
+            }
+            if let Some(rows) = conn.run_no_table(|| self.of_no_table(&values)) {
+                return rows;
+            }
+        }
         let Some(command) = &self.command else {
             return conn.query_with(&self.sql, values);
         };
         self.shape.check(values.len())?;
-        if let Some(spec) = &self.fast_point {
-            if let Some(rs) = conn.try_fast_point_select(spec, &values)? {
-                return Ok(rs);
+        match command.as_ref() {
+            SQLCommand::SelectFrom(select) => self.select_on(conn, command, select, values),
+            _ => {
+                let _running = self.running(command, values);
+                conn.run_query_command_ref(command)
             }
         }
-        let _running = Running::with(Arc::clone(&self.texts), values);
+    }
+
+    /// Runs it, when `select` is what it is.
+    fn select_on(
+        &self,
+        conn: &Connection,
+        command: &SQLCommand,
+        select: &Select,
+        values: Vec<Option<DataType>>,
+    ) -> Result<ResultSet, FerrousDBError> {
+        let fast_point = self.fast_point.as_ref();
+        if !conn.in_transaction() {
+            let running = |values| self.running(command, values);
+            return conn.run_kept_select(select, &self.plans, fast_point, values, running);
+        }
+        if let Some(spec) = fast_point {
+            if let Some(rows) = conn.try_fast_point_select(spec, &values)? {
+                return Ok(rows);
+            }
+        }
+        let _running = self.running(command, values);
         conn.run_query_command_ref(command)
     }
 
@@ -266,6 +546,14 @@ impl Statement {
         params: impl IntoIterator<Item = P>,
     ) -> Result<Output, FerrousDBError> {
         let values = params::values_of(params)?;
+        if !db.logs() {
+            if let Some(rows) = self.kept(&values) {
+                return rows.cloned().map(Output::Rows);
+            }
+            if let Some(rows) = self.of_no_table(&values) {
+                return rows.map(Output::Rows);
+            }
+        }
         let Some(command) = &self.command else {
             return db.run(parse_sql_with(&self.sql, &values)?);
         };
@@ -289,6 +577,12 @@ impl Statement {
         params: impl IntoIterator<Item = P>,
     ) -> Result<ResultSet, FerrousDBError> {
         let values = params::values_of(params)?;
+        if let Some(rows) = self.kept(&values) {
+            return rows.cloned();
+        }
+        if let Some(rows) = self.of_no_table(&values) {
+            return rows;
+        }
         let Some(command) = &self.command else {
             return db.query_with(&self.sql, values);
         };

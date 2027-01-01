@@ -334,8 +334,14 @@ impl<'a> From<&'a StorageValue> for ValueRef<'a> {
 /// Encodes one key component in ascending order into `out`, then bitwise-inverts
 /// those bytes when `descending` is true.
 pub fn encode_key_part(out: &mut Vec<u8>, value: &StorageValue, descending: bool) {
+    encode_lent_key_part(out, value.into(), descending);
+}
+
+/// As [`encode_key_part`], of a value that is only lent.
+#[inline]
+pub fn encode_lent_key_part(out: &mut Vec<u8>, value: ValueRef<'_>, descending: bool) {
     let start = out.len();
-    encode_ascending(out, value.into());
+    encode_ascending(out, value);
     if descending {
         for b in &mut out[start..] {
             *b = !*b;
@@ -402,6 +408,27 @@ pub fn encode_index_entry(parts: &[(&StorageValue, bool)], row_id: RowId) -> Vec
     }
     out.extend_from_slice(&encode_ordered_i64(row_id));
     out
+}
+
+/// Reads back a part of an index key that is a whole number, or `None` inside
+/// for NULL, and the rest of the key after it. There is nothing if it is
+/// anything else.
+#[inline]
+pub fn decode_key_number(key: &[u8], descending: bool) -> Option<(Option<i64>, &[u8])> {
+    let inverted = if descending { 0xFF } else { 0 };
+    let (tag, rest) = key.split_first()?;
+    match tag ^ inverted {
+        KEY_NULL => Some((None, rest)),
+        KEY_INT => {
+            let (number, rest) = rest.split_first_chunk::<8>()?;
+            let number = match descending {
+                true => number.map(|byte| !byte),
+                false => *number,
+            };
+            Some((Some(decode_ordered_i64(number)), rest))
+        }
+        _ => None,
+    }
 }
 
 /// Extracts the trailing `RowId` from a full index entry key.
@@ -536,6 +563,38 @@ pub fn encode_index_prefix_raw(parts: &[(&StorageValue, bool)]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whole_number_is_read_back_from_a_key_with_the_rest_of_it() {
+        let numbers = [i64::MIN, -300, -1, 0, 1, 77, i64::MAX];
+        for descending in [false, true] {
+            let values = numbers.map(StorageValue::Integer).into_iter();
+            for value in values.chain([StorageValue::Null]) {
+                let mut key = Vec::new();
+                encode_key_part(&mut key, &value, descending);
+                key.extend_from_slice(b"rest");
+                let (number, rest) = decode_key_number(&key, descending).unwrap();
+                let expected = match value {
+                    StorageValue::Integer(number) => Some(number),
+                    _ => None,
+                };
+                assert_eq!((number, rest), (expected, b"rest".as_slice()));
+                assert!(decode_key_number(&[], descending).is_none());
+            }
+            for value in [
+                StorageValue::Text("1".to_string()),
+                StorageValue::Real(1.0),
+                StorageValue::Boolean(true),
+            ] {
+                let mut key = Vec::new();
+                encode_key_part(&mut key, &value, descending);
+                assert!(decode_key_number(&key, descending).is_none(), "{value:?}");
+            }
+            let mut key = Vec::new();
+            encode_key_part(&mut key, &StorageValue::Integer(5), descending);
+            assert!(decode_key_number(&key[..key.len() - 1], descending).is_none());
+        }
+    }
 
     #[test]
     fn record_roundtrip_all_types() {

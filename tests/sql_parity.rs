@@ -270,7 +270,7 @@ fn pragmas_sqlite_schema_vacuum_and_correlated_subqueries() {
         ]
     );
 
-    // Paged Hash Join & Streaming Group By plans selected automatically!
+    // A join that is read from the pages, selected automatically!
     conn.execute("CREATE TABLE dept (grp TEXT PRIMARY KEY, label TEXT)")
         .unwrap();
     conn.execute("INSERT INTO dept VALUES ('a', 'Alpha'), ('b', 'Beta')")
@@ -279,10 +279,7 @@ fn pragmas_sqlite_schema_vacuum_and_correlated_subqueries() {
         .plan_select("SELECT d.label, COUNT(*), SUM(t.n) FROM t JOIN dept AS d ON d.grp = t.grp GROUP BY d.label")
         .unwrap();
     assert!(
-        matches!(
-            jplan,
-            PhysicalPlan::PagedHashJoin { .. } | PhysicalPlan::PagedIndexNestedLoopJoin { .. }
-        ),
+        matches!(jplan, PhysicalPlan::PagedJoin { .. }),
         "expected paged join plan, got {jplan:?}"
     );
     let jres = conn

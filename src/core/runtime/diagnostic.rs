@@ -665,10 +665,9 @@ fn hint_for_parse(detail: &str, sql: Option<&str>) -> Option<String> {
             "Standalone VALUES queries are not supported; write SELECT 1, 'a' UNION ALL SELECT 2, 'b' instead.".to_string(),
         );
     }
-    if detail.contains("more than one table in FROM without JOIN") {
+    if detail.contains("parentheses in FROM") {
         return Some(
-            "Replace comma-separated tables in FROM with explicit JOIN ... ON ... or CROSS JOIN."
-                .to_string(),
+            "Joins are read from left to right: write the tables in parentheses first in FROM and without a name, or make them a subquery: FROM a LEFT JOIN (SELECT b.x, c.y FROM b JOIN c ON ...) AS d ON ...".to_string(),
         );
     }
     if detail.contains("USING in JOIN") {

@@ -285,6 +285,8 @@ struct WalIndex {
     page_frames: PageFrames,
     /// Active concurrent readers: `(reader_id, max_frame)`.
     active_readers: Vec<(u64, u32)>,
+    /// How many readers there were.
+    readers: u64,
 }
 
 /// Snapshot held by an active reader. Drops its read mark automatically.
@@ -360,7 +362,6 @@ pub struct Wal<V: Vfs> {
     sync_mode: SyncMode,
     read_only: bool,
     index: RwLock<WalIndex>,
-    next_reader_id: AtomicU64,
     /// Whether the directory is known to have the file, so that it is not
     /// synced again each time the log starts over.
     dir_synced: AtomicBool,
@@ -600,8 +601,8 @@ impl<V: Vfs> Wal<V> {
                 synced_frame: 0,
                 page_frames: PageFrames::default(),
                 active_readers: Vec::with_capacity(8),
+                readers: 0,
             }),
-            next_reader_id: AtomicU64::new(1),
             dir_synced: AtomicBool::new(false),
             grew: AtomicBool::new(false),
             has_room: AtomicBool::new(false),
@@ -650,7 +651,9 @@ impl<V: Vfs> Wal<V> {
     pub fn refresh_if_changed(&self) -> Result<bool> {
         // In read-only mode, the WAL file may not have existed at open() time
         // and could be created later by another writer process.
-        if self.file.read().unwrap().is_none() {
+        let guard = self.file.read().unwrap();
+        let Some(file) = guard.as_ref() else {
+            drop(guard);
             if self.read_only && self.vfs.exists(&self.wal_path) {
                 if let Ok(opened) = self.vfs.open(&self.wal_path, OpenFlags::READ_ONLY) {
                     if let Some(locked) = self.presence_on(&opened) {
@@ -662,25 +665,20 @@ impl<V: Vfs> Wal<V> {
                 }
             }
             return Ok(false);
-        }
-        let as_known = {
-            let guard = self.file.read().unwrap();
-            let Some(file) = guard.as_ref() else {
-                return Ok(false);
-            };
-            match self.is_as_known(file) {
-                Ok(as_known) => as_known,
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::InvalidData
-                        || err.kind() == std::io::ErrorKind::UnexpectedEof =>
-                {
-                    drop(guard);
-                    self.recover()?;
-                    return Ok(true);
-                }
-                Err(err) => return Err(err.into()),
-            }
         };
+        let as_known = match self.is_as_known(file) {
+            Ok(as_known) => as_known,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::InvalidData
+                    || err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                drop(guard);
+                self.recover()?;
+                return Ok(true);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        drop(guard);
         if as_known {
             return Ok(false);
         }
@@ -940,8 +938,9 @@ impl<V: Vfs> Wal<V> {
     /// Acquires a point-in-time read snapshot. Does not block writers or other
     /// readers.
     pub fn begin_read(self: &Arc<Self>) -> ReadSnapshot<V> {
-        let reader_id = self.next_reader_id.fetch_add(1, Ordering::Relaxed);
         let mut idx = self.index.write().unwrap();
+        idx.readers += 1;
+        let reader_id = idx.readers;
         let max_frame = idx.committed_frame;
         let generation = idx.generation;
         let db_pages = idx.committed_db_pages;

@@ -331,6 +331,14 @@ impl Index {
         self.rows
     }
 
+    /// How many values its rows have.
+    pub(crate) fn distinct(&self) -> usize {
+        match &self.entries {
+            Entries::One(entries) => entries.len(),
+            Entries::Several(entries) => entries.len(),
+        }
+    }
+
     /// Name of the table the index belongs to.
     pub fn table_name(&self) -> &str {
         &self.table_name

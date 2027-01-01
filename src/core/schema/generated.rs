@@ -48,7 +48,7 @@ impl<'a> Record<'a> for Values<'a> {
         match slot {
             Slot::Column(position) => self.0.get(position)?.as_ref().map(Cow::Borrowed),
             // No expression is about the id, which the row does not have yet.
-            Slot::RowId => None,
+            Slot::RowId | Slot::Given(_) => None,
         }
     }
 }
@@ -168,7 +168,7 @@ impl Computed {
                 }
                 Some(Slot::Column(at)) => Ok(at),
                 // The id of a row is not one of its values.
-                Some(Slot::RowId) | None => Err(named.not_found()),
+                Some(Slot::RowId | Slot::Given(_)) | None => Err(named.not_found()),
             };
             match found {
                 Ok(at) => from.push(at),

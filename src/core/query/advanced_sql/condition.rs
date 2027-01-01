@@ -7,7 +7,7 @@
 //! reads the row only as what a column of its own is equal to. Another that
 //! reads the row is run as it is in the `WHERE` of a `SELECT` of the same table.
 
-use std::{collections::HashSet, mem};
+use std::{collections::HashMap, mem};
 
 use sqlparser::{
     ast::{self, Expr, ObjectName, Query, SetExpr, TableAlias, TableFactor, TableWithJoins, Value},
@@ -26,6 +26,7 @@ use crate::core::{
     parser::limits::{parse_within_limits, parser_error},
     row::{DataType, Row},
     table::{ColumnSchema, Table},
+    view::View,
 };
 
 /// The rows of a table that a `WHERE` with subqueries is true for.
@@ -58,18 +59,16 @@ pub(crate) fn choose(db: &FerrousDB, table: &Table, text: &str) -> Result<Chosen
     on_a_deep_stack(text, || choose_among(Tables::lent(db), table, text))
 }
 
-/// As [`choose`], in a database that is kept in pages, of which `schema`,
-/// `stored` and `names` are what [`super::execute_advanced_sql_stored`] takes.
-/// The table is one of `names`.
+/// As [`choose`], in a database that is kept in pages, of which `views` and
+/// `stored` are what [`super::execute_advanced_sql_stored`] takes.
 pub(crate) fn choose_stored(
-    schema: FerrousDB,
+    views: HashMap<String, View>,
     stored: &dyn Stored,
-    names: HashSet<String>,
     table: &Table,
     text: &str,
 ) -> Result<Chosen, FerrousDBError> {
     on_a_deep_stack(text, move || {
-        choose_among(Tables::stored(schema, stored, names), table, text)
+        choose_among(Tables::stored(views, stored), table, text)
     })
 }
 

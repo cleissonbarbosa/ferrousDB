@@ -444,9 +444,10 @@ fn from(relations: &[String], rng: &mut Rng) -> (String, Vec<&'static str>) {
             text = format!("FROM {relation} {name}");
             continue;
         }
-        let kind = ["JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "CROSS JOIN"][rng.below(5)];
+        const KINDS: [&str; 6] = ["JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "CROSS JOIN", ","];
+        let kind = rng.pick(&KINDS);
         text += &format!(" {kind} {relation} {name}");
-        if kind == "CROSS JOIN" {
+        if ["CROSS JOIN", ","].contains(&kind) {
             continue;
         }
         let mut on = rng.pick(&BOTH);

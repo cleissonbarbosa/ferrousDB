@@ -21,7 +21,9 @@ pub enum Refusal {
     /// REAL cannot hold exactly. SQLite rounds.
     CastRounds,
     /// `docs/sql.md`, Expressions: an INTEGER that does not fit 64 bits is an
-    /// error. SQLite gives a REAL.
+    /// error. SQLite gives a REAL. A `SUM` of integers that does not fit is an
+    /// error in both, but SQLite does not see it in a view whose groups it
+    /// leaves out first.
     IntegerOverflow,
 }
 
@@ -35,6 +37,14 @@ impl Refusal {
     /// The deliberate refusal that FerrousDB's message `message` is, if it is
     /// one.
     pub fn of(message: &str) -> Option<Refusal> {
+        if let Some((sum, total)) = message
+            .strip_prefix("Parse error: SUM(")
+            .and_then(|sum| sum.split_once(") does not fit an INTEGER: "))
+        {
+            let fits = total.parse::<i128>().map(i64::try_from);
+            return (!sum.is_empty() && matches!(fits, Ok(Err(_))))
+                .then_some(Refusal::IntegerOverflow);
+        }
         let error = evaluation(message)?;
         if let Some(read) = error
             .strip_suffix(" cannot be read as INTEGER")
@@ -192,6 +202,10 @@ mod tests {
                 Refusal::IntegerOverflow,
             ),
             (
+                "Parse error: SUM(c1) does not fit an INTEGER: -18446744073709551614",
+                Refusal::IntegerOverflow,
+            ),
+            (
                 "Evaluation error: Index 'i4' has no place for a row: -(-9223372036854775808) \
                  does not fit an INTEGER",
                 Refusal::IntegerOverflow,
@@ -213,6 +227,8 @@ mod tests {
             "Parse error: Unknown function round",
             "Evaluation error: x cannot be read as INTEGER",
             "Evaluation error: unrelated text does not fit an INTEGER",
+            "Parse error: SUM(c1) does not fit an INTEGER: 12",
+            "Parse error: Type mismatch for column 'SUM(c1)'",
         ] {
             assert_eq!(Refusal::of(message), None, "{message}");
         }

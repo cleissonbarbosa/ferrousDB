@@ -455,7 +455,7 @@ mod tests {
             "INSERT INTO parents VALUES (1, 1, 'x') ON CONFLICT (id) DO UPDATE SET t = 'again'",
             "UPDATE parents SET n = n + 1",
             "UPDATE parents SET t = 'x' WHERE id IN (SELECT parent FROM children) RETURNING id",
-            "UPDATE parents SET n = c.id + 500 FROM children c WHERE c.parent = parents.id AND c.id < 6",
+            "UPDATE parents SET n = c.id + 500 FROM children c WHERE c.parent = parents.id AND c.id < 11",
             "DELETE FROM parents WHERE id < 5",
             "DELETE FROM parents",
             "CREATE TABLE copied AS SELECT p.id, c.v FROM parents p JOIN children c ON c.parent = p.id",
@@ -476,6 +476,10 @@ mod tests {
         // It lets all the pages of the table go in one step.
         for in_transaction in [false, true] {
             assert!(stop_everywhere("DROP TABLE docs", in_transaction) > 0);
+            // And this one looks as it reads a page, which the table has one of.
+            let copied = "CREATE TABLE copied AS SELECT id, n * 2 AS twice, t || '!' AS told \
+                          FROM parents WHERE n % 20 = 0";
+            assert!(stop_everywhere(copied, in_transaction) > 0);
         }
     }
 

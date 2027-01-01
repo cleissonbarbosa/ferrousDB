@@ -105,6 +105,27 @@ INSERT INTO scratch VALUES (1);
 
 CREATE TABLE copied AS SELECT * FROM src;
 SELECT * FROM copied;
+CREATE TABLE shown AS SELECT a * 2 AS twice, b || '!' AS said FROM src WHERE a > 1;
+SELECT * FROM shown;
+CREATE TABLE counted AS SELECT b, COUNT(*) AS n, AVG(a) AS mean FROM src GROUP BY b;
+SELECT * FROM counted;
+CREATE TABLE IF NOT EXISTS copied AS SELECT 1 AS other;
+SELECT * FROM copied;
+-- SQLite refuses it.
+CREATE TABLE copied AS SELECT 1 AS other;
+
+-- # CREATE TABLE AS SELECT of no rows
+
+CREATE TABLE numbers (a INTEGER, r REAL, s TEXT, b BLOB);
+CREATE TABLE made AS SELECT * FROM numbers;
+INSERT INTO made VALUES (1, 2.5, 'x', X'00');
+SELECT a, r, s, b, typeof(a), typeof(r) FROM made;
+CREATE TABLE computed AS SELECT a + 1 AS n, r * 2 AS m, s || 'x' AS t FROM numbers;
+INSERT INTO computed VALUES (1, 2.5, 'x');
+SELECT * FROM computed;
+CREATE TABLE both_numbers AS SELECT a AS n FROM numbers UNION ALL SELECT a + 1 FROM numbers;
+INSERT INTO both_numbers VALUES (7);
+SELECT n + 1 FROM both_numbers;
 
 -- # DROP TABLE
 

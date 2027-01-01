@@ -5,15 +5,10 @@
 //! index-only range counts, composite/single-column index scans, indexed
 //! `ORDER BY ... LIMIT`, unindexed Top-N heap scans, and streaming filter+limit.
 
-use std::{
-    borrow::Cow,
-    cmp::Ordering,
-    collections::{BinaryHeap, HashMap},
-};
+use std::{borrow::Cow, cmp::Ordering, collections::BinaryHeap};
 
 use ferrous_storage::{
-    decode_index_entry_rowid, encode_index_prefix_high, encode_index_prefix_low, IndexBTree,
-    IndexScan, PageId, PageReader, RowId, TableBTree,
+    decode_index_entry_rowid, IndexBTree, PageId, PageReader, RowId, TableBTree,
 };
 
 use crate::core::{
@@ -22,12 +17,13 @@ use crate::core::{
     generated::Generated,
     join::{Source, Sources},
     paged::{
-        decode_table_row_with_gen, index_scan_raw_range, table_get_row, table_get_row_into,
-        table_scan_lent, to_storage_value, CatalogState, TableMeta,
+        decode_table_row_with_gen, index_scan_raw_range, table_get_row, table_scan_lent,
+        CatalogState, TableMeta,
     },
-    planner::PhysicalPlan,
+    paged_join::{self, JoinPlan},
+    planner::{IndexKeyRange, PhysicalPlan, PlanCost},
     query::{Prepared, ResultSet, Select, Sink},
-    row::{keep, DataType, Row},
+    row::{DataType, Row},
     stop,
 };
 
@@ -197,15 +193,15 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
 
         PhysicalPlan::IndexOnlyRangeCount {
             output_column,
-            range,
+            ranges,
             ..
         } => {
-            let count = IndexBTree::count_range(
-                reader,
-                range.root_page,
-                range.low.as_deref(),
-                range.high.as_deref(),
-            )?;
+            let mut count = 0;
+            for range in ranges {
+                stop::tick()?;
+                let (low, high) = (range.low.as_deref(), range.high.as_deref());
+                count += IndexBTree::count_range(reader, range.root_page, low, high)?;
+            }
             Ok(Some(ResultSet {
                 columns: vec![output_column.clone()],
                 rows: vec![vec![Some(DataType::Integer(count as i64))]],
@@ -218,9 +214,16 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
             ranges,
             ..
         } => {
+            // What is asked of them is read and nothing else, if nothing of it
+            // may fail.
+            if let Some(plan) = JoinPlan::by_ranges(catalog, select, ranges) {
+                if let Some(rows) = paged_join::run(reader, catalog, &plan)? {
+                    return Ok(Some(rows));
+                }
+            }
             let tmeta = &catalog.tables[table];
             let mut rids: Vec<RowId> = Vec::new();
-            for range in ranges {
+            for (read, range) in (1..).zip(ranges) {
                 let mut part = index_scan_raw_range(
                     reader,
                     range.root_page,
@@ -230,6 +233,24 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
                     usize::MAX,
                 )?;
                 rids.append(&mut part);
+                if IndexKeyRange::finds_too_many(ranges, read, rids.len(), tmeta.row_count) {
+                    let scan = PhysicalPlan::StreamingTableScan {
+                        table: table.clone(),
+                        qualifier: qualifier.clone(),
+                        grouped: false,
+                        cost: PlanCost::table_scan(tmeta.row_count),
+                    };
+                    let sources = Sources::new(vec![Source {
+                        qualifier: qualifier.clone(),
+                        table: Cow::Borrowed(tmeta.shell()),
+                        indexes: Vec::new(),
+                        rows_known: true,
+                    }]);
+                    let filter = select.condition.as_ref();
+                    let filter = filter.map(|sql| Condition::parse(&sources, sql));
+                    let filter = filter.transpose()?;
+                    return execute_physical_plan(reader, catalog, &scan, select, filter);
+                }
             }
             rids.sort_unstable();
             rids.dedup();
@@ -276,18 +297,26 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
             ..
         } => {
             let tmeta = &catalog.tables[table];
-            let scan = TableScanStream::new(reader, tmeta)?;
-            let rows = if let Some(sql) = filter_sql {
-                let cond = Condition::parse(&tmeta.empty_table(), sql)?;
-                collect_top_n(
-                    FilterStream::new(scan, cond),
-                    *order_col,
-                    *ascending,
-                    *nulls_first,
-                    *needed,
-                )?
+            let filter = filter_sql
+                .as_ref()
+                .map(|sql| Condition::parse(&tmeta.empty_table(), sql))
+                .transpose()?;
+            let order = FirstBy {
+                column: *order_col,
+                ascending: *ascending,
+                nulls_first: *nulls_first,
+            };
+            let rows = if tmeta.has_virtual() {
+                let mut scan = TableScanStream::new(reader, tmeta)?;
+                let mut first = TopN::new(order, *needed);
+                while let Some(row) = scan.next_row()? {
+                    if filter.as_ref().map_or(Ok(true), |one| one.matches(&row))? {
+                        first.offer(row);
+                    }
+                }
+                first.in_order()
             } else {
-                collect_top_n(scan, *order_col, *ascending, *nulls_first, *needed)?
+                stored_top_n(reader, tmeta, order, *needed, filter.as_ref())?
             };
             let mut mini = tmeta.empty_table();
             mini.rows = rows;
@@ -404,207 +433,7 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
             Ok(Some(prepared.run_lent(rows)?))
         }
 
-        PhysicalPlan::PagedHashJoin {
-            left_table,
-            left_qualifier,
-            right_table,
-            right_qualifier,
-            left_col,
-            right_col,
-            is_left_join,
-            ..
-        } => {
-            let left_meta = &catalog.tables[left_table];
-            let right_meta = &catalog.tables[right_table];
-            let sources = Sources::new(vec![
-                Source {
-                    qualifier: left_qualifier.clone(),
-                    table: Cow::Borrowed(left_meta.shell()),
-                    indexes: Vec::new(),
-                    rows_known: true,
-                },
-                Source {
-                    qualifier: right_qualifier.clone(),
-                    table: Cow::Borrowed(right_meta.shell()),
-                    indexes: Vec::new(),
-                    rows_known: true,
-                },
-            ]);
-            let prepared = Prepared::new(select, &sources)?;
-            let left_width = left_meta.schema.len();
-            let right_width = right_meta.schema.len();
-            // The columns that are read of each side, and those they are
-            // joined by.
-            let mut wanted = prepared.columns_wanted(left_width + right_width);
-            let mut right_wanted = wanted.split_off(left_width);
-            for (wanted, joined) in [(&mut wanted, left_col), (&mut right_wanted, right_col)] {
-                if let Some(wanted) = wanted.get_mut(*joined) {
-                    *wanted = true;
-                }
-            }
-            let (wanted, right_wanted) = (until_last(wanted), until_last(right_wanted));
-
-            // Build hash table on the inner (right) table by streaming pages once.
-            let mut build: HashMap<DataType, Vec<Vec<Option<DataType>>>> = HashMap::new();
-            table_scan_lent(
-                reader,
-                right_meta,
-                Some(&right_wanted),
-                None,
-                &mut |right| {
-                    if let Some(Some(key)) = right.values.get(*right_col) {
-                        match build.get_mut(key) {
-                            Some(rows) => rows.push(right.values.clone()),
-                            None => {
-                                build.insert(key.clone(), vec![right.values.clone()]);
-                            }
-                        }
-                    }
-                    Ok(true)
-                },
-            )?;
-
-            // The row of both sides, which is the same one for every pair.
-            let mut both = Row {
-                id: 0,
-                values: vec![None; left_width + right_width],
-            };
-            let rs = prepared.run_lent(|sink| {
-                table_scan_lent(reader, left_meta, Some(&wanted), None, &mut |left| {
-                    let key = left.values.get(*left_col).and_then(Option::as_ref);
-                    let hits = key.and_then(|key| build.get(key));
-                    if hits.is_none() && !*is_left_join {
-                        return Ok(true);
-                    }
-                    let (left_values, right_values) = both.values.split_at_mut(left_width);
-                    for (held, value) in left_values.iter_mut().zip(&left.values) {
-                        keep(held, value.as_ref());
-                    }
-                    let Some(hits) = hits else {
-                        right_values.fill(None);
-                        return sink(&both);
-                    };
-                    for hit in hits {
-                        stop::tick()?;
-                        let right_values = &mut both.values[left_width..];
-                        for (held, value) in right_values.iter_mut().zip(hit) {
-                            keep(held, value.as_ref());
-                        }
-                        if !sink(&both)? {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
-                })
-            })?;
-            Ok(Some(rs))
-        }
-
-        PhysicalPlan::PagedIndexNestedLoopJoin {
-            left_table,
-            left_qualifier,
-            right_table,
-            right_qualifier,
-            left_col,
-            right_index_root,
-            right_index_desc,
-            is_left_join,
-            ..
-        } => {
-            let left_meta = &catalog.tables[left_table];
-            let right_meta = &catalog.tables[right_table];
-            let sources = Sources::new(vec![
-                Source {
-                    qualifier: left_qualifier.clone(),
-                    table: Cow::Borrowed(left_meta.shell()),
-                    indexes: Vec::new(),
-                    rows_known: true,
-                },
-                Source {
-                    qualifier: right_qualifier.clone(),
-                    table: Cow::Borrowed(right_meta.shell()),
-                    indexes: Vec::new(),
-                    rows_known: true,
-                },
-            ]);
-            let prepared = Prepared::new(select, &sources)?;
-            let left_width = left_meta.schema.len();
-            let right_width = right_meta.schema.len();
-            let mut wanted = prepared.columns_wanted(left_width + right_width);
-            let right_wanted = until_last(wanted.split_off(left_width));
-            if let Some(wanted) = wanted.get_mut(*left_col) {
-                *wanted = true;
-            }
-            let wanted = until_last(wanted);
-            let right_gen = if right_meta.has_virtual() {
-                Some(Generated::virtual_of(right_meta.shell())?)
-            } else {
-                None
-            };
-
-            // The row of both sides, which is the same one for every pair, and
-            // the one of the right side that is copied into it.
-            let mut both = Row {
-                id: 0,
-                values: vec![None; left_width + right_width],
-            };
-            let mut right = Row {
-                id: 0,
-                values: Vec::with_capacity(right_width),
-            };
-            let mut rids: Vec<RowId> = Vec::new();
-            let rs = prepared.run_lent(|sink| {
-                table_scan_lent(reader, left_meta, Some(&wanted), None, &mut |left| {
-                    rids.clear();
-                    if let Some(Some(key)) = left.values.get(*left_col) {
-                        let sv = to_storage_value(Some(key));
-                        let lo = encode_index_prefix_low(&[(&sv, *right_index_desc)]);
-                        let hi = encode_index_prefix_high(&[(&sv, *right_index_desc)]);
-                        let mut keys = IndexScan::new(reader, *right_index_root, Some(&lo))?;
-                        while let Some(key) = keys.next()? {
-                            if key > hi.as_slice() {
-                                break;
-                            }
-                            rids.push(decode_index_entry_rowid(key)?);
-                        }
-                        rids.sort_unstable();
-                        rids.dedup();
-                    }
-                    if rids.is_empty() && !*is_left_join {
-                        return Ok(true);
-                    }
-                    for (held, value) in both.values.iter_mut().zip(&left.values) {
-                        keep(held, value.as_ref());
-                    }
-                    for rid in &rids {
-                        let read = table_get_row_into(
-                            reader,
-                            right_meta,
-                            *rid,
-                            Some(&right_wanted),
-                            right_gen.as_ref(),
-                            &mut right,
-                        )?;
-                        if !read {
-                            continue;
-                        }
-                        let right_values = &mut both.values[left_width..];
-                        for (held, value) in right_values.iter_mut().zip(&right.values) {
-                            keep(held, value.as_ref());
-                        }
-                        if !sink(&both)? {
-                            return Ok(false);
-                        }
-                    }
-                    if !rids.is_empty() {
-                        return Ok(true);
-                    }
-                    both.values[left_width..].fill(None);
-                    sink(&both)
-                })
-            })?;
-            Ok(Some(rs))
-        }
+        PhysicalPlan::PagedJoin { plan } => paged_join::run(reader, catalog, plan),
 
         PhysicalPlan::FullTextIndexScan {
             table,
@@ -714,49 +543,66 @@ fn finish_single_table(
     prepared.run(sources)
 }
 
-/// Entry stored inside the bounded Top-N max-heap (evicts the *worst* element
-/// whenever `heap.len() > k`, preserving exact SQL ordering & `row_id` tie-break).
-struct HeapItem {
-    key: Option<DataType>,
-    row: Row,
+/// The column that rows are sorted by, and which way.
+#[derive(Clone, Copy)]
+struct FirstBy {
+    column: usize,
     ascending: bool,
     nulls_first: bool,
 }
 
+impl FirstBy {
+    /// How a value compares with one that is kept, in the order asked for.
+    fn compare(self, left: Option<&DataType>, right: Option<&DataType>) -> Ordering {
+        match (left, right) {
+            (Some(left), Some(right)) => self.directed(left.cmp(right)),
+            _ => self.with_null(left.is_none(), right.is_none()),
+        }
+    }
+
+    fn directed(self, ordering: Ordering) -> Ordering {
+        match self.ascending {
+            true => ordering,
+            false => ordering.reverse(),
+        }
+    }
+
+    /// The same when one of the two at least is NULL.
+    fn with_null(self, left: bool, right: bool) -> Ordering {
+        match self.nulls_first {
+            true => right.cmp(&left),
+            false => left.cmp(&right),
+        }
+    }
+
+    /// The same for the value that is in a stored record, which is not copied
+    /// from it. There is none when it cannot be read.
+    fn compare_stored(self, record: &[u8], right: Option<&DataType>) -> Option<Ordering> {
+        let mut stored = StoredFields::new(record)?;
+        if let Some(DataType::Text(right)) = right {
+            if let Some(left) = stored.text_at(self.column)? {
+                return Some(self.directed(left.cmp(right.as_bytes())));
+            }
+        }
+        Some(self.compare(stored.value_at(self.column)?.as_ref(), right))
+    }
+}
+
+/// A row that is one of the first so far.
+struct HeapItem {
+    row: Row,
+    order: FirstBy,
+}
+
 impl HeapItem {
-    fn cmp_sql(&self, other: &Self) -> Ordering {
-        let ord = match (&self.key, &other.key) {
-            (None, None) => Ordering::Equal,
-            (None, Some(_)) => {
-                if self.nulls_first {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
-            }
-            (Some(_), None) => {
-                if self.nulls_first {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                }
-            }
-            (Some(a), Some(b)) => {
-                let base = a.cmp(b);
-                if self.ascending {
-                    base
-                } else {
-                    base.reverse()
-                }
-            }
-        };
-        ord.then_with(|| self.row.id.cmp(&other.row.id))
+    fn key(&self) -> Option<&DataType> {
+        self.row.values.get(self.order.column)?.as_ref()
     }
 }
 
 impl PartialEq for HeapItem {
     fn eq(&self, other: &Self) -> bool {
-        self.cmp_sql(other) == Ordering::Equal
+        self.cmp(other) == Ordering::Equal
     }
 }
 impl Eq for HeapItem {}
@@ -766,40 +612,82 @@ impl PartialOrd for HeapItem {
     }
 }
 impl Ord for HeapItem {
+    /// A `BinaryHeap` has its largest on top: the last in the order asked for.
     fn cmp(&self, other: &Self) -> Ordering {
-        // BinaryHeap is a max-heap: the *worst* (largest in SQL order) sits at the top.
-        self.cmp_sql(other)
+        let ordering = self.order.compare(self.key(), other.key());
+        ordering.then_with(|| self.row.id.cmp(&other.row.id))
     }
 }
 
-fn collect_top_n<S: RowStream>(
-    mut stream: S,
-    order_col: usize,
-    ascending: bool,
-    nulls_first: bool,
-    k: usize,
-) -> Result<Vec<Row>, FerrousDBError> {
-    if k == 0 {
-        return Ok(Vec::new());
-    }
-    let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(k.saturating_add(1));
-    while let Some(row) = stream.next_row()? {
-        let key = row.values.get(order_col).cloned().flatten();
-        let item = HeapItem {
-            key,
-            row,
-            ascending,
-            nulls_first,
-        };
-        if heap.len() < k {
-            heap.push(item);
-        } else if let Some(worst) = heap.peek() {
-            if item.cmp_sql(worst) == Ordering::Less {
-                heap.pop();
-                heap.push(item);
-            }
+/// The first rows in an order, of those it is offered in the order of their
+/// ids.
+struct TopN {
+    order: FirstBy,
+    most: usize,
+    heap: BinaryHeap<HeapItem>,
+}
+
+impl TopN {
+    fn new(order: FirstBy, most: usize) -> Self {
+        Self {
+            order,
+            most,
+            heap: BinaryHeap::with_capacity(most.saturating_add(1)),
         }
     }
-    let mut sorted = heap.into_sorted_vec();
-    Ok(sorted.drain(..).map(|it| it.row).collect())
+
+    /// The last of those kept, once there are as many as are wanted: a row
+    /// that does not come before it is not one of the first.
+    fn last(&self) -> Option<&HeapItem> {
+        self.heap.peek().filter(|_| self.heap.len() >= self.most)
+    }
+
+    fn offer(&mut self, row: Row) {
+        let item = HeapItem {
+            row,
+            order: self.order,
+        };
+        if self.last().is_some_and(|last| item >= *last) {
+            return;
+        }
+        self.heap.push(item);
+        if self.heap.len() > self.most {
+            self.heap.pop();
+        }
+    }
+
+    fn in_order(self) -> Vec<Row> {
+        let sorted = self.heap.into_sorted_vec();
+        sorted.into_iter().map(|item| item.row).collect()
+    }
+}
+
+/// The first rows of a table without `VIRTUAL` columns. What a row is sorted
+/// by is looked at where it is stored, and only one that may be of the first is
+/// read. `filter` never fails, so it is not asked of the others.
+fn stored_top_n<R: PageReader>(
+    reader: &R,
+    meta: &TableMeta,
+    order: FirstBy,
+    most: usize,
+    filter: Option<&Condition>,
+) -> Result<Vec<Row>, FerrousDBError> {
+    let mut first = TopN::new(order, most);
+    let quick = filter.and_then(Condition::quick);
+    let mut scan = ferrous_storage::TableScan::new(reader, meta.root_page)?;
+    while let Some((id, record)) = scan.next()? {
+        stop::tick()?;
+        let late = first
+            .last()
+            .and_then(|last| order.compare_stored(record, last.key()))
+            .is_some_and(Ordering::is_ge);
+        if late || quick.as_ref().is_some_and(|test| !test.may_hold(record)) {
+            continue;
+        }
+        let row = decode_table_row_with_gen(meta, id, record, None)?;
+        if filter.map_or(Ok(true), |one| one.matches(&row))? {
+            first.offer(row);
+        }
+    }
+    Ok(first.in_order())
 }

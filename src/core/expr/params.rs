@@ -213,7 +213,7 @@ pub(crate) fn bind(
 
 /// The parameters of a statement, in the order they are written, for a
 /// statement that is read once and given values each time it is run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Shape {
     /// Whether they are numbered, as `?1` is.
     numbered: bool,

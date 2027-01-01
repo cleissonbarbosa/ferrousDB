@@ -27,10 +27,12 @@ use crate::{
 };
 
 mod cell;
+mod load;
 mod spot;
 
 use cell::{key_at, key_of, keys_before, row_at, row_of, rows_before, Entry, Header, KeyCell};
 
+pub use load::TableLoad;
 pub use spot::{Room, Spot, Tail, Trail};
 
 /// Maximum inline payload bytes inside a leaf cell (guarantees >= 3 cells fit
@@ -395,6 +397,22 @@ fn take_cells<V: Vfs>(
     Ok((page.cell_count(), page.as_ref().total_free()))
 }
 
+/// Where the last row that [`TableBTree::get_near`] gave is.
+#[derive(Default)]
+pub struct Near {
+    leaf: Option<Arc<[u8]>>,
+    /// The cell after it.
+    next: usize,
+    /// How many in a row were not in the leaf of the one before.
+    far: u8,
+}
+
+impl Near {
+    /// After so many that were far from each other the next ones are not looked
+    /// for in the leaf of the last one.
+    const FAR: u8 = 8;
+}
+
 /// Operations on a `TableBTree` (`RowId -> RecordBytes`).
 pub struct TableBTree;
 
@@ -450,6 +468,64 @@ impl TableBTree {
     ) -> Result<Option<T>> {
         let bytes = reader.read_page(root)?;
         Self::get_from(reader, &bytes, row_id, read)
+    }
+
+    /// The same for rows that are looked for one after the other in a tree that
+    /// stays as it is. `near` is where the last one was found, where the next
+    /// one is looked for first.
+    pub fn get_near<R: PageReader, T>(
+        reader: &R,
+        root: PageId,
+        row_id: RowId,
+        near: &mut Near,
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>> {
+        if let Some(leaf) = near.leaf.as_ref().filter(|_| near.far < Near::FAR) {
+            let sp = SlottedPageRef::known(leaf);
+            let count = sp.cell_count();
+            if near.next < count {
+                let (id, payload) = row_at(&sp, near.next)?;
+                if id == row_id {
+                    (near.next, near.far) = (near.next + 1, 0);
+                    return payload.lend(reader, read).map(Some);
+                }
+            }
+            // What is between its first and its last row is nowhere else.
+            let last = count.saturating_sub(1);
+            if row_at(&sp, last)?.0 >= row_id && row_at(&sp, 0)?.0 <= row_id {
+                let Ok(at) = search_table_leaf(&sp, row_id)? else {
+                    return Ok(None);
+                };
+                (near.next, near.far) = (at + 1, 0);
+                return row_at(&sp, at)?.1.lend(reader, read).map(Some);
+            }
+            near.far += 1;
+        }
+        let mut page = reader.read_page(root)?;
+        loop {
+            let sp = SlottedPageRef::new(&page)?;
+            let child = match sp.kind()? {
+                PageKind::TableLeaf => break,
+                PageKind::TableInterior => {
+                    table_interior_child(&sp, search_table_interior(&sp, row_id)?)?
+                }
+                other => {
+                    return Err(StorageError::Corrupt(format!(
+                        "unexpected page kind {other:?} in TableBTree"
+                    )));
+                }
+            };
+            page = reader.read_page(child)?;
+        }
+        let sp = SlottedPageRef::known(&page);
+        let Ok(at) = search_table_leaf(&sp, row_id)? else {
+            return Ok(None);
+        };
+        let found = row_at(&sp, at)?.1.lend(reader, read)?;
+        if near.far < Near::FAR {
+            (near.leaf, near.next) = (Some(page), at + 1);
+        }
+        Ok(Some(found))
     }
 
     /// Fetches rows in the order supplied, keeping the table root pinned
@@ -1555,11 +1631,22 @@ fn read_index_interior_key<R: PageReader>(reader: &R, cell: &[u8]) -> Result<Vec
 
 /// Single numeric keys consist of a tag and two big-endian words.
 /// This is the same byte ordering even for other keys of that length.
+///
+/// What entries are looked for by has only the first word, whatever more the
+/// entries have: of those that start with it, all come after it.
 #[inline]
 fn cmp_inline(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
     if left.len() == 17 && right.len() == 17 && left[0] == right[0] {
         let words = |bytes: &[u8]| u128::from_be_bytes(bytes[1..17].try_into().unwrap());
         return words(left).cmp(&words(right));
+    }
+    if let (Some(of), Ok(wanted)) = (left.first_chunk(), right.try_into()) {
+        let number = |bytes: &[u8; NUMBER]| {
+            let (tag, number) = bytes.split_first().unwrap();
+            (*tag, u64::from_be_bytes(number.try_into().unwrap()))
+        };
+        let order = number(of).cmp(&number(wanted));
+        return order.then(left.len().cmp(&right.len()));
     }
     left.cmp(right)
 }
@@ -1606,8 +1693,11 @@ fn cmp_index_interior_cell<R: PageReader>(
     Ok(full.as_slice().cmp(target))
 }
 
-/// The length of an entry of a single number: a tag, the number and the row.
-const NUMBER_KEY: usize = 17;
+/// The length of a number in a key: a tag and the number.
+const NUMBER: usize = 9;
+
+/// The length of an entry of a single number, which has the row after it.
+const NUMBER_KEY: usize = NUMBER + 8;
 
 /// How many cells of a page of an index come before `key`, when it and they
 /// are of a single number: a cell of `N` bytes, which ends in the entry, after
@@ -1620,7 +1710,7 @@ fn numbers_before<const N: usize>(
     key: &[u8],
     whole: impl Fn(&[u8]) -> bool,
 ) -> Option<usize> {
-    let (tag, wanted) = numbers_of(key)?;
+    let (tag, wanted) = first_of(key)?;
     count_before(page, |slot| {
         let (len, cell) = page.cell_at(slot)?;
         let cell: &[u8; N] = cell.first_chunk()?;
@@ -1636,6 +1726,18 @@ fn numbers_before<const N: usize>(
 fn numbers_of(key: &[u8]) -> Option<(u8, u128)> {
     let (&[tag], numbers) = key.split_first_chunk()?;
     Some((tag, u128::from_be_bytes(numbers.try_into().ok()?)))
+}
+
+/// The same of what entries are looked for by, which may be a number without a
+/// row: it comes before the entries of all the rows, as the lowest of them does.
+#[inline]
+fn first_of(key: &[u8]) -> Option<(u8, u128)> {
+    let Ok(number) = <&[u8; NUMBER]>::try_from(key) else {
+        return numbers_of(key);
+    };
+    let mut lowest = [0; NUMBER_KEY];
+    lowest[..NUMBER].copy_from_slice(number);
+    numbers_of(&lowest)
 }
 
 /// Whether a wide header, which ends in the page where the rest is, has none.
@@ -2417,6 +2519,33 @@ impl<'a, R: PageReader> IndexScan<'a, R> {
         })
     }
 
+    /// Calls `each` with the keys that are left, in order, while it says to go
+    /// on: what [`IndexScan::next`] gives one by one, with less work for each.
+    pub fn for_each<E: From<StorageError>>(
+        mut self,
+        mut each: impl FnMut(&[u8]) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<(), E> {
+        while self.cursor.valid {
+            let Some(&(pid, first)) = self.cursor.stack.last() else {
+                break;
+            };
+            let page = self.reader.read_page(pid)?;
+            let sp = SlottedPageRef::new(&page)?;
+            for idx in first..sp.cell_count() {
+                let entry = key_at(&sp, idx)?;
+                let goes_on = match entry.whole()? {
+                    Some(entry) => each(entry)?,
+                    None => each(&entry.read(self.reader)?)?,
+                };
+                if !goes_on {
+                    return Ok(());
+                }
+            }
+            self.cursor.advance_to_next_leaf(self.reader)?;
+        }
+        Ok(())
+    }
+
     /// The next key, lent until the call after this one.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<&[u8]>> {
@@ -2912,6 +3041,18 @@ mod tests {
                     assert_eq!(rows.next().unwrap().map(|(id, _)| id), Some(id));
                     assert_eq!(keys.next().unwrap(), Some(&key(id)[..]));
                 }
+                // All at once, and as many as are asked for.
+                let expected: Vec<Vec<u8>> = there.iter().map(|&id| key(id)).collect();
+                for most in [expected.len(), expected.len() / 2] {
+                    let mut all = Vec::new();
+                    let keys = IndexScan::new(&tx, index, None).unwrap();
+                    keys.for_each(|key| {
+                        all.push(key.to_vec());
+                        Ok::<bool, StorageError>(all.len() < most)
+                    })
+                    .unwrap();
+                    assert_eq!(all, expected[..most.max(1).min(expected.len())]);
+                }
             }
         }
     }
@@ -3068,6 +3209,90 @@ mod tests {
                 let view = pager.begin_read().unwrap();
                 let mut visited = HashSet::new();
                 assert_eq!(IndexBTree::verify(&view, root, &mut visited).unwrap(), 400);
+            }
+        }
+    }
+
+    /// A number without a row is before the entries of all its rows, those of
+    /// the lowest and the highest row too, and after those of the number before.
+    #[test]
+    fn rows_looked_for_one_after_the_other_are_those_that_there_are() {
+        // Some numbers are missing, alone and in a row, and some rows go on in
+        // other pages.
+        let is_there =
+            |id: RowId| (1..900).contains(&id) && id % 7 != 3 && !(200..260).contains(&id);
+        let payload = |id: RowId| vec![id as u8; if id % 50 == 0 { 9000 } else { 40 }];
+        let all = -2..905;
+        let orders: [Vec<RowId>; 4] = [
+            all.clone().collect(),
+            all.clone().rev().collect(),
+            all.clone().map(|id| id * 37 % 905).collect(),
+            all.clone().map(|id| id / 2).collect(),
+        ];
+        for pager in pagers() {
+            let mut tx = pager.begin_write().unwrap();
+            let mut root = TableBTree::create(&mut tx).unwrap();
+            for id in all.clone().filter(|&id| is_there(id)) {
+                TableBTree::put(&mut tx, &mut root, id, &payload(id)).unwrap();
+            }
+            for ids in &orders {
+                let mut near = Near::default();
+                for &id in ids {
+                    let found = TableBTree::get_near(&tx, root, id, &mut near, <[u8]>::to_vec);
+                    let expected = is_there(id).then(|| payload(id));
+                    assert!(found.unwrap() == expected, "row {id}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entries_are_found_by_their_first_value() {
+        let value = |n: i64| match n % 11 {
+            0 => StorageValue::Null,
+            1 => StorageValue::Real(n as f64 / 4.0),
+            2 => StorageValue::Text(format!("{n}")),
+            3 => StorageValue::Integer(i64::MIN + n),
+            4 => StorageValue::Integer(i64::MAX - n),
+            _ => StorageValue::Integer(n / 40 - 30),
+        };
+        let only_numbers = |n: i64| StorageValue::Integer(n / 40 - 30);
+        let two = |n: i64| {
+            let second = StorageValue::Integer(n % 3);
+            encode_index_entry(&[(&only_numbers(n), false), (&second, false)], n)
+        };
+        let row = |n: i64| match n % 40 {
+            7 => i64::MIN,
+            8 => i64::MAX,
+            _ => n - 1500,
+        };
+        let kinds: [&dyn Fn(i64) -> Vec<u8>; 3] = [
+            &|n| encode_index_entry(&[(&value(n), false)], row(n)),
+            &|n| encode_index_entry(&[(&only_numbers(n), false)], row(n)),
+            &two,
+        ];
+        for pager in pagers() {
+            for entry_of in kinds {
+                let entries: BTreeSet<Vec<u8>> = (0..3000).map(entry_of).collect();
+                let mut tx = pager.begin_write().unwrap();
+                let mut root = IndexBTree::create(&mut tx).unwrap();
+                for entry in &entries {
+                    IndexBTree::insert(&mut tx, &mut root, entry).unwrap();
+                }
+                let wanted = (-60..90).map(StorageValue::Integer);
+                let wanted = wanted.chain((0..3000).step_by(7).map(value));
+                for value in wanted {
+                    let mut key = encode_index_entry(&[(&value, false)], 0);
+                    key.truncate(key.len() - 8);
+                    let mut found = Vec::new();
+                    IndexBTree::for_each_from(&tx, root, &key, |entry| {
+                        found.push(entry.to_vec());
+                        Ok::<bool, StorageError>(found.len() < 90)
+                    })
+                    .unwrap();
+                    let from = entries.range(key.clone()..).take(90);
+                    assert!(from.eq(&found), "{value:?}");
+                }
             }
         }
     }

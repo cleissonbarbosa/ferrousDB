@@ -11,6 +11,8 @@
 //!   and fails if the total does not fit. `AVG` is a `REAL`.
 //! - Text is compared by code point, and names are case sensitive.
 
+mod row_by_row;
+
 use std::{
     borrow::Cow,
     cmp::Ordering,
@@ -23,20 +25,26 @@ use serde::{Deserialize, Serialize};
 use sqlparser::{ast, keywords::ALL_KEYWORDS};
 
 use crate::core::{
+    advanced_sql,
     aggregate::{Aggregate, Total},
     condition::Condition,
     error_handling::FerrousDBError,
     explain::{Step, Told, Words},
     filter::{self, Found},
     index::Index,
-    join::{Joining, Source, Sources},
+    join::{HowFound, Joining, Source, Sources},
     names,
-    row::{keep, DataType, Row, Slot},
+    row::{DataType, Row, Slot},
     scalar::{AsWritten, Collation, Column, Columns, Kind, Names, Record, Scalar},
     stop,
     table::{Constraint, Table},
     wanted::Wanted,
 };
+
+mod joined;
+
+use joined::RankedGroups;
+pub(crate) use joined::RankedSink;
 
 /// What a statement produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +224,16 @@ pub enum JoinKind {
     Inner,
     Left,
     Cross,
+    Right,
+    Full,
+}
+
+impl JoinKind {
+    /// Whether the relation that is joined gives its rows that go with none of
+    /// those before it.
+    pub(crate) fn keeps_the_right(self) -> bool {
+        matches!(self, JoinKind::Right | JoinKind::Full)
+    }
 }
 
 /// One item of the list between `SELECT` and `FROM`.
@@ -279,7 +297,7 @@ impl Term {
         }
     }
 
-    fn scalar(&self) -> Result<Scalar, FerrousDBError> {
+    pub(crate) fn scalar(&self) -> Result<Scalar, FerrousDBError> {
         match self {
             Term::Column(name) => Ok(Scalar::Column(Column::named(name))),
             Term::Expr(text) => Scalar::read(text),
@@ -303,6 +321,8 @@ impl fmt::Display for Join {
             JoinKind::Inner => "JOIN",
             JoinKind::Left => "LEFT JOIN",
             JoinKind::Cross => "CROSS JOIN",
+            JoinKind::Right => "RIGHT JOIN",
+            JoinKind::Full => "FULL JOIN",
         };
         write!(f, "{kind} {}", self.relation)?;
         match &self.on {
@@ -630,10 +650,9 @@ pub(crate) fn supported_select(query: &ast::Query) -> Result<&ast::Select, Ferro
 fn relations(
     from: &[ast::TableWithJoins],
 ) -> Result<(Option<Relation>, Vec<Join>), FerrousDBError> {
-    let ast::TableWithJoins { relation, joins } = match from {
-        [] => return Ok((None, Vec::new())),
-        [from] => from,
-        _ => return Err(unsupported("more than one table in FROM without JOIN")),
+    let chain = one_chain(from)?;
+    let Some(ast::TableWithJoins { relation, joins }) = chain.as_deref() else {
+        return Ok((None, Vec::new()));
     };
     let first = relation_of(relation)?;
     let mut known = vec![first.clone()];
@@ -653,10 +672,107 @@ fn relations(
             )));
         }
         known.push(relation.clone());
-        let (kind, on) = join_of(join_operator, &Scope::new(known.iter()))?;
+        let (kind, on) = join_of(join_operator, &known)?;
         read.push(Join { kind, relation, on });
     }
     Ok((Some(first), read))
+}
+
+/// The tables of a `FROM` as one chain of joins, or `None` if it has none.
+///
+/// A comma is a `CROSS JOIN` and, as in SQLite, comes before no other join:
+/// they are all read from left to right, and in
+/// `FROM a, b LEFT JOIN c ON c.x = a.y` the `ON` may name `a`.
+///
+/// Brackets around what would be read in that order anyway are taken away:
+/// those of the first tables, and those after a comma or a `CROSS JOIN` around
+/// tables whose rows are joined in the same way for each row before them. The
+/// others are refused.
+pub(crate) fn one_chain(
+    from: &[ast::TableWithJoins],
+) -> Result<Option<Cow<'_, ast::TableWithJoins>>, FerrousDBError> {
+    let is_plain = |from: &ast::TableWithJoins| {
+        let joined = from.joins.iter().map(|join| &join.relation);
+        let mut tables = std::iter::once(&from.relation).chain(joined);
+        !tables.any(|table| matches!(table, ast::TableFactor::NestedJoin { .. }))
+    };
+    match from {
+        [] => return Ok(None),
+        [one] if is_plain(one) => return Ok(Some(Cow::Borrowed(one))),
+        _ => {}
+    }
+    let mut chain = Vec::new();
+    for one in from {
+        open(one, false, ast::JoinOperator::CrossJoin, &mut chain)?;
+    }
+    let mut chain = chain.into_iter();
+    Ok(chain.next().map(|first| {
+        Cow::Owned(ast::TableWithJoins {
+            relation: first.relation,
+            joins: chain.collect(),
+        })
+    }))
+}
+
+/// Puts tables at the end of a chain, joined with what is there by
+/// `operator`.
+fn open(
+    tables: &ast::TableWithJoins,
+    global: bool,
+    operator: ast::JoinOperator,
+    chain: &mut Vec<ast::Join>,
+) -> Result<(), FerrousDBError> {
+    let first = (&tables.relation, global, &operator);
+    let others = tables.joins.iter();
+    let others = others.map(|join| (&join.relation, join.global, &join.join_operator));
+    for (table, global, operator) in std::iter::once(first).chain(others) {
+        let ast::TableFactor::NestedJoin {
+            table_with_joins: inner,
+            alias,
+        } = table
+        else {
+            chain.push(ast::Join {
+                relation: table.clone(),
+                global,
+                join_operator: operator.clone(),
+            });
+            continue;
+        };
+        refuse(alias.is_some(), "a name for parentheses in FROM")?;
+        let is_read_alike = chain.is_empty()
+            || *operator == ast::JoinOperator::CrossJoin && is_the_same_after_any(inner);
+        refuse(!is_read_alike, "parentheses in FROM around these tables")?;
+        open(inner, global, operator.clone(), chain)?;
+    }
+    Ok(())
+}
+
+/// Whether tables in brackets, after a `CROSS JOIN`, give the same rows
+/// without the brackets: none is joined in a way that gives rows of its own,
+/// which would be there once and not for each row before them, and no `ON`
+/// may name what is before the brackets, which SQLite does not find there. A
+/// column without the name of its table may be of any.
+fn is_the_same_after_any(tables: &ast::TableWithJoins) -> bool {
+    let mut names = Vec::new();
+    advanced_sql::any_table(std::slice::from_ref(tables), &mut |table, _| {
+        names.extend(advanced_sql::table_factor_qual(table));
+        false
+    });
+    let is_of_them = |column: &[ast::Ident]| match column {
+        [table, _] => names.contains(&table.value),
+        _ => false,
+    };
+    !advanced_sql::any_table(std::slice::from_ref(tables), &mut |_, operator| {
+        let on = match operator {
+            None | Some(ast::JoinOperator::CrossJoin) => return false,
+            Some(
+                ast::JoinOperator::Inner(ast::JoinConstraint::On(on))
+                | ast::JoinOperator::LeftOuter(ast::JoinConstraint::On(on)),
+            ) => on,
+            Some(_) => return true,
+        };
+        !advanced_sql::names_only(on, &is_of_them)
+    })
 }
 
 fn relation_of(relation: &ast::TableFactor) -> Result<Relation, FerrousDBError> {
@@ -695,19 +811,18 @@ fn relation_of(relation: &ast::TableFactor) -> Result<Relation, FerrousDBError> 
     })
 }
 
-/// The kind of a join, and the text of its condition.
+/// The kind of a join, and the text of its condition, which may name the
+/// tables that are `known` by then.
 fn join_of(
     operator: &ast::JoinOperator,
-    scope: &Scope,
+    known: &[Relation],
 ) -> Result<(JoinKind, Option<String>), FerrousDBError> {
     let (kind, constraint) = match operator {
         ast::JoinOperator::Inner(constraint) => (JoinKind::Inner, constraint),
         ast::JoinOperator::LeftOuter(constraint) => (JoinKind::Left, constraint),
         ast::JoinOperator::CrossJoin => return Ok((JoinKind::Cross, None)),
-        ast::JoinOperator::RightOuter(_) => {
-            return Err(unsupported("RIGHT JOIN; use LEFT JOIN from the other side"))
-        }
-        ast::JoinOperator::FullOuter(_) => return Err(unsupported("FULL JOIN")),
+        ast::JoinOperator::RightOuter(constraint) => (JoinKind::Right, constraint),
+        ast::JoinOperator::FullOuter(constraint) => (JoinKind::Full, constraint),
         ast::JoinOperator::LeftSemi(_)
         | ast::JoinOperator::RightSemi(_)
         | ast::JoinOperator::LeftAnti(_)
@@ -719,7 +834,8 @@ fn join_of(
     };
     match constraint {
         ast::JoinConstraint::On(expr) => {
-            let on = Condition::from_expr(expr, scope)?.to_sql()?;
+            let scope = Scope::new(known.iter());
+            let on = Condition::from_expr(expr, &scope)?.to_sql()?;
             Ok((kind, Some(on)))
         }
         ast::JoinConstraint::Using(_) => Err(unsupported("USING in JOIN; use ON")),
@@ -1073,10 +1189,10 @@ impl Prepared {
 
         let rows = match &query.grouping {
             Some(grouping) => {
-                let mut groups = LentGroups::new(grouping);
+                let mut groups = RankedGroups::new(grouping, 0, &[]);
                 feed(&mut |row| {
                     if passes(row)? {
-                        groups.add(row)?;
+                        groups.add(row, &[])?;
                     }
                     Ok(true)
                 })?;
@@ -1164,12 +1280,17 @@ impl Prepared {
                 }
             }
             None if sources.are_several() => {
-                let (first, others) = sources.how_joined(&self.joins, filter);
-                if let Some(source) = sources.get(0) {
-                    steps.push(step(0, words.read(source, first.as_ref(), None)));
-                }
-                for (at, how) in (1..).zip(&others) {
-                    steps.push(step(at, words.joined(sources, at, how)));
+                let most = self.first_rows().filter(|_| self.reads_without_failing());
+                let most = most.unwrap_or(usize::MAX);
+                for reached in sources.how_joined(&self.joins, filter, most)? {
+                    let at = reached.source;
+                    let detail = match (&reached.how, sources.get(at)) {
+                        (HowFound::All, Some(source)) => {
+                            words.read(source, reached.found.as_ref(), None)
+                        }
+                        (how, _) => words.joined(sources, at, how),
+                    };
+                    steps.push(step(at, detail));
                 }
             }
             None => steps.push(Step::new("ONE ROW, OF NO TABLE".to_string())),
@@ -1217,13 +1338,26 @@ impl Prepared {
     /// the sources.
     pub(crate) fn columns_read(&self) -> HashSet<usize> {
         let mut read = HashSet::new();
+        self.visit_slots(&mut |slot| {
+            if let Slot::Column(at) = slot {
+                read.insert(at);
+            }
+        });
+        read
+    }
+
+    /// Whether it may ask for the id of a row.
+    pub(crate) fn reads_ids(&self) -> bool {
+        let mut reads = false;
+        self.visit_slots(&mut |slot| reads |= slot == Slot::RowId);
+        reads
+    }
+
+    /// What it may ask for of the rows of the sources.
+    fn visit_slots(&self, slot: &mut dyn FnMut(Slot)) {
         let mut visit = |scalar: &Scalar| {
-            if let Scalar::Column(Column {
-                slot: Some(Slot::Column(at)),
-                ..
-            }) = scalar
-            {
-                read.insert(*at);
+            if let Scalar::Column(Column { slot: Some(at), .. }) = scalar {
+                slot(*at);
             }
         };
         let ons = self.joins.iter().filter_map(Joining::condition);
@@ -1250,7 +1384,6 @@ impl Prepared {
                 }
             }
         }
-        read
     }
 
     /// Gives NULL in the columns of the result that are not `read`, unless
@@ -1332,9 +1465,6 @@ impl Query {
                 .map(|output| &output.scalar)
                 .chain(order.iter().map(|(scalar, _)| scalar))
                 .any(Scalar::has_aggregate);
-        if is_grouped && sources.are_none() {
-            return Err(no_from("aggregates and groups"));
-        }
         let mut grouping = is_grouped.then(|| Grouping {
             keys,
             aggregates: Vec::new(),
@@ -1427,7 +1557,10 @@ impl Query {
                 Ok(rows)
             }
             None if sources.are_several() => {
-                let joined = sources.joined(joins, filter, most.unwrap_or(usize::MAX))?;
+                let most = most.unwrap_or(usize::MAX);
+                let grouping = self.grouping.as_ref();
+                let in_order = !grouping.is_some_and(|one| one.is_of_any_order(sources));
+                let joined = sources.joined(joins, filter, most, in_order)?;
                 self.rows(joined.iter())
             }
             // Without a FROM there is one row, of no columns.
@@ -1656,6 +1789,10 @@ fn output_named<'a>(
 
 /// Whether a name is that of a column.
 fn is_column(column: &Column, sources: &Sources) -> Result<bool, FerrousDBError> {
+    // Where nothing is read there are only the names of the select list.
+    if sources.are_none() {
+        return Ok(false);
+    }
     match sources.find(column) {
         Ok(_) => Ok(true),
         Err(FerrousDBError::ColumnNotFound(_)) => Ok(false),
@@ -1757,7 +1894,7 @@ impl<'a> Record<'a> for &'a [Option<Cow<'_, DataType>>] {
     fn at(self, slot: Slot) -> Option<Cow<'a, DataType>> {
         match slot {
             Slot::Column(at) => self.get(at)?.as_deref().map(Cow::Borrowed),
-            Slot::RowId => None,
+            Slot::RowId | Slot::Given(_) => None,
         }
     }
 }
@@ -2223,6 +2360,13 @@ struct Grouping {
 }
 
 impl Grouping {
+    /// Whether it gives the same for the same rows in another order, which
+    /// tells the groups apart and what texts and REALs add up to.
+    fn is_of_any_order(&self, sources: &Sources) -> bool {
+        let mut aggregates = self.aggregates.iter();
+        self.keys.is_empty() && !aggregates.any(|one| one.tells_order(sources))
+    }
+
     /// Puts where a group keeps the value of an expression in the place of the
     /// expression. Says whether it did.
     fn change(&mut self, scalar: &mut Scalar) -> Result<bool, FerrousDBError> {
@@ -2256,8 +2400,17 @@ impl Grouping {
     /// Whether there is nothing to fail in telling the groups apart, in what
     /// is computed of them and in telling which are kept.
     fn never_fails(&self) -> bool {
+        self.keeps_without_failing() && self.aggregates.iter().all(Aggregate::never_fails)
+    }
+
+    /// The same with the types of the columns.
+    fn never_fails_with(&self, sources: &Sources) -> bool {
+        let mut aggregates = self.aggregates.iter();
+        self.keeps_without_failing() && aggregates.all(|one| one.never_fails_with(sources))
+    }
+
+    fn keeps_without_failing(&self) -> bool {
         self.keys.iter().all(Scalar::never_fails)
-            && self.aggregates.iter().all(Aggregate::never_fails)
             && self.filter.as_ref().is_none_or(Condition::never_fails)
     }
 
@@ -2304,95 +2457,6 @@ impl Grouping {
             }
         }
         let Some(filter) = &self.filter else {
-            return Ok(groups);
-        };
-        let mut kept = Vec::with_capacity(groups.len());
-        for group in groups {
-            if filter.matches(group.as_slice())? {
-                kept.push(group);
-            }
-        }
-        Ok(kept)
-    }
-}
-
-/// The groups of rows that are handed over one at a time and only lent, as
-/// [`Grouping::groups`] makes them of rows that stay.
-struct LentGroups<'g> {
-    grouping: &'g Grouping,
-    positions: HashMap<Vec<Option<DataType>>, usize>,
-    totals: Vec<Vec<Total<'g>>>,
-    /// The keys of the row that is being added, kept to be used again.
-    key: Vec<Option<DataType>>,
-}
-
-impl<'g> LentGroups<'g> {
-    fn new(grouping: &'g Grouping) -> Self {
-        let mut groups = LentGroups {
-            grouping,
-            positions: HashMap::new(),
-            totals: Vec::new(),
-            key: vec![None; grouping.keys.len()],
-        };
-        if grouping.keys.is_empty() {
-            // Without keys all rows are one group, even when there are none.
-            groups.positions.insert(Vec::new(), 0);
-            groups.totals.push(groups.new_totals());
-        }
-        groups
-    }
-
-    fn new_totals(&self) -> Vec<Total<'g>> {
-        self.grouping.aggregates.iter().map(Total::new).collect()
-    }
-
-    fn add(&mut self, row: &Row) -> Result<(), FerrousDBError> {
-        let mut position = 0;
-        if !self.grouping.keys.is_empty() {
-            for (held, key) in self.key.iter_mut().zip(&self.grouping.keys) {
-                let value = match key.simple(row) {
-                    Some(value) => value,
-                    None => key.eval(row)?,
-                };
-                match value {
-                    Some(Cow::Owned(value)) => *held = Some(value),
-                    value => keep(held, value.as_deref()),
-                }
-            }
-            position = match self.positions.get(self.key.as_slice()) {
-                Some(position) => *position,
-                None => {
-                    self.totals.push(self.new_totals());
-                    let position = self.totals.len() - 1;
-                    self.positions.insert(self.key.clone(), position);
-                    position
-                }
-            };
-        }
-        for total in &mut self.totals[position] {
-            total.add_owned(row)?;
-        }
-        Ok(())
-    }
-
-    /// The groups that are kept, in the order of their first rows.
-    fn finish(self) -> Result<Vec<Group<'g>>, FerrousDBError> {
-        let LentGroups {
-            grouping,
-            positions,
-            totals,
-            ..
-        } = self;
-        let mut groups: Vec<Group<'g>> = totals.iter().map(|_| Group::new()).collect();
-        for (values, position) in positions {
-            groups[position].extend(values.into_iter().map(|v| v.map(Cow::Owned)));
-        }
-        for (group, totals) in groups.iter_mut().zip(totals) {
-            for total in totals {
-                group.push(total.finish()?);
-            }
-        }
-        let Some(filter) = &grouping.filter else {
             return Ok(groups);
         };
         let mut kept = Vec::with_capacity(groups.len());
@@ -3067,7 +3131,6 @@ mod tests {
             ("SELECT DISTINCT ON (city) name FROM items", "DISTINCT ON"),
             ("SELECT TOP 1 name FROM items", "TOP"),
             ("SELECT name INTO other FROM items", "INTO"),
-            ("SELECT name FROM items, items", "more than one table"),
             ("SELECT name FROM items JOIN o", "JOIN without ON"),
             ("SELECT name FROM items LEFT JOIN o", "JOIN without ON"),
             ("SELECT name FROM items JOIN o USING (name)", "USING"),
@@ -3086,9 +3149,9 @@ mod tests {
                 "SELECT name FROM items JOIN o AS x (a) ON true",
                 "renaming the columns",
             ),
-            ("SELECT name FROM items JOIN u, o", "more than one table"),
+            ("SELECT name FROM items JOIN u, o", "JOIN without ON"),
             (
-                "SELECT name FROM (items JOIN o ON true)",
+                "SELECT name FROM items JOIN (u JOIN o ON true) ON true",
                 "parentheses in FROM",
             ),
             ("SELECT name FROM items(1)", "a function in FROM"),
@@ -3195,8 +3258,9 @@ mod tests {
             ("SELECT *", "No FROM clause"),
             ("SELECT rowid", "No FROM clause"),
             ("SELECT 1 WHERE name = 'x'", "No FROM clause"),
-            ("SELECT COUNT(*)", "No FROM clause"),
-            ("SELECT 1 HAVING true", "No FROM clause"),
+            ("SELECT COUNT(name)", "No FROM clause"),
+            ("SELECT COUNT(*) HAVING name = 'x'", "No FROM clause"),
+            ("SELECT COUNT(*) GROUP BY name", "No FROM clause"),
         ] {
             let sources = || Sources::new(Vec::new());
             let result = match sql.contains("FROM items") {

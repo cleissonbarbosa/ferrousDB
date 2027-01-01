@@ -12,6 +12,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -39,20 +40,24 @@ use crate::core::{
     error_handling::FerrousDBError,
     index::{Index, IndexKey, IndexType, IndexedValue, Reader as IndexReader},
     integrity::Integrity,
+    known,
+    no_table::NoTable,
     paged::{
         check_physical, check_physical_of, create_key_indexes_for_table, encode_table_row,
         populate_key_index, populate_named_index, table_get_row, table_scan_all, table_scan_window,
-        CatalogState, IndexDef, IndexMeta, Made, PagedBackend, PagedWriteTx, SchemaSnapshot,
-        TableDef, TableMeta, TableSchema, TriggerMeta, ViewMeta,
+        CatalogMarks, CatalogState, IndexDef, IndexMeta, Made, PagedBackend, PagedWriteTx,
+        SchemaSnapshot, TableDef, TableMeta, TableSchema, TriggerMeta, ViewMeta,
     },
     paged_dml::{
         self, paged_add_rows, paged_check_constraints, paged_delete_rows, paged_edit_rows,
         paged_follow_fks, paged_matching_rows, paged_write_rows, PagedDone, PagedNewValues,
         RowValues, RowsToChange,
     },
+    paged_join::{self, ForEach, JoinPlan, Keeping, PagesAtHand, Ran, Remembered, WithSubqueries},
     params::{self, Param},
     parser::{
         command::{Assignment, ConflictAction, Inserted, SQLCommand, SourceQuery},
+        literals::{self, Written},
         sql_parser::{parse_sql, parse_sql_with},
     },
     prepared::Statement,
@@ -64,32 +69,13 @@ use crate::core::{
     trigger::{read_condition, Event, Trigger},
 };
 
+pub(crate) mod create_as;
+mod extended;
+
 const DEFAULT_PATH: &str = "data.ferrous";
 const STMT_SAVEPOINT: &str = "__ferrous_stmt";
 const PREVIEW_SAVEPOINT: &str = "__ferrous_preview";
 const MAX_TRIGGER_DEPTH: usize = 16;
-
-pub(crate) fn infer_columns_from_result_set(rs: &ResultSet) -> Vec<ColumnSchema> {
-    rs.columns
-        .iter()
-        .enumerate()
-        .map(|(idx, col_name)| {
-            let mut inferred: Option<&'static str> = None;
-            for row in &rs.rows {
-                if let Some(Some(val)) = row.get(idx) {
-                    let ty = val.get_type();
-                    inferred = match (inferred, ty) {
-                        (None, t) => Some(t),
-                        (Some("INTEGER"), "REAL") | (Some("REAL"), "INTEGER") => Some("REAL"),
-                        (Some(prev), t) if prev == t => Some(prev),
-                        _ => Some("TEXT"),
-                    };
-                }
-            }
-            ColumnSchema::new(col_name.clone(), inferred.unwrap_or("TEXT").to_string())
-        })
-        .collect()
-}
 
 fn restore_dir_for(db_path: &Path) -> std::path::PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
@@ -389,6 +375,9 @@ impl Database {
             audit_actor: None,
             audit_max_steps: 0,
             temp_tables: Vec::new(),
+            read_before: Default::default(),
+            read_queries: Default::default(),
+            pages: Default::default(),
         }
     }
 
@@ -404,6 +393,9 @@ impl Database {
             audit_actor: None,
             audit_max_steps: 0,
             temp_tables: Vec::new(),
+            read_before: Default::default(),
+            read_queries: Default::default(),
+            pages: Default::default(),
         }
     }
 
@@ -638,6 +630,54 @@ struct ActiveTx {
     concurrent_base: Option<(TableVersions, u64)>,
 }
 
+/// What there was before a statement that [`Connection::with_atomic`] runs.
+enum Before {
+    /// No transaction: it has one of its own.
+    Transaction,
+    /// The transaction that is open, with this catalog, and so many events.
+    Statement(SavedCatalog, usize),
+}
+
+/// The catalog as it was before a statement.
+enum SavedCatalog {
+    Marks(CatalogMarks),
+    Whole(Box<CatalogState>),
+}
+
+/// Undoes a statement when it is dropped with what there was before it, after
+/// an error or a panic.
+struct UndoStatement<'c> {
+    conn: &'c mut Connection,
+    before: Option<Before>,
+    /// The triggers that were running, of which a panic leaves more.
+    firing: usize,
+}
+
+impl Drop for UndoStatement<'_> {
+    fn drop(&mut self) {
+        let Some(before) = self.before.take() else {
+            return;
+        };
+        self.conn.firing_triggers.truncate(self.firing);
+        let (catalog, events) = match before {
+            Before::Transaction => return self.conn.rollback_active_tx(),
+            Before::Statement(catalog, events) => (catalog, events),
+        };
+        if let Some(active) = self.conn.active_tx.as_mut() {
+            let _ = active.tx.rollback_to(STMT_SAVEPOINT);
+            let _ = active.tx.release(STMT_SAVEPOINT);
+            match catalog {
+                SavedCatalog::Marks(marks) => active.catalog.put_back(&marks),
+                SavedCatalog::Whole(catalog) => {
+                    active.catalog = *catalog;
+                    active.bound_inserts.clear();
+                }
+            }
+            active.pending_cdc.truncate(events);
+        }
+    }
+}
+
 /// A session connected to a [`Database`].
 ///
 /// Read operations (`query`, `schema_snapshot`, `scan_table_window`) acquire
@@ -655,6 +695,9 @@ pub struct Connection {
     audit_actor: Option<String>,
     audit_max_steps: usize,
     temp_tables: Vec<String>,
+    read_before: crate::core::prepared::ReadBefore,
+    read_queries: extended::ReadQueries,
+    pages: std::sync::Mutex<PagesAtHand>,
 }
 
 impl Drop for Connection {
@@ -1057,8 +1100,21 @@ impl Connection {
 
     /// Parses and runs one SQL statement.
     pub fn execute(&mut self, sql: &str) -> Result<Output, FerrousDBError> {
-        let command = parse_sql(sql)?;
-        self.run_audited(sql, command)
+        if let Some(rows) = self.select_of_no_table(sql, &[]) {
+            return rows.map(Output::Rows);
+        }
+        let hash = match self.same_select(sql) {
+            Ok(rows) => return rows.map(Output::Rows),
+            Err(hash) => hash,
+        };
+        let select = literals::of_select(sql);
+        // The audit log has the text of an `INSERT` as it was given.
+        let given = select.or_else(|| match self.audit_enabled() {
+            true => None,
+            false => literals::of_insert(sql),
+        });
+        let given = given.unwrap_or_else(|| Written::as_written(sql, Vec::new()));
+        self.execute_given(sql, hash, given, |_| parse_sql(sql))
     }
 
     /// Parses and runs one SQL statement with bound parameters (`?` / `?1`).
@@ -1068,8 +1124,12 @@ impl Connection {
         values: impl IntoIterator<Item = P>,
     ) -> Result<Output, FerrousDBError> {
         let values = params::values_of(values)?;
-        let command = parse_sql_with(sql, &values)?;
-        self.run_audited(sql, command)
+        if let Some(rows) = self.select_of_no_table(sql, &values) {
+            return rows.map(Output::Rows);
+        }
+        self.execute_given(sql, None, Written::as_written(sql, values), |given| {
+            parse_sql_with(sql, &given.values)
+        })
     }
 
     /// Runs a SQL statement and returns its formatted text output.
@@ -1089,8 +1149,16 @@ impl Connection {
     /// Runs a read-only `SELECT` or `EXPLAIN QUERY PLAN` query.
     /// Does not block writers or other concurrent readers when outside a transaction.
     pub fn query(&self, sql: &str) -> Result<ResultSet, FerrousDBError> {
-        let command = parse_sql(sql)?;
-        self.run_query_command(command)
+        if let Some(rows) = self.select_of_no_table(sql, &[]) {
+            return rows;
+        }
+        let hash = match self.same_select(sql) {
+            Ok(rows) => return rows,
+            Err(hash) => hash,
+        };
+        let given = literals::of_select(sql);
+        let given = given.unwrap_or_else(|| Written::as_written(sql, Vec::new()));
+        self.query_given(sql, hash, given, |_| parse_sql(sql))
     }
 
     /// Runs a read-only parameterized `SELECT` or `EXPLAIN QUERY PLAN` query.
@@ -1100,8 +1168,126 @@ impl Connection {
         values: impl IntoIterator<Item = P>,
     ) -> Result<ResultSet, FerrousDBError> {
         let values = params::values_of(values)?;
-        let command = parse_sql_with(sql, &values)?;
+        if let Some(rows) = self.select_of_no_table(sql, &values) {
+            return rows;
+        }
+        self.query_given(sql, None, Written::as_written(sql, values), |given| {
+            parse_sql_with(sql, &given.values)
+        })
+    }
+
+    /// Runs `sql`, which was given as `given` and `read` reads if it is not
+    /// known from before. `hash` is what [`Self::same_select`] said of it.
+    fn execute_given(
+        &mut self,
+        sql: &str,
+        hash: Option<u64>,
+        given: Written<'_>,
+        read: impl FnOnce(&Written<'_>) -> Result<SQLCommand, FerrousDBError>,
+    ) -> Result<Output, FerrousDBError> {
+        let known = self.read_before.find(&given);
+        if let Some(known) = &known {
+            if known.is_insert_of_values() {
+                return known.execute_on(self, given.values);
+            }
+            if let Some(rows) = self.known_select(sql, hash, known, &given) {
+                return rows.map(Output::Rows);
+            }
+        }
+        let command = read(&given)?;
+        if known.is_none() {
+            self.read_before.note(&given, &command);
+        }
+        self.run_audited(sql, command)
+    }
+
+    /// The same for what has to be a query.
+    fn query_given(
+        &self,
+        sql: &str,
+        hash: Option<u64>,
+        given: Written<'_>,
+        read: impl FnOnce(&Written<'_>) -> Result<SQLCommand, FerrousDBError>,
+    ) -> Result<ResultSet, FerrousDBError> {
+        let known = self.read_before.find(&given);
+        if let Some(known) = &known {
+            if let Some(rows) = self.known_select(sql, hash, known, &given) {
+                return rows;
+            }
+        }
+        let command = read(&given)?;
+        if known.is_none() {
+            self.read_before.note(&given, &command);
+        }
         self.run_query_command(command)
+    }
+
+    /// What `sql` gives, if it is a `SELECT` and this very text was given
+    /// before. Otherwise what it hashes to, if it may be given again.
+    fn same_select(&self, sql: &str) -> Result<Result<ResultSet, FerrousDBError>, Option<u64>> {
+        if !matches!(sql.as_bytes().first(), Some(b'S' | b's')) {
+            return Err(None);
+        }
+        let (known, values) = self.read_before.same(sql).map_err(Some)?;
+        self.select_of(&known, values).ok_or(None)
+    }
+
+    /// What `sql` gives, if `known`, which it is, is a `SELECT`.
+    fn known_select(
+        &self,
+        sql: &str,
+        hash: Option<u64>,
+        known: &Arc<Statement>,
+        given: &Written<'_>,
+    ) -> Option<Result<ResultSet, FerrousDBError>> {
+        if !known.is_select() {
+            return None;
+        }
+        if let Some(hash) = hash {
+            self.read_before.note_same(hash, sql, known, &given.values);
+        }
+        self.select_of(known, given.values.clone())
+    }
+
+    /// What the `SELECT` that `known` is gives. One that fails is for who asks
+    /// to read as it was given, so that the error is about that, and one that
+    /// was stopped is not run again.
+    fn select_of(
+        &self,
+        known: &Statement,
+        values: Vec<Option<DataType>>,
+    ) -> Option<Result<ResultSet, FerrousDBError>> {
+        match known.query_on(self, values) {
+            Ok(rows) => Some(Ok(rows)),
+            Err(err @ (FerrousDBError::Interrupted | FerrousDBError::LimitExceeded(_))) => {
+                Some(Err(err))
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// What `sql` gives, if it is a `SELECT` that reads no table: see
+    /// [`NoTable`]. One that fails is for who asks to run as any other.
+    fn select_of_no_table(
+        &self,
+        sql: &str,
+        values: &[Option<DataType>],
+    ) -> Option<Result<ResultSet, FerrousDBError>> {
+        let select = NoTable::read(sql, values)?;
+        self.run_no_table(|| select.run())
+    }
+
+    /// Runs, as a statement of its own, what gives the rows of a `SELECT` that
+    /// reads no table, or `None`.
+    pub(crate) fn run_no_table<T>(
+        &self,
+        run: impl FnOnce() -> Option<Result<T, FerrousDBError>>,
+    ) -> Option<Result<T, FerrousDBError>> {
+        if !self.limits.allow_read {
+            return None;
+        }
+        let running = self.start_to_run();
+        run().map(|rows| running.ended(rows))
     }
 
     /// Prepares a SQL statement for repeated execution with parameters.
@@ -1245,6 +1431,10 @@ impl Connection {
                 "A transaction is already open".to_string(),
             ));
         }
+        // A page that is held here would be copied to be changed.
+        if let Ok(pages) = self.pages.get_mut() {
+            pages.let_go();
+        }
         let tx = self.db.backend.begin_write()?;
         let catalog = self.db.load_catalog(&tx)?;
         self.active_tx = Some(ActiveTx {
@@ -1295,21 +1485,14 @@ impl Connection {
         .then(|| format!("_step_{first_id}"))
         .filter(|name| self.save_committed_state(name).is_ok());
         let committed = self.commit_tx_pages();
-        match (&committed, self.active_tx.as_mut()) {
-            // Still open: it can be committed or rolled back later.
-            (Err(_), Some(active)) => {
-                active.audit = audit;
-                if let Some(name) = restore_point {
-                    let _ = self.drop_restore_point(&name);
-                }
-            }
-            (Err(_), None) => {
+        match &committed {
+            Err(_) => {
                 if let Some(name) = restore_point {
                     let _ = self.drop_restore_point(&name);
                 }
                 self.record_transaction(first_id, audit, false, None);
             }
-            (Ok(()), _) => self.record_transaction(first_id, audit, true, restore_point),
+            Ok(()) => self.record_transaction(first_id, audit, true, restore_point),
         }
         committed
     }
@@ -1368,6 +1551,8 @@ impl Connection {
         }
     }
 
+    /// Writes the pages of the open transaction, which has ended after this,
+    /// whether it is committed or fails: then nothing of it is left.
     fn commit_tx_pages(&mut self) -> Result<(), FerrousDBError> {
         let mut active = self.active_tx.take().ok_or_else(|| {
             FerrousDBError::ParseError("There is no transaction to COMMIT".to_string())
@@ -1417,13 +1602,11 @@ impl Connection {
             }
         }
 
+        // What was written of the catalog when it fails is a part of it, which
+        // another COMMIT would take for all: what changed is no longer marked.
+        // The transaction ends, as it does when its pages cannot be written.
         if let Err(err) = active.catalog.flush(&mut active.tx) {
-            if is_concurrent {
-                active.tx.rollback();
-            } else {
-                active.pending_cdc = pending_cdc;
-                self.active_tx = Some(active);
-            }
+            active.tx.rollback();
             return Err(err);
         }
         let sc = active.tx.header().schema_cookie;
@@ -1502,81 +1685,39 @@ impl Connection {
         op: impl FnOnce(&mut Connection) -> Result<T, FerrousDBError>,
     ) -> Result<T, FerrousDBError> {
         let change = stop::start_change();
-        let run = |conn: &mut Connection| {
-            let done = op(conn)?;
-            stop::finish_change(&change)?;
-            Ok(done)
-        };
-        /// The catalog as it was before a statement.
-        enum Saved {
-            Marks(crate::core::paged::CatalogMarks),
-            Whole(Box<CatalogState>),
-        }
-        if self.active_tx.is_some() {
-            let (saved, saved_cdc_len) = {
-                let active = self.active_tx.as_mut().unwrap();
+        let inside = self.active_tx.is_some();
+        let before = match self.active_tx.as_mut() {
+            Some(active) => {
                 active.tx.savepoint_static(STMT_SAVEPOINT);
                 if !only_rows {
                     active.bound_inserts.clear();
                 }
                 let marks = only_rows.then(|| active.catalog.marks()).flatten();
-                let saved = match marks {
-                    Some(marks) => Saved::Marks(marks),
-                    None => Saved::Whole(Box::new(active.catalog.clone())),
+                let catalog = match marks {
+                    Some(marks) => SavedCatalog::Marks(marks),
+                    None => SavedCatalog::Whole(Box::new(active.catalog.clone())),
                 };
-                (saved, active.pending_cdc.len())
-            };
-            let res = run(self);
-            match res {
-                Ok(val) => {
-                    if let Some(active) = self.active_tx.as_mut() {
-                        let _ = active.tx.release(STMT_SAVEPOINT);
-                    }
-                    Ok(val)
-                }
-                Err(err) => {
-                    if let Some(active) = self.active_tx.as_mut() {
-                        let _ = active.tx.rollback_to(STMT_SAVEPOINT);
-                        let _ = active.tx.release(STMT_SAVEPOINT);
-                        match saved {
-                            Saved::Marks(marks) => active.catalog.put_back(&marks),
-                            Saved::Whole(catalog) => {
-                                active.catalog = *catalog;
-                                active.bound_inserts.clear();
-                            }
-                        }
-                        active.pending_cdc.truncate(saved_cdc_len);
-                    }
-                    Err(err)
-                }
+                Before::Statement(catalog, active.pending_cdc.len())
             }
-        } else {
-            let tx = self.db.backend.begin_write()?;
-            let catalog = self.db.load_catalog(&tx)?;
-            self.active_tx = Some(ActiveTx {
-                tx,
-                catalog,
-                origin: TxOrigin::Scoped,
-                savepoints: Vec::new(),
-                audit: Vec::new(),
-                pending_cdc: Vec::new(),
-                schema_changed: false,
-                stmt_rows_changed: 0,
-                bound_inserts: BoundInserts::default(),
-                concurrent_base: None,
-            });
-            let res = run(self);
-            match res {
-                Ok(val) => {
-                    self.commit_active_tx()?;
-                    Ok(val)
-                }
-                Err(err) => {
-                    self.rollback_active_tx();
-                    Err(err)
-                }
+            None => {
+                self.start_tx(TxOrigin::Scoped)?;
+                Before::Transaction
             }
+        };
+        let mut undo = UndoStatement {
+            firing: self.firing_triggers.len(),
+            conn: self,
+            before: Some(before),
+        };
+        let done = op(undo.conn)?;
+        stop::finish_change(&change)?;
+        undo.before = None;
+        if !inside {
+            undo.conn.commit_active_tx()?;
+        } else if let Some(active) = undo.conn.active_tx.as_mut() {
+            let _ = active.tx.release(STMT_SAVEPOINT);
         }
+        Ok(done)
     }
 
     // -----------------------------------------------------------------------
@@ -1643,7 +1784,8 @@ impl Connection {
         let prev_capture = self.capture_events;
         self.capture_events = true;
 
-        let exec_res: Result<(Vec<CdcEvent>, SchemaSnapshot), FerrousDBError> = if had_tx {
+        // Nothing of it is left after a panic either, which goes on then.
+        let exec_res = if had_tx {
             let (saved_cat, saved_cdc_len, saved_rows) = {
                 let active = self.active_tx.as_mut().unwrap();
                 active.tx.savepoint(PREVIEW_SAVEPOINT);
@@ -1653,16 +1795,14 @@ impl Connection {
                     active.stmt_rows_changed,
                 )
             };
-            let outcome = self.run_command(command);
-            let result = match outcome {
-                Ok(_) => {
+            let outcome = catch_unwind(AssertUnwindSafe(|| self.run_command(command)));
+            let result = outcome.map(|done| {
+                done.map(|_| {
                     let active = self.active_tx.as_ref().unwrap();
                     let events = active.pending_cdc[saved_cdc_len..].to_vec();
-                    let after_schema = active.catalog.snapshot();
-                    Ok((events, after_schema))
-                }
-                Err(err) => Err(err),
-            };
+                    (events, active.catalog.snapshot())
+                })
+            });
             if let Some(active) = self.active_tx.as_mut() {
                 let _ = active.tx.rollback_to(PREVIEW_SAVEPOINT);
                 let _ = active.tx.release(PREVIEW_SAVEPOINT);
@@ -1673,36 +1813,24 @@ impl Connection {
             }
             result
         } else {
-            let tx = self.db.backend.begin_write()?;
-            let catalog = self.db.load_catalog(&tx)?;
-            self.active_tx = Some(ActiveTx {
-                tx,
-                catalog,
-                origin: TxOrigin::Scoped,
-                savepoints: Vec::new(),
-                audit: Vec::new(),
-                pending_cdc: Vec::new(),
-                schema_changed: false,
-                stmt_rows_changed: 0,
-                bound_inserts: BoundInserts::default(),
-                concurrent_base: None,
+            if let Err(err) = self.start_tx(TxOrigin::Scoped) {
+                self.capture_events = prev_capture;
+                return Err(err);
+            }
+            let outcome = catch_unwind(AssertUnwindSafe(|| self.run_command(command)));
+            let result = outcome.map(|done| {
+                done.map(|_| {
+                    let active = self.active_tx.as_mut().unwrap();
+                    let events = std::mem::take(&mut active.pending_cdc);
+                    (events, active.catalog.snapshot())
+                })
             });
-            let outcome = self.run_command(command);
-            let result = match outcome {
-                Ok(_) => {
-                    let active = self.active_tx.as_ref().unwrap();
-                    let events = active.pending_cdc.clone();
-                    let after_schema = active.catalog.snapshot();
-                    Ok((events, after_schema))
-                }
-                Err(err) => Err(err),
-            };
             self.rollback_active_tx();
             result
         };
 
         self.capture_events = prev_capture;
-        let (events, after_schema) = exec_res?;
+        let (events, after_schema) = exec_res.unwrap_or_else(|panic| resume_unwind(panic))?;
         let changes: Vec<crate::RowChange> = events
             .iter()
             .filter_map(crate::RowChange::from_cdc_event)
@@ -2491,9 +2619,10 @@ impl Connection {
                 if_not_exists,
                 temporary,
             } => {
+                let is_new = !temporary || self.table_schema(&name)?.is_none();
                 let res =
                     self.exec_create_table(name.clone(), columns, constraints, if_not_exists)?;
-                if temporary && !self.temp_tables.contains(&name) {
+                if temporary && is_new {
                     self.temp_tables.push(name);
                 }
                 Ok(res)
@@ -2504,8 +2633,9 @@ impl Connection {
                 temporary,
                 query_sql,
             } => {
+                let is_new = !temporary || self.table_schema(&name)?.is_none();
                 let res = self.exec_create_table_as(name.clone(), if_not_exists, &query_sql)?;
-                if temporary && !self.temp_tables.contains(&name) {
+                if temporary && is_new {
                     self.temp_tables.push(name);
                 }
                 Ok(res)
@@ -2680,13 +2810,43 @@ impl Connection {
         execute_select_paged(&view, &cat, select)
     }
 
-    fn run_extended_query(&self, sql: &str) -> Result<ResultSet, FerrousDBError> {
-        if let Some(active) = &self.active_tx {
-            return execute_extended_paged(&active.tx, &active.catalog, sql);
-        }
-        let view = self.db.backend.begin_read()?;
-        let cat = self.db.load_catalog_shared(&view)?;
-        execute_extended_paged(&view, &cat, sql)
+    /// Runs `select`, which is of a statement that is read once, outside of a
+    /// transaction: as `kept` says that it was run before, by `fast_point`, or
+    /// as any other, for which `running` has its texts read once.
+    pub(crate) fn run_kept_select(
+        &self,
+        select: &Select,
+        kept: &Remembered,
+        fast_point: Option<&crate::core::prepared::FastPointSpec>,
+        values: Vec<Option<DataType>>,
+        running: impl FnOnce(Vec<Option<DataType>>) -> known::Running,
+    ) -> Result<ResultSet, FerrousDBError> {
+        let _clock = clock::start();
+        self.limits.check_read()?;
+        let started = self.start_to_run();
+        started.ended((|| {
+            let view = self.db.backend.begin_read()?;
+            let cat = self.db.load_catalog_shared(&view)?;
+            let mut others = PagesAtHand::default();
+            let mut pages = self.pages.try_lock();
+            let pages = pages.as_deref_mut().unwrap_or(&mut others);
+            let (values, is_due) = match kept.run(&view, &cat, select, values, pages)? {
+                Ran::Rows(rows) => return Ok(rows),
+                Ran::Not { values, is_due } => (values, is_due),
+            };
+            if let Some(spec) = fast_point.filter(|_| !is_due) {
+                if let Some(rows) = exec_fast_point_select(&view, &cat, spec, &values)? {
+                    return Ok(rows);
+                }
+            }
+            let _texts = running(values);
+            if is_due {
+                if let Some(rows) = paged_join::find_out(&view, &cat, select, pages)? {
+                    return Ok(rows);
+                }
+            }
+            execute_select_paged(&view, &cat, select)
+        })())
     }
 
     fn run_explain(&self, select: &Select) -> Result<ResultSet, FerrousDBError> {
@@ -3241,55 +3401,6 @@ impl Connection {
             format!("Table '{name}' created successfully")
         };
         Ok(Output::Done(msg))
-    }
-
-    fn exec_create_table_as(
-        &mut self,
-        name: String,
-        if_not_exists: bool,
-        query_sql: &str,
-    ) -> Result<Output, FerrousDBError> {
-        if if_not_exists && self.table_schema(&name)?.is_some() {
-            return Ok(Output::Done(format!("Table '{}' already exists", name)));
-        }
-        let rs = self.query(query_sql)?;
-        let columns = infer_columns_from_result_set(&rs);
-        let col_names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-        let inserted_rows: Vec<Vec<Inserted>> = rs
-            .rows
-            .into_iter()
-            .map(|r| r.into_iter().map(Inserted::Value).collect())
-            .collect();
-
-        let was_in_tx = self.active_tx.is_some();
-        if !was_in_tx {
-            self.begin()?;
-        }
-        let res: Result<Output, FerrousDBError> = (|| {
-            self.exec_create_table(name.clone(), columns, Vec::new(), if_not_exists)?;
-            let count = inserted_rows.len();
-            if !inserted_rows.is_empty() {
-                self.exec_insert_values(&name, Some(&col_names), inserted_rows)?;
-            }
-            Ok(Output::Affected {
-                rows: count,
-                message: format!("Table '{}' created with {} row(s)", name, count),
-            })
-        })();
-        if !was_in_tx {
-            match res {
-                Ok(out) => {
-                    self.commit()?;
-                    Ok(out)
-                }
-                Err(err) => {
-                    let _ = self.rollback();
-                    Err(err)
-                }
-            }
-        } else {
-            res
-        }
     }
 
     fn exec_update_from(
@@ -5059,7 +5170,7 @@ fn build_virtual_sqlite_schema(catalog: &CatalogState, table_name: &str) -> Tabl
 // Paged SELECT & EXPLAIN Execution (Fast Paths + General Fallback)
 // ===========================================================================
 
-fn execute_select_paged<R: PageReader>(
+fn execute_select_paged<R: PageReader + Sync>(
     reader: &R,
     catalog: &CatalogState,
     select: &Select,
@@ -5075,8 +5186,17 @@ fn execute_select_paged<R: PageReader>(
         return Ok(rs);
     }
 
-    // 2. General fallback: joins of three tables and more or by anything but
-    //    one pair of columns, views, and what has no table.
+    // 2. A RIGHT JOIN or a FULL JOIN of tables: of each, what it needs is read.
+    let keeps_the_right = (select.joins.iter()).any(|join| join.kind.keeps_the_right());
+    let is_table = |relation: &query::Relation| catalog.tables.contains_key(&relation.table);
+    if keeps_the_right && select.relations().all(is_table) {
+        let stored = StoredTables::new(reader, catalog);
+        return crate::core::advanced_sql::select_stored(&stored, select);
+    }
+
+    // 3. General fallback: views, `sqlite_schema`, what has no table, and the
+    //    joins that are not planned or that fail for a row, which is told as
+    //    the rows come in the order that they are written in.
     copies_for(reader, catalog, select, true)?.select(select)
 }
 
@@ -5109,20 +5229,6 @@ fn copies_for<R: PageReader>(
     Ok(copies)
 }
 
-/// Runs a query with `WITH`, `UNION`, a subquery or a window function. The
-/// rows of a table are copied only when a part of it has to read them all,
-/// once for the query.
-fn execute_extended_paged<R: PageReader + Sync>(
-    reader: &R,
-    catalog: &CatalogState,
-    sql: &str,
-) -> Result<ResultSet, FerrousDBError> {
-    let read = referenced_tables_in_sql(catalog, sql);
-    let stored = StoredTables { reader, catalog };
-    let schema = materialize_schema_only(catalog);
-    crate::core::advanced_sql::execute_advanced_sql_stored(schema, &stored, read, sql)
-}
-
 /// The rows of a table that the `WHERE` of an `UPDATE` or a `DELETE` is true
 /// for, if it has subqueries.
 pub(crate) fn choose_rows_paged<R: PageReader + Sync>(
@@ -5131,17 +5237,30 @@ pub(crate) fn choose_rows_paged<R: PageReader + Sync>(
     table: &TableMeta,
     condition: &str,
 ) -> Result<Chosen, FerrousDBError> {
-    let mut read = referenced_tables_in_sql(catalog, condition);
-    read.insert(table.name.clone());
-    let stored = StoredTables { reader, catalog };
-    let schema = materialize_schema_only(catalog);
-    subqueries::choose_stored(schema, &stored, read, table.shell(), condition)
+    let stored = StoredTables::new(reader, catalog);
+    let views = extended::views_of(catalog);
+    subqueries::choose_stored(views, &stored, table.shell(), condition)
 }
 
 /// The tables of `catalog` as `reader` has them.
 struct StoredTables<'a, R> {
     reader: &'a R,
     catalog: &'a CatalogState,
+    /// See [`crate::core::advanced_sql::Stored::version`].
+    version: Option<(u64, u32)>,
+    /// How the statement was run, where that is kept.
+    keeps: Option<Keeping>,
+}
+
+impl<'a, R> StoredTables<'a, R> {
+    fn new(reader: &'a R, catalog: &'a CatalogState) -> Self {
+        StoredTables {
+            reader,
+            catalog,
+            version: None,
+            keeps: None,
+        }
+    }
 }
 
 impl<R: PageReader + Sync> crate::core::advanced_sql::Stored for StoredTables<'_, R> {
@@ -5155,15 +5274,39 @@ impl<R: PageReader + Sync> crate::core::advanced_sql::Stored for StoredTables<'_
         usize::try_from(table.row_count).ok()
     }
 
+    fn names(&self) -> Vec<&str> {
+        let names = self.catalog.tables.iter();
+        names.map(|(name, _)| name.as_str()).collect()
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.catalog.tables.contains_key(name) || is_sqlite_schema(name)
+    }
+
+    fn indexes(&self, name: &str) -> Vec<(String, Index)> {
+        let indexes = self.catalog.indexes.iter();
+        let indexes = indexes.filter(|(_, index)| index.table_name == name);
+        let indexes = indexes.map(|(name, index)| (name.clone(), index.empty_index()));
+        indexes.collect()
+    }
+
+    fn is_indexed(&self, name: &str, column: &str) -> bool {
+        self.catalog.indexes.values().any(|index| {
+            let is_on_it = match index.keys.as_slice() {
+                [key] => matches!(&key.on, IndexedValue::Column(name) if name == column),
+                _ => false,
+            };
+            index.table_name == name && index.condition.is_none() && is_on_it
+        })
+    }
+
     fn table(&self, name: &str) -> Result<Option<Table>, FerrousDBError> {
         if let Some(tmeta) = self.catalog.tables.get(name) {
             let mut table = tmeta.empty_table();
             table.rows = table_scan_all(self.reader, tmeta)?;
             return Ok(Some(table));
         }
-        let is_schema = name.eq_ignore_ascii_case("sqlite_schema")
-            || name.eq_ignore_ascii_case("sqlite_master");
-        Ok(is_schema.then(|| build_virtual_sqlite_schema(self.catalog, name)))
+        Ok(is_sqlite_schema(name).then(|| build_virtual_sqlite_schema(self.catalog, name)))
     }
 
     fn select_part(&self, select: &Select) -> Option<ResultSet> {
@@ -5173,17 +5316,73 @@ impl<R: PageReader + Sync> crate::core::advanced_sql::Stored for StoredTables<'_
     fn select_whole(&self, select: &Select) -> Option<ResultSet> {
         self.select(select, true)
     }
+
+    fn version(&self) -> Option<(u64, u32)> {
+        self.version
+    }
+
+    fn select_beside(
+        &self,
+        select: &Select,
+        made: &[&Table],
+        may_read_whole: bool,
+        again: &mut crate::core::paged_join::Again,
+    ) -> Option<ResultSet> {
+        let found = again.run(self.reader, self.catalog, select, made, may_read_whole);
+        found.ok().flatten()
+    }
+
+    fn for_each(&self, asked: WithSubqueries, is_all: bool) -> Option<ResultSet> {
+        let _running = clock::start();
+        let plan = ForEach::new(self.catalog, asked)?;
+        let found = plan.run(self.reader, self.catalog).ok()??;
+        if let Some(keeps) = &self.keeps {
+            keeps.gave(plan, is_all);
+        }
+        Some(found)
+    }
+
+    fn may_run_each(&self) -> bool {
+        self.keeps.as_ref().is_none_or(Keeping::may_ask)
+    }
 }
 
 impl<R: PageReader> StoredTables<'_, R> {
     /// Runs a `SELECT` on the pages, if the way to do it reads whole tables
     /// when `whole`, and if it reads none whole when not.
     fn select(&self, select: &Select, whole: bool) -> Option<ResultSet> {
-        use crate::core::planner::{CostBasedPlanner, PhysicalPlan};
+        use crate::core::planner::{
+            detect_count_star, CostBasedPlanner, IndexKeyRange, PhysicalPlan,
+        };
         let _running = clock::start();
         let mut read = None;
         let plan = CostBasedPlanner::plan_select_keeping(self.catalog, select, &mut read).ok()?;
-        let reads_whole = match plan {
+        // One of a table that an index finds the rows of is read in the way
+        // that a join of it with nothing is: only what it needs of them. Where
+        // they are only counted the index may be all that is read.
+        let is_found = match &plan {
+            // Where it finds so many that the table is read instead, what reads
+            // one table and no other is faster.
+            PhysicalPlan::IndexPrefixScan { table, ranges, .. } => {
+                let rows = self.catalog.tables[table].row_count;
+                !IndexKeyRange::will_find_too_many(self.reader, ranges, rows).ok()?
+            }
+            // An index is asked there also for what comes before a part that may
+            // fail.
+            PhysicalPlan::StreamingTableScan { .. } => {
+                read.as_ref().is_some_and(|filter| !filter.never_fails())
+            }
+            _ => false,
+        };
+        if is_found && !whole && detect_count_star(select).is_none() {
+            if let Some(plan) = JoinPlan::even_of_one(self.catalog, select) {
+                if !plan.reads_whole {
+                    return crate::core::paged_join::run(self.reader, self.catalog, &plan).ok()?;
+                }
+            }
+        }
+        let reads_whole = match &plan {
+            PhysicalPlan::PagedJoin { plan } => plan.reads_whole,
             PhysicalPlan::O1TableCount { .. }
             | PhysicalPlan::IndexOnlyRangeCount { .. }
             | PhysicalPlan::IndexPrefixScan { .. }
@@ -5191,10 +5390,7 @@ impl<R: PageReader> StoredTables<'_, R> {
             | PhysicalPlan::StreamingFilterLimit { .. }
             | PhysicalPlan::FullTextIndexScan { .. }
             | PhysicalPlan::VectorKnnScan { .. } => false,
-            PhysicalPlan::TopNTableScan { .. }
-            | PhysicalPlan::StreamingTableScan { .. }
-            | PhysicalPlan::PagedHashJoin { .. }
-            | PhysicalPlan::PagedIndexNestedLoopJoin { .. } => true,
+            PhysicalPlan::TopNTableScan { .. } | PhysicalPlan::StreamingTableScan { .. } => true,
             PhysicalPlan::GeneralFallback => return None,
         };
         if reads_whole != whole {
@@ -5252,42 +5448,9 @@ fn referenced_tables(catalog: &CatalogState, select: &Select) -> HashSet<String>
     out
 }
 
-/// Conservatively extracts only the tables (and transitive view tables) whose
-/// names appear as identifier tokens in an extended SQL query, avoiding loading
-/// unrelated tables from disk.
-fn referenced_tables_in_sql(catalog: &CatalogState, sql: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let mut queue: Vec<String> = Vec::new();
-    if let Ok(tokens) =
-        sqlparser::tokenizer::Tokenizer::new(&crate::core::parser::dialect::FerrousDialect, sql)
-            .tokenize()
-    {
-        for tok in tokens {
-            if let sqlparser::tokenizer::Token::Word(w) = tok {
-                let name = w.value;
-                if catalog.tables.contains_key(&name) || catalog.views.contains_key(&name) {
-                    queue.push(name);
-                }
-            }
-        }
-    } else {
-        // Fallback: load all catalog tables if tokenization fails.
-        return catalog.tables.keys().cloned().collect();
-    }
-    let mut seen_views = HashSet::new();
-    while let Some(name) = queue.pop() {
-        if catalog.tables.contains_key(&name)
-            || name.eq_ignore_ascii_case("sqlite_schema")
-            || name.eq_ignore_ascii_case("sqlite_master")
-        {
-            out.insert(name);
-        } else if let Some(vmeta) = catalog.views.get(&name) {
-            if seen_views.insert(name) {
-                queue.extend(vmeta.view.referenced_names());
-            }
-        }
-    }
-    out
+/// Whether a name is that of the table that SQLite has of what there is.
+fn is_sqlite_schema(name: &str) -> bool {
+    name.eq_ignore_ascii_case("sqlite_schema") || name.eq_ignore_ascii_case("sqlite_master")
 }
 
 fn empty_tables_map(catalog: &CatalogState) -> HashMap<String, Table> {
@@ -5638,6 +5801,37 @@ mod tests {
     use std::thread;
 
     #[test]
+    fn a_statement_that_panics_is_undone_and_leaves_no_transaction_open() {
+        let db = Database::in_memory();
+        let mut conn = db.connect();
+        conn.execute("CREATE TABLE t (a INTEGER)").unwrap();
+        for inside in [false, true] {
+            if inside {
+                conn.begin().unwrap();
+                conn.execute("INSERT INTO t VALUES (1)").unwrap();
+            }
+            for only_rows in [false, true] {
+                let panicked = catch_unwind(AssertUnwindSafe(|| {
+                    conn.with_atomic(only_rows, |conn| -> Result<(), _> {
+                        conn.execute("INSERT INTO t VALUES (2)")?;
+                        conn.firing_triggers.push("one".to_string());
+                        panic!("on purpose")
+                    })
+                }));
+                assert!(panicked.is_err());
+                assert_eq!(conn.in_transaction(), inside);
+                assert!(conn.firing_triggers.is_empty());
+                let rows = conn.query("SELECT a FROM t").unwrap().rows;
+                assert_eq!(rows.len(), usize::from(inside));
+            }
+        }
+        conn.commit().unwrap();
+        let mut other = db.connect();
+        other.execute("INSERT INTO t VALUES (3)").unwrap();
+        assert_eq!(conn.query("SELECT a FROM t").unwrap().rows.len(), 2);
+    }
+
+    #[test]
     fn fulltext_folds_accents_with_legacy_and_rebuilt_postings() {
         let db = Database::in_memory();
         let mut conn = db.connect();
@@ -5785,16 +5979,17 @@ mod tests {
         let view = db.inner.backend.begin_read().unwrap();
         let catalog = db.inner.load_catalog(&view).unwrap();
         let statements = [
-            "SELECT * FROM a JOIN b ON b.a = a.id JOIN c ON c.b = b.id WHERE a.id = 3",
-            "SELECT a.s, count(*) FROM a JOIN b ON b.a = a.id JOIN c ON c.b = b.id \
+            // With an ON of a LEFT JOIN that may fail, for too large a number.
+            "SELECT * FROM a LEFT JOIN b ON b.a = a.id AND b.id + 1 > 2 \
+             JOIN c ON c.b = b.id WHERE a.id = 3",
+            "SELECT a.s, count(*) FROM a LEFT JOIN b ON b.a = a.id + 1 JOIN c ON c.b = b.id \
              GROUP BY a.s ORDER BY a.s LIMIT 5",
             "SELECT * FROM some WHERE a = 2",
             "SELECT * FROM some ORDER BY x LIMIT 3",
             "SELECT * FROM a JOIN some ON some.a = a.id WHERE a.id < 4 ORDER BY a.n",
-            "SELECT * FROM a JOIN b ON b.x > a.n",
-            "SELECT * FROM a CROSS JOIN b",
-            "SELECT * FROM a JOIN b ON b.a = a.id + 1",
-            "SELECT * FROM a JOIN b ON b.a = a.id AND b.x = a.n",
+            "SELECT * FROM a LEFT JOIN b ON b.x > a.n + 1",
+            "SELECT * FROM some CROSS JOIN b",
+            "SELECT * FROM a LEFT JOIN b ON b.a = a.id + 1",
             "SELECT name FROM sqlite_schema ORDER BY name",
             "SELECT 1",
         ];

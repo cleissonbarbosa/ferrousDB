@@ -526,6 +526,9 @@ fn read_command(
         Statement::Query(query) => {
             if advanced_sql::is_advanced_query(query) {
                 advanced_sql::validate_query(query)?;
+                if let Some(select) = advanced_sql::merge::as_one_select(query) {
+                    return Ok(SQLCommand::SelectFrom(select));
+                }
                 let command = SQLCommand::ExtendedQuery(written::query(query)?);
                 without_marks_in_extended(command, marked)
             } else {
@@ -815,7 +818,7 @@ pub(crate) fn literal_error(expr: &Expr) -> FerrousDBError {
 
 /// A number, which is whole unless it has a point or an exponent. One that is
 /// too large for what it is has no value.
-fn number(digits: &str) -> Option<DataType> {
+pub(super) fn number(digits: &str) -> Option<DataType> {
     match digits.contains(['.', 'e', 'E']) {
         true => Real::parse(digits).map(DataType::Real),
         false => digits.parse().ok().map(DataType::Integer),
