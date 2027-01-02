@@ -18,7 +18,7 @@ use crate::core::{
     join::{Source, Sources},
     paged::{to_storage_value, CatalogState, IndexMeta, TableMeta},
     paged_join::JoinPlan,
-    query::{has_aggregates, Key, OrderBy, Select, SelectItem, Term},
+    query::{has_aggregates, Key, OrderBy, Prepared, Select, SelectItem, Term},
     row::{DataType, Row, Slot},
     scalar::{AsWritten, Function, Scalar},
     stats::TableStats,
@@ -211,7 +211,8 @@ pub enum PhysicalPlan {
         ranges: Vec<IndexKeyRange>,
         residual_needed: bool,
     },
-    /// Ordered scan over a BTree index stopping after `offset + limit` entries.
+    /// Ordered BTree scan for `offset + limit` rows, resolving ties by row id
+    /// before the result is sliced.
     IndexOrderLimit {
         table: String,
         qualifier: String,
@@ -437,6 +438,19 @@ impl CostBasedPlanner {
             Some(sql) => Some(Condition::parse(&single_sources, sql)?),
             None => None,
         };
+        // A bare ORDER BY name refers to the result first. Only take the
+        // first rows from an index or a heap by the column it actually names.
+        let order_column = match (select.limit, select.order_by.as_slice()) {
+            (
+                Some(_),
+                [OrderBy {
+                    key: Key::Name(_), ..
+                }],
+            ) => Prepared::with_filter(select, &single_sources, None)?
+                .sorted_by()
+                .map(|(column, _, _)| column),
+            _ => None,
+        };
 
         // 2. Analyze WHERE predicates against ALL single-column, composite, and FTS indexes.
         if let Some(filter) = &parsed_filter {
@@ -461,16 +475,8 @@ impl CostBasedPlanner {
                 // What is equal to a value is few rows, which are sorted.
                 let is_few = matches!(&plan, Some(PhysicalPlan::IndexPrefixScan { ranges, .. })
                     if ranges.iter().all(|range| range.then == Then::Nothing));
-                if let (
-                    false,
-                    Some(_),
-                    [OrderBy {
-                        key: Key::Name(name),
-                        ..
-                    }],
-                ) = (is_few, select.limit, select.order_by.as_slice())
-                {
-                    let column = name.rsplit('.').next().unwrap_or(name);
+                if let Some(at) = order_column.filter(|_| !is_few) {
+                    let column = &tmeta.schema[at].name;
                     let index = find_leading_order_index(catalog, &tmeta.name, column);
                     if let Some(plan) = index.and_then(|_| JoinPlan::in_order(catalog, select)) {
                         let plan = Arc::new(plan);
@@ -516,49 +522,47 @@ impl CostBasedPlanner {
                         return Ok(plan);
                     }
                 }
-                if let Key::Name(name) = key {
-                    let col_name = name.rsplit('.').next().unwrap_or(name);
-                    if let Some(col_idx) = tmeta.position(col_name) {
-                        // 3a. Indexed ORDER BY LIMIT k when there is no WHERE and column has no NULLs.
-                        if select.condition.is_none() && *nulls_first == *ascending {
-                            let col_not_null = tmeta.schema[col_idx]
-                                .constraints
-                                .iter()
-                                .any(|c| matches!(c, Constraint::NotNull | Constraint::PrimaryKey));
-                            if let Some((idx, idx_desc)) =
-                                find_leading_order_index(catalog, &tmeta.name, col_name)
+                if let Some(col_idx) = order_column {
+                    let col_name = &tmeta.schema[col_idx].name;
+                    // 3a. Indexed ORDER BY LIMIT k when there is no WHERE and column has no NULLs.
+                    if select.condition.is_none() && *nulls_first == *ascending {
+                        let col_not_null = tmeta.schema[col_idx]
+                            .constraints
+                            .iter()
+                            .any(|c| matches!(c, Constraint::NotNull | Constraint::PrimaryKey));
+                        if let Some((idx, idx_desc)) =
+                            find_leading_order_index(catalog, &tmeta.name, col_name)
+                        {
+                            if (col_not_null && idx.has_the_rows_with(tmeta, 1))
+                                || idx.entry_count == tmeta.row_count
                             {
-                                if (col_not_null && idx.has_the_rows_with(tmeta, 1))
-                                    || idx.entry_count == tmeta.row_count
-                                {
-                                    // Scan forward if index direction matches requested direction.
-                                    let scan_desc = (*ascending) == idx_desc;
-                                    return Ok(PhysicalPlan::IndexOrderLimit {
-                                        table: tmeta.name.clone(),
-                                        qualifier,
-                                        index_name: idx.name.clone(),
-                                        root_page: idx.root_page,
-                                        descending: scan_desc,
-                                        needed,
-                                    });
-                                }
+                                // Scan forward if index direction matches requested direction.
+                                let scan_desc = (*ascending) == idx_desc;
+                                return Ok(PhysicalPlan::IndexOrderLimit {
+                                    table: tmeta.name.clone(),
+                                    qualifier,
+                                    index_name: idx.name.clone(),
+                                    root_page: idx.root_page,
+                                    descending: scan_desc,
+                                    needed,
+                                });
                             }
                         }
+                    }
 
-                        // 3b. Unindexed ORDER BY col LIMIT k -> Streaming Top-N Heap!
-                        let safe_filter = parsed_filter.as_ref().is_none_or(Condition::never_fails);
-                        if safe_filter && needed > 0 && needed <= 4096 {
-                            return Ok(PhysicalPlan::TopNTableScan {
-                                table: tmeta.name.clone(),
-                                qualifier,
-                                order_col: col_idx,
-                                ascending: *ascending,
-                                nulls_first: *nulls_first,
-                                needed,
-                                filter_sql: select.condition.clone(),
-                                cost: PlanCost::top_n_scan(tmeta.row_count, needed),
-                            });
-                        }
+                    // 3b. Unindexed ORDER BY col LIMIT k -> Streaming Top-N Heap!
+                    let safe_filter = parsed_filter.as_ref().is_none_or(Condition::never_fails);
+                    if safe_filter && needed > 0 && needed <= 4096 {
+                        return Ok(PhysicalPlan::TopNTableScan {
+                            table: tmeta.name.clone(),
+                            qualifier,
+                            order_col: col_idx,
+                            ascending: *ascending,
+                            nulls_first: *nulls_first,
+                            needed,
+                            filter_sql: select.condition.clone(),
+                            cost: PlanCost::top_n_scan(tmeta.row_count, needed),
+                        });
                     }
                 }
             }

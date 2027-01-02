@@ -263,6 +263,102 @@ fn an_index_of_one_descending_column_is_read_in_the_order_it_is_kept() {
 }
 
 #[test]
+fn indexed_order_keeps_ties_in_insertion_order_before_limit_and_offset() {
+    let mut conn = Database::in_memory().connect();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, score INT NOT NULL)")
+        .unwrap();
+    // Neither the primary key nor the suffix of a composite index breaks a tie.
+    conn.execute(
+        "INSERT INTO t VALUES (22,5), (31,9), (17,5), (8,9), (24,7), (42,5), (16,9), (15,7)",
+    )
+    .unwrap();
+    let desc = "SELECT id FROM t ORDER BY score DESC";
+    let asc = "SELECT id FROM t ORDER BY score ASC";
+    let descending = integers(&conn, desc);
+    let ascending = integers(&conn, asc);
+    assert_eq!(descending, [31, 8, 16, 24, 15, 22, 17, 42]);
+    for keys in ["score", "score DESC", "score, id DESC", "score DESC, id"] {
+        conn.execute(&format!("CREATE INDEX by_score ON t ({keys})"))
+            .unwrap();
+        for (order, expected) in [(desc, &descending), (asc, &ascending)] {
+            if keys == "score" && order == desc {
+                let plan = conn.plan_select(&format!("{order} LIMIT 1")).unwrap();
+                assert!(
+                    matches!(
+                        plan,
+                        PhysicalPlan::IndexOrderLimit {
+                            descending: true,
+                            ..
+                        }
+                    ),
+                    "{plan:?}"
+                );
+            }
+            for (limit, offset) in [(1, 0), (2, 1), (3, 2), (1, 6), (9, 0), (2, 8), (0, 0)] {
+                let sql = format!("{order} LIMIT {limit} OFFSET {offset}");
+                let end = (offset + limit).min(expected.len());
+                assert_eq!(
+                    integers(&conn, &sql),
+                    expected[offset..end],
+                    "{keys}: {sql}"
+                );
+            }
+        }
+        conn.execute("DROP INDEX by_score").unwrap();
+    }
+}
+
+#[test]
+fn indexed_order_keeps_ties_that_span_several_leaves() {
+    let mut conn = Database::in_memory().connect();
+    conn.execute("CREATE TABLE t (id INT, label TEXT NOT NULL)")
+        .unwrap();
+    conn.execute("CREATE INDEX by_label ON t (label)").unwrap();
+    conn.execute(
+        "INSERT INTO t WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL
+         SELECT i + 1 FROM seq WHERE i < 768) SELECT i, 'zz' FROM seq",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO t VALUES (769, 'z'), (770, 'z')")
+        .unwrap();
+    let sorted = "SELECT id FROM t ORDER BY label DESC";
+    for offset in [0, 350, 767, 768] {
+        let sql = format!("{sorted} LIMIT 2 OFFSET {offset}");
+        assert_eq!(integers(&conn, &sql), [offset + 1, offset + 2], "{sql}");
+    }
+}
+
+#[test]
+fn indexed_order_keeps_ties_for_nulls_and_binary_prefixes_after_reopen() {
+    let dir = common::TempDir::new();
+    let path = dir.db_file();
+    {
+        let mut conn = Database::open(&path).unwrap().connect();
+        conn.execute("CREATE TABLE t (id INT, k BLOB)").unwrap();
+        conn.execute(
+            "INSERT INTO t VALUES (7,x'01'), (5,NULL), (3,x'0100'), (1,x'01'), \
+             (8,NULL), (2,x'0100'), (6,NULL), (4,x'01')",
+        )
+        .unwrap();
+        conn.execute("CREATE INDEX by_k ON t (k DESC, id)").unwrap();
+    }
+    let conn = Database::open(&path).unwrap().connect();
+    // The extra zero byte belongs to the value. The second column of the
+    // index must not decide which rows are kept, even for a NULL first key.
+    let sorted = "SELECT id FROM t ORDER BY k DESC";
+    assert_eq!(integers(&conn, sorted), [3, 2, 7, 1, 4, 5, 8, 6]);
+    for (offset, expected) in [(0, 3), (2, 7), (3, 1), (5, 5), (6, 8)] {
+        let sql = format!("{sorted} LIMIT 1 OFFSET {offset}");
+        let plan = conn.plan_select(&sql).unwrap();
+        assert!(
+            matches!(plan, PhysicalPlan::IndexOrderLimit { .. }),
+            "{plan:?}"
+        );
+        assert_eq!(integers(&conn, &sql), [expected], "{sql}");
+    }
+}
+
+#[test]
 fn a_key_of_several_columns_is_not_read_for_the_rows_it_does_not_have() {
     let db = Database::in_memory();
     let mut conn = db.connect();
@@ -423,6 +519,47 @@ fn prepared_integer_lookup_verifies_the_key_and_respects_index_cardinality() {
     assert_eq!(select.query_on(&conn, [8]).unwrap().rows.len(), 1);
     conn.rollback().unwrap();
     assert_eq!(select.query_on(&conn, [1]).unwrap().rows.len(), 1);
+}
+
+#[test]
+fn a_limited_sort_uses_the_result_name_before_the_table_column() {
+    let mut conn = Database::in_memory().connect();
+    conn.execute("CREATE TABLE a (id INTEGER, price INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO a VALUES (1,3), (2,2), (3,1)")
+        .unwrap();
+
+    // The column hidden by the alias would put the rows in the opposite order.
+    for index in [None, Some("price"), Some("id")] {
+        if let Some(column) = index {
+            conn.execute(&format!("CREATE INDEX by_{column} ON a ({column})"))
+                .unwrap();
+        }
+        for select in [
+            "SELECT id AS price FROM a",
+            "SELECT id AS price FROM (SELECT id FROM a) t",
+            "WITH t AS (SELECT id FROM a) SELECT id AS price FROM t",
+            "SELECT id AS price FROM a WHERE id > 0",
+            "SELECT id + 0 AS price FROM a",
+        ] {
+            let sql = format!("{select} ORDER BY price LIMIT 1");
+            assert_eq!(integers(&conn, &sql), [1], "{sql}, index {index:?}");
+            let sql = format!("{select} ORDER BY price DESC LIMIT 2 OFFSET 1");
+            assert_eq!(integers(&conn, &sql), [2, 1], "{sql}, index {index:?}");
+        }
+        // A limit on the aggregate is not a limit on its input.
+        let sql = "SELECT COUNT(*) AS price FROM a ORDER BY price LIMIT 1";
+        assert_eq!(integers(&conn, sql), [3]);
+    }
+
+    // Ties keep their insertion order even when an index is read backwards.
+    conn.execute("INSERT INTO a VALUES (3,4)").unwrap();
+    let sql = "SELECT price, id AS price_key FROM a ORDER BY price_key DESC LIMIT 1";
+    assert!(matches!(
+        conn.plan_select(sql).unwrap(),
+        PhysicalPlan::IndexOrderLimit { .. }
+    ));
+    assert_eq!(integers(&conn, sql), [1]);
 }
 
 #[test]

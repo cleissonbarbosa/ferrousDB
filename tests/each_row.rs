@@ -315,6 +315,35 @@ fn people() -> (Database, Connection) {
     (db, conn)
 }
 
+#[test]
+fn exists_checks_the_columns_it_selects_and_orders_by_before_writing() {
+    let (_, mut conn) = people();
+    conn.execute("CREATE TABLE selected (id INT)").unwrap();
+    for (subquery, reason) in [
+        (
+            "NOT EXISTS (SELECT n.missing FROM notes n WHERE n.person = p.id)",
+            "missing",
+        ),
+        (
+            "EXISTS (SELECT n.missing FROM notes n WHERE n.person <= p.id)",
+            "missing",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM notes n WHERE n.person = p.id ORDER BY n.missing)",
+            "missing",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM notes n WHERE n.person = p.id ORDER BY 1 / (n.size - 10))",
+            "divides by zero",
+        ),
+    ] {
+        let sql = format!("INSERT INTO selected SELECT p.id FROM people p WHERE {subquery}");
+        let err = conn.execute(&sql).unwrap_err().to_string();
+        assert!(err.contains(reason), "{sql}: {err}");
+        assert_eq!(rows(&conn, "SELECT COUNT(*) FROM selected"), "0");
+    }
+}
+
 /// How a statement is run is kept by its connection, which is for the database
 /// as it was.
 #[test]

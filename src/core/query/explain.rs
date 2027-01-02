@@ -383,22 +383,16 @@ pub(crate) fn of_plan<R: PageReader>(
 struct Stored<'c>(&'c CatalogState);
 
 impl Stored<'_> {
-    /// The index whose entries start at the page `root`.
-    fn at(&self, root: PageId) -> Option<&IndexMeta> {
-        let indexes = self.0.indexes.values().chain(self.0.key_indexes.values());
-        indexes.into_iter().find(|index| index.root_page == root)
-    }
-
     /// The columns of the index at `root`, in its order.
     fn columns(&self, root: PageId) -> Vec<&str> {
-        let columns = self.at(root).and_then(IndexMeta::plain_columns);
+        let columns = self.0.index_at(root).and_then(IndexMeta::plain_columns);
         let columns = columns.unwrap_or_default().into_iter();
         columns.map(|(column, _)| column).collect()
     }
 
     /// What the index of `table` at `root` is called.
     fn index(&self, table: &str, root: PageId) -> String {
-        match (self.0.tables.get(table), self.at(root)) {
+        match (self.0.tables.get(table), self.0.index_at(root)) {
             (Some(table), Some(index)) if index.is_internal_key => match is_primary(table, index) {
                 true => "PRIMARY KEY".to_string(),
                 false => "UNIQUE KEY".to_string(),

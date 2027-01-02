@@ -588,10 +588,17 @@ impl<V: Vfs> Pager<V> {
     }
 
     fn lock_db_exclusive(&self, deadline: Deadline) -> Result<()> {
+        self.lock_db_exclusive_unless(deadline, None)
+    }
+
+    fn lock_db_exclusive_unless(&self, deadline: Deadline, stop: Stop<'_>) -> Result<()> {
         loop {
             match self.writer_lock().try_lock_exclusive() {
                 Ok(true) => return Ok(()),
                 Ok(false) => {
+                    if stop.is_some_and(|stop| stop()) {
+                        return Err(StorageError::Interrupted);
+                    }
                     if deadline.expired() {
                         return Err(StorageError::Busy);
                     }
@@ -864,11 +871,25 @@ impl<V: Vfs> Pager<V> {
 
     /// Copies a consistent database image to `dest`.
     pub fn copy_to(&self, dest: &Path) -> Result<()> {
+        self.copy_to_with(dest, None)
+    }
+
+    /// As [`Pager::copy_to`], but checks for cancellation while waiting for a
+    /// writer and before opening the destination. Once writing begins the
+    /// copy cannot be interrupted.
+    pub fn copy_to_unless(&self, dest: &Path, stop: &dyn Fn() -> bool) -> Result<()> {
+        self.copy_to_with(dest, Some(stop))
+    }
+
+    fn copy_to_with(&self, dest: &Path, stop: Stop<'_>) -> Result<()> {
         if self.options.read_only {
             let snapshot = self.read_snapshot()?;
             let page0 = self.read_page_under_snapshot(&snapshot, 0)?;
             let header = DbHeader::decode(&page0)?;
 
+            if stop.is_some_and(|stop| stop()) {
+                return Err(StorageError::Interrupted);
+            }
             let out = self.vfs.open(dest, OpenFlags::READ_WRITE_CREATE)?;
             out.set_len(0)?;
             for pid in 0..header.total_pages {
@@ -880,12 +901,15 @@ impl<V: Vfs> Pager<V> {
             return Ok(());
         }
         let deadline = Deadline::after(self.options.busy_timeout);
-        self.acquire_write_slot(deadline)?;
-        if let Err(err) = self.lock_db_exclusive(deadline) {
+        self.acquire_write_slot_unless(deadline, stop)?;
+        if let Err(err) = self.lock_db_exclusive_unless(deadline, stop) {
             self.release_write_slot();
             return Err(err);
         }
         let result = (|| {
+            if stop.is_some_and(|stop| stop()) {
+                return Err(StorageError::Interrupted);
+            }
             let snapshot = {
                 let _gate = self.snapshot_gate.lock().unwrap();
                 self.refresh_wal()?;
@@ -896,13 +920,19 @@ impl<V: Vfs> Pager<V> {
             let page0 = self.read_page_under_snapshot(&snapshot, 0)?;
             let header = DbHeader::decode(&page0)?;
 
-            let out = self.vfs.open(dest, OpenFlags::READ_WRITE_CREATE)?;
-            out.set_len(0)?;
             let mut image = Vec::with_capacity((header.total_pages as usize) * self.page_size);
             for pid in 0..header.total_pages {
+                if stop.is_some_and(|stop| stop()) {
+                    return Err(StorageError::Interrupted);
+                }
                 let bytes = self.read_page_under_snapshot(&snapshot, pid)?;
                 image.extend_from_slice(&bytes);
             }
+            if stop.is_some_and(|stop| stop()) {
+                return Err(StorageError::Interrupted);
+            }
+            let out = self.vfs.open(dest, OpenFlags::READ_WRITE_CREATE)?;
+            out.set_len(0)?;
             out.write_all_at(0, &image)?;
             if self.options.sync_mode != SyncMode::Off {
                 out.sync_all()?;
@@ -1867,9 +1897,29 @@ mod tests {
             let started = Instant::now();
             let gave_up = waits.begin_write_unless(&stop);
             assert!(matches!(gave_up, Err(StorageError::Interrupted)));
+            asked.set(0);
+            let copy = waits.copy_to_unless(Path::new("snapshot.ferrous"), &stop);
+            assert!(matches!(copy, Err(StorageError::Interrupted)));
             assert!(started.elapsed() < Duration::from_secs(4));
             drop(writer);
             waits.begin_write_unless(&|| false).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_cancelled_copy_leaves_the_destination_untouched() {
+        let vfs = Arc::new(MemoryVfs::new());
+        let dest = Path::new("previous.ferrous");
+        vfs.seed_bytes(dest, b"previous".to_vec());
+        for read_only in [false, true] {
+            let options = OpenOptions {
+                read_only,
+                ..Default::default()
+            };
+            let pager = Pager::open(Arc::clone(&vfs), "source.ferrous", options).unwrap();
+            let copy = pager.copy_to_unless(dest, &|| true);
+            assert!(matches!(copy, Err(StorageError::Interrupted)));
+            assert_eq!(vfs.snapshot_bytes(dest).unwrap(), b"previous");
         }
     }
 

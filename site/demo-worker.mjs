@@ -1,4 +1,4 @@
-import { FerrousError, FerrousWasmRuntime } from "./runtime.mjs";
+import { FerrousError, FerrousWasmRuntime, wasmImports } from "./runtime.mjs";
 
 const sampleQuery = "SELECT id, name, role, active FROM users ORDER BY id;";
 const maxResults = 100;
@@ -33,7 +33,7 @@ async function startDatabase() {
     throw new Error(`WebAssembly download failed (HTTP ${response.status})`);
   }
 
-  const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {});
+  const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), wasmImports);
   runtime = new FerrousWasmRuntime(instance);
   database = createSampleDatabase();
 }

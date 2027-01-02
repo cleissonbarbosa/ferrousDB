@@ -198,15 +198,21 @@ pub(crate) fn go_on(with: Option<Watch>) -> Running {
 }
 
 impl Running {
-    /// What the statement gives, which is why it was stopped if it was: what
-    /// is made of an error on the way is not what it is asked for.
+    /// Check once more before returning a result. A single scalar can take
+    /// longer than the whole deadline after the last tick. A change already
+    /// kept by `finish_change` cannot be interrupted here.
     pub(crate) fn ended<T>(self, result: Result<T, FerrousDBError>) -> Result<T, FerrousDBError> {
-        let is_stopped = self.outermost
-            && WATCH.with_borrow(|watch| watch.as_ref().is_some_and(|one| one.stopped.is_some()));
-        match is_stopped {
-            true => Err(why()),
-            false => result,
+        if self.outermost {
+            let stopped = WATCH.with_borrow_mut(|watch| {
+                watch.as_mut().is_some_and(|one| {
+                    one.stopped.is_some() || (result.is_ok() && one.has_to_stop())
+                })
+            });
+            if stopped {
+                return Err(why());
+            }
         }
+        result
     }
 }
 
@@ -590,6 +596,23 @@ mod tests {
         let err = running.ended(Ok(())).unwrap_err();
         let told = "Execution limit exceeded: the statement ran for longer than timeout_ms (0)";
         assert_eq!(err.to_string(), told);
+    }
+
+    #[test]
+    fn a_stop_after_the_last_tick_is_seen_before_returning_rows() {
+        let handle = InterruptHandle::default();
+        let other = handle.clone();
+        let running = start(None, &handle);
+        tick().unwrap();
+        other.interrupt();
+        assert!(matches!(
+            running.ended(Ok(())),
+            Err(FerrousDBError::Interrupted)
+        ));
+        let conn = Database::in_memory().connect();
+        // Reading a constant only ticks once. The second check is at the end.
+        let rows = stopped_after(1, || conn.query("SELECT 1"));
+        assert!(matches!(rows, Err(FerrousDBError::Interrupted)));
     }
 
     #[test]

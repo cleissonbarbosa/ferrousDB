@@ -301,12 +301,13 @@ impl PagedBackend {
 
     pub(crate) fn copy_to(&self, dest: &Path) -> Result<(), FerrousDBError> {
         let name = self.display_name();
+        let has_to_stop = || stop::check().is_err();
         match self {
             Self::Os(p) => p
-                .copy_to(dest)
+                .copy_to_unless(dest, &has_to_stop)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
             Self::OsEncrypted(p) => p
-                .copy_to(dest)
+                .copy_to_unless(dest, &has_to_stop)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
             Self::Memory { pager, .. } => {
                 let view = pager
@@ -325,10 +326,10 @@ impl PagedBackend {
                 Ok(())
             }
             Self::Fault { pager, .. } => pager
-                .copy_to(dest)
+                .copy_to_unless(dest, &has_to_stop)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
             Self::FaultEncrypted { pager, .. } => pager
-                .copy_to(dest)
+                .copy_to_unless(dest, &has_to_stop)
                 .map_err(|e| FerrousDBError::from_storage(e, name.display())),
         }
     }
@@ -1259,6 +1260,14 @@ pub(crate) struct CatalogMarks {
 }
 
 impl CatalogState {
+    /// The named or internal key index whose entries start at `root`.
+    pub(crate) fn index_at(&self, root: PageId) -> Option<&IndexMeta> {
+        self.indexes
+            .values()
+            .chain(self.key_indexes.values())
+            .find(|index| index.root_page == root)
+    }
+
     /// What a statement that only changes rows can change, to put back with
     /// [`CatalogState::put_back`] if it fails. `None` where it can change
     /// more than that: a full-text or a vector index keeps counts of its own.

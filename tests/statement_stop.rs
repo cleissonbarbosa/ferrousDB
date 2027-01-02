@@ -162,6 +162,36 @@ fn without_time_only_a_transaction_ends() {
 }
 
 #[test]
+fn bound_and_cached_inserts_obey_the_limit_inside_a_transaction() {
+    let mut conn = Database::in_memory().connect();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let insert = conn.prepare("INSERT INTO t VALUES (?)").unwrap();
+    conn.execute("BEGIN").unwrap();
+    insert.execute_on(&mut conn, [1]).unwrap();
+    conn.set_limits(limited(0));
+    is_late(insert.execute_on(&mut conn, [2]), "a bound row");
+    // Once the text has been seen twice, subsequent rows use a cached statement.
+    for id in 3..=7 {
+        let sql = format!("INSERT INTO t VALUES ({id})");
+        is_late(conn.execute(&sql), &sql);
+    }
+    conn.execute("COMMIT").unwrap();
+    conn.set_limits(ExecutionLimits::default());
+    assert_eq!(
+        conn.query("SELECT id FROM t").unwrap().rows,
+        [[Some(1.into())]]
+    );
+}
+
+#[test]
+fn a_scalar_that_outlasts_the_deadline_gives_no_result() {
+    let conn = Database::in_memory().connect_with_limits(limited(1));
+    let sql = "SELECT LENGTH(HEX(RANDOMBLOB(4000000)))";
+    is_late(conn.query(sql), sql);
+}
+
+#[test]
 fn another_thread_stops_what_is_running_and_nothing_else() {
     let mut conn = Database::in_memory().connect();
     fill(&mut conn);
@@ -215,6 +245,36 @@ fn a_wait_for_the_lock_stops_too() {
     first.execute("COMMIT").unwrap();
     second.execute("DELETE FROM k WHERE id = 5000").unwrap();
     assert_eq!(count(&first, "k"), "[[Some(Integer(1000))]]");
+}
+
+#[test]
+fn an_audited_write_stops_while_waiting_for_its_restore_point() {
+    let dir = TempDir::new();
+    let db = Database::open(dir.db_file()).unwrap();
+    let mut first = db.connect();
+    first
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    first.execute("BEGIN").unwrap();
+    first.execute("INSERT INTO t VALUES (1)").unwrap();
+    let mut second = db.connect_with_limits(limited(LIMIT));
+    second.enable_audit("cli", 50);
+    let sql = "INSERT INTO t VALUES (2)";
+    let started = Instant::now();
+    is_late(second.execute(sql), sql);
+    assert!(started.elapsed() < Duration::from_secs(4));
+    first.execute("COMMIT").unwrap();
+    assert_eq!(
+        first.query("SELECT id FROM t").unwrap().rows,
+        [[Some(1.into())]]
+    );
+    let history = second.audit_history(None).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].status, "error");
+    assert!(history[0].restore_point.is_none());
+    assert!(second.list_restore_points().unwrap().is_empty());
+    second.set_limits(ExecutionLimits::default());
+    second.execute(sql).unwrap();
 }
 
 #[test]

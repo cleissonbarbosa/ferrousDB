@@ -76,6 +76,53 @@ fn fulltext_index_bm25_and_sql_functions_persist_and_track_dml() {
 }
 
 #[test]
+fn exact_words_and_prefixes_have_separate_counts_before_and_after_vacuum() {
+    use ferrous_storage::{OpenOptions, OsVfs, Pager, SystemCatalog};
+    use std::sync::Arc;
+
+    let dir = TempDir::new();
+    let path = dir.db_file();
+    {
+        let mut conn = Database::open(&path).unwrap().connect();
+        conn.execute("CREATE TABLE doc (body TEXT)").unwrap();
+        conn.execute("CREATE FULLTEXT INDEX doc_body ON doc (body)")
+            .unwrap();
+    }
+    // Older indexes have no folded flag in the catalog. VACUUM
+    // rebuilds the postings with the current tokenizer.
+    {
+        let pager = Pager::open(Arc::new(OsVfs), &path, OpenOptions::default()).unwrap();
+        let mut tx = pager.begin_write().unwrap();
+        let mut entry = SystemCatalog::load_all(&tx)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.name == "doc_body")
+            .unwrap();
+        entry.meta_blob = br#"{"table":"doc","column":"body"}"#.to_vec();
+        SystemCatalog::put(&mut tx, &entry).unwrap();
+        tx.commit().unwrap();
+    }
+    let mut conn = Database::open(&path).unwrap().connect();
+    conn.execute("INSERT INTO doc VALUES ('red dog')").unwrap();
+    let check = |conn: &ferrous_db::Connection| {
+        let search = |query: &str| conn.fts_search("doc_body", query, 10).unwrap();
+        ["red", "\"red dog\""].map(|exact| {
+            let prefix = format!("{exact}*");
+            let single = search(exact);
+            assert_eq!(single.len(), 1);
+            assert_eq!(search(&prefix), single);
+            // This document has one hit for each of the two query terms.
+            let both = search(&format!("{exact} {prefix}"));
+            assert_eq!(both, [(single[0].0, 2.0 * single[0].1)], "{exact}");
+            both
+        })
+    };
+    let legacy = check(&conn);
+    conn.execute("VACUUM").unwrap();
+    assert_eq!(check(&conn), legacy);
+}
+
+#[test]
 fn vector_sql_functions_and_persisted_hnsw_index_recall_and_dml() {
     let dir = TempDir::new();
     let path = dir.db_file();

@@ -8,7 +8,8 @@
 use std::{borrow::Cow, cmp::Ordering, collections::BinaryHeap};
 
 use ferrous_storage::{
-    decode_index_entry_rowid, IndexBTree, PageId, PageReader, RowId, TableBTree,
+    decode_index_entry_rowid, record::encode_lent_key_part, IndexBTree, IndexScan, PageReader,
+    RowId, TableBTree,
 };
 
 use crate::core::{
@@ -17,8 +18,8 @@ use crate::core::{
     generated::Generated,
     join::{Source, Sources},
     paged::{
-        decode_table_row_with_gen, index_scan_raw_range, table_get_row, table_scan_lent,
-        CatalogState, TableMeta,
+        decode_table_row_with_gen, index_scan_raw_range, lent_value, table_get_row,
+        table_scan_lent, CatalogState, IndexMeta, TableMeta,
     },
     paged_join::{self, JoinPlan},
     planner::{IndexKeyRange, PhysicalPlan, PlanCost},
@@ -91,82 +92,108 @@ impl<S: RowStream> RowStream for FilterStream<S> {
     }
 }
 
-/// Streaming range scan over an on-disk `IndexBTree`, yielding decoded table rows
-/// on demand without buffering all candidate `RowId`s in memory.
-pub(crate) struct IndexScanStream<'a, R: PageReader> {
-    reader: &'a R,
-    meta: &'a TableMeta,
-    cursor: ferrous_storage::IndexCursor,
-    high: Option<Vec<u8>>,
-    descending: bool,
-    low: Option<Vec<u8>>,
-    done: bool,
-}
-
-impl<'a, R: PageReader> IndexScanStream<'a, R> {
-    pub(crate) fn new(
-        reader: &'a R,
-        meta: &'a TableMeta,
-        index_root: PageId,
-        low: Option<Vec<u8>>,
-        high: Option<Vec<u8>>,
-        descending: bool,
-    ) -> Result<Self, FerrousDBError> {
-        let cursor = if !descending {
-            match &low {
-                Some(lo) => IndexBTree::cursor_seek_ge(reader, index_root, lo)?,
-                None => IndexBTree::cursor_first(reader, index_root)?,
-            }
-        } else {
-            match &high {
-                Some(hi) => IndexBTree::cursor_seek_le(reader, index_root, hi)?,
-                None => IndexBTree::cursor_last(reader, index_root)?,
-            }
-        };
-        Ok(Self {
-            reader,
-            meta,
-            cursor,
-            high,
-            descending,
-            low,
-            done: false,
-        })
+/// The first rows by the leading column of an index. A reverse scan reverses
+/// the row ids too, and a composite index orders ties by its remaining keys.
+/// Neither is the tie order of ORDER BY, which is the order of the table.
+fn indexed_top_n<R: PageReader>(
+    reader: &R,
+    table: &TableMeta,
+    index: &IndexMeta,
+    backwards: bool,
+    needed: usize,
+    (column, column_desc): (usize, bool),
+) -> Result<Vec<Row>, FerrousDBError> {
+    let mut rows = Vec::with_capacity(needed.min(1024));
+    if needed == 0 {
+        return Ok(rows);
     }
-}
+    let mut cursor = if backwards {
+        IndexBTree::cursor_last(reader, index.root_page)?
+    } else {
+        IndexBTree::cursor_first(reader, index.root_page)?
+    };
+    while rows.len() < needed {
+        stop::tick()?;
+        let Some(key) = cursor.current(reader)? else {
+            break;
+        };
+        let id = decode_index_entry_rowid(&key)?;
+        if let Some(row) = table_get_row(reader, table, id)? {
+            rows.push(row);
+        }
+        if backwards {
+            cursor.prev(reader)?;
+        } else {
+            cursor.next(reader)?;
+        }
+    }
 
-impl<R: PageReader> RowStream for IndexScanStream<'_, R> {
-    fn next_row(&mut self) -> Result<Option<Row>, FerrousDBError> {
-        while !self.done {
-            let Some(k) = self.cursor.current(self.reader)? else {
-                self.done = true;
-                return Ok(None);
-            };
-            if !self.descending {
-                if let Some(hi) = &self.high {
-                    if k.as_slice() > hi.as_slice() {
-                        self.done = true;
-                        return Ok(None);
-                    }
+    let single = index.keys.len() == 1;
+    if single && (!backwards || index.unique) {
+        return Ok(rows);
+    }
+
+    // Only the last group can straddle the cutoff. If it does, seek to
+    // its first entry and take the lowest ids, including any we passed over.
+    if let (Some(last), Some(next)) = (rows.last(), cursor.current(reader)?) {
+        let value = last.get(column);
+        let mut prefix = Vec::new();
+        encode_lent_key_part(&mut prefix, lent_value(value), column_desc);
+        if next.starts_with(&prefix) {
+            let start = rows.partition_point(|row| row.get(column) != value);
+            let take = needed - start;
+            rows.truncate(start);
+            for id in first_tied_ids(reader, index, &prefix, take)? {
+                if let Some(row) = table_get_row(reader, table, id)? {
+                    rows.push(row);
                 }
-            } else if let Some(lo) = &self.low {
-                if k.as_slice() < lo.as_slice() {
-                    self.done = true;
-                    return Ok(None);
-                }
-            }
-            let rid = decode_index_entry_rowid(&k)?;
-            if !self.descending {
-                self.cursor.next(self.reader)?;
-            } else {
-                self.cursor.prev(self.reader)?;
-            }
-            if let Some(row) = table_get_row(self.reader, self.meta, rid)? {
-                return Ok(Some(row));
             }
         }
-        Ok(None)
     }
+    // Keep the groups in index order for the final stable sort and slice.
+    for group in rows.chunk_by_mut(|a, b| a.get(column) == b.get(column)) {
+        if group.len() > 1 {
+            stop::sort_by(group, |a, b| a.id.cmp(&b.id))?;
+        }
+    }
+    Ok(rows)
+}
+
+/// The lowest row ids for a tie cut by LIMIT. A single-column index has them
+/// first. For a composite index inspect the suffixes, keeping only `take` ids.
+fn first_tied_ids<R: PageReader>(
+    reader: &R,
+    index: &IndexMeta,
+    prefix: &[u8],
+    take: usize,
+) -> Result<Vec<RowId>, FerrousDBError> {
+    let mut entries = IndexScan::new(reader, index.root_page, Some(prefix))?;
+    let mut ids = Vec::with_capacity(take);
+    while ids.len() < take {
+        stop::tick()?;
+        let Some(key) = entries.next()? else { break };
+        if !key.starts_with(prefix) {
+            return Ok(ids);
+        }
+        ids.push(decode_index_entry_rowid(key)?);
+    }
+    if index.keys.len() == 1 {
+        return Ok(ids);
+    }
+    let mut ids = BinaryHeap::from(ids);
+    while let Some(key) = entries.next()? {
+        stop::tick()?;
+        if !key.starts_with(prefix) {
+            break;
+        }
+        let id = decode_index_entry_rowid(key)?;
+        if let Some(mut last) = ids.peek_mut() {
+            if id < *last {
+                *last = id;
+            }
+        }
+    }
+    Ok(ids.into_vec())
 }
 
 /// Executes a [`PhysicalPlan`] directly on `reader`. Returns `Ok(None)` when the
@@ -273,16 +300,25 @@ pub(crate) fn execute_physical_plan<R: PageReader>(
             ..
         } => {
             let tmeta = &catalog.tables[table];
-            let mut stream =
-                IndexScanStream::new(reader, tmeta, *root_page, None, None, *descending)?;
+            let Some(index) = catalog.index_at(*root_page) else {
+                return Ok(None);
+            };
+            let Some(columns) = index.plain_columns() else {
+                return Ok(None);
+            };
+            let (name, column_desc) = columns[0];
+            let Some(column) = tmeta.position(name) else {
+                return Ok(None);
+            };
             let mut mini = tmeta.empty_table();
-            mini.rows.reserve((*needed).min(1024));
-            while mini.rows.len() < *needed {
-                let Some(row) = stream.next_row()? else {
-                    break;
-                };
-                mini.rows.push(row);
-            }
+            mini.rows = indexed_top_n(
+                reader,
+                tmeta,
+                index,
+                *descending,
+                *needed,
+                (column, column_desc),
+            )?;
             Ok(Some(finish_single_table(select, qualifier, mini)?))
         }
 

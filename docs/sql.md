@@ -989,6 +989,8 @@ FROM table [[AS] alias]
 - `MIN` and `MAX` of two values or more, as `MAX(a, b)`, are no aggregates but
   [functions](#functions) of the values of a row.
 - Without `ORDER BY`, rows come in insertion order, and groups in the order of their first row.
+- Rows equal on every `ORDER BY` key keep their original order, even with `DESC`. For a
+  single table this is insertion order. `OFFSET` and `LIMIT` apply after ties are resolved.
 - `ORDER BY` accepts an expression, an alias from the select list or a position (`ORDER BY 1`).
   An expression may have a collation, as in `ORDER BY name COLLATE NOCASE`, which sorts texts as
   [conditions](#conditions-where-check) compare them.
@@ -2163,6 +2165,8 @@ Error: Parse error: EXPLAIN is supported only as EXPLAIN QUERY PLAN, of a SELECT
   - `, IN ORDER` and `, IN REVERSE ORDER`: the rows are read in the order of the index for an
     `ORDER BY`, until there are as many as its `LIMIT` and `OFFSET` need. It can come after a
     `SEARCH` too: `SELECT * FROM orders WHERE id >= 777 ORDER BY id LIMIT 10` starts at 777.
+    If a limit cuts through a tie on the first column of a composite index, the engine
+    checks all entries with that value to keep the earliest rows in insertion order.
   - `SEARCH t USING A HASH TABLE OF ITS ROWS (a = ?)`: a `JOIN` finds the rows of `t` by its
     columns in a table of all its rows made for the statement, and asks no index.
   - `SEARCH t USING FULLTEXT INDEX i`: a `WHERE` with `FTS_MATCH` reads the rows that the

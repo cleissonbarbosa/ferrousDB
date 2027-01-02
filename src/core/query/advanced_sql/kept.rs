@@ -7,7 +7,7 @@
 //! is kept beside it: the [`Parts`] of the query, each with how it is run.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Mutex, PoisonError},
 };
 
@@ -15,6 +15,7 @@ use sqlparser::ast::{
     self, Expr, JoinOperator, ObjectName, Query, SelectItem, SetExpr, Statement, TableAlias,
     TableFactor,
 };
+use sqlparser::tokenizer::Token;
 
 use super::{
     any_table, expr_has_advanced, inside, is_advanced_query, limits,
@@ -31,30 +32,49 @@ use crate::core::{
 /// The most levels that an expression has in a query that is kept, and the
 /// most queries that are inside one another there.
 const LEVELS: (usize, usize) = (12, 3);
+const PART_PREFIX: &str = "__ferrous_part_";
 
 /// A query that was read, and is run on the stack of the caller: starting a
 /// thread for another takes longer than most queries.
 pub(crate) struct ReadQuery {
     query: Query,
+    /// Names in the statement that a derived table must not take.
+    reserved: HashSet<String>,
 }
 
 impl ReadQuery {
     /// Reads `sql`, which has to be one query. There is `None` of one that may
     /// not fit the stack of the caller, where it would be dropped as well.
     pub(crate) fn of(sql: &str) -> Result<Option<ReadQuery>, FerrousDBError> {
-        limits::parse_within_limits(sql, |parser| {
-            let statements = parser.parse_statements();
-            let statements = statements.map_err(|err| FerrousDBError::ParseError(err.to_string()));
-            let mut statements = statements?.into_iter();
-            let (Some(Statement::Query(query)), None) = (statements.next(), statements.next())
-            else {
-                return Err(FerrousDBError::ParseError(
-                    "Expected a single SELECT query".to_string(),
-                ));
-            };
-            validate_query(&query)?;
-            Ok(is_small(&query).then_some(ReadQuery { query: *query }))
-        })
+        let mut reserved = HashSet::new();
+        let query = limits::parse_tokens(
+            sql,
+            |tokens| {
+                for token in &tokens {
+                    if let Token::Word(word) = &token.token {
+                        if word.value.starts_with(PART_PREFIX) {
+                            reserved.insert(word.value.clone());
+                        }
+                    }
+                }
+                Ok(tokens)
+            },
+            |parser| {
+                let statements = parser.parse_statements();
+                let statements =
+                    statements.map_err(|err| FerrousDBError::ParseError(err.to_string()));
+                let mut statements = statements?.into_iter();
+                let (Some(Statement::Query(query)), None) = (statements.next(), statements.next())
+                else {
+                    return Err(FerrousDBError::ParseError(
+                        "Expected a single SELECT query".to_string(),
+                    ));
+                };
+                validate_query(&query)?;
+                Ok(is_small(&query).then_some(*query))
+            },
+        )?;
+        Ok(query.map(|query| ReadQuery { query, reserved }))
     }
 
     /// What it is in a database, for as long as that has the same tables.
@@ -65,12 +85,36 @@ impl ReadQuery {
         };
         let query = merge::merged(&self.query, Some(&names));
         let query = Box::new(query.unwrap_or_else(|| self.query.clone()));
-        let mut parts = HashMap::new();
-        read_parts(&query, &mut parts);
+        let mut reader = PartReader {
+            parts: HashMap::new(),
+            reserved: &self.reserved,
+            next: 0,
+        };
+        read_parts(&query, &mut reader);
         Parts {
             only: !is_advanced_query(&query),
             query,
-            parts,
+            parts: reader.parts,
+        }
+    }
+}
+
+/// All nested parts share one set of temporary tables. A table takes its
+/// name before its plan is added to `parts`, even if the plan is not kept.
+struct PartReader<'a> {
+    parts: HashMap<usize, Box<Part>>,
+    reserved: &'a HashSet<String>,
+    next: usize,
+}
+
+impl PartReader<'_> {
+    fn next_name(&mut self) -> String {
+        loop {
+            let name = format!("{PART_PREFIX}{}", self.next);
+            self.next += 1;
+            if !self.reserved.contains(&name) {
+                return name;
+            }
         }
     }
 }
@@ -162,16 +206,16 @@ impl Part {
 
 /// Reads the parts of a query, and of those inside of it, that are one
 /// `SELECT` of tables. One that cannot be read is told of when it is run.
-fn read_parts(query: &Query, parts: &mut HashMap<usize, Box<Part>>) {
+fn read_parts(query: &Query, reader: &mut PartReader<'_>) {
     for one in query.with.iter().flat_map(|with| &with.cte_tables) {
-        read_parts(&one.query, parts);
+        read_parts(&one.query, reader);
     }
     match query.body.as_ref() {
         SetExpr::Select(_) => {
             let bare = without_with(query);
-            read_part(bare, place_of(query), parts);
+            read_part(bare, place_of(query), reader);
         }
-        SetExpr::Query(query) => read_parts(query, parts),
+        SetExpr::Query(query) => read_parts(query, reader),
         body => {
             let mut left = vec![body];
             while let Some(body) = left.pop() {
@@ -179,9 +223,9 @@ fn read_parts(query: &Query, parts: &mut HashMap<usize, Box<Part>>) {
                     SetExpr::SetOperation {
                         left: one, right, ..
                     } => left.extend([one.as_ref(), right.as_ref()]),
-                    SetExpr::Query(query) => read_parts(query, parts),
+                    SetExpr::Query(query) => read_parts(query, reader),
                     SetExpr::Select(_) => {
-                        read_part(query_of(body.clone()), place_of(body), parts);
+                        read_part(query_of(body.clone()), place_of(body), reader);
                     }
                     _ => {}
                 }
@@ -221,7 +265,7 @@ fn without_with(query: &Query) -> Query {
 }
 
 /// Reads a part, which is at this place, if it is one `SELECT` of tables.
-fn read_part(mut query: Query, place: usize, parts: &mut HashMap<usize, Box<Part>>) {
+fn read_part(mut query: Query, place: usize, reader: &mut PartReader<'_>) {
     let SetExpr::Select(select) = query.body.as_mut() else {
         return;
     };
@@ -261,7 +305,7 @@ fn read_part(mut query: Query, place: usize, parts: &mut HashMap<usize, Box<Part
             if picks_rows(subquery) {
                 return;
             }
-            let name = format!("__ferrous_part_{}", parts.len() + made.len());
+            let name = reader.next_name();
             let alias = alias.take();
             let columns = alias.iter().flat_map(|alias| &alias.columns);
             let columns = columns.map(|column| column.value.clone()).collect();
@@ -287,14 +331,14 @@ fn read_part(mut query: Query, place: usize, parts: &mut HashMap<usize, Box<Part
         return;
     };
     for (_, query, _) in &made {
-        read_parts(query, parts);
+        read_parts(query, reader);
     }
     let part = Part {
         select,
         made,
         again: Mutex::default(),
     };
-    parts.insert(place, Box::new(part));
+    reader.parts.insert(place, Box::new(part));
 }
 
 /// Whether a query only says which rows and columns of its tables it gives.

@@ -770,7 +770,7 @@ impl Connection {
 
     /// Starts a statement, or a part of the one that is running. It stops when
     /// the time that the limits give it runs out, or when it is asked to.
-    fn start_to_run(&self) -> stop::Running {
+    pub(crate) fn start_to_run(&self) -> stop::Running {
         stop::start(self.limits.timeout_ms, &self.interrupt)
     }
 
@@ -1031,6 +1031,9 @@ impl Connection {
             return result;
         }
 
+        // A restore point can wait for a writer. Its wait and the statement
+        // share one deadline and one interrupt handle.
+        let running = self.start_to_run();
         let next_id = self.next_audit_id();
         let entry = |rows_affected, status: &str, restore_point| crate::AuditEntry {
             id: next_id,
@@ -1059,7 +1062,13 @@ impl Connection {
             None
         };
 
-        let result = run(self);
+        // Restore points are best effort, but cancellation during the copy
+        // must prevent the write even when the copy failed.
+        let result = running.ended(
+            stop::check()
+                .map_err(FerrousDBError::from)
+                .and_then(|()| run(self)),
+        );
         match &result {
             Ok(out) => {
                 self.append_audit_entries(&[entry(rows_of(out), "ok", rp_name)]);
@@ -1287,7 +1296,9 @@ impl Connection {
             return None;
         }
         let running = self.start_to_run();
-        run().map(|rows| running.ended(rows))
+        // A scalar can stop while it is evaluated. Do not retry a stopped
+        // statement through the full parser with a fresh deadline.
+        running.ended(run().transpose()).transpose()
     }
 
     /// Prepares a SQL statement for repeated execution with parameters.
@@ -2558,6 +2569,12 @@ impl Connection {
                 active.stmt_rows_changed = 0;
             }
         }
+        // Once transaction control has changed the session, a final deadline
+        // check must not report that the change failed.
+        let transaction_done = |message| {
+            stop::keep();
+            Ok(Output::Done(message))
+        };
         match command {
             SQLCommand::SelectFrom(select) => self.run_select(&select).map(Output::Rows),
             SQLCommand::ExtendedQuery(sql) => self.run_extended_query(&sql).map(Output::Rows),
@@ -2571,32 +2588,32 @@ impl Connection {
             })),
             SQLCommand::Begin => {
                 self.begin()?;
-                Ok(Output::Done("Transaction started".to_string()))
+                transaction_done("Transaction started".to_string())
             }
             SQLCommand::BeginConcurrent => {
                 self.begin_concurrent()?;
-                Ok(Output::Done("Concurrent transaction started".to_string()))
+                transaction_done("Concurrent transaction started".to_string())
             }
             SQLCommand::Commit => {
                 self.commit()?;
-                Ok(Output::Done("Transaction committed".to_string()))
+                transaction_done("Transaction committed".to_string())
             }
             SQLCommand::Rollback => {
                 self.rollback()?;
-                Ok(Output::Done("Transaction rolled back".to_string()))
+                transaction_done("Transaction rolled back".to_string())
             }
             SQLCommand::Savepoint { name } => {
                 let msg = format!("Savepoint '{name}' created");
                 self.savepoint(name)?;
-                Ok(Output::Done(msg))
+                transaction_done(msg)
             }
             SQLCommand::RollbackTo { name } => {
                 self.rollback_to(&name)?;
-                Ok(Output::Done(format!("Rolled back to savepoint '{name}'")))
+                transaction_done(format!("Rolled back to savepoint '{name}'"))
             }
             SQLCommand::Release { name } => {
                 self.release(&name)?;
-                Ok(Output::Done(format!("Savepoint '{name}' released")))
+                transaction_done(format!("Savepoint '{name}' released"))
             }
             SQLCommand::Analyze { table } => self.exec_analyze(table),
             SQLCommand::CreateFullTextIndex {
@@ -2927,9 +2944,7 @@ impl Connection {
                 active.stmt_rows_changed = 0;
             }
         }
-        let running = self.start_to_run();
-        let done = self.exec_insert_values(table_name, columns, rows);
-        running.ended(done)
+        self.exec_insert_values(table_name, columns, rows)
     }
 
     fn exec_insert_values(

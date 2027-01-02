@@ -450,7 +450,10 @@ impl Statement {
             rows,
         } = command.as_ref()
         {
-            if self.direct_insert {
+            let running = conn.start_to_run();
+            // The direct path writes without a statement savepoint. A row
+            // that may be interrupted must be possible to roll back.
+            if self.direct_insert && !stop::is_watched() {
                 if let Some(output) =
                     conn.try_insert_bound(command, table, columns.as_deref(), &mut values)?
                 {
@@ -470,7 +473,7 @@ impl Statement {
             let rows = rows.iter().map(|row| row.iter().map(filled).collect());
             let rows = rows.collect();
             let _running = Running::with(Arc::clone(&self.texts), values);
-            return conn.run_insert_values(command, table, columns.as_deref(), rows);
+            return running.ended(conn.run_insert_values(command, table, columns.as_deref(), rows));
         }
         let mut command = (**command).clone();
         fill_values(&mut command, &values);

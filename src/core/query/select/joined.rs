@@ -79,11 +79,14 @@ impl Prepared {
         grouping.is_none_or(|grouping| !grouping.keys.is_empty())
     }
 
-    /// Whether it has as many rows as it reads, so that it has one as soon as
-    /// it reads one.
+    /// Whether EXISTS can stop at the first row without skipping an error
+    /// in the select list or ORDER BY.
     pub(crate) fn has_what_it_reads(&self) -> bool {
         let plan = &self.query.plan;
-        self.query.grouping.is_none() && plan.offset == 0 && plan.limit != Some(0)
+        self.query.grouping.is_none()
+            && plan.offset == 0
+            && plan.limit != Some(0)
+            && plan.never_fails()
     }
 
     /// Whether it has no more rows than one, whatever it reads.

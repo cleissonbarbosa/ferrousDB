@@ -134,11 +134,15 @@ pub mod hex {
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 
     pub fn encode(bytes: &[u8]) -> String {
+        let mut text = String::with_capacity(bytes.len() * 2);
+        encode_into(bytes, &mut text);
+        text
+    }
+
+    pub(crate) fn encode_into(bytes: &[u8], text: &mut String) {
         const DIGITS: [u8; 16] = *b"0123456789ABCDEF";
         let digits = bytes.iter().flat_map(|byte| [byte >> 4, byte & 0xf]);
-        digits
-            .map(|digit| char::from(DIGITS[usize::from(digit)]))
-            .collect()
+        text.extend(digits.map(|digit| char::from(DIGITS[usize::from(digit)])));
     }
 
     /// The bytes, if `text` is nothing but an even number of digits.

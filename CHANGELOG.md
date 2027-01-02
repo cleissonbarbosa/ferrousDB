@@ -211,6 +211,20 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Fixed
 
+- `ORDER BY ... LIMIT` now keeps tied rows in insertion order before applying `OFFSET` and
+  `LIMIT`. Reading an index backwards reversed ties, and a composite index could break
+  them by columns absent from the `ORDER BY`.
+- Nested subqueries in `FROM` now keep their rows separate from each other and from tables
+  with names such as `__ferrous_part_0`. With `ORDER BY alias LIMIT n`, a result alias takes
+  precedence over a column of the same name even after a subquery or a CTE is inlined.
+- A correlated `EXISTS` or `NOT EXISTS` now checks its select list and `ORDER BY` before
+  taking a shortcut. An unknown column there could let an `INSERT ... SELECT` write rows.
+- The statement timeout includes the wait for an audit restore point. Prepared and cached
+  inserts in a transaction can be interrupted and rolled back. A query checks its deadline
+  again before returning rows, even when a single expression took all the time.
+- Full-text search counts a word or phrase and its prefix separately for BM25. Searching for
+  `red red*` could lose matches in an older index until it was rebuilt.
+- The website demo supplies the clock required by the WebAssembly module at startup.
 - **A `COMMIT` that could not write the catalog left the transaction open with half of it
   written, and a second `COMMIT` took that half for all.** So did `RELEASE` of the savepoint
   that began the transaction. A single statement whose change could not be written, such as

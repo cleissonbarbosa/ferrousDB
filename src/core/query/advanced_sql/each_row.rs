@@ -11,9 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sqlparser::ast::{
-    self, Expr, Query, SelectItem as AstSelectItem, SetExpr, TableWithJoins, Value,
-};
+use sqlparser::ast::{self, Expr, Query, SelectItem as AstSelectItem, SetExpr, TableWithJoins};
 
 use super::{
     apply_result_order_by, condition::called, contains_aggregate, expr_has_advanced,
@@ -235,21 +233,8 @@ impl EvalCtx<'_> {
         if has_window_functions(select) {
             return None;
         }
-        let is_grouped = select.group_by != ast::GroupByExpr::Expressions(Vec::new(), Vec::new())
-            || select.having.is_some()
-            || expr_of(select).any(contains_aggregate);
-        let gives_columns = select.projection.iter().all(|item| match item {
-            AstSelectItem::Wildcard(_) | AstSelectItem::QualifiedWildcard(..) => true,
-            AstSelectItem::UnnamedExpr(expr) | AstSelectItem::ExprWithAlias { expr, .. } => {
-                matches!(expr, Expr::Value(_) | Expr::CompoundIdentifier(_))
-            }
-        });
-        // What a row has is not asked, nor in which order they come.
-        if exists.is_some() && !is_grouped && select.distinct.is_none() && gives_columns {
-            let one = Expr::Value(Value::Number("1".to_string(), false));
-            select.projection = vec![AstSelectItem::UnnamedExpr(one)];
-            query.order_by = None;
-        }
+        // Even EXISTS must bind the select list and ORDER BY. Only the bound
+        // plan knows whether it can stop as soon as it finds a row.
         let others = select.selection.iter().chain(&select.having);
         lifting.has_given |= others.chain(expr_of(select)).any(expr_has_advanced);
         for expr in select.selection.iter_mut().chain(&mut select.having) {

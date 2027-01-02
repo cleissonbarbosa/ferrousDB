@@ -30,6 +30,7 @@ use crate::core::{
         sql_parser::{literal, literal_error},
     },
     row::{hex, Real, Row, Slot},
+    stop,
     table::{canonical_type, Table},
 };
 use crate::DataType;
@@ -1730,14 +1731,28 @@ fn random_blob(count: i64) -> Result<DataType, FerrousDBError> {
     };
     check_length("RANDOMBLOB", length)?;
     let mut bytes = vec![0; length];
-    fill_random_bytes(&mut bytes, "RANDOMBLOB")?;
+    // Large scalars may be the only work done by a statement.
+    let chunk = if stop::is_watched() {
+        64 * 1024
+    } else {
+        length
+    };
+    for part in bytes.chunks_mut(chunk) {
+        stop::tick()?;
+        fill_random_bytes(part, "RANDOMBLOB")?;
+    }
     Ok(DataType::Blob(bytes.into()))
 }
 
 /// The bytes as text, two digits each.
 fn hex_of(bytes: &[u8]) -> Result<DataType, FerrousDBError> {
     check_length("HEX", bytes.len().saturating_mul(2))?;
-    Ok(DataType::Text(hex::encode(bytes)))
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for part in stop::parts(bytes) {
+        stop::tick()?;
+        hex::encode_into(part, &mut text);
+    }
+    Ok(DataType::Text(text))
 }
 
 fn length(count: usize) -> DataType {

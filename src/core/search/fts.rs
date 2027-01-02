@@ -131,9 +131,14 @@ struct Sought {
 }
 
 impl Sought {
-    /// What it is called in a count by what is sought.
+    /// BM25 counts exact and prefix matches separately. Tokens contain
+    /// neither spaces nor '*', so these separators cannot occur in a word.
     fn key(&self) -> String {
-        self.words.join(" ")
+        let mut key = self.words.join(" ");
+        if self.prefix {
+            key.push('*');
+        }
+        key
     }
 
     /// How many times it is in a text, by its words.

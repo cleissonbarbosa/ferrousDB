@@ -103,6 +103,36 @@ fn set_operations_union_intersect_except() {
 }
 
 #[test]
+fn a_nested_query_does_not_replace_another_table_of_the_same_statement() {
+    let mut conn = Database::in_memory().connect();
+    conn.execute("CREATE TABLE __ferrous_part_0 (id INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO __ferrous_part_0 VALUES (999)")
+        .unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT d.id, e.id FROM (SELECT (SELECT 10) AS id LIMIT 1) d \
+             CROSS JOIN (SELECT id FROM (SELECT 30 AS id LIMIT 1) w LIMIT 1) e",
+            [10, 30],
+        ),
+        (
+            "SELECT d.id, t.id FROM (SELECT 10 AS id LIMIT 1) d \
+             CROSS JOIN __ferrous_part_0 t",
+            [10, 999],
+        ),
+    ] {
+        for _ in 0..3 {
+            let found = conn.query(sql).unwrap();
+            assert_eq!(
+                found.rows,
+                [expected.map(|n| Some(DataType::Integer(n)))],
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
 fn subqueries_derived_in_exists_and_scalar() {
     let db = Database::in_memory();
     let mut conn = db.connect();

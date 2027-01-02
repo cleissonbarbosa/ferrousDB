@@ -33,7 +33,6 @@ pub(crate) mod written;
 use self::tables::Tables;
 use crate::core::{
     aggregate::is_aggregate,
-    clock,
     condition::Condition,
     db::FerrousDB,
     error_handling::FerrousDBError,
@@ -966,6 +965,8 @@ fn on_a_deep_stack_at<T: Send>(
 ) -> Result<T, FerrousDBError> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(stack_bytes) = stack_bytes(depth, sql)? {
+        use crate::core::clock;
+
         let moment = clock::moment();
         let watch = stop::watch();
         return std::thread::scope(|s| {
