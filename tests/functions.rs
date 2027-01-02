@@ -419,10 +419,7 @@ fn numbers_are_rounded_as_in_sqlite() {
             "SELECT max(1, 'a')",
             "1 is INTEGER and 'a' is TEXT: they have to be of one type",
         ),
-        (
-            "SELECT min(1)",
-            "there is no table for aggregates and groups",
-        ),
+        ("SELECT min(a)", "there is no table for column 'a'"),
     ]);
     let db = db(&[
         "CREATE TABLE t (n INT, d INT, x REAL)",
@@ -831,7 +828,7 @@ fn total_and_group_concat_are_aggregates() {
                 "group_concat(product, ',', ';')",
             ),
             ("SELECT total(*) FROM sales", "total(*)"),
-            ("SELECT group_concat('a')", "aggregates and groups"),
+            ("SELECT group_concat(product)", "no table for column"),
         ],
     );
     // A view keeps them as they are written.

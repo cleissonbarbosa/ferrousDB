@@ -21,6 +21,7 @@ use crate::core::{
     query::{Prepared, ResultSet, Select},
     table::{ColumnSchema, Table},
     undo::Scope,
+    wanted,
 };
 
 /// Views that can be read through one another.
@@ -210,6 +211,18 @@ impl FerrousDB {
             }
         };
         Ok((result, kinds))
+    }
+
+    /// The type of each column that a query gives, where it has one, without
+    /// looking at any row: what a view of it would have.
+    pub(crate) fn types_of_query(
+        &self,
+        query: &SourceQuery,
+    ) -> Result<Vec<Option<String>>, FerrousDBError> {
+        match query {
+            SourceQuery::Select(select) => Ok(self.reading(select, false, 1)?.column_types().1),
+            SourceQuery::Extended(sql) => Ok(describe_view_query(self, sql, 1)?.kinds),
+        }
     }
 
     pub(crate) fn schema_for_query(&self) -> FerrousDB {
@@ -528,7 +541,7 @@ impl Reading<'_> {
     /// what it reads, does not leave out anyway. What may fail is not left out.
     fn give_only(&mut self, reader: &Prepared, sources: &Sources, at: usize) {
         if self.prepared.can_leave_out() {
-            let wanted = reader.wanted_of(sources, at, self.rows_read());
+            let wanted = reader.wanted_of(sources, at, self.rows_read(), wanted::FEW, false);
             self.prepared.leave_out(wanted);
         }
         let read = sources.positions(at, &reader.columns_read());
@@ -549,7 +562,7 @@ impl Reading<'_> {
 }
 
 /// A table with the columns of another.
-fn without_rows(table: &Table) -> Table {
+pub(crate) fn without_rows(table: &Table) -> Table {
     Table {
         is_view: table.is_view,
         ..Table::new(table.name.clone(), table.schema.clone())

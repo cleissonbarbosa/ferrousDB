@@ -14,11 +14,14 @@
 use std::{
     io::{self, BufRead, Write},
     path::PathBuf,
+    sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    thread,
+    time::Duration,
 };
 
 use ferrous_db::{
-    Connection, Constraint, DataType, Diagnostic, ErrorCode, MergeStrategy, Output as QueryOutput,
-    ResultSet,
+    Connection, Constraint, DataType, Diagnostic, ErrorCode, InterruptHandle, MergeStrategy,
+    Output as QueryOutput, ResultSet,
 };
 use serde_json::{json, Value};
 
@@ -34,6 +37,100 @@ pub const MAX_ALLOWED_ROWS: usize = 10_000;
 
 /// Default restore point created automatically when a writable MCP session starts.
 pub const SESSION_RESTORE_POINT: &str = "session_start";
+
+/// How many messages are read while a request runs. What is behind them, a
+/// cancellation too, is read once one of them is done.
+const MAX_WAITING: usize = 256;
+
+/// The requests that were read and have no response yet, for a cancellation to
+/// find the one that it names.
+struct Requests {
+    handle: InterruptHandle,
+    waiting: Mutex<Vec<Request>>,
+    /// Told when a request is done.
+    done: Condvar,
+}
+
+struct Request {
+    id: Value,
+    running: bool,
+    cancelled: bool,
+}
+
+impl Requests {
+    fn new(handle: InterruptHandle) -> Self {
+        Self {
+            handle,
+            waiting: Mutex::default(),
+            done: Condvar::new(),
+        }
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, Vec<Request>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes note of a message that was just read.
+    fn read(&self, message: &Value) {
+        if let Some(id) = message.get("id") {
+            self.waiting().push(Request {
+                id: id.clone(),
+                running: false,
+                cancelled: false,
+            });
+        } else if message["method"] == "notifications/cancelled" {
+            if let Some(id) = message["params"].get("requestId") {
+                self.cancel(id);
+            }
+        }
+    }
+
+    /// Stops the request of this `id`, or keeps it from running. One that was
+    /// answered is not there any more, and nothing is done.
+    fn cancel(&self, id: &Value) {
+        let mut waiting = self.waiting();
+        loop {
+            let Some(request) = waiting.iter_mut().find(|request| request.id == *id) else {
+                return;
+            };
+            request.cancelled = true;
+            if !request.running {
+                return;
+            }
+            // It may be between two statements, or not have started its first,
+            // and what is asked then stops none of them: it is asked again
+            // until the request is done. Nothing else can be running, as the
+            // request is not taken from the list while the lock is held.
+            self.handle.interrupt();
+            let waited = self.done.wait_timeout(waiting, Duration::from_millis(5));
+            waiting = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// Runs the first of the requests that wait, which is the one of
+    /// `message`, unless it was cancelled. Gives the response to send.
+    fn run(&self, message: &Value, run: impl FnOnce() -> Option<Value>) -> Option<Value> {
+        if message.get("id").is_none() {
+            return run();
+        }
+        let is_cancelled = self.waiting().first_mut().is_some_and(|request| {
+            request.running = true;
+            request.cancelled
+        });
+        let reply = (!is_cancelled).then(run).flatten();
+        let request = self.waiting().remove(0);
+        self.done.notify_all();
+        reply.filter(|reply| !(request.cancelled && was_interrupted(reply)))
+    }
+}
+
+/// Whether a response says that a statement was interrupted.
+fn was_interrupted(reply: &Value) -> bool {
+    let text = reply["result"]["content"][0]["text"].as_str();
+    let error = text.filter(|_| reply["result"]["isError"] == true);
+    let error = error.and_then(|text| serde_json::from_str::<Value>(text).ok());
+    error.is_some_and(|error| error["code"] == ErrorCode::Interrupt.as_str())
+}
 
 /// Stateful handle wrapping a single FerrousDB [`Connection`] for MCP stdio calls.
 ///
@@ -72,50 +169,70 @@ impl McpServer {
 
     /// Reads newline-delimited JSON-RPC messages from `reader` and writes
     /// newline-delimited responses to `writer`.
+    ///
+    /// They are read in a thread of their own, so that a
+    /// `notifications/cancelled` stops the request it names while it runs. A
+    /// request that was stopped, or that was cancelled before it ran, changes
+    /// nothing and has no response, as MCP asks for.
     pub fn serve_stdio(
         &mut self,
-        reader: &mut impl BufRead,
+        mut reader: impl BufRead + Send + 'static,
         writer: &mut impl Write,
     ) -> io::Result<()> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                return Ok(());
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(reply) = self.handle_message(trimmed) {
-                writer.write_all(reply.as_bytes())?;
+        let requests = Arc::new(Requests::new(self.conn.interrupt_handle()));
+        let (read, messages) = mpsc::sync_channel(MAX_WAITING);
+        let told = Arc::clone(&requests);
+        thread::Builder::new()
+            .name("mcp-reader".to_string())
+            .spawn(move || loop {
+                let mut line = String::new();
+                let message = match reader.read_line(&mut line) {
+                    Ok(0) => return,
+                    Ok(_) if line.trim().is_empty() => continue,
+                    Ok(_) => Ok(serde_json::from_str::<Value>(&line)),
+                    Err(err) => Err(err),
+                };
+                if let Ok(Ok(message)) = &message {
+                    told.read(message);
+                }
+                let failed = message.is_err();
+                if read.send(message).is_err() || failed {
+                    return;
+                }
+            })?;
+
+        for message in messages {
+            let reply = match message? {
+                Ok(message) => requests.run(&message, || self.handle_value(&message)),
+                Err(err) => Some(parse_error(&err)),
+            };
+            if let Some(reply) = reply {
+                writer.write_all(reply.to_string().as_bytes())?;
                 writer.write_all(b"\n")?;
                 writer.flush()?;
             }
         }
+        Ok(())
     }
 
     /// Processes a single JSON-RPC 2.0 request or notification line.
     ///
     /// Returns `None` for notifications (messages without an `"id"` field).
     pub fn handle_message(&mut self, raw: &str) -> Option<String> {
-        let msg: Value = match serde_json::from_str(raw) {
-            Ok(v) => v,
-            Err(err) => {
-                let resp = jsonrpc_error(Value::Null, -32700, &format!("Parse error: {err}"));
-                return Some(resp.to_string());
-            }
+        let reply = match serde_json::from_str(raw) {
+            Ok(message) => self.handle_value(&message),
+            Err(err) => Some(parse_error(&err)),
         };
+        reply.map(|reply| reply.to_string())
+    }
 
+    fn handle_value(&mut self, msg: &Value) -> Option<Value> {
         let id = msg.get("id").cloned();
         let method = match msg.get("method").and_then(Value::as_str) {
             Some(m) => m,
             None => {
                 let id = id?;
-                return Some(
-                    jsonrpc_error(id, -32600, "Invalid Request: missing method").to_string(),
-                );
+                return Some(jsonrpc_error(id, -32600, "Invalid Request: missing method"));
             }
         };
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -129,14 +246,13 @@ impl McpServer {
             .and_then(Value::as_str)
             .map(str::to_string);
 
-        let response = match method {
+        Some(match method {
             "initialize" => self.handle_initialize(id, &params),
             "ping" => jsonrpc_result(id, json!({}), requested_version.as_deref()),
             "tools/list" => self.handle_tools_list(id, requested_version.as_deref()),
             "tools/call" => self.handle_tools_call(id, &params, requested_version.as_deref()),
             other => jsonrpc_error(id, -32601, &format!("Method not found: {other}")),
-        };
-        Some(response.to_string())
+        })
     }
 
     fn handle_initialize(&self, id: Value, params: &Value) -> Value {
@@ -917,6 +1033,10 @@ fn jsonrpc_result(id: Value, mut result: Value, meta_version: Option<&str>) -> V
         "id": id,
         "result": result,
     })
+}
+
+fn parse_error(err: &serde_json::Error) -> Value {
+    jsonrpc_error(Value::Null, -32700, &format!("Parse error: {err}"))
 }
 
 fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {

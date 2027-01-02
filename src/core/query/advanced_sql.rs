@@ -9,35 +9,45 @@
 //!   with `OVER ([PARTITION BY ...] [ORDER BY ...])`).
 
 use std::{
+    borrow::Cow,
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::{Deref, DerefMut},
 };
 
 use sqlparser::ast::{
-    self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, JoinConstraint, JoinOperator,
-    ObjectName, Query, SelectItem as AstSelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
-    TableAlias, TableFactor, Value, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec,
-    WindowType,
+    self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, JoinOperator, ObjectName, Query,
+    SelectItem as AstSelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias,
+    TableFactor, Value, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType,
 };
 
+mod as_join;
 pub(crate) mod condition;
+mod each_row;
 mod exists;
+pub(crate) mod kept;
+pub(crate) mod merge;
 mod tables;
 pub(crate) mod written;
 
 use self::tables::Tables;
 use crate::core::{
     aggregate::is_aggregate,
-    clock,
+    condition::Condition,
     db::FerrousDB,
     error_handling::FerrousDBError,
+    hashed::{Hash, Numbered},
+    index::Index,
     list::Given,
+    paged_join::{Again, WithSubqueries},
     parser::limits,
-    query::{refuse, ResultSet, Select},
-    row::{DataType, Real, ROW_ID},
+    query::{one_chain, refuse, ResultSet, Select},
+    row::{DataType, Real, Row, ROW_ID},
     scalar::Scalar,
+    scalar::{Column, Names, Unqualified},
+    stop,
     table::{ColumnSchema, Table},
+    view::View,
 };
 
 /// Most steps of a recursive WITH, each of which reads the rows that the step
@@ -80,21 +90,9 @@ fn set_expr_is_advanced(body: &SetExpr) -> bool {
     match body {
         SetExpr::SetOperation { .. } | SetExpr::Query(_) => true,
         SetExpr::Select(sel) => {
-            for twj in &sel.from {
-                if matches!(twj.relation, TableFactor::Derived { .. }) {
-                    return true;
-                }
-                for j in &twj.joins {
-                    if matches!(j.relation, TableFactor::Derived { .. }) {
-                        return true;
-                    }
-                    if matches!(
-                        j.join_operator,
-                        JoinOperator::RightOuter(_) | JoinOperator::FullOuter(_)
-                    ) {
-                        return true;
-                    }
-                }
+            let is_derived = |table: &TableFactor| matches!(table, TableFactor::Derived { .. });
+            if any_table(&sel.from, &mut |table, _| is_derived(table)) {
+                return true;
             }
             for item in &sel.projection {
                 match item {
@@ -121,6 +119,55 @@ fn set_expr_is_advanced(body: &SetExpr) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `test` is true for one of the tables of a `FROM`, which it is given
+/// from left to right, each with what joins it with those before it, if that is
+/// written. Those in brackets are given and not the brackets.
+pub(crate) fn any_table<'a>(
+    from: &'a [ast::TableWithJoins],
+    test: &mut dyn FnMut(&'a TableFactor, Option<&'a JoinOperator>) -> bool,
+) -> bool {
+    fn any<'a>(
+        table: &'a TableFactor,
+        join: Option<&'a JoinOperator>,
+        test: &mut dyn FnMut(&'a TableFactor, Option<&'a JoinOperator>) -> bool,
+    ) -> bool {
+        match table {
+            TableFactor::NestedJoin {
+                table_with_joins: inner,
+                ..
+            } => {
+                any(&inner.relation, join, test)
+                    || (inner.joins.iter())
+                        .any(|one| any(&one.relation, Some(&one.join_operator), test))
+            }
+            _ => test(table, join),
+        }
+    }
+    from.iter().any(|from| {
+        any(&from.relation, None, test)
+            || (from.joins.iter()).any(|one| any(&one.relation, Some(&one.join_operator), test))
+    })
+}
+
+/// Whether `is_known` is true for each column that an expression names, which
+/// it is given in the parts it is written in. It is `false` of a kind of
+/// expression that the engine does not compute.
+pub(crate) fn names_only(expr: &Expr, is_known: &dyn Fn(&[ast::Ident]) -> bool) -> bool {
+    let mut left = vec![expr];
+    while let Some(expr) = left.pop() {
+        let is_known = match expr {
+            Expr::Identifier(name) => is_known(std::slice::from_ref(name)),
+            Expr::CompoundIdentifier(parts) => is_known(parts),
+            _ => true,
+        };
+        match inside(expr) {
+            Some(inside) if is_known => left.extend(inside),
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn expr_has_advanced(expr: &Expr) -> bool {
@@ -380,6 +427,9 @@ fn validate_set_expr(body: &SetExpr, depth: usize) -> Result<(), FerrousDBError>
                         ));
                     }
                 }
+                if sel.from.is_empty() {
+                    refuse_aggregates_of_outer_rows(sel)?;
+                }
                 for item in &sel.projection {
                     match item {
                         AstSelectItem::UnnamedExpr(e)
@@ -393,12 +443,13 @@ fn validate_set_expr(body: &SetExpr, depth: usize) -> Result<(), FerrousDBError>
                 for condition in sel.selection.iter().chain(&sel.having) {
                     validate_subqueries_in(condition, depth)?;
                 }
-                for twj in &sel.from {
-                    validate_table_factor(&twj.relation, depth)?;
-                    for j in &twj.joins {
-                        validate_table_factor(&j.relation, depth)?;
-                    }
-                }
+                one_chain(&sel.from)?;
+                let mut valid = Ok(());
+                any_table(&sel.from, &mut |table, _| {
+                    valid = validate_table_factor(table, depth);
+                    valid.is_err()
+                });
+                valid?;
             }
             SetExpr::Query(q) => validate_query_depth(q, depth + 1)?,
             SetExpr::SetOperation {
@@ -430,6 +481,39 @@ fn validate_set_expr(body: &SetExpr, depth: usize) -> Result<(), FerrousDBError>
         }
     }
     Ok(())
+}
+
+/// Fails if a SELECT without a FROM has an aggregate that names a column, as
+/// in `SELECT (SELECT MAX(t.n)) FROM t`. The column is of a SELECT around it,
+/// and so is the aggregate, which is over all the rows of that one. Here the
+/// subquery is run for each of those rows, and would give another answer.
+fn refuse_aggregates_of_outer_rows(sel: &ast::Select) -> Result<(), FerrousDBError> {
+    fn outer_column(expr: &Expr) -> Option<&Expr> {
+        match expr {
+            Expr::CompoundIdentifier(_) => Some(expr),
+            _ => inside(expr)?.into_iter().find_map(outer_column),
+        }
+    }
+    fn check(expr: &Expr) -> Result<(), FerrousDBError> {
+        if let Expr::Function(function) = expr {
+            if let Some(column) = outer_column(expr).filter(|_| is_aggregate_call(function)) {
+                return Err(FerrousDBError::ParseError(format!(
+                    "No FROM clause in SELECT statement: there is no table for column '{column}' \
+                     in {function}: an aggregate over the rows of an outer SELECT goes in that \
+                     SELECT, outside of the subquery"
+                )));
+            }
+        }
+        inside(expr)
+            .unwrap_or_default()
+            .into_iter()
+            .try_for_each(check)
+    }
+    let items = sel.projection.iter().filter_map(|item| match item {
+        AstSelectItem::UnnamedExpr(expr) | AstSelectItem::ExprWithAlias { expr, .. } => Some(expr),
+        _ => None,
+    });
+    items.chain(&sel.having).try_for_each(check)
 }
 
 /// Validates the subqueries of an expression in a query at `depth`. One that
@@ -514,30 +598,15 @@ fn reads_in_from(body: &SetExpr, name: &str) -> bool {
     while let Some(body) = bodies.pop() {
         match body {
             SetExpr::Select(select) => {
-                let mut factors: Vec<&TableFactor> = Vec::new();
-                for from in &select.from {
-                    factors.push(&from.relation);
-                    factors.extend(from.joins.iter().map(|join| &join.relation));
-                }
-                while let Some(factor) = factors.pop() {
-                    match factor {
-                        TableFactor::Table {
-                            name: ObjectName(parts),
-                            ..
-                        } => {
-                            if matches!(parts.as_slice(), [only] if only.value == name) {
-                                return true;
-                            }
-                        }
-                        TableFactor::NestedJoin {
-                            table_with_joins, ..
-                        } => {
-                            factors.push(&table_with_joins.relation);
-                            factors
-                                .extend(table_with_joins.joins.iter().map(|join| &join.relation));
-                        }
-                        _ => {}
-                    }
+                let is_it = |table: &TableFactor| match table {
+                    TableFactor::Table {
+                        name: ObjectName(parts),
+                        ..
+                    } => matches!(parts.as_slice(), [only] if only.value == name),
+                    _ => false,
+                };
+                if any_table(&select.from, &mut |table, _| is_it(table)) {
+                    return true;
                 }
             }
             SetExpr::SetOperation { left, right, .. } => {
@@ -690,7 +759,7 @@ pub(crate) fn execute_view_query(
     sql: &str,
     depth: usize,
 ) -> Result<ResultSet, FerrousDBError> {
-    on_a_deep_stack(sql, || {
+    on_a_deep_stack_at(depth, sql, || {
         execute_advanced_sql_inner(Tables::view(db, depth, false), sql).map(|found| found.result)
     })
 }
@@ -700,7 +769,7 @@ pub(crate) fn describe_view_query(
     sql: &str,
     depth: usize,
 ) -> Result<Evaluated, FerrousDBError> {
-    on_a_deep_stack(sql, || {
+    on_a_deep_stack_at(depth, sql, || {
         execute_advanced_sql_inner(Tables::view(db, depth, true), sql)
     })
 }
@@ -713,6 +782,27 @@ pub(crate) trait Stored: Sync {
 
     /// How many rows that table has.
     fn rows(&self, name: &str) -> Option<usize>;
+
+    /// The names of the tables.
+    fn names(&self) -> Vec<&str>;
+
+    /// Whether there is a table of this name.
+    fn has(&self, name: &str) -> bool {
+        self.columns(name).is_some()
+    }
+
+    /// The indexes of the table of this name, without its rows, and not those
+    /// of its keys.
+    fn indexes(&self, name: &str) -> Vec<(String, Index)>;
+
+    /// Whether one of those is on a column alone, and of all the rows.
+    fn is_indexed(&self, name: &str, column: &str) -> bool;
+
+    /// The table of this name and its indexes, if it is in memory, so that
+    /// nothing of it has to be copied.
+    fn lent(&self, _name: &str) -> Option<(&Table, Vec<&Index>)> {
+        None
+    }
 
     /// The table of this name with all its rows and without the indexes of
     /// its keys, or `None` if the database has no such table.
@@ -728,6 +818,38 @@ pub(crate) trait Stored: Sync {
     /// The same, where it is read from the pages by reading its tables
     /// whole, a row at a time, without a copy of them being made.
     fn select_whole(&self, select: &Select) -> Option<ResultSet>;
+
+    /// What its pages are as of, if nothing but what it is called for changes
+    /// when they do.
+    fn version(&self) -> Option<(u64, u32)> {
+        None
+    }
+
+    /// What a `SELECT` gives that reads tables that the query made, those in
+    /// `made`, and maybe some of the database, where nothing of the database
+    /// has to be copied for it. `None` is as in [`Stored::select_part`], and
+    /// of one that would read a table of the database whole when it may not.
+    fn select_beside(
+        &self,
+        _select: &Select,
+        _made: &[&Table],
+        _may_read_whole: bool,
+        _again: &mut Again,
+    ) -> Option<ResultSet> {
+        None
+    }
+
+    /// What a `SELECT` with subqueries that read its row gives, where it is run
+    /// on the pages, if it does not fail. It may be all of the statement.
+    ///
+    /// [`Self::may_run_each`] says whether to ask.
+    fn for_each(&self, _asked: WithSubqueries, _is_all: bool) -> Option<ResultSet> {
+        None
+    }
+
+    fn may_run_each(&self) -> bool {
+        false
+    }
 }
 
 /// Its rows are in memory: what a part of the query reads of the database
@@ -739,6 +861,27 @@ impl Stored for FerrousDB {
 
     fn rows(&self, name: &str) -> Option<usize> {
         self.tables.get(name).map(|table| table.rows.len())
+    }
+
+    fn names(&self) -> Vec<&str> {
+        self.tables.keys().map(String::as_str).collect()
+    }
+
+    fn indexes(&self, name: &str) -> Vec<(String, Index)> {
+        let indexes = self.indexes.iter();
+        let indexes = indexes.filter(|(_, index)| index.table_name() == name);
+        let indexes = indexes.map(|(name, index)| (name.clone(), index.emptied()));
+        indexes.collect()
+    }
+
+    fn is_indexed(&self, name: &str, column: &str) -> bool {
+        let mut indexes = self.indexes.values();
+        indexes.any(|index| index.table_name() == name && index.column_name() == Some(column))
+    }
+
+    fn lent(&self, name: &str) -> Option<(&Table, Vec<&Index>)> {
+        let table = self.tables.get(name)?;
+        Some((table, self.indexes_on(name)))
     }
 
     fn table(&self, name: &str) -> Result<Option<Table>, FerrousDBError> {
@@ -763,38 +906,75 @@ impl Stored for FerrousDB {
 
 /// As [`execute_advanced_sql`], on a database that is kept in pages.
 ///
-/// `schema` has the views of the database and its tables without their rows.
-/// The rows of the tables in `read`, which are those that the query may read,
-/// are taken from `stored` when a part of the query reads them, once for the
-/// query, and not at all for a part that `stored` runs on the pages.
+/// `views` are those of the database. The rows of a table are taken from
+/// `stored` when a part of the query reads them, once for the query, and not
+/// at all for a part that `stored` runs on the pages.
 pub(crate) fn execute_advanced_sql_stored(
-    schema: FerrousDB,
+    views: HashMap<String, View>,
     stored: &dyn Stored,
-    read: HashSet<String>,
     sql: &str,
 ) -> Result<ResultSet, FerrousDBError> {
     on_a_deep_stack(sql, move || {
-        execute_advanced_sql_inner(Tables::stored(schema, stored, read), sql)
-            .map(|found| found.result)
+        execute_advanced_sql_inner(Tables::stored(views, stored), sql).map(|found| found.result)
     })
 }
 
+/// What a `SELECT` of several tables of a database that is kept in pages gives,
+/// reading of each only the columns that it needs, and only the rows that may be
+/// in the result where its `WHERE` tells which.
+pub(crate) fn select_stored(
+    stored: &dyn Stored,
+    select: &Select,
+) -> Result<ResultSet, FerrousDBError> {
+    Tables::stored(HashMap::new(), stored).select(select)
+}
+
+/// The stack for a query, or `None` to run it on that of the caller: starting a
+/// thread takes longer than most small queries. A view read through others, as
+/// many as `depth`, is run inside of what runs them, so every few have one.
+#[cfg(not(target_arch = "wasm32"))]
+fn stack_bytes(depth: usize, sql: &str) -> Result<Option<usize>, FerrousDBError> {
+    const BYTES: usize = 16 * 1024 * 1024;
+    const VIEWS: usize = 6;
+
+    let bytes = match sql.len() {
+        0..=128 => None,
+        _ => limits::stack_bytes(sql)?,
+    };
+    let is_deep = depth != 0 && depth.is_multiple_of(VIEWS);
+    Ok(bytes
+        .map(|bytes| bytes.max(BYTES))
+        .or(is_deep.then_some(BYTES)))
+}
+
 /// Runs a query on a stack that fits the tree of a long one, at the moment of
-/// the statement that it is a part of.
+/// the statement that it is a part of, and for as long as that may run.
 fn on_a_deep_stack<T: Send>(
-    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] sql: &str,
+    sql: &str,
+    run: impl FnOnce() -> Result<T, FerrousDBError> + Send,
+) -> Result<T, FerrousDBError> {
+    on_a_deep_stack_at(0, sql, run)
+}
+
+/// As [`on_a_deep_stack`], for a view that is read through `depth` others.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn on_a_deep_stack_at<T: Send>(
+    depth: usize,
+    sql: &str,
     run: impl FnOnce() -> Result<T, FerrousDBError> + Send,
 ) -> Result<T, FerrousDBError> {
     #[cfg(not(target_arch = "wasm32"))]
-    if sql.len() > 128 {
-        let stack_bytes = limits::stack_bytes(sql)?.max(16 * 1024 * 1024);
+    if let Some(stack_bytes) = stack_bytes(depth, sql)? {
+        use crate::core::clock;
+
         let moment = clock::moment();
+        let watch = stop::watch();
         return std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(stack_bytes)
                 .spawn_scoped(s, move || {
                     let _running = clock::start_at(moment);
-                    run()
+                    stop::go_on(watch).ended(run())
                 })
                 .map_err(FerrousDBError::IoError)?
                 .join()
@@ -889,6 +1069,9 @@ struct EvalCtx<'s> {
     /// Whether correlated subqueries are run once for all the rows of the
     /// outer table where they can be. A test turns it off, to compare.
     run_once: bool,
+    /// Whether a query in a `FROM` is put inside of the one that reads it
+    /// where it can be. A test turns it off, to compare.
+    merges: bool,
     /// For how many rows of an outer table correlated subqueries were run one
     /// by one, which a test counts.
     rows_one_by_one: usize,
@@ -902,6 +1085,7 @@ impl<'s> EvalCtx<'s> {
             depth: 0,
             max_recursive_steps: MAX_RECURSIVE_STEPS,
             run_once: true,
+            merges: true,
             rows_one_by_one: 0,
         }
     }
@@ -916,40 +1100,77 @@ impl EvalCtx<'_> {
     fn insert_temp_table(
         &mut self,
         name: &str,
-        rs: &Evaluated,
+        rs: Evaluated,
         col_aliases: Option<&[String]>,
     ) -> Result<(), FerrousDBError> {
-        let cols: Vec<String> = match col_aliases {
+        let ResultSet { columns, rows } = rs.result;
+        let columns = match col_aliases {
             Some(aliases) if !aliases.is_empty() => {
-                if aliases.len() != rs.columns.len() {
+                if aliases.len() != columns.len() {
                     return Err(FerrousDBError::ParseError(format!(
                         "CTE '{name}' specifies {} column(s), but query returns {}",
                         aliases.len(),
-                        rs.columns.len()
+                        columns.len()
                     )));
                 }
-                aliases.to_vec()
+                aliases
             }
-            _ => rs.columns.clone(),
+            _ => columns.as_slice(),
         };
-        let schema: Vec<ColumnSchema> = cols
-            .iter()
-            .enumerate()
-            .map(|(i, cname)| {
-                let dtype = rs
-                    .kinds
-                    .get(i)
-                    .and_then(Option::as_deref)
-                    .unwrap_or_else(|| infer_col_type(&rs.rows, i));
-                ColumnSchema::new(cname.clone(), dtype.to_string())
-            })
-            .collect();
-        let mut table = Table::new(name.to_string(), schema);
-        for row_vals in &rs.rows {
-            table.add_row(row_vals.clone())?;
-        }
-        self.tables.put(name.to_string(), table);
+        self.put_rows(name, columns, &rs.kinds, rows);
         Ok(())
+    }
+
+    /// Makes a table of these rows, whose columns are of these types or, where
+    /// there is none, of the type of their first value.
+    fn put_rows(
+        &mut self,
+        name: &str,
+        columns: &[String],
+        kinds: &[Option<String>],
+        rows: Vec<Vec<Option<DataType>>>,
+    ) {
+        let mut table = table_for(name, columns, kinds, &rows);
+        fill(&mut table, rows);
+        self.tables.put(name.to_string(), table);
+    }
+
+    /// Gives a type to the columns of `found` that have no value to tell it
+    /// by, as all do when there are no rows: the one that how it is written
+    /// says. A table made of it then refuses what it refuses with rows, and
+    /// nothing else. What `describe` evaluates is what gave `found`.
+    fn type_columns(
+        &self,
+        found: &mut Evaluated,
+        describe: impl FnOnce(&mut EvalCtx) -> Result<Evaluated, FerrousDBError>,
+    ) {
+        // There all columns have their types.
+        if self.tables.view_mode() {
+            return;
+        }
+        let untyped = columns_without_values(&found.result.rows, found.result.columns.len());
+        if untyped.is_empty() {
+            return;
+        }
+        let described = self.kinds(describe);
+        found.kinds.resize(found.result.columns.len(), None);
+        for column in untyped {
+            found.kinds[column] = described.get(column).cloned().flatten();
+        }
+    }
+
+    /// The types of the columns that a part of the query gives, whatever the
+    /// rows are. There are none if it is not read without its rows.
+    fn kinds(
+        &self,
+        describe: impl FnOnce(&mut EvalCtx) -> Result<Evaluated, FerrousDBError>,
+    ) -> Vec<Option<String>> {
+        let mut ctx = EvalCtx {
+            temp_seq: self.temp_seq,
+            depth: self.depth,
+            ..EvalCtx::new(self.tables.without_rows())
+        };
+        describe(&mut ctx).map_or_else(|_| Vec::new(), |described| described.kinds)
     }
 
     fn eval_query(&mut self, query: &Query) -> Result<Evaluated, FerrousDBError> {
@@ -968,6 +1189,14 @@ impl EvalCtx<'_> {
     }
 
     fn eval_query_inner(&mut self, query: &Query) -> Result<Evaluated, FerrousDBError> {
+        let parts = self.tables.parts;
+        let is_merged = parts.is_some_and(|parts| parts.is_merged(query));
+        let merges = self.merges && !is_merged;
+        let merged = match merges && !self.tables.view_mode() && !self.tables.schema_only() {
+            true => merge::merged(query, Some(&|name| self.tables.columns_of(name))),
+            false => None,
+        };
+        let query = merged.as_ref().unwrap_or(query);
         // What a WITH of an outer query made with the same name is put back
         // when this one ends, and a table of the database is seen again.
         let mut saved_tables: Vec<(String, Option<Table>)> = Vec::new();
@@ -979,15 +1208,19 @@ impl EvalCtx<'_> {
                 let prev = self.tables.made(&name);
                 saved_tables.push((name.clone(), prev));
 
-                let rs = self.eval_cte(&name, &aliases, &cte.query)?;
-                self.insert_temp_table(&name, &rs, Some(&aliases))?;
+                let mut rs = self.eval_cte(&name, &aliases, &cte.query)?;
+                self.type_columns(&mut rs, |ctx| ctx.eval_cte(&name, &aliases, &cte.query));
+                self.insert_temp_table(&name, rs, Some(&aliases))?;
             }
         }
 
         let mut base = match query.body.as_ref() {
             SetExpr::SetOperation { .. } => self.eval_set_operation_chain(&query.body)?,
             SetExpr::Query(inner) => self.eval_query(inner)?,
-            SetExpr::Select(sel) => self.eval_select_block(sel, query)?,
+            SetExpr::Select(sel) => match parts.and_then(|parts| parts.at(query)) {
+                Some(part) => self.eval_part(part)?,
+                None => self.eval_select_block(sel, query)?,
+            },
             SetExpr::Values(values) => self.eval_values(values)?,
             _ => {
                 return Err(FerrousDBError::ParseError(
@@ -1039,6 +1272,9 @@ impl EvalCtx<'_> {
     }
 
     fn eval_set_expr(&mut self, expr: &SetExpr) -> Result<Evaluated, FerrousDBError> {
+        if let Some(part) = self.tables.parts.and_then(|parts| parts.at(expr)) {
+            return self.eval_part(part);
+        }
         let q = Query {
             with: None,
             body: Box::new(expr.clone()),
@@ -1065,6 +1301,7 @@ impl EvalCtx<'_> {
             first,
         )))))?;
         for row in rows {
+            stop::tick()?;
             let select = SetExpr::Select(Box::new(select_of_values(row)));
             let found = self.eval_query(&query_of(select))?;
             merge_view_kinds(&mut out.kinds, found.kinds)?;
@@ -1104,13 +1341,14 @@ impl EvalCtx<'_> {
         } else {
             anchor.columns.clone()
         };
-        let mut accumulated = anchor.rows.clone();
-        let mut seen: HashSet<Vec<Option<DataType>>> = if union_all {
-            HashSet::new()
-        } else {
-            accumulated.iter().cloned().collect()
-        };
+        let mut seen: HashSet<Vec<Option<DataType>>> = HashSet::new();
+        // Those that the last step gave are not among these yet: the next one
+        // reads them first.
+        let mut accumulated: Vec<Vec<Option<DataType>>> = Vec::new();
         let mut working = anchor.result.rows;
+        if !union_all {
+            working.retain(|row| seen.insert(row.clone()));
+        }
         let mut kinds = anchor.kinds;
 
         // A LIMIT ends the recursion, as in SQLite, and is the usual way to
@@ -1129,52 +1367,108 @@ impl EvalCtx<'_> {
         // A step that is one SELECT of tables is read once and run for each
         // step. Any other is read again each time, which it needs: what stands
         // for its subqueries depends on the rows of the step.
-        let step = match right.as_ref() {
-            SetExpr::Select(_) if !set_expr_is_advanced(right) => {
-                Some(Select::from_ast(&query_of(right.as_ref().clone()))?)
+        let part = self.tables.parts.and_then(|parts| parts.at(right.as_ref()));
+        let part = part.filter(|part| part.made.is_empty());
+        let step = match (right.as_ref(), part) {
+            (_, Some(part)) => Some(Cow::Borrowed(&part.select)),
+            (SetExpr::Select(_), None) if !set_expr_is_advanced(right) => {
+                let select = Select::from_ast(&query_of(right.as_ref().clone()))?;
+                Some(Cow::Owned(select))
             }
             _ => None,
         };
+        let version = self.tables.version();
+        let mut again = part.map_or_else(Again::default, |part| part.take(version));
+        again.will_repeat();
 
+        // The types of its columns, once a step starts from rows that do not
+        // tell them all: one that goes up a tree reaches its root.
+        let mut described: Option<Vec<Option<String>>> = None;
+        let describe = |ctx: &Self, described: &mut Option<Vec<Option<String>>>, column: usize| {
+            let kinds = described
+                .get_or_insert_with(|| ctx.kinds(|ctx| ctx.eval_cte(name, aliases, cte_query)));
+            kinds.get(column).cloned().flatten()
+        };
+        let max_steps = self.max_recursive_steps;
         let mut steps = 0usize;
-        while (self.tables.schema_only() && steps == 0)
-            || (!working.is_empty() && enough.is_none_or(|enough| accumulated.len() < enough))
-        {
+        let mut begin_step = || -> Result<(), FerrousDBError> {
             steps += 1;
-            if steps > self.max_recursive_steps {
+            stop::tick()?;
+            if steps > max_steps {
                 return Err(FerrousDBError::ParseError(format!(
-                    "Recursive WITH '{name}' did not end after {} steps",
-                    self.max_recursive_steps
+                    "Recursive WITH '{name}' did not end after {max_steps} steps"
                 )));
             }
-            let work_rs = Evaluated::typed(
-                ResultSet {
-                    columns: cols.clone(),
-                    rows: working,
-                },
-                kinds.clone(),
-            );
-            self.insert_temp_table(name, &work_rs, Some(aliases))?;
+            Ok(())
+        };
+        let is_short = |rows: usize| -> bool { enough.is_none_or(|enough| rows < enough) };
+
+        // Where the step is read from the pages, its rows need not be put with
+        // the tables of the query each time.
+        let beside = step
+            .as_ref()
+            .and_then(|step| self.tables.beside(step, name));
+        if let (Some(beside), Some(step)) = (beside, &step) {
+            let mut table: Option<Table> = None;
+            while !working.is_empty() && is_short(accumulated.len() + working.len()) {
+                let mut work_kinds = Vec::new();
+                for column in columns_without_values(&working, cols.len()) {
+                    work_kinds.resize(cols.len(), None);
+                    work_kinds[column] = describe(self, &mut described, column);
+                }
+                let held = match &mut table {
+                    Some(held) if has_columns(held, &cols, &work_kinds, &working) => held,
+                    other => other.insert(table_for(name, &cols, &work_kinds, &working)),
+                };
+                fill(held, working);
+                let Some(next) = beside.select(step, held, &mut again) else {
+                    // The step is run in another way, from the same rows.
+                    working = held.rows.drain(..).map(|row| row.values).collect();
+                    break;
+                };
+                begin_step()?;
+                if next.columns.len() != cols.len() {
+                    return Err(unlike_columns(name, cols.len(), next.columns.len()));
+                }
+                accumulated.extend(held.rows.drain(..).map(|row| row.values));
+                working = next.rows;
+                if !union_all {
+                    working.retain(|row| seen.insert(row.clone()));
+                }
+            }
+        }
+
+        let mut is_first = true;
+        while (self.tables.schema_only() && is_first)
+            || (!working.is_empty() && is_short(accumulated.len() + working.len()))
+        {
+            is_first = false;
+            begin_step()?;
+            let mut work_kinds = kinds.clone();
+            if !self.tables.view_mode() {
+                work_kinds = vec![None; cols.len()];
+                for column in columns_without_values(&working, cols.len()) {
+                    work_kinds[column] = describe(self, &mut described, column);
+                }
+            }
+            accumulated.extend(working.iter().cloned());
+            self.put_rows(name, &cols, &work_kinds, working);
             let next_rs = match &step {
-                Some(step) => self.tables.evaluate(step)?,
+                Some(step) => self.tables.evaluate_again(step, &mut again)?,
                 None => self.eval_set_expr(right)?,
             };
             if next_rs.columns.len() != cols.len() {
-                return Err(FerrousDBError::ParseError(format!(
-                    "Recursive CTE '{name}' column count mismatch: {} vs {}",
-                    cols.len(),
-                    next_rs.columns.len()
-                )));
+                return Err(unlike_columns(name, cols.len(), next_rs.columns.len()));
             }
-            let mut next_working = Vec::new();
             merge_view_kinds(&mut kinds, next_rs.kinds)?;
-            for row in next_rs.result.rows {
-                if union_all || seen.insert(row.clone()) {
-                    accumulated.push(row.clone());
-                    next_working.push(row);
-                }
+            working = next_rs.result.rows;
+            if !union_all {
+                working.retain(|row| seen.insert(row.clone()));
             }
-            working = next_working;
+        }
+        accumulated.append(&mut working);
+        if let Some(part) = part {
+            part.leave(version, again);
         }
 
         let mut out = ResultSet {
@@ -1200,6 +1494,12 @@ impl EvalCtx<'_> {
         let mut sel = sel.clone();
         let mut given = Vec::new();
 
+        // What follows knows of joins alone, from left to right.
+        let chain = one_chain(&sel.from)?;
+        if let Some(Cow::Owned(chain)) = chain {
+            sel.from = vec![chain];
+        }
+
         // 1. Materialize derived tables (`FROM (SELECT ...)`) into temp tables.
         for twj in &mut sel.from {
             self.rewrite_table_factor(&mut twj.relation)?;
@@ -1217,6 +1517,9 @@ impl EvalCtx<'_> {
             && sel.having.is_none()
             && has_correlated_subquery(&sel)
         {
+            if let Some(found) = self.eval_each_row(&sel, outer_query) {
+                return Ok(found);
+            }
             if let (Some(condition), TableFactor::Table { name, .. }, Some(qualifier)) = (
                 &mut sel.selection,
                 &sel.from[0].relation,
@@ -1240,6 +1543,11 @@ impl EvalCtx<'_> {
             )));
         }
 
+        // The rows that an `IN (SELECT ...)` has may be those of a join.
+        if let Some(found) = self.eval_as_join(&sel, outer_query) {
+            return Ok(found);
+        }
+
         // 2. Rewrite uncorrelated subqueries (`EXISTS`, `IN (SELECT ...)`, scalar `(SELECT ...)`)
         //    in WHERE, HAVING, and projection.
         if let Some(w) = &mut sel.selection {
@@ -1252,25 +1560,16 @@ impl EvalCtx<'_> {
             self.rewrite_projection(item)?;
         }
 
-        // 3. Handle RIGHT JOIN / FULL OUTER JOIN by materializing the joined relation
-        //    into a temporary table and running the rest of the SELECT on top!
-        let mut outer_order_by = outer_query.order_by.clone();
-        if has_right_or_full_join(&sel) {
-            self.materialize_right_or_full_joins(&mut sel, &mut outer_order_by)?;
-        }
-
-        // 4. Handle Window Functions (`OVER (...)`) if present in projection!
+        // 3. Handle Window Functions (`OVER (...)`) if present in projection!
         if has_window_functions(&sel) {
-            let mut win_outer = outer_query.clone();
-            win_outer.order_by = outer_order_by;
-            return self.eval_window_select(&sel, &win_outer);
+            return self.eval_window_select(&sel, outer_query);
         }
 
-        // 5. Lower to standard `Select` and run it on the tables.
+        // 4. Lower to standard `Select` and run it on the tables.
         let plain_q = Query {
             with: None,
             body: Box::new(SetExpr::Select(Box::new(sel))),
-            order_by: outer_order_by,
+            order_by: outer_query.order_by.clone(),
             limit: outer_query.limit.clone(),
             limit_by: Vec::new(),
             offset: outer_query.offset.clone(),
@@ -1310,13 +1609,14 @@ impl EvalCtx<'_> {
             subquery, alias, ..
         } = tf
         {
-            let rs = self.eval_query(subquery)?;
+            let mut rs = self.eval_query(subquery)?;
+            self.type_columns(&mut rs, |ctx| ctx.eval_query(subquery));
             let temp = self.next_temp_name("subq");
             let col_aliases: Vec<String> = alias
                 .as_ref()
                 .map(|a| a.columns.iter().map(|c| c.value.clone()).collect())
                 .unwrap_or_default();
-            self.insert_temp_table(&temp, &rs, Some(&col_aliases))?;
+            self.insert_temp_table(&temp, rs, Some(&col_aliases))?;
             let new_alias = alias.as_ref().map(|a| TableAlias {
                 name: a.name.clone(),
                 columns: Vec::new(),
@@ -1421,213 +1721,6 @@ impl EvalCtx<'_> {
             }
         }
         Ok(())
-    }
-
-    /// Materializes `A RIGHT JOIN B ON cond` and `A FULL OUTER JOIN B ON cond`
-    /// into a temporary flat table while preserving column qualification.
-    fn materialize_right_or_full_joins(
-        &mut self,
-        sel: &mut ast::Select,
-        outer_order_by: &mut Option<ast::OrderBy>,
-    ) -> Result<(), FerrousDBError> {
-        if sel.from.len() != 1 {
-            return Err(FerrousDBError::ParseError(
-                "RIGHT/FULL JOIN requires a single FROM chain".to_string(),
-            ));
-        }
-        let twj = sel.from.remove(0);
-        let (mut cur_table, cur_qual) = self.table_factor_to_table(&twj.relation)?;
-        // Track `(qualifier, col_name) -> flat_col_name` for rewriting qualified references.
-        let mut qual_map: Vec<(String, String, String)> = cur_table
-            .schema
-            .iter()
-            .map(|c| (cur_qual.clone(), c.name.clone(), c.name.clone()))
-            .collect();
-
-        for join in twj.joins {
-            let (right_table, right_qual) = self.table_factor_to_table(&join.relation)?;
-            let left_len = cur_table.schema.len();
-            let right_len = right_table.schema.len();
-
-            // Build unique flat column names for the combined table.
-            let mut combined_schema = Vec::with_capacity(left_len + right_len);
-            let mut used_names: HashSet<String> = HashSet::new();
-            let mut new_qual_map = Vec::with_capacity(left_len + right_len);
-
-            for (i, (q, orig, _)) in qual_map.iter().enumerate() {
-                let mut flat = orig.clone();
-                if !used_names.insert(flat.clone()) {
-                    flat = format!("{q}__{orig}");
-                    while !used_names.insert(flat.clone()) {
-                        flat.push('_');
-                    }
-                }
-                let mut col = cur_table.schema[i].clone();
-                col.name = flat.clone();
-                col.constraints.clear();
-                combined_schema.push(col);
-                new_qual_map.push((q.clone(), orig.clone(), flat));
-            }
-            for col_in in &right_table.schema {
-                let orig = col_in.name.clone();
-                let mut flat = orig.clone();
-                if !used_names.insert(flat.clone()) {
-                    flat = format!("{right_qual}__{orig}");
-                    while !used_names.insert(flat.clone()) {
-                        flat.push('_');
-                    }
-                }
-                let mut col = col_in.clone();
-                col.name = flat.clone();
-                col.constraints.clear();
-                combined_schema.push(col);
-                new_qual_map.push((right_qual.clone(), orig, flat));
-            }
-
-            // Prepare temp pair-evaluation table for ON condition.
-            let on_expr = match &join.join_operator {
-                JoinOperator::Inner(JoinConstraint::On(e))
-                | JoinOperator::LeftOuter(JoinConstraint::On(e))
-                | JoinOperator::RightOuter(JoinConstraint::On(e))
-                | JoinOperator::FullOuter(JoinConstraint::On(e)) => Some(e.clone()),
-                JoinOperator::CrossJoin => None,
-                _ => {
-                    return Err(FerrousDBError::ParseError(
-                        "RIGHT/FULL JOIN requires an ON condition".to_string(),
-                    ));
-                }
-            };
-            let is_left = matches!(
-                join.join_operator,
-                JoinOperator::LeftOuter(_) | JoinOperator::FullOuter(_)
-            );
-            let is_right = matches!(
-                join.join_operator,
-                JoinOperator::RightOuter(_) | JoinOperator::FullOuter(_)
-            );
-
-            let eval_tbl_name = self.next_temp_name("join_eval");
-            let mut eval_tbl = Table::new(eval_tbl_name.clone(), combined_schema.clone());
-            let mut rewritten_on = on_expr.clone();
-            if let Some(e) = &mut rewritten_on {
-                rewrite_qualified_cols(e, &new_qual_map);
-            }
-            let cond_opt = match &rewritten_on {
-                Some(e) => Some(crate::core::condition::Condition::parse(
-                    &eval_tbl,
-                    &e.to_string(),
-                )?),
-                None => None,
-            };
-
-            let mut right_matched = vec![false; right_table.rows.len()];
-            for lrow in &cur_table.rows {
-                let mut lmatched = false;
-                for (ri, rrow) in right_table.rows.iter().enumerate() {
-                    let mut vals = Vec::with_capacity(left_len + right_len);
-                    vals.extend_from_slice(&lrow.values);
-                    vals.extend_from_slice(&rrow.values);
-                    let probe = crate::core::row::Row {
-                        id: 0,
-                        values: vals,
-                    };
-                    let ok = match &cond_opt {
-                        Some(c) => c.matches(&probe)?,
-                        None => true,
-                    };
-                    if ok {
-                        lmatched = true;
-                        right_matched[ri] = true;
-                        eval_tbl.add_row(probe.values)?;
-                    }
-                }
-                if is_left && !lmatched {
-                    let mut vals = Vec::with_capacity(left_len + right_len);
-                    vals.extend_from_slice(&lrow.values);
-                    vals.resize(left_len + right_len, None);
-                    eval_tbl.add_row(vals)?;
-                }
-            }
-            if is_right {
-                for (ri, rrow) in right_table.rows.iter().enumerate() {
-                    if !right_matched[ri] {
-                        let mut vals = vec![None; left_len];
-                        vals.extend_from_slice(&rrow.values);
-                        eval_tbl.add_row(vals)?;
-                    }
-                }
-            }
-
-            cur_table = eval_tbl;
-            qual_map = new_qual_map;
-        }
-
-        let final_name = self.next_temp_name("joined");
-        cur_table.name = final_name.clone();
-        self.tables.put(final_name.clone(), cur_table);
-
-        // Rewrite qualified references in projection, WHERE, GROUP BY, HAVING, ORDER BY.
-        for item in &mut sel.projection {
-            match item {
-                AstSelectItem::UnnamedExpr(e) | AstSelectItem::ExprWithAlias { expr: e, .. } => {
-                    rewrite_qualified_cols(e, &qual_map);
-                }
-                _ => {}
-            }
-        }
-        if let Some(w) = &mut sel.selection {
-            rewrite_qualified_cols(w, &qual_map);
-        }
-        if let ast::GroupByExpr::Expressions(exprs, _) = &mut sel.group_by {
-            for e in exprs {
-                rewrite_qualified_cols(e, &qual_map);
-            }
-        }
-        if let Some(h) = &mut sel.having {
-            rewrite_qualified_cols(h, &qual_map);
-        }
-        if let Some(ob) = outer_order_by {
-            for o in &mut ob.exprs {
-                rewrite_qualified_cols(&mut o.expr, &qual_map);
-            }
-        }
-
-        sel.from = vec![ast::TableWithJoins {
-            relation: TableFactor::Table {
-                name: ObjectName(vec![ast::Ident::new(final_name)]),
-                alias: None,
-                args: None,
-                with_hints: Vec::new(),
-                version: None,
-                with_ordinality: false,
-                partitions: Vec::new(),
-            },
-            joins: Vec::new(),
-        }];
-        Ok(())
-    }
-
-    fn table_factor_to_table(
-        &mut self,
-        tf: &TableFactor,
-    ) -> Result<(Table, String), FerrousDBError> {
-        let TableFactor::Table { name, alias, .. } = tf else {
-            return Err(FerrousDBError::ParseError(
-                "Unsupported table factor in join".to_string(),
-            ));
-        };
-        let tname = crate::core::names::plain(name, "a table")?;
-        let qual = alias
-            .as_ref()
-            .map(|a| a.name.value.clone())
-            .unwrap_or_else(|| tname.clone());
-        if let Some(t) = self.tables.table(&tname)? {
-            Ok((t.clone(), qual))
-        } else if self.tables.is_view(&tname) {
-            Ok((self.tables.view_table(&tname)?, qual))
-        } else {
-            Err(FerrousDBError::TableNotFound(tname))
-        }
     }
 
     /// Evaluates a `SELECT` with window functions (`OVER (...)`) among what it
@@ -1813,6 +1906,7 @@ impl EvalCtx<'_> {
         let name = self.next_temp_name("win");
         let mut table = Table::new(name.clone(), schema);
         for row in 0..count {
+            stop::tick()?;
             let mut values = Vec::with_capacity(plan.read.len() + 1);
             values.push(Some(DataType::Integer(row as i64)));
             values.extend(plan.read.iter().map(|(_, read)| value(*read, row).clone()));
@@ -1872,8 +1966,59 @@ impl EvalCtx<'_> {
     }
 }
 
-/// What is wrong when a SELECT with window functions does not find the columns
-/// that it asked its first SELECT for, which is a fault of the engine.
+/// A table for these rows, without them. Its columns are of the types in
+/// `kinds` or, where there is none, of the type of their first value.
+fn table_for(
+    name: &str,
+    columns: &[String],
+    kinds: &[Option<String>],
+    rows: &[Vec<Option<DataType>>],
+) -> Table {
+    let schema = columns.iter().enumerate().map(|(at, name)| {
+        let kind = kind_of(at, kinds, rows);
+        ColumnSchema::new(name.clone(), kind.to_string())
+    });
+    Table::new(name.to_string(), schema.collect())
+}
+
+/// Whether a table has the columns that [`table_for`] gives one.
+fn has_columns(
+    table: &Table,
+    columns: &[String],
+    kinds: &[Option<String>],
+    rows: &[Vec<Option<DataType>>],
+) -> bool {
+    let mut schema = table.schema.iter().enumerate();
+    table.schema.len() == columns.len()
+        && schema.all(|(at, one)| one.data_type == kind_of(at, kinds, rows))
+}
+
+fn kind_of<'k>(
+    column: usize,
+    kinds: &'k [Option<String>],
+    rows: &[Vec<Option<DataType>>],
+) -> &'k str {
+    match kinds.get(column) {
+        Some(Some(kind)) => kind,
+        _ => infer_col_type(rows, column),
+    }
+}
+
+/// Puts these rows in a table that was made for them, in the place of those
+/// that it has.
+fn fill(table: &mut Table, rows: Vec<Vec<Option<DataType>>>) {
+    table.next_id = 1 + rows.len() as i64;
+    table.rows.clear();
+    let rows = rows.into_iter().zip(1..);
+    (table.rows).extend(rows.map(|(values, id)| Row { id, values }));
+}
+
+fn unlike_columns(name: &str, columns: usize, given: usize) -> FerrousDBError {
+    FerrousDBError::ParseError(format!(
+        "Recursive CTE '{name}' column count mismatch: {columns} vs {given}"
+    ))
+}
+
 fn lost_columns() -> FerrousDBError {
     FerrousDBError::ParseError(
         "A SELECT with window functions did not find the columns it is computed from".to_string(),
@@ -1907,17 +2052,6 @@ fn kind_of_values<'a>(
     Ok(kind.unwrap_or("TEXT").to_string())
 }
 
-fn has_right_or_full_join(sel: &ast::Select) -> bool {
-    sel.from.iter().any(|twj| {
-        twj.joins.iter().any(|j| {
-            matches!(
-                j.join_operator,
-                JoinOperator::RightOuter(_) | JoinOperator::FullOuter(_)
-            )
-        })
-    })
-}
-
 fn has_window_functions(sel: &ast::Select) -> bool {
     sel.projection.iter().any(|item| match item {
         AstSelectItem::UnnamedExpr(e) | AstSelectItem::ExprWithAlias { expr: e, .. } => {
@@ -1925,86 +2059,6 @@ fn has_window_functions(sel: &ast::Select) -> bool {
         }
         _ => false,
     })
-}
-
-fn rewrite_qualified_cols(expr: &mut Expr, qual_map: &[(String, String, String)]) {
-    match expr {
-        Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
-            let q = &parts[0].value;
-            let c = &parts[1].value;
-            if let Some((_, _, flat)) = qual_map.iter().find(|(mq, mc, _)| mq == q && mc == c) {
-                *expr = Expr::Identifier(ast::Ident::new(flat.clone()));
-            }
-        }
-        Expr::Identifier(ident) => {
-            let matches: Vec<&str> = qual_map
-                .iter()
-                .filter(|(_, mc, _)| mc == &ident.value)
-                .map(|(_, _, flat)| flat.as_str())
-                .collect();
-            if matches.len() == 1 {
-                ident.value = matches[0].to_string();
-            }
-        }
-        Expr::BinaryOp { left, right, .. }
-        | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right) => {
-            rewrite_qualified_cols(left, qual_map);
-            rewrite_qualified_cols(right, qual_map);
-        }
-        Expr::UnaryOp { expr: e, .. }
-        | Expr::Nested(e)
-        | Expr::Cast { expr: e, .. }
-        | Expr::IsNull(e)
-        | Expr::IsNotNull(e) => rewrite_qualified_cols(e, qual_map),
-        Expr::Between {
-            expr: e, low, high, ..
-        } => {
-            rewrite_qualified_cols(e, qual_map);
-            rewrite_qualified_cols(low, qual_map);
-            rewrite_qualified_cols(high, qual_map);
-        }
-        Expr::InList { expr: e, list, .. } => {
-            rewrite_qualified_cols(e, qual_map);
-            for i in list {
-                rewrite_qualified_cols(i, qual_map);
-            }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(op) = operand {
-                rewrite_qualified_cols(op, qual_map);
-            }
-            for c in conditions {
-                rewrite_qualified_cols(c, qual_map);
-            }
-            for r in results {
-                rewrite_qualified_cols(r, qual_map);
-            }
-            if let Some(el) = else_result {
-                rewrite_qualified_cols(el, qual_map);
-            }
-        }
-        Expr::Function(f) => {
-            if let FunctionArguments::List(list) = &mut f.args {
-                for arg in &mut list.args {
-                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
-                    | FunctionArg::Named {
-                        arg: FunctionArgExpr::Expr(e),
-                        ..
-                    } = arg
-                    {
-                        rewrite_qualified_cols(e, qual_map);
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Keeps values in `given` as a list, and gives the only item of the `IN` that
@@ -2055,6 +2109,15 @@ fn datum_to_ast_expr(v: Option<DataType>) -> Expr {
             Expr::Value(Value::HexStringLiteral(hex))
         }
     }
+}
+
+/// The columns, of as many as there are, in which no row has a value.
+fn columns_without_values(rows: &[Vec<Option<DataType>>], columns: usize) -> Vec<usize> {
+    let has_value = |column: &usize| {
+        rows.iter()
+            .any(|row| matches!(row.get(*column), Some(Some(_))))
+    };
+    (0..columns).filter(|column| !has_value(column)).collect()
 }
 
 fn infer_col_type(rows: &[Vec<Option<DataType>>], col: usize) -> &'static str {
@@ -2115,10 +2178,14 @@ fn combine_set_op(
                 out.extend(right.rows);
                 out
             } else {
-                let mut seen = HashSet::new();
-                let mut out = Vec::new();
+                let mut told = Numbered::new();
+                let mut out: Vec<Vec<Option<DataType>>> = Vec::new();
                 for r in left.rows.into_iter().chain(right.rows) {
-                    if seen.insert(r.clone()) {
+                    stop::tick()?;
+                    let mut hash = Hash::new();
+                    r.iter().for_each(|value| hash.value(value.as_ref()));
+                    let (_, is_new) = told.of(hash.finish(), |at| out[at] == r);
+                    if is_new {
                         out.push(r);
                     }
                 }
@@ -2128,11 +2195,13 @@ fn combine_set_op(
         SetOperator::Intersect => {
             let mut right_counts: HashMap<Vec<Option<DataType>>, usize> = HashMap::new();
             for r in right.rows {
+                stop::tick()?;
                 *right_counts.entry(r).or_insert(0) += 1;
             }
             let mut seen = HashSet::new();
             let mut out = Vec::new();
             for r in left.rows {
+                stop::tick()?;
                 if let Some(cnt) = right_counts.get_mut(&r) {
                     if *cnt > 0 {
                         if all {
@@ -2149,11 +2218,13 @@ fn combine_set_op(
         SetOperator::Except => {
             let mut right_counts: HashMap<Vec<Option<DataType>>, usize> = HashMap::new();
             for r in right.rows {
+                stop::tick()?;
                 *right_counts.entry(r).or_insert(0) += 1;
             }
             let mut seen = HashSet::new();
             let mut out = Vec::new();
             for r in left.rows {
+                stop::tick()?;
                 if let Some(cnt) = right_counts.get_mut(&r) {
                     if *cnt > 0 {
                         if all {
@@ -2215,7 +2286,7 @@ fn apply_result_order_by(
         keys.push((col_idx, asc, nulls_first));
     }
 
-    rs.rows.sort_by(|a, b| {
+    stop::sort_by(&mut rs.rows, |a, b| {
         for &(col, asc, nf) in &keys {
             let ord = cmp_opt_datum(a[col].as_ref(), b[col].as_ref(), asc, nf);
             if ord != Ordering::Equal {
@@ -2223,7 +2294,7 @@ fn apply_result_order_by(
             }
         }
         Ordering::Equal
-    });
+    })?;
     Ok(())
 }
 
@@ -2939,6 +3010,7 @@ fn compute_window_column(
     let mut part_map: HashMap<Vec<Option<DataType>>, usize> = HashMap::new();
     let mut partitions: Vec<Vec<usize>> = Vec::new();
     for (ri, row) in rows.iter().enumerate() {
+        stop::tick()?;
         let key: Vec<Option<DataType>> = spec
             .partition_cols
             .iter()
@@ -2955,7 +3027,7 @@ fn compute_window_column(
 
     for mut part in partitions {
         if !spec.order_cols.is_empty() {
-            part.sort_by(|&a, &b| {
+            stop::sort_by(&mut part, |&a, &b| {
                 for &(ci, asc, nf) in &spec.order_cols {
                     let ord = cmp_opt_datum(rows[a][ci].as_ref(), rows[b][ci].as_ref(), asc, nf);
                     if ord != Ordering::Equal {
@@ -2963,7 +3035,7 @@ fn compute_window_column(
                     }
                 }
                 a.cmp(&b)
-            });
+            })?;
         }
 
         let is_peer = |a: usize, b: usize| -> bool {
@@ -2976,12 +3048,14 @@ fn compute_window_column(
         match &spec.kind {
             WindowKind::RowNumber => {
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     out[ri] = Some(DataType::Integer((pos + 1) as i64));
                 }
             }
             WindowKind::Rank => {
                 let mut rank = 1i64;
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     if pos > 0 && !is_peer(part[pos - 1], ri) {
                         rank = (pos + 1) as i64;
                     }
@@ -2991,6 +3065,7 @@ fn compute_window_column(
             WindowKind::DenseRank => {
                 let mut rank = 1i64;
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     if pos > 0 && !is_peer(part[pos - 1], ri) {
                         rank += 1;
                     }
@@ -3003,6 +3078,7 @@ fn compute_window_column(
             } => {
                 let ac = spec.arg_col.unwrap();
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     if pos >= *offset {
                         out[ri] = rows[part[pos - *offset]][ac].clone();
                     } else if *has_default {
@@ -3016,6 +3092,7 @@ fn compute_window_column(
             } => {
                 let ac = spec.arg_col.unwrap();
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     if pos + *offset < plen {
                         out[ri] = rows[part[pos + *offset]][ac].clone();
                     } else if *has_default {
@@ -3028,6 +3105,7 @@ fn compute_window_column(
                 let frame = effective_window_frame(spec);
                 let mut peers = Peers::new(frame, !spec.order_cols.is_empty());
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     let peers = peers.of(pos, &part, is_peer);
                     out[ri] = match compute_frame_slice(frame, pos, plen, peers) {
                         Some((s, e)) if s < e => rows[part[s]][ac].clone(),
@@ -3040,6 +3118,7 @@ fn compute_window_column(
                 let frame = effective_window_frame(spec);
                 let mut peers = Peers::new(frame, !spec.order_cols.is_empty());
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     let peers = peers.of(pos, &part, is_peer);
                     out[ri] = match compute_frame_slice(frame, pos, plen, peers) {
                         Some((s, e)) if s < e => rows[part[e - 1]][ac].clone(),
@@ -3059,6 +3138,7 @@ fn compute_window_column(
                 let mut fold = WindowFold::new(&spec.kind);
                 let mut folded = (0, 0);
                 for (pos, &ri) in part.iter().enumerate() {
+                    stop::tick()?;
                     let peers = peers.of(pos, &part, is_peer);
                     let (start, end) =
                         compute_frame_slice(frame, pos, plen, peers).unwrap_or((0, 0));
@@ -3071,6 +3151,7 @@ fn compute_window_column(
                         folded = (start, start);
                     }
                     for &at in &part[folded.1.min(end)..end] {
+                        stop::tick()?;
                         fold.add(spec.arg_col.and_then(|ac| rows[at][ac].as_ref()))?;
                     }
                     folded = (start, end);
@@ -3358,12 +3439,15 @@ fn row_read_by_subquery(sel: &ast::Select) -> Option<String> {
         .chain(&sel.having)
         .chain(items)
         .collect();
-    let tables = sel.from.iter().flat_map(|from| {
-        std::iter::once(&from.relation).chain(from.joins.iter().map(|join| &join.relation))
+    let is_read = |qualifier: &String| {
+        (exprs.iter()).any(|expr| expr_has_correlated_subquery(expr, qualifier))
+    };
+    let mut found = None;
+    any_table(&sel.from, &mut |table, _| {
+        found = table_factor_qual(table).filter(is_read);
+        found.is_some()
     });
-    tables
-        .filter_map(table_factor_qual)
-        .find(|qualifier| (exprs.iter()).any(|expr| expr_has_correlated_subquery(expr, qualifier)))
+    found
 }
 
 fn single_from_target(sel: &ast::Select) -> Option<(String, Option<String>)> {
@@ -3396,15 +3480,8 @@ fn query_references_qualifier(q: &Query, outer_qual: &str) -> bool {
     match q.body.as_ref() {
         SetExpr::Select(sel) => {
             // If inner FROM re-declares the exact same qualifier, it shadows the outer one.
-            for twj in &sel.from {
-                if table_factor_qual(&twj.relation).as_deref() == Some(outer_qual) {
-                    return false;
-                }
-                for j in &twj.joins {
-                    if table_factor_qual(&j.relation).as_deref() == Some(outer_qual) {
-                        return false;
-                    }
-                }
+            if has_table_called(sel, outer_qual) {
+                return false;
             }
             if sel
                 .selection
@@ -3468,7 +3545,15 @@ fn query_references_qualifier(q: &Query, outer_qual: &str) -> bool {
     }
 }
 
-fn table_factor_qual(tf: &TableFactor) -> Option<String> {
+/// Whether the `FROM` of a SELECT has a table that it calls `qualifier`.
+fn has_table_called(sel: &ast::Select, qualifier: &str) -> bool {
+    any_table(&sel.from, &mut |table, _| {
+        table_factor_qual(table).as_deref() == Some(qualifier)
+    })
+}
+
+/// What the columns of a table in `FROM` may be qualified with.
+pub(crate) fn table_factor_qual(tf: &TableFactor) -> Option<String> {
     match tf {
         TableFactor::Table { name, alias, .. } => alias
             .as_ref()
@@ -3496,15 +3581,8 @@ fn expr_references_qual(expr: &Expr, outer_qual: &str) -> bool {
 
 fn subst_outer_in_query(q: &mut Query, outer_qual: &str, row_map: &HashMap<String, Expr>) {
     if let SetExpr::Select(sel) = q.body.as_mut() {
-        for twj in &sel.from {
-            if table_factor_qual(&twj.relation).as_deref() == Some(outer_qual) {
-                return;
-            }
-            for j in &twj.joins {
-                if table_factor_qual(&j.relation).as_deref() == Some(outer_qual) {
-                    return;
-                }
-            }
+        if has_table_called(sel, outer_qual) {
+            return;
         }
         if let Some(w) = &mut sel.selection {
             subst_outer_in_expr(w, outer_qual, row_map);
@@ -3568,19 +3646,20 @@ impl EvalCtx<'_> {
         // The rows of a table keep their ids, which its `rowid` is.
         let mut ids: Option<Vec<i64>> = None;
         let outer_rs = if let Some(tbl) = self.tables.table(&outer_table)?.or(view_table.as_ref()) {
+            let said = said_first(sel, &outer_qual, &tbl.schema);
+            let mut rows = Vec::new();
+            for row in tbl.rows.iter().filter(|_| !schema_only) {
+                let is_left_out = said.as_ref().map_or(Ok(false), |said| said.is_false(row))?;
+                if !is_left_out {
+                    rows.push(row);
+                }
+            }
             if !tbl.is_view {
-                ids = Some(match schema_only {
-                    true => Vec::new(),
-                    false => tbl.rows.iter().map(|row| row.id).collect(),
-                });
+                ids = Some(rows.iter().map(|row| row.id).collect());
             }
             ResultSet {
                 columns: tbl.schema.iter().map(|c| c.name.clone()).collect(),
-                rows: if schema_only {
-                    Vec::new()
-                } else {
-                    tbl.rows.iter().map(|r| r.values.clone()).collect()
-                },
+                rows: rows.into_iter().map(|row| row.values.clone()).collect(),
             }
         } else {
             let scan_q = format!(
@@ -3668,6 +3747,12 @@ impl EvalCtx<'_> {
                     AstSelectItem::Wildcard(_) | AstSelectItem::QualifiedWildcard(_, _) => {
                         cols.extend(outer_rs.columns.iter().cloned());
                     }
+                    AstSelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+                        cols.extend(parts.last().map(|name| name.value.clone()));
+                    }
+                    AstSelectItem::UnnamedExpr(Expr::Identifier(name)) => {
+                        cols.push(name.value.clone());
+                    }
                     AstSelectItem::UnnamedExpr(e) => cols.push(e.to_string()),
                     AstSelectItem::ExprWithAlias { alias, .. } => cols.push(alias.value.clone()),
                 }
@@ -3713,6 +3798,7 @@ impl EvalCtx<'_> {
 
         for (at, row_vals) in left.iter().enumerate() {
             self.rows_one_by_one += 1;
+            stop::tick()?;
             let id = ids.as_ref().map(|ids| ids[at]);
             let mut row_map = HashMap::new();
             for (cname, val) in outer_rs.columns.iter().zip(row_vals.iter()) {
@@ -3899,6 +3985,37 @@ impl EvalCtx<'_> {
     }
 }
 
+/// What the first parts of the `WHERE` of a SELECT say of a row of its table,
+/// where that has no subquery and never fails. The others are not asked of a
+/// row that it is false for, and nothing is computed of it.
+fn said_first(sel: &ast::Select, qualifier: &str, schema: &[ColumnSchema]) -> Option<Condition> {
+    let table = Table::new(qualifier.to_string(), schema.to_vec());
+    let parts = conjuncts(sel.selection.clone()?).into_iter();
+    let said = parts.map_while(|part| {
+        if expr_has_advanced(&part) {
+            return None;
+        }
+        let mut said = Condition::from_expr(&part, &Called(qualifier)).ok()?;
+        said.bind(&table).ok()?;
+        said.never_fails().then_some(said)
+    });
+    Condition::all(said)
+}
+
+/// The names of the columns of one table, with its own or without it.
+struct Called<'a>(&'a str);
+
+impl Names for Called<'_> {
+    fn column(&self, parts: &[ast::Ident]) -> Result<Column, FerrousDBError> {
+        match parts {
+            [table, name] if table.value == self.0 => {
+                Unqualified.column(std::slice::from_ref(name))
+            }
+            _ => Unqualified.column(parts),
+        }
+    }
+}
+
 /// Whether a SELECT with correlated subqueries in its `WHERE` alone gives what
 /// is not told from one row: an aggregate, or rows in the order of something.
 fn rows_come_first(sel: &ast::Select, outer_query: &Query) -> bool {
@@ -3950,7 +4067,17 @@ impl ByKey {
     /// Reads a subquery as one, if it is one: a SELECT with nothing but what
     /// it gives, what it reads and a `WHERE`, whose `WHERE` says of the outer
     /// table only that a column of it is equal to a column of the subquery.
-    fn read(query: &Query, qualifier: &str, outer: &[String]) -> Option<ByKey> {
+    ///
+    /// Where `rows`, those of the outer table, have few values in that column,
+    /// the SELECT keeps what it says of it as the column having one of those: it
+    /// reads no more rows than running it for each would, and fails for the
+    /// same ones.
+    fn read(
+        query: &Query,
+        qualifier: &str,
+        outer: &[String],
+        rows: &[Vec<Option<DataType>>],
+    ) -> Option<ByKey> {
         let SetExpr::Select(select) = query.body.as_ref() else {
             return None;
         };
@@ -3971,21 +4098,28 @@ impl ByKey {
 
         let mut keys = Vec::new();
         for part in conjuncts(selection) {
-            match key_of(&part, qualifier) {
+            let left = match key_of(&part, qualifier) {
                 Some((column, of_outer)) => {
                     let of_outer = outer.iter().position(|name| *name == of_outer)?;
-                    keys.push((column, of_outer));
+                    let values = few_keys(rows, of_outer);
+                    keys.push((column.clone(), of_outer));
+                    values.map(|values| Expr::InList {
+                        expr: Box::new(column),
+                        list: values,
+                        negated: false,
+                    })
                 }
-                None => {
-                    rest.selection = Some(match rest.selection.take() {
-                        None => part,
-                        Some(before) => Expr::BinaryOp {
-                            left: Box::new(before),
-                            op: ast::BinaryOperator::And,
-                            right: Box::new(part),
-                        },
-                    });
-                }
+                None => Some(part),
+            };
+            if let Some(part) = left {
+                rest.selection = Some(match rest.selection.take() {
+                    None => part,
+                    Some(before) => Expr::BinaryOp {
+                        left: Box::new(before),
+                        op: ast::BinaryOperator::And,
+                        right: Box::new(part),
+                    },
+                });
             }
         }
         if keys.is_empty() {
@@ -4047,6 +4181,28 @@ impl ByKey {
     ) -> Result<Option<Vec<DataType>>, NotByKey> {
         types.key(self.keys.iter().map(|(_, of_outer)| &row[*of_outer]))
     }
+}
+
+/// How many values of a column are few enough to look for each.
+const FEW_KEYS: usize = 100;
+
+/// The values that the rows of the outer table have in a column, if they are
+/// few whole numbers. Those of a text depend on its collation, and with NULL
+/// what comes after the comparison is asked of every row.
+fn few_keys(rows: &[Vec<Option<DataType>>], column: usize) -> Option<Vec<Expr>> {
+    let mut values = BTreeSet::new();
+    for row in rows {
+        match row.get(column)? {
+            Some(DataType::Integer(value)) => values.insert(*value),
+            _ => return None,
+        };
+        if values.len() > FEW_KEYS {
+            return None;
+        }
+    }
+    let listed = values.iter().map(|value| DataType::Integer(*value));
+    let listed = listed.map(|value| datum_to_ast_expr(Some(value))).collect();
+    (!values.is_empty()).then_some(listed)
 }
 
 /// What says that a subquery cannot be run once for all the rows.
@@ -4253,6 +4409,7 @@ impl EvalCtx<'_> {
         let mut beside = Table::new(table.to_string(), schema);
         beside.is_view = ids.is_none();
         for (at, row) in outer.rows.iter().enumerate() {
+            stop::tick()?;
             let mut values = row.clone();
             values.extend(lifted.columns.iter().map(|(_, _, of)| of[at].clone()));
             beside.next_id = ids.map_or(beside.next_id, |ids| ids[at]);
@@ -4345,7 +4502,12 @@ impl EvalCtx<'_> {
         negated: bool,
         lifted: &Lifted,
     ) -> Result<Option<Vec<Option<DataType>>>, FerrousDBError> {
-        let Some(by) = ByKey::read(subquery, lifted.qualifier, &lifted.outer.columns) else {
+        let Some(by) = ByKey::read(
+            subquery,
+            lifted.qualifier,
+            &lifted.outer.columns,
+            &lifted.outer.rows,
+        ) else {
             return Ok(None);
         };
         if !by.gives_without_failing() {
@@ -4390,7 +4552,12 @@ impl EvalCtx<'_> {
         subquery: &Query,
         lifted: &Lifted,
     ) -> Result<Option<Vec<Option<DataType>>>, FerrousDBError> {
-        let Some(by) = ByKey::read(subquery, lifted.qualifier, &lifted.outer.columns) else {
+        let Some(by) = ByKey::read(
+            subquery,
+            lifted.qualifier,
+            &lifted.outer.columns,
+            &lifted.outer.rows,
+        ) else {
             return Ok(None);
         };
         let value = match by.rest.projection.as_slice() {
@@ -4498,6 +4665,7 @@ mod tests {
             depth: 0,
             max_recursive_steps: most,
             run_once: true,
+            merges: true,
             rows_one_by_one: 0,
         };
         ctx.eval_query(query).map(|found| found.result)
@@ -4574,6 +4742,7 @@ mod tests {
             depth: 0,
             max_recursive_steps: MAX_RECURSIVE_STEPS,
             run_once: once,
+            merges: true,
             rows_one_by_one: 0,
         };
         let found = ctx
@@ -4661,8 +4830,8 @@ mod tests {
              WHERE o.customer_id = c.id AND o.total > 5) AND id IN (39, 40)",
             "SELECT c.id FROM cust c WHERE c.id = 6 AND NOT EXISTS (SELECT 1 FROM ord o \
              WHERE o.customer_id = c.ref)",
-            "SELECT c.id FROM cust c WHERE c.id = 99 AND EXISTS (SELECT 1 FROM ord o \
-             WHERE o.customer_id = c.id)",
+            "SELECT c.id FROM cust c WHERE EXISTS (SELECT 1 FROM ord o \
+             WHERE o.customer_id = c.id) AND c.id = 99",
             // What is of all the rows.
             "SELECT COUNT(*) FROM cust c WHERE EXISTS (SELECT 1 FROM ord o \
              WHERE o.customer_id = c.id AND o.total = c.ref)",
@@ -4709,13 +4878,13 @@ mod tests {
         }
 
         // One row is too many for the customers that have two, and only if
-        // they are asked about.
+        // they are asked about: then only the orders of those are read.
         for (which, fails) in [("c.id < 9", true), ("c.id = 40", false)] {
             let sql = format!(
                 "SELECT c.id, (SELECT o.status FROM ord o WHERE o.customer_id = c.id) AS status \
                  FROM (SELECT * FROM cust c WHERE {which}) c"
             );
-            assert!(same_both_ways(&db, &sql) > 0, "{sql}: was run once");
+            assert_eq!(same_both_ways(&db, &sql) > 0, fails, "{sql}");
             let (found, _) = correlated(&db, &sql, true);
             assert_eq!(found.is_err(), fails, "{sql}: {found:?}");
         }
@@ -4728,6 +4897,67 @@ mod tests {
             true,
         );
         assert!(failed.unwrap_err().contains("divides by zero"));
+    }
+
+    #[test]
+    fn what_is_left_out_before_a_subquery_is_not_asked_of_it() {
+        let db = shop();
+        let many = "(SELECT o.status FROM ord o WHERE o.customer_id = c.id)";
+        let found = |sql: &str| correlated(&db, sql, true).0;
+        // Customers that have two orders are not the ones asked about.
+        let few = format!("SELECT c.id, {many} AS status FROM cust c WHERE c.id = 40");
+        assert_eq!(found(&few).unwrap().rows.len(), 1);
+        // They are where what comes before it is not known to leave them out.
+        for condition in [
+            format!("{many} = 'new' AND c.id = 40"),
+            format!("c.id / -1 = -40 AND {many} = 'new'"),
+        ] {
+            let sql = format!("SELECT c.id FROM cust c WHERE {condition}");
+            let failed = found(&sql).unwrap_err();
+            assert!(failed.contains("more than one row"), "{sql}: {failed}");
+        }
+        // The names are the same where no row is left.
+        let sql =
+            "SELECT c.id, c.ref AS r, (SELECT COUNT(*) FROM ord o WHERE o.customer_id = c.id) \
+                   FROM cust c WHERE c.id ";
+        let (none, some) = (format!("{sql} = 99"), format!("{sql} = 40"));
+        let (none, some) = (found(&none).unwrap(), found(&some).unwrap());
+        assert_eq!(none.columns, some.columns);
+        assert!(none.rows.is_empty());
+    }
+
+    #[test]
+    fn a_subquery_looked_up_by_a_few_keys_fails_for_the_rows_that_it_is_written_for() {
+        let db = shop();
+        for outer in [
+            "c.id < 5",
+            "c.id > 38",
+            "c.id IN (3, 40)",
+            "c.ref IS NULL",
+            "true",
+        ] {
+            for inner in [
+                "o.customer_id = c.id AND 10 / o.total > 0",
+                "10 / o.total > 0 AND o.customer_id = c.id",
+                "o.customer_id = c.ref AND 10 / o.total > 0",
+                "10 / o.total > 0 AND c.ref = o.customer_id",
+                "o.customer_id = c.id AND o.id = c.ref AND 10 / o.total > 0",
+                "o.customer_id = c.id AND o.status <> 'new'",
+            ] {
+                for sql in [
+                    format!(
+                        "SELECT c.id, (SELECT COUNT(*) FROM ord o WHERE {inner}) AS n FROM cust c \
+                         WHERE {outer}"
+                    ),
+                    format!(
+                        "SELECT c.id FROM cust c WHERE {outer} \
+                         AND EXISTS (SELECT 1 FROM ord o WHERE {inner})"
+                    ),
+                ] {
+                    same_both_ways(&db, &sql);
+                }
+            }
+        }
     }
 
     #[test]

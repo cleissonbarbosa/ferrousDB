@@ -24,12 +24,23 @@ impl Generator {
             columns,
             grouped: None,
         };
-        let from = self.from(&sources);
-        let mut filter = String::new();
+        let (from, mut joined) = self.from(&sources);
         let filters = if sources.is_empty() { 15 } else { 65 };
         if self.rng.chance(filters) {
-            filter = format!(" WHERE {}", self.condition(2, &scope));
+            let condition = self.condition(2, &scope);
+            match joined.as_slice() {
+                [] => joined.push(condition),
+                // Before what says how the tables go together, or after it.
+                more => {
+                    let at = self.rng.below(more.len() + 1);
+                    joined.insert(at, format!("({condition})"));
+                }
+            }
         }
+        let filter = match joined.as_slice() {
+            [] => String::new(),
+            parts => format!(" WHERE {}", parts.join(" AND ")),
+        };
 
         // The items, each with its type, and GROUP BY and HAVING.
         let mut items: Vec<(String, Ty)> = Vec::new();
@@ -239,14 +250,24 @@ impl Generator {
             .collect()
     }
 
-    pub(super) fn from(&mut self, sources: &[Source]) -> String {
-        match sources {
+    /// The FROM, and what the WHERE has to say of the tables that have a comma
+    /// before them, which is what an ON would.
+    pub(super) fn from(&mut self, sources: &[Source]) -> (String, Vec<String>) {
+        let mut conditions = Vec::new();
+        let from = match sources {
             [] => String::new(),
             [only] => format!(" FROM {}", only.name),
             [first, rest @ ..] => {
-                let mut from = format!(" FROM {} AS x0", first.name);
+                let mut from = format!("{} AS x0", first.name);
                 for (offset, source) in rest.iter().enumerate() {
                     let joined = offset + 1;
+                    if self.rng.chance(35) {
+                        from.push_str(&format!(", {} AS x{joined}", source.name));
+                        if self.rng.chance(85) {
+                            conditions.push(format!("({})", self.on(sources, joined)));
+                        }
+                        continue;
+                    }
                     if self.rng.chance(10) {
                         from.push_str(&format!(" CROSS JOIN {} AS x{joined}", source.name));
                         continue;
@@ -259,9 +280,14 @@ impl Generator {
                     let on = self.on(sources, joined);
                     from.push_str(&format!(" {join} {} AS x{joined} ON {on}", source.name));
                 }
-                from
+                // Brackets around all of it change nothing.
+                match !from.contains(", ") && self.rng.chance(10) {
+                    true => format!(" FROM ({from})"),
+                    false => format!(" FROM {from}"),
+                }
             }
-        }
+        };
+        (from, conditions)
     }
 
     /// The condition that joins `sources[joined]` to those before it: mostly

@@ -308,3 +308,125 @@ fn mcp_config_prints_client_snippets_without_creating_db() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Stops the process when a test ends, whatever it ends with.
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn call(id: u64, tool: &str, sql: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": { "sql": sql } }
+    })
+}
+
+/// What a tool answered, or the error that it did.
+fn payload(reply: &Value) -> Value {
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    serde_json::from_str(text).unwrap()
+}
+
+const NUMBERS: &str = "INSERT INTO n WITH RECURSIVE up (i) AS \
+    (SELECT 1 UNION ALL SELECT i + 1 FROM up WHERE i < 500) SELECT i FROM up";
+const EVERY: &str = "INSERT INTO n SELECT a.i FROM n a CROSS JOIN n b CROSS JOIN n c";
+
+fn serve(options: &[&str], db: &PathBuf) -> (Server, impl Write, impl BufRead) {
+    // Without the options: a limit of time is not for this.
+    for sql in ["CREATE TABLE n (i INTEGER)", NUMBERS] {
+        let made = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
+            .arg(db)
+            .args(["-c", sql])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
+        .arg("--mcp")
+        .args(options)
+        .arg(db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    (Server(child), stdin, stdout)
+}
+
+#[test]
+fn a_cancelled_request_is_stopped_and_has_no_response() {
+    let (dir, db) = temp_db("cancel");
+    let (_server, mut stdin, mut stdout) = serve(&[], &db);
+    let cancelled = |id: u64| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": id, "reason": "a test" }
+        })
+    };
+    // The first is running when it is cancelled, or about to; the second
+    // waits for it, and is cancelled before the first one is.
+    for delay in [0, 1, 20, 200] {
+        let id = 10 * delay + 1;
+        writeln!(stdin, "{}", call(id, "execute", EVERY)).unwrap();
+        writeln!(stdin, "{}", call(id + 1, "execute", "DELETE FROM n")).unwrap();
+        writeln!(stdin, "{}", cancelled(id + 1)).unwrap();
+        stdin.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        writeln!(stdin, "{}", cancelled(id)).unwrap();
+        // One that was answered, or never was, is not found.
+        writeln!(stdin, "{}", cancelled(99_999)).unwrap();
+        let reply = send_recv(
+            &mut stdin,
+            &mut stdout,
+            call(id + 2, "query", "SELECT COUNT(*) FROM n"),
+        );
+        assert_eq!(reply["id"], id + 2, "after {delay} ms: {reply}");
+        assert_eq!(payload(&reply)["rows"], json!([[500]]));
+        writeln!(stdin, "{}", cancelled(id + 2)).unwrap();
+    }
+    drop(stdin);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_statement_that_takes_longer_than_the_timeout_is_an_error() {
+    let (dir, db) = temp_db("timeout");
+    let (_server, mut stdin, mut stdout) = serve(&["--timeout", "300"], &db);
+    let reply = send_recv(&mut stdin, &mut stdout, call(1, "execute", EVERY));
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let error = payload(&reply);
+    assert_eq!(error["code"], "FERROUS_ERR_LIMIT", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("300"));
+    assert!(error["hint"].is_string(), "{error}");
+    let count = call(2, "query", "SELECT COUNT(*) FROM n");
+    let reply = send_recv(&mut stdin, &mut stdout, count);
+    assert_eq!(payload(&reply)["rows"], json!([[500]]));
+    drop(stdin);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// What is registered has the limits that were asked for.
+#[test]
+fn the_snippets_have_the_limits() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ferrousdb"))
+        .args(["--mcp-config", "all", "--read-only", "--no-drop"])
+        .args(["--require-where", "--max-rows=5", "--timeout=2000", "a.db"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let shell = "ferrousdb --mcp --read-only --require-where --no-drop --max-rows=5 \
+                 --timeout=2000 a.db";
+    assert!(text.contains(shell), "{text}");
+    let list = "\"--mcp\", \"--read-only\", \"--require-where\", \"--no-drop\", \
+                \"--max-rows=5\", \"--timeout=2000\", \"a.db\"";
+    assert_eq!(text.matches(list).count(), 3, "{text}");
+}

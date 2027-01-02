@@ -116,7 +116,7 @@ impl EvalCtx<'_> {
         around: &Around,
         given: &mut Vec<Given>,
     ) -> Option<Expr> {
-        let by = ByKey::read(subquery, around.qualifier, &around.columns)?;
+        let by = ByKey::read(subquery, around.qualifier, &around.columns, &[])?;
         let [(key, at)] = by.keys.as_slice() else {
             return None;
         };

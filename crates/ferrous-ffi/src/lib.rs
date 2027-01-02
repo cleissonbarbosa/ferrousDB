@@ -14,7 +14,7 @@ use std::{
 
 use ferrous_db::{
     CheckpointMode, Connection, DataType, Database, Diagnostic, ErrorCode, ExecutionLimits,
-    FerrousDBError, OpenOptions, Output, Param, ResultSet, Statement,
+    FerrousDBError, InterruptHandle, OpenOptions, Output, Param, ResultSet, Statement,
 };
 
 pub const FERROUS_OK: i32 = 0;
@@ -28,6 +28,7 @@ pub const FERROUS_ERR_READONLY: i32 = 7;
 pub const FERROUS_ERR_CONFLICT: i32 = 8;
 pub const FERROUS_ERR_IO: i32 = 9;
 pub const FERROUS_ERR_LIMIT: i32 = 10;
+pub const FERROUS_ERR_INTERRUPT: i32 = 11;
 
 pub const FERROUS_TYPE_NULL: i32 = 0;
 pub const FERROUS_TYPE_INTEGER: i32 = 1;
@@ -57,6 +58,7 @@ fn error_code(err: &FerrousDBError) -> i32 {
         FerrousDBError::ReadOnly => FERROUS_ERR_READONLY,
         FerrousDBError::Conflict(_) => FERROUS_ERR_CONFLICT,
         FerrousDBError::LimitExceeded(_) => FERROUS_ERR_LIMIT,
+        FerrousDBError::Interrupted => FERROUS_ERR_INTERRUPT,
         FerrousDBError::IoError(_)
         | FerrousDBError::CorruptDatabase { .. }
         | FerrousDBError::NewerDatabase { .. }
@@ -76,6 +78,7 @@ fn code_to_enum(code: i32) -> ErrorCode {
         FERROUS_ERR_CONFLICT => ErrorCode::Conflict,
         FERROUS_ERR_IO => ErrorCode::Io,
         FERROUS_ERR_LIMIT => ErrorCode::Limit,
+        FERROUS_ERR_INTERRUPT => ErrorCode::Interrupt,
         _ => ErrorCode::Internal,
     }
 }
@@ -442,8 +445,82 @@ pub unsafe extern "C" fn ferrous_conn_set_limits(
         } else {
             Some(max_rows_affected as usize)
         },
+        timeout_ms: handle.conn.limits().timeout_ms,
     });
     FERROUS_OK
+}
+
+/// Sets for how many milliseconds a statement of `conn` may run. One that
+/// runs for longer fails with `FERROUS_ERR_LIMIT` and changes nothing.
+/// `timeout_ms <= 0` lets them run for as long as they take.
+///
+/// # Safety
+/// `conn` must be a valid connection handle.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_conn_set_timeout_ms(
+    conn: *mut FerrousConnHandle,
+    timeout_ms: i64,
+) -> i32 {
+    clear_last_error();
+    if conn.is_null() {
+        set_last_error(FERROUS_ERR, "null connection handle");
+        return FERROUS_ERR;
+    }
+    let handle = unsafe { &mut *conn };
+    let mut limits = handle.conn.limits().clone();
+    limits.timeout_ms = u64::try_from(timeout_ms).ok().filter(|most| *most > 0);
+    handle.conn.set_limits(limits);
+    FERROUS_OK
+}
+
+/// What stops the statements of a connection from another thread.
+pub struct FerrousInterruptHandle(InterruptHandle);
+
+/// Gives what `ferrous_interrupt` stops the statements of `conn` with, for
+/// those that start after this call. It may be used while `conn` runs a
+/// statement in another thread, and after `conn` was closed. Returns null on
+/// error (free with `ferrous_interrupt_handle_free`).
+///
+/// # Safety
+/// `conn` must be a valid connection handle that no other thread is using.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_interrupt_handle(
+    conn: *const FerrousConnHandle,
+) -> *mut FerrousInterruptHandle {
+    clear_last_error();
+    if conn.is_null() {
+        set_last_error(FERROUS_ERR, "null connection handle");
+        return ptr::null_mut();
+    }
+    let handle = unsafe { &*conn };
+    Box::into_raw(Box::new(FerrousInterruptHandle(
+        handle.conn.interrupt_handle(),
+    )))
+}
+
+/// Asks the statement that the connection of `handle` is running to stop: it
+/// fails with `FERROUS_ERR_INTERRUPT` and changes nothing, unless it ends
+/// first. Does nothing if none is running. May be called from any thread, and
+/// from a signal handler.
+///
+/// # Safety
+/// `handle` must be a handle of `ferrous_interrupt_handle` that was not freed
+/// (or null).
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_interrupt(handle: *const FerrousInterruptHandle) {
+    if !handle.is_null() {
+        unsafe { &*handle }.0.interrupt();
+    }
+}
+
+/// # Safety
+/// `handle` must be a handle of `ferrous_interrupt_handle` (or null), freed at
+/// most once.
+#[no_mangle]
+pub unsafe extern "C" fn ferrous_interrupt_handle_free(handle: *mut FerrousInterruptHandle) {
+    if !handle.is_null() {
+        let _ = unsafe { Box::from_raw(handle) };
+    }
 }
 
 /// Previews `sql` inside a savepoint and returns the JSON [`ferrous_db::PreviewResult`], or
@@ -1334,6 +1411,49 @@ mod tests {
             ferrous_result_free(res);
 
             ferrous_conn_close(conn);
+            ferrous_close(db);
+        }
+    }
+
+    #[test]
+    fn a_statement_is_stopped_by_its_time_and_from_another_thread() {
+        unsafe {
+            let db = ferrous_open_in_memory();
+            let conn = ferrous_connect(db);
+            let run = |sql: &str| {
+                let sql = CString::new(sql).unwrap();
+                ferrous_execute(conn, sql.as_ptr(), ptr::null_mut())
+            };
+            assert_eq!(run("CREATE TABLE n (i INTEGER)"), FERROUS_OK);
+            let numbers = "INSERT INTO n WITH RECURSIVE up (i) AS (SELECT 1 UNION ALL \
+                           SELECT i + 1 FROM up WHERE i < 400) SELECT i FROM up";
+            assert_eq!(run(numbers), FERROUS_OK);
+            let every = "INSERT INTO n SELECT a.i FROM n a CROSS JOIN n b CROSS JOIN n c";
+
+            assert_eq!(ferrous_conn_set_timeout_ms(conn, 50), FERROUS_OK);
+            // The other limits leave it as it is.
+            assert_eq!(ferrous_conn_set_limits(conn, 1, 1, 1, 1, 1, -1), FERROUS_OK);
+            assert_eq!(run(every), FERROUS_ERR_LIMIT);
+            assert_eq!(ferrous_conn_set_timeout_ms(conn, 0), FERROUS_OK);
+
+            let handle = ferrous_interrupt_handle(conn);
+            let other = handle as usize;
+            let stop = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                ferrous_interrupt(other as *const FerrousInterruptHandle);
+            });
+            assert_eq!(run(every), FERROUS_ERR_INTERRUPT);
+            stop.join().unwrap();
+            assert_eq!(ferrous_last_error_code(), FERROUS_ERR_INTERRUPT);
+
+            let count = CString::new("SELECT COUNT(*) FROM n").unwrap();
+            let rows = ferrous_query(conn, count.as_ptr());
+            assert_eq!(ferrous_result_cell_int(rows, 0, 0), 400);
+            ferrous_result_free(rows);
+            ferrous_conn_close(conn);
+            ferrous_interrupt(handle);
+            ferrous_interrupt_handle_free(handle);
+            ferrous_interrupt(ptr::null());
             ferrous_close(db);
         }
     }

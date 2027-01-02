@@ -30,6 +30,9 @@ SELECT id FROM t AS x WHERE x.grp <> 'b' AND EXISTS (SELECT 1 FROM t AS y JOIN t
 
 SELECT grp, total FROM (SELECT grp, sum(n) AS total FROM t GROUP BY grp) WHERE total > 15;
 SELECT * FROM (VALUES (1), (2));
+-- One that gives no rows, or only NULLs.
+SELECT s.n + 1 FROM (SELECT id, n FROM t WHERE id > 100) AS s JOIN t ON t.id = s.id;
+SELECT sum(m + 1) FROM (SELECT max(n) AS m FROM t WHERE id > 100);
 
 -- # WITH
 
@@ -47,6 +50,8 @@ WITH RECURSIVE c (x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM c WHERE x < 5) S
 WITH RECURSIVE c (x) AS (SELECT 1 UNION SELECT (x * 2) % 7 FROM c) SELECT x FROM c ORDER BY x;
 -- A LIMIT ends one that would go on.
 WITH RECURSIVE c (x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 4) SELECT x FROM c;
+-- It may come to a row with a NULL, as the root of a tree has for its parent.
+WITH RECURSIVE up (id, next) AS (SELECT id, nullif(id - 1, 0) FROM t WHERE id = 3 UNION ALL SELECT t.id, nullif(t.id - 1, 0) FROM t JOIN up ON t.id = up.next) SELECT id, next FROM up;
 -- It is recursive by what it reads, with the word or without it.
 WITH c (x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3) SELECT x FROM c;
 

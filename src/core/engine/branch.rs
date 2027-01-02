@@ -52,11 +52,51 @@ struct BranchMeta {
     /// When its snapshot was taken, if not as it was made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot_at_ms: Option<u64>,
+    /// Greater than that of every branch there was when it was made. The times
+    /// do not tell which of two was made first: both may be of the same
+    /// millisecond, and a clock can be set back. Versions before this one
+    /// wrote only the times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order: Option<u64>,
+    /// The order of the branch that its snapshot was taken for, if not for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_order: Option<u64>,
 }
 
 impl BranchMeta {
-    fn snapshot_at_ms(&self) -> u64 {
-        self.snapshot_at_ms.unwrap_or(self.created_at_ms)
+    /// What is written of a branch of the database at `db_path` that is made
+    /// now.
+    fn new(db_path: &Path, name: &str, parent: Option<String>) -> Result<Self, FerrousDBError> {
+        let created_at_ms = now_epoch_ms();
+        let others = all_metas(&branches_dir_for(db_path))?;
+        let last = others.iter().map(Self::order).max();
+        // Never less than the time, which is the order of those that an
+        // earlier version makes beside it.
+        let order = last.map_or(0, |last| last.saturating_add(1));
+        Ok(BranchMeta {
+            name: name.to_string(),
+            parent,
+            created_at_ms,
+            git_commit: detect_git_commit(db_path),
+            snapshot_at_ms: None,
+            order: Some(order.max(created_at_ms)),
+            snapshot_order: None,
+        })
+    }
+
+    fn order(&self) -> u64 {
+        self.order.unwrap_or(self.created_at_ms)
+    }
+
+    fn snapshot_order(&self) -> u64 {
+        let passed_on = self.snapshot_order.or(self.snapshot_at_ms);
+        passed_on.unwrap_or_else(|| self.order())
+    }
+
+    /// Whether `other`, which has the name of its parent, is its parent:
+    /// another one may have taken the name since its snapshot was taken.
+    fn is_made_from(&self, other: &BranchMeta) -> bool {
+        other.order() <= self.snapshot_order()
     }
 }
 
@@ -186,10 +226,9 @@ impl Lineage {
                 break;
             };
             next = read_meta(dir, &parent);
-            // Another one may have taken the name since.
-            let is_later = |other: &BranchMeta| other.created_at_ms > meta.created_at_ms;
-            line.cut = next.as_ref().is_none_or(is_later);
-            if line.names.contains(&parent) || next.as_ref().is_some_and(is_later) {
+            let is_another = |other: &BranchMeta| !meta.is_made_from(other);
+            line.cut = next.as_ref().is_none_or(is_another);
+            if line.names.contains(&parent) || next.as_ref().is_some_and(is_another) {
                 line.cut = true;
                 break;
             }
@@ -226,7 +265,7 @@ pub(super) fn merge_base_file(
     let first = (made(&from, of_source).into_iter())
         .chain(made(&into, of_target))
         .filter(|meta| branch_base_file(dir, &meta.name).exists())
-        .min_by_key(BranchMeta::snapshot_at_ms);
+        .min_by_key(BranchMeta::snapshot_order);
     let name = first.map_or(source.to_string(), |meta| meta.name);
     Ok(branch_base_file(dir, &name))
 }
@@ -239,15 +278,8 @@ fn pass_on_merge_base(dir: &Path, deleted: &str) -> Result<(), FerrousDBError> {
     let Some(meta) = read_meta(dir, deleted).filter(|_| base.exists()) else {
         return Ok(());
     };
-    for entry in fs::read_dir(dir)? {
-        let file = entry?.file_name();
-        let name = file
-            .to_str()
-            .and_then(|file| file.strip_suffix(".meta.json"));
-        let Some(mut child) = name.and_then(|name| read_meta(dir, name)) else {
-            continue;
-        };
-        if child.parent.as_deref() != Some(deleted) || child.created_at_ms < meta.created_at_ms {
+    for mut child in all_metas(dir)? {
+        if child.parent.as_deref() != Some(deleted) || !child.is_made_from(&meta) {
             continue;
         }
         let of_child = branch_base_file(dir, &child.name);
@@ -258,7 +290,8 @@ fn pass_on_merge_base(dir: &Path, deleted: &str) -> Result<(), FerrousDBError> {
         }
         fs::rename(&copy, &of_child)?;
         child.parent.clone_from(&meta.parent);
-        child.snapshot_at_ms = Some(meta.snapshot_at_ms());
+        child.snapshot_at_ms = meta.snapshot_at_ms.or(Some(meta.created_at_ms));
+        child.snapshot_order = Some(meta.snapshot_order());
         write_meta(dir, &child)?;
     }
     Ok(())
@@ -285,6 +318,19 @@ fn write_head(dir: &Path, name: &str) -> Result<(), FerrousDBError> {
 fn read_meta(dir: &Path, name: &str) -> Option<BranchMeta> {
     let text = fs::read_to_string(branch_meta_file(dir, name)).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// What is written of every branch that there is.
+fn all_metas(dir: &Path) -> Result<Vec<BranchMeta>, FerrousDBError> {
+    let mut metas = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let file = entry?.file_name();
+        let name = file
+            .to_str()
+            .and_then(|file| file.strip_suffix(".meta.json"));
+        metas.extend(name.and_then(|name| read_meta(dir, name)));
+    }
+    Ok(metas)
 }
 
 fn write_meta(dir: &Path, meta: &BranchMeta) -> Result<(), FerrousDBError> {
@@ -397,16 +443,7 @@ pub(super) fn ensure_current_recorded(
         copy_live_to(conn, db_path, &cur_file)?;
     }
     if !branch_meta_file(dir, &current).exists() {
-        write_meta(
-            dir,
-            &BranchMeta {
-                name: current.clone(),
-                parent: None,
-                created_at_ms: now_epoch_ms(),
-                git_commit: detect_git_commit(db_path),
-                snapshot_at_ms: None,
-            },
-        )?;
+        write_meta(dir, &BranchMeta::new(db_path, &current, None)?)?;
     }
     Ok(current)
 }
@@ -440,13 +477,7 @@ pub(crate) fn create_branch(conn: &Connection, name: &str) -> Result<BranchInfo,
         let _ = fs::copy(&target_file, &base_file);
     }
 
-    let meta = BranchMeta {
-        name: name.to_string(),
-        parent: Some(current),
-        created_at_ms: now_epoch_ms(),
-        git_commit: detect_git_commit(&db_path),
-        snapshot_at_ms: None,
-    };
+    let meta = BranchMeta::new(&db_path, name, Some(current))?;
     write_meta(&dir, &meta)?;
     let bytes = fs::metadata(&target_file)?.len();
 

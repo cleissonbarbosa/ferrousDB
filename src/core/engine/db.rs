@@ -13,7 +13,7 @@ use crate::core::{
     clock,
     condition::Condition,
     constraints,
-    database::Database,
+    database::{create_as, Database},
     defaults::Defaults,
     encrypted::Key,
     error_handling::FerrousDBError,
@@ -21,6 +21,7 @@ use crate::core::{
     generated::{self, Changed, Generated},
     index::{Index, IndexKey, IndexType},
     lock::{self, DatabaseLock},
+    no_table::NoTable,
     paged,
     params::{self, Param},
     permissions::keep_permissions,
@@ -672,7 +673,11 @@ impl FerrousDB {
         sql: &str,
         params: impl IntoIterator<Item = P>,
     ) -> Result<ResultSet, FerrousDBError> {
-        match parse_sql_with(sql, &params::values_of(params)?)? {
+        let values = params::values_of(params)?;
+        if let Some(rows) = NoTable::read(sql, &values).and_then(NoTable::run) {
+            return rows;
+        }
+        match parse_sql_with(sql, &values)? {
             SQLCommand::SelectFrom(select) => self.select(&select),
             SQLCommand::ExtendedQuery(sql) => {
                 crate::core::advanced_sql::execute_advanced_sql(self, &sql)
@@ -717,7 +722,13 @@ impl FerrousDB {
         sql: &str,
         params: impl IntoIterator<Item = P>,
     ) -> Result<Output, FerrousDBError> {
-        let command = parse_sql_with(sql, &params::values_of(params)?)?;
+        let values = params::values_of(params)?;
+        if !self.logs() {
+            if let Some(rows) = NoTable::read(sql, &values).and_then(NoTable::run) {
+                return rows.map(Output::Rows);
+            }
+        }
+        let command = parse_sql_with(sql, &values)?;
         self.run(command)
     }
 
@@ -760,19 +771,24 @@ impl FerrousDB {
                 if if_not_exists && self.tables.contains_key(&name) {
                     return Ok(Output::Done(format!("Table '{}' already exists", name)));
                 }
-                let rs = self.query(&query_sql)?;
-                let columns = crate::core::engine::database::infer_columns_from_result_set(&rs);
-                let col_names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-                let inserted_rows: Vec<Vec<Inserted>> = rs
-                    .rows
-                    .into_iter()
-                    .map(|r| r.into_iter().map(Inserted::Value).collect())
-                    .collect();
-                self.create_constrained_table(&name, columns, Vec::new())?;
-                let count = inserted_rows.len();
-                if !inserted_rows.is_empty() {
-                    self.insert(&name, Some(col_names), InsertSource::Values(inserted_rows))?;
-                }
+                self.check_free(&name)?;
+                let told = create_as::told_types(self, &create_as::read_query(&query_sql)?);
+                let result = self.query(&query_sql)?;
+                let columns = create_as::columns_for(&result, &told);
+                let count = result.rows.len();
+                self.apply(Scope::Table(&name), |db| {
+                    db.create_table_in_place(&name, columns, Vec::new())?;
+                    let table = db.tables.get_mut(&name).expect("it was just made");
+                    for row in result.rows {
+                        let values = row.into_iter().enumerate();
+                        let values = values.map(|(at, value)| {
+                            value.map(|value| fitted_at(table, at, value)).transpose()
+                        });
+                        let values = values.collect::<Result<Vec<_>, _>>()?;
+                        table.add_row(values)?;
+                    }
+                    Ok(())
+                })?;
                 Ok(Output::Affected {
                     rows: count,
                     message: format!("Table '{}' created with {} row(s)", name, count),
@@ -1052,6 +1068,11 @@ impl FerrousDB {
                 "UPSERT and RETURNING require Database/Connection".to_string(),
             )),
         }
+    }
+
+    /// Whether the statements that are run are logged.
+    pub(crate) fn logs(&self) -> bool {
+        self.path.is_some() && self.key.is_none()
     }
 
     /// Appends `command` to the statement log kept beside the database file.

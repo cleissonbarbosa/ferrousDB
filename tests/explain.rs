@@ -534,9 +534,8 @@ fn a_database_in_pages_tells_the_way_that_it_runs() {
         // The table on the right is the small one: all its rows are put in
         // a table, although its key has an index.
         (
-            "SELECT c.name, o.total FROM orders AS o JOIN customers AS c ON c.id = o.customer \
-             WHERE o.status = 'new'",
-            "PagedHashJoin",
+            "SELECT c.name, o.total FROM orders AS o JOIN customers AS c ON c.id = o.customer",
+            "PagedJoin",
             &[
                 "0: SCAN orders AS o",
                 "0: SEARCH customers AS c USING A HASH TABLE OF ITS ROWS (id = ?)",
@@ -544,16 +543,17 @@ fn a_database_in_pages_tells_the_way_that_it_runs() {
         ),
         // It is the large one: its index is asked for each row on the left.
         (
-            "SELECT c.name, o.total FROM customers AS c JOIN orders AS o ON o.customer = c.id",
-            "PagedIndexNestedLoopJoin",
+            "SELECT c.name, o.total FROM customers AS c JOIN orders AS o ON o.customer = c.id \
+             WHERE c.id = 3",
+            "PagedJoin",
             &[
-                "0: SCAN customers AS c",
+                "0: SEARCH customers AS c USING PRIMARY KEY (id = ?)",
                 "0: SEARCH orders AS o USING INDEX orders_customer_day (customer = ?)",
             ],
         ),
         (
             "SELECT * FROM customers c LEFT JOIN orders o ON o.id = c.id ORDER BY c.name",
-            "PagedIndexNestedLoopJoin",
+            "PagedJoin",
             &[
                 "0: SCAN customers AS c",
                 "0: SEARCH orders AS o USING PRIMARY KEY (id = ?)",
@@ -562,7 +562,7 @@ fn a_database_in_pages_tells_the_way_that_it_runs() {
         ),
         (
             "SELECT * FROM customers JOIN items ON items.qty = customers.id",
-            "PagedHashJoin",
+            "PagedJoin",
             &[
                 "0: SCAN customers",
                 "0: SEARCH items USING A HASH TABLE OF ITS ROWS (qty = ?)",
@@ -592,37 +592,7 @@ fn a_database_in_pages_tells_the_way_that_it_runs() {
 /// that a database in memory gives with the indexes, in the same order.
 #[test]
 fn what_is_run_on_copies_of_the_tables_asks_no_index() {
-    let shop = shop_in_pages();
-    let cases: [(&str, &[&str]); 10] = [
-        (
-            "SELECT c.city, SUM(i.qty) FROM orders o JOIN customers c ON c.id = o.customer \
-             JOIN items i ON i.order_id = o.id WHERE o.id < 40 GROUP BY c.city ORDER BY c.city",
-            &[
-                "0: SCAN orders AS o",
-                "0: SEARCH customers AS c USING A HASH TABLE OF ITS ROWS (id = ?)",
-                "0: SEARCH items AS i USING A HASH TABLE OF ITS ROWS (order_id = ?)",
-                "0: SORT FOR ORDER BY",
-            ],
-        ),
-        (
-            "SELECT c.id, o.id, i.id FROM customers c JOIN orders o ON o.customer = c.id \
-             JOIN items i ON i.order_id = o.id WHERE c.id = 3 AND o.day = '2025-01-03'",
-            &[
-                "0: SCAN customers AS c",
-                "0: SEARCH orders AS o USING A HASH TABLE OF ITS ROWS (customer = ?)",
-                "0: SEARCH items AS i USING A HASH TABLE OF ITS ROWS (order_id = ?)",
-            ],
-        ),
-        (
-            "SELECT c.id, o.id, i.id FROM customers c LEFT JOIN orders o ON o.customer = c.id \
-             AND o.total < 60 LEFT JOIN items i ON i.order_id = o.id AND i.qty = 3 \
-             WHERE c.id < 6",
-            &[
-                "0: SCAN customers AS c",
-                "0: SEARCH orders AS o USING A HASH TABLE OF ITS ROWS (customer = ?)",
-                "0: SEARCH items AS i USING A HASH TABLE OF ITS ROWS (order_id = ?)",
-            ],
-        ),
+    let cases: [(&str, &[&str]); 4] = [
         (
             "SELECT * FROM big WHERE customer = 2",
             &["0: SCAN VIEW big", "1: SCAN orders"],
@@ -641,18 +611,79 @@ fn what_is_run_on_copies_of_the_tables_asks_no_index() {
                 "0: SORT FOR ORDER BY",
             ],
         ),
-        // Two columns in the ON: no plan of the pages is of that.
+        // The ON of a LEFT JOIN that may fail, for a number that is too large.
+        (
+            "SELECT s.qty, o.id FROM stock s LEFT JOIN orders o ON o.id = s.qty \
+             AND o.customer = s.store + 1",
+            &[
+                "0: SCAN stock AS s",
+                "0: SEARCH orders AS o USING A HASH TABLE OF ITS ROWS (id = ?)",
+            ],
+        ),
+    ];
+    let told = check_joins("GeneralFallback", &cases);
+    let asks_an_index = |step: &String| step.contains("INDEX") || step.contains("KEY");
+    assert!(!told.iter().any(asks_an_index), "{told:?}");
+}
+
+/// A join is told in the order that its tables are read in, which is not the
+/// one that they are written in where another costs less. The rows come in that
+/// of the `FROM` all the same.
+#[test]
+fn a_join_in_pages_is_told_in_the_order_that_its_tables_are_read() {
+    let cases: [(&str, &[&str]); 12] = [
+        (
+            "SELECT c.city, SUM(i.qty) FROM orders o JOIN customers c ON c.id = o.customer \
+             JOIN items i ON i.order_id = o.id WHERE o.id < 40 GROUP BY c.city ORDER BY c.city",
+            &[
+                "0: SEARCH orders AS o USING PRIMARY KEY (id < ?)",
+                "0: SEARCH customers AS c USING A HASH TABLE OF ITS ROWS (id = ?)",
+                "0: SEARCH items AS i USING INDEX items_order (order_id = ?)",
+                "0: SORT FOR ORDER BY",
+            ],
+        ),
+        (
+            "SELECT c.id, o.id, i.id FROM customers c JOIN orders o ON o.customer = c.id \
+             JOIN items i ON i.order_id = o.id WHERE c.id = 3 AND o.day = '2025-01-03'",
+            &[
+                "0: SEARCH customers AS c USING PRIMARY KEY (id = ?)",
+                "0: SEARCH orders AS o USING INDEX orders_customer_day (customer = ? AND day = ?)",
+                "0: SEARCH items AS i USING INDEX items_order (order_id = ?)",
+            ],
+        ),
+        // Written from the last table to the first.
+        (
+            "SELECT c.id, o.id, i.id FROM items i JOIN orders o ON i.order_id = o.id \
+             JOIN customers c ON o.customer = c.id WHERE c.id = 3",
+            &[
+                "0: SEARCH customers AS c USING PRIMARY KEY (id = ?)",
+                "0: SEARCH orders AS o USING INDEX orders_customer_day (customer = ?)",
+                "0: SEARCH items AS i USING INDEX items_order (order_id = ?)",
+            ],
+        ),
+        (
+            "SELECT c.id, o.id, i.id FROM customers c LEFT JOIN orders o ON o.customer = c.id \
+             AND o.total < 60 LEFT JOIN items i ON i.order_id = o.id AND i.qty = 3 \
+             WHERE c.id < 6",
+            &[
+                "0: SEARCH customers AS c USING PRIMARY KEY (id < ?)",
+                "0: SEARCH orders AS o USING INDEX orders_customer_day (customer = ?)",
+                "0: SEARCH items AS i USING INDEX items_order (order_id = ?)",
+            ],
+        ),
         (
             "SELECT s.qty, o.id FROM stock s JOIN orders o ON o.id = s.qty \
              AND o.customer = s.product",
             &[
                 "0: SCAN stock AS s",
-                "0: SEARCH orders AS o USING A HASH TABLE OF ITS ROWS (id = ? AND customer = ?)",
+                "0: SEARCH orders AS o USING PRIMARY KEY (id = ?)",
             ],
         ),
+        // It may fail for a row, so it is asked of all those of `s`, before
+        // what is written after it leaves any of them out.
         (
             "SELECT s.qty, o.id FROM stock s JOIN orders o ON o.id = s.qty \
-             AND o.customer = s.store + 1",
+             WHERE s.store + 1 > 2 AND o.customer = 7",
             &[
                 "0: SCAN stock AS s",
                 "0: SEARCH orders AS o USING A HASH TABLE OF ITS ROWS (id = ?)",
@@ -662,30 +693,74 @@ fn what_is_run_on_copies_of_the_tables_asks_no_index() {
             "SELECT c.id, o.id FROM customers c JOIN orders o ON o.id = c.id * 40",
             &[
                 "0: SCAN customers AS c",
-                "0: SEARCH orders AS o USING A HASH TABLE OF ITS ROWS (id = ?)",
+                "0: SEARCH orders AS o USING PRIMARY KEY (id = ?)",
             ],
         ),
         (
             "SELECT COUNT(*) FROM customers CROSS JOIN stock",
-            &["0: SCAN customers", "0: SCAN stock"],
+            &[
+                "0: SCAN customers USING PRIMARY KEY",
+                "0: SCAN stock USING PRIMARY KEY",
+            ],
+        ),
+        (
+            "SELECT COUNT(*) FROM customers c JOIN stock s ON s.qty > c.id",
+            &[
+                "0: SCAN customers AS c USING PRIMARY KEY",
+                "0: SCAN stock AS s",
+            ],
+        ),
+        // Only the first rows are needed.
+        (
+            "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer \
+             ORDER BY o.id DESC LIMIT 3",
+            &[
+                "0: SCAN orders AS o USING PRIMARY KEY, IN REVERSE ORDER",
+                "0: SEARCH customers AS c USING PRIMARY KEY (id = ?)",
+            ],
+        ),
+        (
+            "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer LIMIT 3",
+            &[
+                "0: SCAN orders AS o",
+                "0: SEARCH customers AS c USING PRIMARY KEY (id = ?)",
+            ],
+        ),
+        (
+            "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer \
+             WHERE o.customer = 5 AND o.day > '2025-01-03' ORDER BY o.total",
+            &[
+                "0: SEARCH orders AS o USING INDEX orders_customer_day (customer = ? AND day > ?)",
+                "0: SEARCH customers AS c USING PRIMARY KEY (id = ?)",
+                "0: SORT FOR ORDER BY",
+            ],
         ),
     ];
+    check_joins("PagedJoin", &cases);
+}
+
+/// Runs each of them in a database in pages, where it is run in this `way` in
+/// these steps, and in one in memory, which gives the same rows. Gives the
+/// steps of them all.
+fn check_joins(expected_way: &str, cases: &[(&str, &[&str])]) -> Vec<String> {
+    let shop = shop_in_pages();
     // The same tables, in memory and with their indexes.
     let mut in_memory = FerrousDB::in_memory();
     for sql in shop_with_many_rows() {
         let done = in_memory.execute(&sql);
         done.unwrap_or_else(|err| panic!("{}: {err}", start_of(&sql)));
     }
+    let mut all = Vec::new();
     for (sql, expected) in cases {
-        assert_eq!(way(&shop, sql), "GeneralFallback", "{sql}");
+        assert_eq!(way(&shop, sql), expected_way, "{sql}");
         let told = steps(&shop, sql);
-        assert_eq!(told, expected, "{sql}");
-        let asks_an_index = |step: &String| step.contains("INDEX") || step.contains("KEY");
-        assert!(!told.iter().any(asks_an_index), "{sql}: {told:?}");
+        assert_eq!(told, *expected, "{sql}");
         let found = shop.query(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
         assert!(!found.rows.is_empty(), "{sql}");
         assert_eq!(found, in_memory.query(sql).unwrap(), "{sql}");
+        all.extend(told);
     }
+    all
 }
 
 /// It reads the `SELECT` as running it does, in the tables that an open

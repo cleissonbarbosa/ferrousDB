@@ -88,6 +88,13 @@ use crate::{
 };
 use buffers::{any_page, let_go, zero_page};
 
+/// What tells a wait for a lock to end before its time.
+type Stop<'s> = Option<&'s dyn Fn() -> bool>;
+
+/// How long a wait for another transaction of this process goes on before it
+/// asks its [`Stop`] again.
+const ASK_EVERY: Duration = Duration::from_millis(5);
+
 /// Configuration for opening a paged database.
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
@@ -545,16 +552,24 @@ impl<V: Vfs> Pager<V> {
     }
 
     fn acquire_write_slot(&self, deadline: Deadline) -> Result<()> {
+        self.acquire_write_slot_unless(deadline, None)
+    }
+
+    fn acquire_write_slot_unless(&self, deadline: Deadline, stop: Stop<'_>) -> Result<()> {
         let mut slot = self.write_slot.lock().unwrap();
         while slot.busy {
+            if stop.is_some_and(|stop| stop()) {
+                return Err(StorageError::Interrupted);
+            }
             if deadline.expired() {
                 return Err(StorageError::Busy);
             }
+            let wait = match stop {
+                Some(_) => deadline.remaining().min(ASK_EVERY),
+                None => deadline.remaining(),
+            };
             slot.waiting += 1;
-            let (guard, _) = self
-                .write_cv
-                .wait_timeout(slot, deadline.remaining())
-                .unwrap();
+            let (guard, _) = self.write_cv.wait_timeout(slot, wait).unwrap();
             slot = guard;
             slot.waiting -= 1;
         }
@@ -573,10 +588,17 @@ impl<V: Vfs> Pager<V> {
     }
 
     fn lock_db_exclusive(&self, deadline: Deadline) -> Result<()> {
+        self.lock_db_exclusive_unless(deadline, None)
+    }
+
+    fn lock_db_exclusive_unless(&self, deadline: Deadline, stop: Stop<'_>) -> Result<()> {
         loop {
             match self.writer_lock().try_lock_exclusive() {
                 Ok(true) => return Ok(()),
                 Ok(false) => {
+                    if stop.is_some_and(|stop| stop()) {
+                        return Err(StorageError::Interrupted);
+                    }
                     if deadline.expired() {
                         return Err(StorageError::Busy);
                     }
@@ -590,17 +612,31 @@ impl<V: Vfs> Pager<V> {
 
     /// Starts an exclusive write transaction (waits up to `busy_timeout`).
     pub fn begin_write(self: &Arc<Self>) -> Result<WriteTx<V>> {
+        self.begin_write_with(None)
+    }
+
+    /// As [`Pager::begin_write`], but for the wait, which also ends, with
+    /// [`StorageError::Interrupted`], once `stop` says so.
+    pub fn begin_write_unless(self: &Arc<Self>, stop: &dyn Fn() -> bool) -> Result<WriteTx<V>> {
+        self.begin_write_with(Some(stop))
+    }
+
+    fn begin_write_with(self: &Arc<Self>, stop: Stop<'_>) -> Result<WriteTx<V>> {
         if self.options.read_only {
             return Err(StorageError::ReadOnly);
         }
         let deadline = Deadline::after(self.options.busy_timeout);
-        self.acquire_write_slot(deadline)?;
+        self.acquire_write_slot_unless(deadline, stop)?;
 
         // Acquire the inter-process lock of the writers with busy timeout.
         loop {
             match self.writer_lock().try_lock_exclusive() {
                 Ok(true) => break,
                 Ok(false) => {
+                    if stop.is_some_and(|stop| stop()) {
+                        self.release_write_slot();
+                        return Err(StorageError::Interrupted);
+                    }
                     if deadline.expired() {
                         self.release_write_slot();
                         return Err(StorageError::Busy);
@@ -835,11 +871,25 @@ impl<V: Vfs> Pager<V> {
 
     /// Copies a consistent database image to `dest`.
     pub fn copy_to(&self, dest: &Path) -> Result<()> {
+        self.copy_to_with(dest, None)
+    }
+
+    /// As [`Pager::copy_to`], but checks for cancellation while waiting for a
+    /// writer and before opening the destination. Once writing begins the
+    /// copy cannot be interrupted.
+    pub fn copy_to_unless(&self, dest: &Path, stop: &dyn Fn() -> bool) -> Result<()> {
+        self.copy_to_with(dest, Some(stop))
+    }
+
+    fn copy_to_with(&self, dest: &Path, stop: Stop<'_>) -> Result<()> {
         if self.options.read_only {
             let snapshot = self.read_snapshot()?;
             let page0 = self.read_page_under_snapshot(&snapshot, 0)?;
             let header = DbHeader::decode(&page0)?;
 
+            if stop.is_some_and(|stop| stop()) {
+                return Err(StorageError::Interrupted);
+            }
             let out = self.vfs.open(dest, OpenFlags::READ_WRITE_CREATE)?;
             out.set_len(0)?;
             for pid in 0..header.total_pages {
@@ -851,12 +901,15 @@ impl<V: Vfs> Pager<V> {
             return Ok(());
         }
         let deadline = Deadline::after(self.options.busy_timeout);
-        self.acquire_write_slot(deadline)?;
-        if let Err(err) = self.lock_db_exclusive(deadline) {
+        self.acquire_write_slot_unless(deadline, stop)?;
+        if let Err(err) = self.lock_db_exclusive_unless(deadline, stop) {
             self.release_write_slot();
             return Err(err);
         }
         let result = (|| {
+            if stop.is_some_and(|stop| stop()) {
+                return Err(StorageError::Interrupted);
+            }
             let snapshot = {
                 let _gate = self.snapshot_gate.lock().unwrap();
                 self.refresh_wal()?;
@@ -867,13 +920,19 @@ impl<V: Vfs> Pager<V> {
             let page0 = self.read_page_under_snapshot(&snapshot, 0)?;
             let header = DbHeader::decode(&page0)?;
 
-            let out = self.vfs.open(dest, OpenFlags::READ_WRITE_CREATE)?;
-            out.set_len(0)?;
             let mut image = Vec::with_capacity((header.total_pages as usize) * self.page_size);
             for pid in 0..header.total_pages {
+                if stop.is_some_and(|stop| stop()) {
+                    return Err(StorageError::Interrupted);
+                }
                 let bytes = self.read_page_under_snapshot(&snapshot, pid)?;
                 image.extend_from_slice(&bytes);
             }
+            if stop.is_some_and(|stop| stop()) {
+                return Err(StorageError::Interrupted);
+            }
+            let out = self.vfs.open(dest, OpenFlags::READ_WRITE_CREATE)?;
+            out.set_len(0)?;
             out.write_all_at(0, &image)?;
             if self.options.sync_mode != SyncMode::Off {
                 out.sync_all()?;
@@ -969,6 +1028,16 @@ pub struct ReadView<V: Vfs> {
     pager: Arc<Pager<V>>,
     snapshot: ReadSnapshot<V>,
     header: DbHeader,
+}
+
+impl<V: Vfs> ReadView<V> {
+    /// What its pages are as of: two views of a pager with the same one read
+    /// the same bytes, as the buffer pool also counts on. The change counter
+    /// of the header does not tell it: see
+    /// [`WriteTx::change_counter_after_commit`].
+    pub fn version(&self) -> (u64, u32) {
+        (self.snapshot.generation(), self.snapshot.max_frame())
+    }
 }
 
 impl<V: Vfs> PageReader for ReadView<V> {
@@ -1197,6 +1266,17 @@ impl<V: Vfs> WriteTx<V> {
         self.record_undo(new_id);
         self.dirty.insert(new_id, zero_page(self.pager.page_size));
         Ok(new_id)
+    }
+
+    /// Makes `page` what a page that was allocated has.
+    pub(crate) fn put_page(&mut self, page_id: PageId, page: Arc<[u8]>) -> Result<()> {
+        if page_id == 0 || page_id >= self.header.total_pages || page.len() != self.page_size() {
+            return Err(StorageError::PageOutOfRange(page_id));
+        }
+        self.shape += 1;
+        self.record_undo(page_id);
+        self.dirty.insert(page_id, page);
+        Ok(())
     }
 
     /// Returns `page_id` to the freelist for future reuse.
@@ -1792,6 +1872,55 @@ mod tests {
             writing.unlock().unwrap();
             reader.join().unwrap().unwrap();
         });
+    }
+
+    /// Whoever waits for its turn to write can give up, and then is not in the
+    /// way of the next one.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_wait_to_write_ends_when_it_is_asked_to() {
+        let vfs = Arc::new(MemoryVfs::new());
+        let open = || Pager::open(Arc::clone(&vfs), "wait.ferrous", OpenOptions::default());
+        // The writer is of the same pager, and then of another program.
+        for others in [false, true] {
+            let pager = open().unwrap();
+            let waits = match others {
+                true => open().unwrap(),
+                false => Arc::clone(&pager),
+            };
+            let writer = pager.begin_write().unwrap();
+            let asked = std::cell::Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                asked.get() > 3
+            };
+            let started = Instant::now();
+            let gave_up = waits.begin_write_unless(&stop);
+            assert!(matches!(gave_up, Err(StorageError::Interrupted)));
+            asked.set(0);
+            let copy = waits.copy_to_unless(Path::new("snapshot.ferrous"), &stop);
+            assert!(matches!(copy, Err(StorageError::Interrupted)));
+            assert!(started.elapsed() < Duration::from_secs(4));
+            drop(writer);
+            waits.begin_write_unless(&|| false).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_cancelled_copy_leaves_the_destination_untouched() {
+        let vfs = Arc::new(MemoryVfs::new());
+        let dest = Path::new("previous.ferrous");
+        vfs.seed_bytes(dest, b"previous".to_vec());
+        for read_only in [false, true] {
+            let options = OpenOptions {
+                read_only,
+                ..Default::default()
+            };
+            let pager = Pager::open(Arc::clone(&vfs), "source.ferrous", options).unwrap();
+            let copy = pager.copy_to_unless(dest, &|| true);
+            assert!(matches!(copy, Err(StorageError::Interrupted)));
+            assert_eq!(vfs.snapshot_bytes(dest).unwrap(), b"previous");
+        }
     }
 
     #[test]

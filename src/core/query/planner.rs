@@ -4,9 +4,12 @@
 //! `IndexBTree` metadata (single-column and composite) to select the lowest-cost
 //! physical access path for `SELECT` statements.
 
-use std::{borrow::Cow, ops::Bound};
+use std::{borrow::Cow, ops::Bound, sync::Arc};
 
-use ferrous_storage::{encode_index_prefix_high, encode_index_prefix_low, PageId, StorageValue};
+use ferrous_storage::{
+    encode_index_prefix_high, encode_index_prefix_low, encode_index_prefix_raw, IndexBTree, PageId,
+    PageReader, StorageValue,
+};
 
 use crate::core::{
     condition::{Comparison, Condition},
@@ -14,7 +17,8 @@ use crate::core::{
     index::IndexType,
     join::{Source, Sources},
     paged::{to_storage_value, CatalogState, IndexMeta, TableMeta},
-    query::{has_aggregates, JoinKind, Key, OrderBy, Select, SelectItem, Term},
+    paged_join::JoinPlan,
+    query::{has_aggregates, Key, OrderBy, Prepared, Select, SelectItem, Term},
     row::{DataType, Row, Slot},
     scalar::{AsWritten, Function, Scalar},
     stats::TableStats,
@@ -104,6 +108,62 @@ pub struct IndexKeyRange {
     pub then: Then,
 }
 
+/// How many rows are taken to have each value of a column of which nothing is
+/// known.
+const EACH: f64 = 10.0;
+
+/// Of how many rows of a table at most one is looked up by its id sooner than
+/// all of them are read.
+const LOOKED_UP: usize = 8;
+
+/// Of how many values the rows are found before it is said how many the others
+/// of a list have.
+const A_FEW: usize = 8;
+
+impl IndexKeyRange {
+    /// Whether the ranges, which are of the values that a column may have, are
+    /// so many or find so many of the `rows` of a table that reading all of them
+    /// takes less. How many have each value is not known before: `found` is how
+    /// many the first `read` of the ranges have, and the others are taken to
+    /// have as many once a few are read.
+    pub(super) fn finds_too_many(
+        ranges: &[IndexKeyRange],
+        read: usize,
+        found: usize,
+        rows: u64,
+    ) -> bool {
+        let of_values = ranges
+            .first()
+            .is_some_and(|range| matches!(range.then, Then::OneOf(_)));
+        let all = match read {
+            A_FEW.. => found * ranges.len() / read,
+            _ => found,
+        };
+        of_values && Self::are_too_many(all.max(ranges.len()), rows)
+    }
+
+    fn are_too_many(found: usize, rows: u64) -> bool {
+        found > 64 && found as u64 > rows / LOOKED_UP as u64
+    }
+
+    /// Whether what the first few of the ranges find says that already.
+    pub(crate) fn will_find_too_many<R: PageReader>(
+        reader: &R,
+        ranges: &[IndexKeyRange],
+        rows: u64,
+    ) -> Result<bool, FerrousDBError> {
+        if ranges.len() <= A_FEW {
+            return Ok(false);
+        }
+        let mut found = 0;
+        for range in ranges.iter().take(A_FEW) {
+            let (low, high) = (range.low.as_deref(), range.high.as_deref());
+            found += IndexBTree::count_range(reader, range.root_page, low, high)?;
+        }
+        Ok(Self::finds_too_many(ranges, A_FEW, found as usize, rows))
+    }
+}
+
 /// What a range of an index asks of the column that comes after those that
 /// are each equal to a value. `EXPLAIN QUERY PLAN` writes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,11 +197,11 @@ pub enum PhysicalPlan {
         row_count: u64,
     },
     /// Leaf-level index-only range count: `SELECT COUNT(*) FROM t WHERE <indexed>`.
-    /// Never reads `TableBTree` pages.
+    /// Never reads `TableBTree` pages. No entry is in two of the ranges.
     IndexOnlyRangeCount {
         table: String,
         output_column: String,
-        range: IndexKeyRange,
+        ranges: Vec<IndexKeyRange>,
     },
     /// Point or prefix/range lookup via single-column or composite `IndexBTree`
     /// followed by `TableBTree::get` and optional residual evaluation.
@@ -151,7 +211,8 @@ pub enum PhysicalPlan {
         ranges: Vec<IndexKeyRange>,
         residual_needed: bool,
     },
-    /// Ordered scan over a BTree index stopping after `offset + limit` entries.
+    /// Ordered BTree scan for `offset + limit` rows, resolving ties by row id
+    /// before the result is sliced.
     IndexOrderLimit {
         table: String,
         qualifier: String,
@@ -188,33 +249,9 @@ pub enum PhysicalPlan {
         grouped: bool,
         cost: PlanCost,
     },
-    /// Streaming 2-table equi-join using a hash table on the inner (right) table
-    /// and a page-by-page `TableScanStream` on the outer (left) table, feeding
-    /// joined rows directly into streaming `WHERE`/`GROUP BY`/projection.
-    PagedHashJoin {
-        left_table: String,
-        left_qualifier: String,
-        right_table: String,
-        right_qualifier: String,
-        left_col: usize,
-        right_col: usize,
-        is_left_join: bool,
-        cost: PlanCost,
-    },
-    /// Streaming 2-table equi-join probing an on-disk `IndexBTree` on the inner
-    /// (right) table for each streamed row of the outer (left) table.
-    PagedIndexNestedLoopJoin {
-        left_table: String,
-        left_qualifier: String,
-        right_table: String,
-        right_qualifier: String,
-        left_col: usize,
-        right_index_name: String,
-        right_index_root: PageId,
-        right_index_desc: bool,
-        is_left_join: bool,
-        cost: PlanCost,
-    },
+    /// A join of several tables that are read from the pages, each in the way
+    /// and in the order that it was planned to be.
+    PagedJoin { plan: Arc<JoinPlan> },
     /// Persisted Full-Text Search inverted index probe for `WHERE FTS_MATCH(col, '...')`.
     FullTextIndexScan {
         table: String,
@@ -237,7 +274,9 @@ pub enum PhysicalPlan {
         col_not_null: bool,
         cost: PlanCost,
     },
-    /// General fallback (3+ table joins, non-equi joins, views, cross-type joins).
+    /// What is run on copies of its tables: views, `sqlite_schema`, no table at
+    /// all, and a join whose `LEFT JOIN` has an `ON` that may fail or that is
+    /// of more tables than are planned.
     GeneralFallback,
 }
 
@@ -246,10 +285,13 @@ impl PhysicalPlan {
     pub fn describe(&self) -> String {
         match self {
             Self::O1TableCount { table, .. } => format!("COUNT(*) METADATA ON {table}"),
-            Self::IndexOnlyRangeCount { table, range, .. } => format!(
-                "INDEX-ONLY COUNT ON {table} USING {} (est_rows={:.0})",
-                range.index_name, range.estimated_rows
-            ),
+            Self::IndexOnlyRangeCount { table, ranges, .. } => {
+                let name = ranges
+                    .first()
+                    .map_or("index", |one| one.index_name.as_str());
+                let rows: f64 = ranges.iter().map(|one| one.estimated_rows).sum();
+                format!("INDEX-ONLY COUNT ON {table} USING {name} (est_rows={rows:.0})")
+            }
             Self::IndexPrefixScan { table, ranges, .. } => {
                 let name = ranges
                     .first()
@@ -297,29 +339,11 @@ impl PhysicalPlan {
                     )
                 }
             }
-            Self::PagedHashJoin {
-                left_table,
-                right_table,
-                is_left_join,
-                cost,
-                ..
-            } => format!(
-                "PAGED HASH {}JOIN {left_table} -> {right_table} (cost={:.1})",
-                if *is_left_join { "LEFT " } else { "" },
-                cost.total_cost
-            ),
-            Self::PagedIndexNestedLoopJoin {
-                left_table,
-                right_table,
-                right_index_name,
-                is_left_join,
-                cost,
-                ..
-            } => format!(
-                "PAGED INDEX {}JOIN {left_table} -> {right_table} USING {right_index_name} (cost={:.1})",
-                if *is_left_join { "LEFT " } else { "" },
-                cost.total_cost
-            ),
+            Self::PagedJoin { plan } => {
+                let names: Vec<&str> = plan.names().collect();
+                let cost = plan.cost.total_cost;
+                format!("PAGED JOIN {} (cost={cost:.1})", names.join(" -> "))
+            }
             Self::FullTextIndexScan {
                 table,
                 index_name,
@@ -347,6 +371,10 @@ impl PhysicalPlan {
 /// Cost-based planner for `SELECT` statements over the paged catalog.
 pub struct CostBasedPlanner;
 
+/// How many rows a table has at least for it to be asked whether an index has
+/// all that a `GROUP BY` reads, which takes as long as grouping fewer.
+const GROUPED_BY_INDEX: u64 = 256;
+
 impl CostBasedPlanner {
     /// Builds a [`LogicalPlan`] and lowers it to the lowest-cost [`PhysicalPlan`].
     pub(crate) fn plan_select(
@@ -373,12 +401,14 @@ impl CostBasedPlanner {
             return Ok(PhysicalPlan::GeneralFallback);
         };
 
-        // 0. Two-table equi-join planning (PagedIndexNestedLoopJoin / PagedHashJoin).
+        // 0. A join of any number of tables.
         if !select.joins.is_empty() {
-            if let Some(join_plan) = plan_two_table_join(catalog, select, rel, tmeta) {
-                return Ok(join_plan);
-            }
-            return Ok(PhysicalPlan::GeneralFallback);
+            return Ok(match JoinPlan::new(catalog, select) {
+                Some(plan) => PhysicalPlan::PagedJoin {
+                    plan: Arc::new(plan),
+                },
+                None => PhysicalPlan::GeneralFallback,
+            });
         }
 
         let qualifier = rel.qualifier().to_string();
@@ -408,11 +438,32 @@ impl CostBasedPlanner {
             Some(sql) => Some(Condition::parse(&single_sources, sql)?),
             None => None,
         };
+        // A bare ORDER BY name refers to the result first. Only take the
+        // first rows from an index or a heap by the column it actually names.
+        let order_column = match (select.limit, select.order_by.as_slice()) {
+            (
+                Some(_),
+                [OrderBy {
+                    key: Key::Name(_), ..
+                }],
+            ) => Prepared::with_filter(select, &single_sources, None)?
+                .sorted_by()
+                .map(|(column, _, _)| column),
+            _ => None,
+        };
 
         // 2. Analyze WHERE predicates against ALL single-column, composite, and FTS indexes.
         if let Some(filter) = &parsed_filter {
             if filter.never_fails() {
-                if let Some(plan) = plan_indexed_where(
+                if is_never_true(filter) {
+                    return Ok(PhysicalPlan::StreamingFilterLimit {
+                        table: tmeta.name.clone(),
+                        qualifier,
+                        needed: 0,
+                        filter_sql: None,
+                    });
+                }
+                let plan = plan_indexed_where(
                     catalog,
                     tmeta,
                     empty_table,
@@ -420,7 +471,19 @@ impl CostBasedPlanner {
                     stats,
                     filter,
                     is_count_star.as_deref(),
-                ) {
+                );
+                // What is equal to a value is few rows, which are sorted.
+                let is_few = matches!(&plan, Some(PhysicalPlan::IndexPrefixScan { ranges, .. })
+                    if ranges.iter().all(|range| range.then == Then::Nothing));
+                if let Some(at) = order_column.filter(|_| !is_few) {
+                    let column = &tmeta.schema[at].name;
+                    let index = find_leading_order_index(catalog, &tmeta.name, column);
+                    if let Some(plan) = index.and_then(|_| JoinPlan::in_order(catalog, select)) {
+                        let plan = Arc::new(plan);
+                        return Ok(PhysicalPlan::PagedJoin { plan });
+                    }
+                }
+                if let Some(plan) = plan {
                     return Ok(plan);
                 }
                 if let Some(plan) =
@@ -459,49 +522,47 @@ impl CostBasedPlanner {
                         return Ok(plan);
                     }
                 }
-                if let Key::Name(name) = key {
-                    let col_name = name.rsplit('.').next().unwrap_or(name);
-                    if let Some(col_idx) = tmeta.position(col_name) {
-                        // 3a. Indexed ORDER BY LIMIT k when there is no WHERE and column has no NULLs.
-                        if select.condition.is_none() && *nulls_first == *ascending {
-                            let col_not_null = tmeta.schema[col_idx]
-                                .constraints
-                                .iter()
-                                .any(|c| matches!(c, Constraint::NotNull | Constraint::PrimaryKey));
-                            if let Some((idx, idx_desc)) =
-                                find_leading_order_index(catalog, &tmeta.name, col_name)
+                if let Some(col_idx) = order_column {
+                    let col_name = &tmeta.schema[col_idx].name;
+                    // 3a. Indexed ORDER BY LIMIT k when there is no WHERE and column has no NULLs.
+                    if select.condition.is_none() && *nulls_first == *ascending {
+                        let col_not_null = tmeta.schema[col_idx]
+                            .constraints
+                            .iter()
+                            .any(|c| matches!(c, Constraint::NotNull | Constraint::PrimaryKey));
+                        if let Some((idx, idx_desc)) =
+                            find_leading_order_index(catalog, &tmeta.name, col_name)
+                        {
+                            if (col_not_null && idx.has_the_rows_with(tmeta, 1))
+                                || idx.entry_count == tmeta.row_count
                             {
-                                if (col_not_null && idx.has_the_rows_with(tmeta, 1))
-                                    || idx.entry_count == tmeta.row_count
-                                {
-                                    // Scan forward if index direction matches requested direction.
-                                    let scan_desc = (*ascending) == idx_desc;
-                                    return Ok(PhysicalPlan::IndexOrderLimit {
-                                        table: tmeta.name.clone(),
-                                        qualifier,
-                                        index_name: idx.name.clone(),
-                                        root_page: idx.root_page,
-                                        descending: scan_desc,
-                                        needed,
-                                    });
-                                }
+                                // Scan forward if index direction matches requested direction.
+                                let scan_desc = (*ascending) == idx_desc;
+                                return Ok(PhysicalPlan::IndexOrderLimit {
+                                    table: tmeta.name.clone(),
+                                    qualifier,
+                                    index_name: idx.name.clone(),
+                                    root_page: idx.root_page,
+                                    descending: scan_desc,
+                                    needed,
+                                });
                             }
                         }
+                    }
 
-                        // 3b. Unindexed ORDER BY col LIMIT k -> Streaming Top-N Heap!
-                        let safe_filter = parsed_filter.as_ref().is_none_or(Condition::never_fails);
-                        if safe_filter && needed > 0 && needed <= 4096 {
-                            return Ok(PhysicalPlan::TopNTableScan {
-                                table: tmeta.name.clone(),
-                                qualifier,
-                                order_col: col_idx,
-                                ascending: *ascending,
-                                nulls_first: *nulls_first,
-                                needed,
-                                filter_sql: select.condition.clone(),
-                                cost: PlanCost::top_n_scan(tmeta.row_count, needed),
-                            });
-                        }
+                    // 3b. Unindexed ORDER BY col LIMIT k -> Streaming Top-N Heap!
+                    let safe_filter = parsed_filter.as_ref().is_none_or(Condition::never_fails);
+                    if safe_filter && needed > 0 && needed <= 4096 {
+                        return Ok(PhysicalPlan::TopNTableScan {
+                            table: tmeta.name.clone(),
+                            qualifier,
+                            order_col: col_idx,
+                            ascending: *ascending,
+                            nulls_first: *nulls_first,
+                            needed,
+                            filter_sql: select.condition.clone(),
+                            cost: PlanCost::top_n_scan(tmeta.row_count, needed),
+                        });
                     }
                 }
             }
@@ -526,7 +587,17 @@ impl CostBasedPlanner {
             }
         }
 
-        // 5. General single-table streaming scan (handles GROUP BY, HAVING,
+        // 5. A GROUP BY of a table that an index has all that is asked of: its
+        //    entries are less to read, and those of a group come together.
+        if !select.group_by.is_empty() && tmeta.row_count >= GROUPED_BY_INDEX {
+            if let Some(plan) = JoinPlan::by_entries(catalog, select) {
+                return Ok(PhysicalPlan::PagedJoin {
+                    plan: Arc::new(plan),
+                });
+            }
+        }
+
+        // 6. General single-table streaming scan (handles GROUP BY, HAVING,
         //    DISTINCT, ORDER BY, projections & filters directly over `PageReader`
         //    without materializing the table or rebuilding indexes in memory!).
         let grouped = !select.group_by.is_empty() || select.having.is_some();
@@ -540,146 +611,8 @@ impl CostBasedPlanner {
     }
 }
 
-/// Plans a 2-table `INNER JOIN` or `LEFT JOIN` with a pure equi-join `ON`
-/// predicate (`a.col = b.col`, same canonical type) into either
-/// [`PhysicalPlan::PagedIndexNestedLoopJoin`] or [`PhysicalPlan::PagedHashJoin`].
-fn plan_two_table_join(
-    catalog: &CatalogState,
-    select: &Select,
-    left_rel: &crate::core::query::Relation,
-    left_meta: &TableMeta,
-) -> Option<PhysicalPlan> {
-    if select.joins.len() != 1 {
-        return None;
-    }
-    let join = &select.joins[0];
-    let is_left_join = match join.kind {
-        JoinKind::Inner => false,
-        JoinKind::Left => true,
-        JoinKind::Cross => return None,
-    };
-    let on_sql = join.on.as_deref()?;
-    let right_meta = catalog.tables.get(&join.relation.table)?;
-
-    let left_empty: &Table = left_meta.shell();
-    let right_empty: &Table = right_meta.shell();
-    let left_qual = left_rel.qualifier().to_string();
-    let right_qual = join.relation.qualifier().to_string();
-    let sources = Sources::new(vec![
-        Source {
-            qualifier: left_qual.clone(),
-            table: Cow::Borrowed(left_empty),
-            indexes: Vec::new(),
-            rows_known: true,
-        },
-        Source {
-            qualifier: right_qual.clone(),
-            table: Cow::Borrowed(right_empty),
-            indexes: Vec::new(),
-            rows_known: true,
-        },
-    ]);
-
-    let on_cond = Condition::parse(&sources, on_sql).ok()?;
-    if !on_cond.never_fails() {
-        return None;
-    }
-    let Condition::Compare(Scalar::Column(c1), Comparison::Eq, Scalar::Column(c2)) = on_cond else {
-        return None;
-    };
-    let (s1, p1) = sources.place(c1.slot?)?;
-    let (s2, p2) = sources.place(c2.slot?)?;
-    let (left_col, right_col) = match (s1, s2) {
-        (0, 1) => (p1, p2),
-        (1, 0) => (p2, p1),
-        _ => return None,
-    };
-
-    // Require identical canonical column types so Rust `DataType` equality/hash
-    // matches SQL equality exactly without cross-type coercion ambiguity.
-    let left_kind = canonical_type(&left_meta.schema[left_col].data_type)?;
-    let right_kind = canonical_type(&right_meta.schema[right_col].data_type)?;
-    if left_kind != right_kind {
-        return None;
-    }
-
-    let left_rows = left_meta.row_count;
-    let right_rows = right_meta.row_count;
-    let right_col_name = &right_meta.schema[right_col].name;
-
-    // Choose between Index Nested Loop Join (when right has an on-disk index
-    // and probing it is cheaper than hashing the entire right table) and
-    // Paged Hash Join (when building a hash table on right is cheaper).
-    let hash_cost = PlanCost::table_scan(left_rows).total_cost
-        + PlanCost::table_scan(right_rows).total_cost * 1.15;
-
-    if let Some((idx, idx_desc)) = find_leading_eq_index(catalog, &right_meta.name, right_col_name)
-    {
-        let tree_h = ((right_rows.max(2) as f64).log2() / 6.0).clamp(1.0, 5.0);
-        let inlj_cost = PlanCost::table_scan(left_rows).total_cost
-            + (left_rows as f64) * (tree_h * 0.35 + 0.15);
-        // Prefer Index Nested Loop Join when outer table is smaller than inner
-        // or the estimated index probe cost beats building the right hash table.
-        if inlj_cost < hash_cost && left_rows * 4 <= right_rows.max(1) {
-            return Some(PhysicalPlan::PagedIndexNestedLoopJoin {
-                left_table: left_meta.name.clone(),
-                left_qualifier: left_qual,
-                right_table: right_meta.name.clone(),
-                right_qualifier: right_qual,
-                left_col,
-                right_index_name: idx.name.clone(),
-                right_index_root: idx.root_page,
-                right_index_desc: idx_desc,
-                is_left_join,
-                cost: PlanCost {
-                    estimated_rows: left_rows.max(1) as f64,
-                    total_cost: inlj_cost,
-                },
-            });
-        }
-    }
-
-    Some(PhysicalPlan::PagedHashJoin {
-        left_table: left_meta.name.clone(),
-        left_qualifier: left_qual,
-        right_table: right_meta.name.clone(),
-        right_qualifier: right_qual,
-        left_col,
-        right_col,
-        is_left_join,
-        cost: PlanCost {
-            estimated_rows: left_rows.max(1) as f64,
-            total_cost: hash_cost,
-        },
-    })
-}
-
-/// Finds a non-partial BTree or Hash index whose leading column is `col_name`.
-fn find_leading_eq_index<'a>(
-    catalog: &'a CatalogState,
-    table: &str,
-    col_name: &str,
-) -> Option<(&'a IndexMeta, bool)> {
-    let tmeta = catalog.tables.get(table)?;
-    for idx in catalog.key_indexes.values().chain(catalog.indexes.values()) {
-        // What is equal to a value is not NULL: the index must have every row
-        // that has a value in its first column.
-        if idx.table_name != table || !idx.has_the_rows_with(tmeta, 1) {
-            continue;
-        }
-        if let Some(cols) = idx.plain_columns() {
-            if let Some(&(first, desc)) = cols.first() {
-                if first == col_name {
-                    return Some((idx, desc));
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Checks if `select` is a pure `SELECT COUNT(*) FROM ...` (with optional alias).
-pub(super) fn detect_count_star(select: &Select) -> Option<String> {
+pub(crate) fn detect_count_star(select: &Select) -> Option<String> {
     if !select.joins.is_empty()
         || !select.group_by.is_empty()
         || select.having.is_some()
@@ -745,6 +678,23 @@ fn flatten_and<'a>(cond: &'a Condition, out: &mut Vec<&'a Condition>) {
             }
         }
         other => out.push(other),
+    }
+}
+
+/// Whether a condition asks for what no row has: to compare with NULL, which
+/// is neither true nor false of anything.
+pub(super) fn is_never_true(condition: &Condition) -> bool {
+    let is_null = |one: &Scalar| matches!(one, Scalar::Null);
+    match condition {
+        Condition::Compare(left, _, right) => is_null(left) || is_null(right),
+        Condition::Between {
+            operand,
+            low,
+            high,
+            negated: false,
+        } => [operand, low, high].into_iter().any(is_null),
+        Condition::And(parts) => parts.iter().any(is_never_true),
+        _ => false,
     }
 }
 
@@ -928,6 +878,9 @@ fn plan_indexed_where(
     let table_rows = tmeta.row_count;
     let scan_cost = PlanCost::table_scan(table_rows);
     let tree_height = ((table_rows.max(2) as f64).log2() / 6.0).clamp(1.0, 5.0);
+    // Of values of which nothing is known. Who finds many more rows than that
+    // reads the table instead: see [`IndexKeyRange::finds_too_many`].
+    let few_each = (EACH / table_rows.max(1) as f64).min(0.05);
 
     // Track per-column predicates + which conjunct indices contributed to them.
     let mut eq_map: std::collections::HashMap<usize, (DataType, Vec<usize>)> =
@@ -939,7 +892,12 @@ fn plan_indexed_where(
 
     for (ci, c) in conjuncts.iter().enumerate() {
         // Looking for so many values costs more than reading the table.
-        if tree_height * c.sought() as f64 >= scan_cost.total_cost.max(tree_height * 2.0) {
+        let sought = c.sought();
+        if tree_height * sought as f64 >= scan_cost.total_cost.max(tree_height * 2.0) {
+            continue;
+        }
+        // An index would be given up for them, unless it is all that is read.
+        if count_star_col.is_none() && IndexKeyRange::are_too_many(sought, table_rows) {
             continue;
         }
         if let Some((col_idx, pred)) = extract_conjunct_pred(empty_table, c) {
@@ -973,7 +931,7 @@ fn plan_indexed_where(
         }
     }
 
-    let mut best_count: Option<IndexKeyRange> = None;
+    let mut best_count: Option<(Vec<IndexKeyRange>, PlanCost)> = None;
     let mut best_scan: Option<(Vec<IndexKeyRange>, bool, PlanCost)> = None;
 
     for idx in catalog.indexes.values().chain(catalog.key_indexes.values()) {
@@ -1035,9 +993,7 @@ fn plan_indexed_where(
                         matched_any = true;
                         let eq_sel = match idx.is_internal_key && key_cols.len() == 1 {
                             true => 1.0 / (table_rows.max(1) as f64),
-                            false => stats
-                                .map(|st| st.estimate_eq_selectivity(cname))
-                                .unwrap_or(0.05),
+                            false => stats.map_or(few_each, |st| st.estimate_eq_selectivity(cname)),
                         };
                         selectivity *= (eq_sel * vals.len() as f64).min(1.0);
                     }
@@ -1050,7 +1006,7 @@ fn plan_indexed_where(
                         trailing_in = Some((col_idx, vals.as_slice(), desc));
                         consumed.extend(cidxs.iter().copied());
                         matched_any = true;
-                        selectivity *= (0.05 * vals.len() as f64).min(1.0);
+                        selectivity *= (few_each * vals.len() as f64).min(1.0);
                     }
                 }
                 break;
@@ -1088,6 +1044,16 @@ fn plan_indexed_where(
                     then: Then::OneOf(vals.len()),
                 });
             }
+            if count_star_col.is_some() && covers_all {
+                let mut cost = PlanCost::index_only_count(est_rows);
+                cost.total_cost += tree_height * vals.len() as f64;
+                let is_least = |best: &(_, PlanCost)| cost.total_cost < best.1.total_cost;
+                if cost.total_cost < scan_cost.total_cost
+                    && best_count.as_ref().is_none_or(is_least)
+                {
+                    best_count = Some((ranges.clone(), cost));
+                }
+            }
             let total_cost = PlanCost::index_scan(est_rows, tree_height * vals.len() as f64);
             if total_cost.total_cost < scan_cost.total_cost
                 && best_scan
@@ -1119,9 +1085,9 @@ fn plan_indexed_where(
             };
             if best_count
                 .as_ref()
-                .is_none_or(|b| candidate.cost.total_cost < b.cost.total_cost)
+                .is_none_or(|b| c_cost.total_cost < b.1.total_cost)
             {
-                best_count = Some(candidate);
+                best_count = Some((vec![candidate], c_cost));
             }
         }
 
@@ -1152,11 +1118,11 @@ fn plan_indexed_where(
         }
     }
 
-    if let (Some(col_name), Some(range)) = (count_star_col, best_count) {
+    if let (Some(col_name), Some((ranges, _))) = (count_star_col, best_count) {
         return Some(PhysicalPlan::IndexOnlyRangeCount {
             table: tmeta.name.clone(),
             output_column: col_name.to_string(),
-            range,
+            ranges,
         });
     }
 
@@ -1170,19 +1136,38 @@ fn plan_indexed_where(
     )
 }
 
-type ValueRange = (Bound<DataType>, Bound<DataType>);
+/// The ranges of the index that finds the rows of a table for `filter`, which
+/// is of its columns alone and never fails, if one is worth it.
+pub(super) fn ranges_of(
+    catalog: &CatalogState,
+    tmeta: &TableMeta,
+    shell: &Table,
+    stats: Option<&TableStats>,
+    filter: &Condition,
+) -> Vec<IndexKeyRange> {
+    match plan_indexed_where(catalog, tmeta, shell, "", stats, filter, None) {
+        Some(PhysicalPlan::IndexPrefixScan { ranges, .. }) => ranges,
+        _ => Vec::new(),
+    }
+}
+
+pub(super) type ValueRange = (Bound<DataType>, Bound<DataType>);
 type TrailingRange<'a> = (usize, &'a ValueRange, bool);
-type EncodedKeyBounds = (Option<Vec<u8>>, Option<Vec<u8>>);
+pub(super) type EncodedKeyBounds = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+fn refs_of(parts: &[(StorageValue, bool)]) -> Vec<(&StorageValue, bool)> {
+    parts.iter().map(|(value, desc)| (value, *desc)).collect()
+}
 
 /// Builds encoded `(low, high)` byte bounds for an equality prefix plus an
 /// optional trailing range bound (handling both `ASC` and `DESC` key columns).
-fn build_prefix_range_keys(
+pub(super) fn build_prefix_range_keys(
     prefix: &[(StorageValue, bool)],
     trailing_range: Option<TrailingRange<'_>>,
 ) -> Option<EncodedKeyBounds> {
     match trailing_range {
         None => {
-            let refs: Vec<(&StorageValue, bool)> = prefix.iter().map(|(v, d)| (v, *d)).collect();
+            let refs = refs_of(prefix);
             Some((
                 Some(encode_index_prefix_low(&refs)),
                 Some(encode_index_prefix_high(&refs)),
@@ -1194,32 +1179,25 @@ fn build_prefix_range_keys(
             let (enc_lo_bd, enc_hi_bd) = if desc { (hi, lo) } else { (lo, hi) };
 
             let low_key = match enc_lo_bd {
+                // Exclude the NULLs of the column, which a range has none of:
+                // they come first in ASC (`0x00` tag), and last in DESC (`0xFF`).
                 Bound::Unbounded => {
-                    if prefix.is_empty() {
-                        // Exclude leading NULLs (`0x00` tag in ASC, `0xFF` in DESC).
-                        if !desc {
-                            Some(vec![0x01])
-                        } else {
-                            None
-                        }
-                    } else {
-                        let refs: Vec<(&StorageValue, bool)> =
-                            prefix.iter().map(|(v, d)| (v, *d)).collect();
-                        Some(encode_index_prefix_low(&refs))
+                    let mut low = encode_index_prefix_raw(&refs_of(prefix));
+                    if !desc {
+                        low.push(0x01);
                     }
+                    Some(low).filter(|low| !low.is_empty())
                 }
                 Bound::Included(v) => {
                     let mut all = prefix.to_vec();
                     all.push((to_storage_value(Some(v)), desc));
-                    let refs: Vec<(&StorageValue, bool)> =
-                        all.iter().map(|(sv, d)| (sv, *d)).collect();
+                    let refs = refs_of(&all);
                     Some(encode_index_prefix_low(&refs))
                 }
                 Bound::Excluded(v) => {
                     let mut all = prefix.to_vec();
                     all.push((to_storage_value(Some(v)), desc));
-                    let refs: Vec<(&StorageValue, bool)> =
-                        all.iter().map(|(sv, d)| (sv, *d)).collect();
+                    let refs = refs_of(&all);
                     let mut k = encode_index_prefix_high(&refs);
                     k.push(0x00);
                     Some(k)
@@ -1227,32 +1205,25 @@ fn build_prefix_range_keys(
             };
 
             let high_key = match enc_hi_bd {
-                Bound::Unbounded => {
-                    if prefix.is_empty() {
-                        if desc {
-                            // Exclude NULLs encoded at 0xFF in DESC.
-                            Some(vec![0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
-                        } else {
-                            None
-                        }
-                    } else {
-                        let refs: Vec<(&StorageValue, bool)> =
-                            prefix.iter().map(|(v, d)| (v, *d)).collect();
-                        Some(encode_index_prefix_high(&refs))
+                Bound::Unbounded => match desc {
+                    true => {
+                        let mut high = encode_index_prefix_raw(&refs_of(prefix));
+                        high.extend([0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+                        Some(high)
                     }
-                }
+                    false if prefix.is_empty() => None,
+                    false => Some(encode_index_prefix_high(&refs_of(prefix))),
+                },
                 Bound::Included(v) => {
                     let mut all = prefix.to_vec();
                     all.push((to_storage_value(Some(v)), desc));
-                    let refs: Vec<(&StorageValue, bool)> =
-                        all.iter().map(|(sv, d)| (sv, *d)).collect();
+                    let refs = refs_of(&all);
                     Some(encode_index_prefix_high(&refs))
                 }
                 Bound::Excluded(v) => {
                     let mut all = prefix.to_vec();
                     all.push((to_storage_value(Some(v)), desc));
-                    let refs: Vec<(&StorageValue, bool)> =
-                        all.iter().map(|(sv, d)| (sv, *d)).collect();
+                    let refs = refs_of(&all);
                     let mut k = encode_index_prefix_low(&refs);
                     if !decrement_bytes(&mut k) {
                         return None;

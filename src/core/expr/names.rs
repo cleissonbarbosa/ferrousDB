@@ -41,6 +41,20 @@ pub fn sql_name(name: &str) -> String {
     }
 }
 
+/// What `find` gives for `name` in capitals, which are those of any language.
+pub(crate) fn in_capitals<T>(name: &str, find: impl FnOnce(&str) -> T) -> T {
+    // Nearly every one is short and in ASCII, and needs no copy on the heap.
+    let mut capitals = [0u8; 32];
+    if let (true, Some(capitals)) = (name.is_ascii(), capitals.get_mut(..name.len())) {
+        capitals.copy_from_slice(name.as_bytes());
+        capitals.make_ascii_uppercase();
+        if let Ok(capitals) = std::str::from_utf8(capitals) {
+            return find(capitals);
+        }
+    }
+    find(&name.to_uppercase())
+}
+
 /// Whether a word is an operator of SQLite that is no keyword of the parser:
 /// after a value it is read as the operator, so a name of it is quoted.
 pub(crate) fn is_operator(word: &str) -> bool {

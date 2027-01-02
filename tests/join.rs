@@ -341,10 +341,13 @@ fn what_is_not_a_join_of_this_kind_is_refused() {
         ("people p NATURAL JOIN cities c", "NATURAL JOIN"),
         ("people p JOIN cities c", "JOIN without ON"),
         (
-            "people p, cities c",
-            "more than one table in FROM without JOIN",
+            "people p LEFT JOIN (orders o JOIN cities c ON true) ON true",
+            "parentheses in FROM around these tables",
         ),
-        ("(people p JOIN cities c ON true)", "parentheses in FROM"),
+        (
+            "(people p JOIN cities c ON true) AS j",
+            "a name for parentheses in FROM",
+        ),
     ] {
         let sql = format!("SELECT p.id FROM {from}");
         let words = format!("SELECT does not support {words}");

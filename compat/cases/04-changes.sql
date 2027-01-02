@@ -77,6 +77,10 @@ SELECT * FROM t;
 
 UPDATE t SET n = changes.n FROM changes WHERE changes.id = t.id;
 SELECT * FROM t;
+-- There may be no row to change.
+CREATE TABLE none (id INTEGER PRIMARY KEY, n INTEGER);
+UPDATE none SET n = changes.n FROM changes WHERE changes.id = none.id;
+SELECT * FROM none;
 
 -- # UPDATE with a subquery in SET
 

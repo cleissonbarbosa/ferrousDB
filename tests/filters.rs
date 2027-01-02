@@ -583,8 +583,11 @@ const ON_U: [Part; 8] = [
     ("u.k = t.k AND 10 / t.n > 0", false),
 ];
 
-const ON_V: [Part; 6] = [
+const ON_V: [Part; 8] = [
     ("v.k = u.k", true),
+    // Of the two before it alone.
+    ("v.k = u.k AND t.k = u.k", true),
+    ("t.id = u.k AND v.s = u.s", true),
     ("v.s COLLATE NOCASE = u.s", true),
     ("v.k = t.k AND v.s = u.s", true),
     ("v.id = t.id", true),
@@ -592,7 +595,7 @@ const ON_V: [Part; 6] = [
     ("10 / t.n = v.k", false),
 ];
 
-const KINDS: [&str; 3] = ["JOIN", "LEFT JOIN", "CROSS JOIN"];
+const KINDS: [&str; 5] = ["JOIN", "LEFT JOIN", "CROSS JOIN", ",", ","];
 
 /// A table of the given name with a few random rows: a key, a text and a
 /// number that is often 0. With `keyed`, `id` is a PRIMARY KEY, which has an
@@ -615,6 +618,7 @@ fn fill(db: &mut FerrousDB, table: &str, rng: &mut Rng, keyed: bool) {
 fn join(table: &str, ons: &[Part], rng: &mut Rng) -> (String, bool) {
     match rng.pick(&KINDS) {
         "CROSS JOIN" => (format!(" CROSS JOIN {table}"), true),
+        "," => (format!(", {table}"), true),
         kind => {
             let (on, sure) = rng.pick(ons);
             (format!(" {kind} {table} ON {on}"), sure)

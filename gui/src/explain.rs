@@ -32,6 +32,10 @@ pub fn message(err: &FerrousDBError) -> String {
             format!("Conflito de escrita concorrente: outra transação alterou os mesmos dados ({detail}). Tente novamente."),
             format!("Concurrent write conflict: another transaction changed the same data ({detail}). Try again.")
         ),
+        FerrousDBError::Interrupted => tr!(
+            "O comando foi interrompido. Nada mudou.".to_string(),
+            "The statement was interrupted. Nothing changed.".to_string()
+        ),
         FerrousDBError::LimitExceeded(detail) => tr!(
             format!("O comando excedeu um limite de segurança da conexão: {detail}."),
             format!("The statement went over a safety limit of the connection: {detail}.")
@@ -925,10 +929,6 @@ fn parse(detail: &str) -> String {
     }
     if let Some(what) = after("SELECT does not support ") {
         let advice = match what {
-            _ if what.starts_with("RIGHT JOIN") => Some(tr!(
-                ("RIGHT JOIN", "LEFT JOIN, com as tabelas trocadas"),
-                ("RIGHT JOIN", "LEFT JOIN, with the tables swapped")
-            )),
             _ if what.starts_with("USING in JOIN") => Some(("USING", "ON")),
             _ if what.starts_with("NATURAL JOIN") => Some(tr!(
                 ("NATURAL JOIN", "JOIN com ON"),
@@ -937,10 +937,6 @@ fn parse(detail: &str) -> String {
             _ if what.starts_with("JOIN without ON") => Some(tr!(
                 ("JOIN sem ON", "CROSS JOIN"),
                 ("JOIN without ON", "CROSS JOIN")
-            )),
-            _ if what.starts_with("more than one table in FROM") => Some(tr!(
-                ("mais de uma tabela no FROM com vírgula", "JOIN"),
-                ("more than one table in FROM with a comma", "JOIN")
             )),
             _ => None,
         };
@@ -3133,6 +3129,10 @@ mod tests {
             (
                 FerrousDBError::Conflict("t".to_string()),
                 "Concurrent write conflict: another transaction changed the same data (t). Try again.",
+            ),
+            (
+                FerrousDBError::Interrupted,
+                "The statement was interrupted. Nothing changed.",
             ),
             (
                 FerrousDBError::LimitExceeded("10 rows".to_string()),

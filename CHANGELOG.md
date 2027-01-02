@@ -54,13 +54,43 @@ All notable changes to FerrousDB are documented in this file.
   struct literal must set it (`None` outside a transaction). It is left out of the JSON of the
   audit log when `None`, and logs written before it read back with `None`.
 - `PRAGMA audit_log` has one more column, `transaction`, after the others.
+- `ExecutionLimits` has a new public field, `timeout_ms: Option<u64>`: code that builds one with a
+  struct literal and without `..ExecutionLimits::default()` must set it (`None` for no limit).
+- `FerrousDBError::Interrupted`, `StorageError::Interrupted` and `ErrorCode::Interrupt`
+  (`FERROUS_ERR_INTERRUPT`, `11`) are new variants: a statement was told to stop while it ran. A
+  `match` on one of these types without `_` must handle it.
+- `ferrous_wasm.wasm` imports a function, `ferrous.now_ms`, which gives the time in milliseconds.
+  Code that instantiates it without the runtime of `@ferrousdb/wasm` must pass it, as in
+  `WebAssembly.instantiate(bytes, wasmImports)`.
+- `McpServer::serve_stdio` takes a reader that is `Send + 'static`, by value, and no longer a
+  borrowed one: it reads on a thread of its own, to hear of a cancellation while a call runs.
+- In a query of `FTS_MATCH`, `FTS_SCORE` or `fts_search`, `"` begins and ends a phrase (see
+  `Fixed`), and `-word*` leaves out every word that starts so, and not only `word`.
 - `FerrousDBError` has a new variant, `WrongKey { path }`: the key given does not open an
   encrypted file (it is not the key it was written with, or the file was changed). A `match` on
   `FerrousDBError` without `_` must handle it. `Database::open_encrypted` with a wrong key gives
   it in the place of an `IoError`; its `ErrorCode` is still `Io`.
+- `PhysicalPlan::PagedHashJoin` and `PhysicalPlan::PagedIndexNestedLoopJoin` are gone. A join of
+  any number of tables is `PhysicalPlan::PagedJoin { plan }`. `PhysicalPlan::IndexOnlyRangeCount`
+  has `ranges`, a list, in the place of `range`.
+- `-(-9223372036854775808)` fails with `-(-9223372036854775808) does not fit an INTEGER`, as the
+  other operators do, in the place of `... has no value`.
 
 ### Added
 
+- **A limit on how long a statement may run.** `--timeout MS` in the shell, in the MCP server and
+  in the PostgreSQL server, `ExecutionLimits::timeout_ms`, `ferrous_conn_set_timeout_ms` in C,
+  `timeout_ms` in Python and `timeoutMs` in JavaScript. The engine stops a statement that takes
+  longer, which then fails with `FERROUS_ERR_LIMIT` and changes nothing. There is none unless one
+  is given. It does not limit memory, and `FerrousDB`, the engine in memory, does not have it.
+- **A statement that is running can be stopped**: with Ctrl-C in the shell, which ended it
+  before; `Connection::interrupt_handle` and `AsyncConnection::interrupt_handle`, for another
+  thread; `ferrous_interrupt` in C; `interrupt()` of a connection in Python;
+  `notifications/cancelled` of MCP; and the cancel request of the PostgreSQL protocol, which is
+  Ctrl-C in `psql`. It fails with `FERROUS_ERR_INTERRUPT` and changes nothing. See `Time limit
+  and interruption` in `docs/sql.md`.
+- The PostgreSQL server reads `SET`, `SHOW` and `RESET` of `statement_timeout`. A client cannot
+  ask for more time than the `--timeout` of the server.
 - `UPDATE` and `DELETE` accept subqueries in their `WHERE`, as in `DELETE FROM n WHERE alert_id IN
   (SELECT id FROM a WHERE kind = 'old')`: after `IN`, in `EXISTS`, and as one value, also when
   they read the row that is changed. So do the filter of a table in the desktop app and the
@@ -89,9 +119,46 @@ All notable changes to FerrousDB are documented in this file.
   not open the file is told in the dialog, and nothing is changed. Nothing of an encrypted
   database is kept outside its file: its tabs, saved queries and history last only while it is
   open.
+- Aggregates in a `SELECT` without `FROM`, as in SQLite: `SELECT MAX(4)`, `SELECT COUNT(*)`, and
+  in views, subqueries, `WITH`, compound queries and `INSERT ... SELECT`.
+- Tables with commas between them in `FROM`, as in `SELECT o.id, c.name FROM orders o, customers c
+  WHERE c.id = o.customer`, in every `SELECT` and in `UPDATE ... FROM`. A comma is a `CROSS JOIN`,
+  read from left to right with the `JOIN`s as in SQLite. Brackets around tables are accepted
+  where they change nothing. Of the 5.9 million records of sqllogictest, FerrousDB gives the
+  answer of SQLite for 99.7%, where it gave it for 88.6%.
 
 ### Changed
 
+- A `SELECT` that reads no table, such as `SELECT 1` or `SELECT MAX(4)`, is read and run in about
+  a fifteenth of the time, and less than in SQLite. So is the text of most expressions wherever
+  the engine reads them.
+- `CREATE TABLE ... AS SELECT` takes a third to a tenth of the time.
+- **Joins of any number of tables are read from the pages, in the order that costs the least.**
+  Only joins of two tables by one column of each were; the others copied their tables whole into
+  memory, and a `CROSS JOIN` with its condition in the `WHERE` tried every pair of rows. With
+  20,000 orders and 60,000 items, a `GROUP BY` over five tables went from 55 s to 9 ms (SQLite:
+  27), and finding an order and its customer from 7.8 ms to 0.7 µs (SQLite: 3.6). The rows still
+  come in the order of the `FROM` as it is written. `EXPLAIN QUERY PLAN` tells the order that the
+  tables are read in.
+- A `SELECT` or an `INSERT` of one row that a connection is given again is read once, also with
+  other values in its `WHERE` or its row, and it keeps up to 32. A `SELECT` that is run again,
+  prepared or as text, is not planned again either, whatever the values of its parameters are.
+  The text `SELECT ... WHERE id = 777` takes a third of the time of SQLite, where it took 1.5
+  times as long.
+- `WHERE id >= 777 ORDER BY id LIMIT 10` reads 10 rows, and not all those from 777 on. So does
+  any `WHERE` with an `ORDER BY` of an indexed column and a `LIMIT` where that costs less.
+- A `WITH` or a subquery in `FROM` that only picks rows and columns of tables is run as a part of
+  the `SELECT` that reads it, so it uses the indexes of its tables. What another makes is joined
+  with the tables of the database by their indexes, where those were copied whole: a `WITH
+  RECURSIVE` that goes down a tree of 20,000 rows by its keys takes a sixtieth of the time.
+- A connection keeps the last 16 queries with `WITH`, `UNION`, a subquery or a window function
+  that it was given, and does not read the same text again.
+- `ORDER BY` of a column without an index and a `LIMIT` reads only the rows that may be among the
+  first. Over 20,000 rows and a column of text, it takes half the time of SQLite, where it took
+  four times as long.
+- `RIGHT JOIN` is read from the pages, by the indexes of its tables, as a `LEFT JOIN` is.
+- A `GROUP BY` of a table of 256 rows or more reads an index in the place of the table, if the
+  index has all that is asked.
 - `IN`, `NOT IN`, `EXISTS` and `NOT EXISTS` with a subquery, over whole tables, take from half to
   twice the time of SQLite, where `IN` took hundreds of times as long. With 20,000 rows and
   10,000 values, a `SELECT` with `IN (SELECT ...)` went from 1.8 s to 2.2 ms (SQLite: 2.9), and a
@@ -144,6 +211,47 @@ All notable changes to FerrousDB are documented in this file.
 
 ### Fixed
 
+- `ORDER BY ... LIMIT` now keeps tied rows in insertion order before applying `OFFSET` and
+  `LIMIT`. Reading an index backwards reversed ties, and a composite index could break
+  them by columns absent from the `ORDER BY`.
+- Nested subqueries in `FROM` now keep their rows separate from each other and from tables
+  with names such as `__ferrous_part_0`. With `ORDER BY alias LIMIT n`, a result alias takes
+  precedence over a column of the same name even after a subquery or a CTE is inlined.
+- A correlated `EXISTS` or `NOT EXISTS` now checks its select list and `ORDER BY` before
+  taking a shortcut. An unknown column there could let an `INSERT ... SELECT` write rows.
+- The statement timeout includes the wait for an audit restore point. Prepared and cached
+  inserts in a transaction can be interrupted and rolled back. A query checks its deadline
+  again before returning rows, even when a single expression took all the time.
+- Full-text search counts a word or phrase and its prefix separately for BM25. Searching for
+  `red red*` could lose matches in an older index until it was rebuilt.
+- The website demo supplies the clock required by the WebAssembly module at startup.
+- **A `COMMIT` that could not write the catalog left the transaction open with half of it
+  written, and a second `COMMIT` took that half for all.** So did `RELEASE` of the savepoint
+  that began the transaction. A single statement whose change could not be written, such as
+  `ANALYZE`, left open a transaction that nobody began: it held the lock on writing, and what
+  came after it was never written. Now the transaction ends and nothing of it is left, as when
+  its pages cannot be written, also when a statement panics.
+- `CREATE TABLE ... AS SELECT` made every column `TEXT` when the query gave no row, or only
+  `NULL`s in a column, so the table refused the values it was made for. A column has the type
+  that the query tells. See `A table made of a query` in `docs/sql.md`.
+- `CREATE TEMP TABLE IF NOT EXISTS t`, where `t` was a permanent table, dropped it when the
+  connection closed.
+- A `WITH RECURSIVE` with `UNION` kept the rows that its first part gave twice: `VALUES (1), (1)
+  UNION SELECT ...` began with 1 and 1, and SQLite's with 1.
+- `RIGHT JOIN` and `FULL JOIN` gave columns of the same name as `cities__name`, and `SELECT p.*`
+  failed with `Table 'p' not found`. They are named as in the other joins: `cities.name`.
+- **`SELECT COUNT(*)` could count rows with a `NULL` that the `WHERE` leaves out.** With an index
+  on `(a, b)` or `(a, b DESC)`, `WHERE a = 1 AND b < 5` counted the rows where `b` is `NULL` too.
+- **`FTS_MATCH` left the quotes of a phrase out without a word.** `"big red"` also found `red,
+  big dogs`. It now finds the words one right after the other, with a full-text index and without
+  one, and so do `FTS_SCORE` and `fts_search`. A phrase can end in `*` and be left out with `-`.
+- An `UPDATE ... FROM` failed with `Type mismatch for column` when the table to change had no
+  rows, or had only `NULL` in a column that was compared. So did a query that compared or computed
+  with a column of a subquery in `FROM` or of a `WITH` that had no value in it, and a `WITH
+  RECURSIVE` that came to a row with a `NULL`, as the one that goes up a tree does at its root.
+- `--mcp-config` left `--require-where`, `--no-drop`, `--max-rows` and the other limits out of
+  the snippets that it prints, so the server that they start had none of them.
+- `CURRENT_TIMESTAMP` and the other functions of the time gave 1970 in WebAssembly.
 - **An aggregate beside a subquery that reads the row around it could be wrong.** `SELECT COUNT(*)
   FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.name = t.name)` gave a row for each row of `t`,
   with 0 or 1, and none at all where `t` was empty. That was so when what is compared was not an
@@ -203,6 +311,16 @@ All notable changes to FerrousDB are documented in this file.
   A branch made from another branch, merged into `main`, left out what the other had done. A
   merge now starts from the snapshot of the nearest branch that both come from, and a branch that
   is deleted leaves its snapshot to those that were made from it.
+- **A merge could lose rows of branches that were made in the same millisecond**, as a program
+  can make them, or with a clock that was set back in between. It took the later of two
+  snapshots for the earlier one, so a row added between the two was deleted, or left out, and no
+  conflict was told. Branches are now in an order that the clock does not give, kept in
+  `<db>.branches/<name>.meta.json`. Those made by earlier versions have only their times, and
+  are still in the order of them.
+- A merge could lose rows in the same way, whatever the times, after the branch that others were
+  made from was deleted and another one took its name. What is not of the new one is now told
+  from it by when its snapshot was taken, and not by when the branch was made. Where no snapshot
+  in common is left, the merge is refused.
 - What a trigger did on the branch was done again by the merge, for each row that it brought.
 - A merge into a branch where a column was dropped put the values of the others one column over,
   and a table that the active branch had dropped took the changes of its rows on the other with

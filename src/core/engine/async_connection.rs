@@ -33,7 +33,7 @@ use crate::core::{
     },
     expr::params::Param,
     query::select::{Output, ResultSet},
-    runtime::error_handling::FerrousDBError,
+    runtime::{error_handling::FerrousDBError, stop::InterruptHandle},
 };
 
 /// Stack of the thread a connection runs on. Only the part that gets used
@@ -60,6 +60,7 @@ pub struct AsyncConnection {
     jobs: mpsc::Sender<Job>,
     #[cfg(target_arch = "wasm32")]
     conn: Mutex<Connection>,
+    interrupt: InterruptHandle,
 }
 
 impl std::fmt::Debug for AsyncConnection {
@@ -71,10 +72,14 @@ impl std::fmt::Debug for AsyncConnection {
 impl AsyncConnection {
     /// A connection to `db` with `limits`, on a thread of its own.
     pub(crate) fn open(db: Database, limits: ExecutionLimits) -> Result<Self, FerrousDBError> {
+        let interrupt = InterruptHandle::default();
         #[cfg(target_arch = "wasm32")]
         {
+            let mut conn = db.connect_with_limits(limits);
+            conn.share_interrupt_handle(interrupt.clone());
             Ok(Self {
-                conn: Mutex::new(db.connect_with_limits(limits)),
+                conn: Mutex::new(conn),
+                interrupt,
             })
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -82,6 +87,7 @@ impl AsyncConnection {
             let spawn = |stack: Option<usize>| {
                 let (jobs, queue) = mpsc::channel::<Job>();
                 let (db, limits) = (db.clone(), limits.clone());
+                let interrupt = interrupt.clone();
                 let mut builder = thread::Builder::new().name("ferrous-connection".to_string());
                 if let Some(bytes) = stack {
                     builder = builder.stack_size(bytes);
@@ -89,6 +95,7 @@ impl AsyncConnection {
                 builder
                     .spawn(move || {
                         let mut conn = db.connect_with_limits(limits);
+                        conn.share_interrupt_handle(interrupt);
                         while let Ok(job) = queue.recv() {
                             job(&mut conn);
                         }
@@ -98,8 +105,15 @@ impl AsyncConnection {
             // Without the address space for the large stack, the usual one
             // has to do.
             let jobs = spawn(Some(STACK_BYTES)).or_else(|_| spawn(None))?;
-            Ok(Self { jobs })
+            Ok(Self { jobs, interrupt })
         }
+    }
+
+    /// What stops the statement that this connection is running
+    /// ([`Connection::interrupt_handle`]). Those that wait for it to end run
+    /// after it. Dropping the future of a statement does not stop it.
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        self.interrupt.clone()
     }
 
     /// Runs `work` with the connection, on its thread, and gives back what it

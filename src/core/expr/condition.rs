@@ -18,6 +18,7 @@ use crate::core::{
     parser::{
         dialect::{is_written, GLOB},
         limits::{parse_within_limits, parser_error},
+        quick,
     },
     row::{hex, Real, Slot},
     scalar::{
@@ -268,6 +269,18 @@ impl Condition {
 
     /// Reads it from its text, whether or not it was read before.
     pub(crate) fn read_again(text: &str, groups: bool) -> Result<Condition, FerrousDBError> {
+        let by_the_parser = || Condition::read_by_the_parser(text, groups);
+        let Some(condition) = quick::condition(text, groups) else {
+            return by_the_parser();
+        };
+        debug_assert_eq!(Some(&condition), by_the_parser().ok().as_ref(), "{text}");
+        Ok(condition)
+    }
+
+    pub(crate) fn read_by_the_parser(
+        text: &str,
+        groups: bool,
+    ) -> Result<Condition, FerrousDBError> {
         parse_within_limits(text, |parser| {
             let expr = parser.parse_expr().map_err(parser_error)?;
             let next = parser.peek_token();
@@ -1047,7 +1060,18 @@ impl Comparison {
         }
     }
 
-    fn holds(self, ordering: Ordering) -> bool {
+    /// What says the same with the sides the other way round.
+    pub(crate) fn turned(self) -> Self {
+        match self {
+            Comparison::Lt => Comparison::Gt,
+            Comparison::LtEq => Comparison::GtEq,
+            Comparison::Gt => Comparison::Lt,
+            Comparison::GtEq => Comparison::LtEq,
+            other => other,
+        }
+    }
+
+    pub(crate) fn holds(self, ordering: Ordering) -> bool {
         match self {
             Comparison::Eq => ordering == Ordering::Equal,
             Comparison::NotEq => ordering != Ordering::Equal,
@@ -1285,7 +1309,7 @@ impl<'a> StoredFields<'a> {
 
     /// The value of a column whatever it is, which is `None` inside for NULL.
     #[inline(always)]
-    fn value_at(&mut self, column: usize) -> Option<Option<DataType>> {
+    pub(crate) fn value_at(&mut self, column: usize) -> Option<Option<DataType>> {
         use ferrous_storage::record::{REC_BLOB, REC_FALSE, REC_NULL, REC_TEXT, REC_TRUE};
         let value = match self.go_to(column)? {
             REC_NULL => return Some(None),
@@ -1308,7 +1332,7 @@ impl<'a> StoredFields<'a> {
 
     /// The text in a column, which is `None` inside for any other value.
     #[inline(always)]
-    fn text_at(&mut self, column: usize) -> Option<Option<&'a [u8]>> {
+    pub(crate) fn text_at(&mut self, column: usize) -> Option<Option<&'a [u8]>> {
         use ferrous_storage::record::{
             REC_BLOB, REC_FALSE, REC_INT, REC_NULL, REC_REAL, REC_TEXT, REC_TRUE,
         };
@@ -1888,7 +1912,7 @@ mod tests {
             ("-9223372036854775808 - 1 = 1", "does not fit an INTEGER"),
             ("4611686018427387904 * 2 = 1", "does not fit an INTEGER"),
             ("-9223372036854775808 / -1 = 1", "does not fit an INTEGER"),
-            ("-(-9223372036854775808) = 1", "has no value"),
+            ("-(-9223372036854775808) = 1", "does not fit an INTEGER"),
             ("ABS(-9223372036854775808) = 1", "does not fit an INTEGER"),
             ("1e308 * 10 = 1", "does not fit a REAL"),
             ("1e-300 / 1e300 + 1e308 * 100 = 1", "does not fit a REAL"),
@@ -2376,6 +2400,14 @@ mod tests {
             parsed.never_fails()
         };
         for condition in [
+            // What a number that is written divides.
+            "n IS m / 2",
+            "n / 7 = 1",
+            "n / -7 = 1",
+            "n % 2 = 1",
+            "n % -1 = 0",
+            "x / 2 > 1.0",
+            "x % 2 > 1.0",
             "n = 1",
             "x > n",
             "true",
@@ -2487,7 +2519,10 @@ mod tests {
             "IIF(b, n / m, 1) = 1",
             "MAX(n, m + 1) = 1",
             "s GLOB t || 'a'",
-            "n IS m / 2",
+            "n IS m / n",
+            "n / 0 = 1",
+            "n % 0 = 1",
+            "n / -1 = 1",
             "s COLLATE NOCASE = t || 'a'",
             "RANDOM() = 1",
         ] {

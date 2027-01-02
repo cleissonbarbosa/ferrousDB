@@ -29,8 +29,8 @@ insert.run("Ship v0.1.0", false);
 const preview = db.preview("UPDATE tasks SET done = TRUE WHERE id = ?", 1);
 console.log(preview.changes);
 
-// Enforce engine-level guardrails:
-db.setLimits({ allowUnfilteredWrite: false, allowDrop: false });
+// Enforce engine-level guardrails, with at most 2 s for each statement:
+db.setLimits({ allowUnfilteredWrite: false, allowDrop: false, timeoutMs: 2000 });
 
 console.log(db.prepare("SELECT id, title, done FROM tasks").all());
 db.close();
@@ -58,6 +58,9 @@ db.execute("INSERT INTO users VALUES (1, 'Ann')");
 console.log(db.query("SELECT id, name FROM users"));
 db.close();
 ```
+
+The module imports one function, its clock (`ferrous.now_ms`), which the runtime gives it. To
+instantiate `ferrous_wasm.wasm` yourself, pass `wasmImports`, which this package exports.
 
 ## Documentation & License
 

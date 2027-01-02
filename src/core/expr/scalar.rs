@@ -26,9 +26,11 @@ use crate::core::{
     format, json, known, names, params,
     parser::{
         limits::{parse_within_limits, parser_error},
+        quick,
         sql_parser::{literal, literal_error},
     },
     row::{hex, Real, Row, Slot},
+    stop,
     table::{canonical_type, Table},
 };
 use crate::DataType;
@@ -246,10 +248,10 @@ impl<'a> Record<'a> for &'a Row {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Case {
     /// What the `WHEN`s are compared with, if they are not conditions.
-    operand: Option<Box<Scalar>>,
+    pub(crate) operand: Option<Box<Scalar>>,
     /// The `WHEN`s and what each gives.
-    branches: Vec<(Scalar, Scalar)>,
-    otherwise: Option<Box<Scalar>>,
+    pub(crate) branches: Vec<(Scalar, Scalar)>,
+    pub(crate) otherwise: Option<Box<Scalar>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -464,7 +466,7 @@ impl Operator {
 
     /// How early it is applied: those of a higher level before those of a
     /// lower one, as the parser reads them (see [`crate::core::parser::dialect`]).
-    fn level(self) -> u8 {
+    pub(crate) fn level(self) -> u8 {
         match self {
             Operator::BitAnd | Operator::BitOr | Operator::ShiftLeft | Operator::ShiftRight => 1,
             Operator::Add | Operator::Subtract => 2,
@@ -540,7 +542,10 @@ impl Operator {
         let (left, right) = match (self, left, right) {
             (Concatenate, DataType::Text(left), DataType::Text(right)) => {
                 check_length("||", left.len() + right.len())?;
-                return Ok(Some(DataType::Text(format!("{left}{right}"))));
+                let mut text = String::with_capacity(left.len() + right.len());
+                text.push_str(left);
+                text.push_str(right);
+                return Ok(Some(DataType::Text(text)));
             }
             (Json | JsonValue, DataType::Text(json), at) => return self.json_at(json, at),
             (
@@ -657,9 +662,13 @@ fn number(value: &DataType) -> Option<f64> {
 }
 
 impl Function {
-    fn named(name: &str) -> Option<Self> {
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        names::in_capitals(name, Function::named_in_capitals)
+    }
+
+    fn named_in_capitals(name: &str) -> Option<Self> {
         use Function::*;
-        Some(match name.to_uppercase().as_str() {
+        Some(match name {
             "LOWER" => Lower,
             "UPPER" => Upper,
             "LENGTH" => Length,
@@ -792,7 +801,7 @@ impl Function {
     }
 
     /// Whether it is written without brackets, as `CURRENT_TIMESTAMP` is.
-    fn is_bare(self) -> bool {
+    pub(crate) fn is_bare(self) -> bool {
         use Function::*;
         matches!(self, CurrentTimestamp | CurrentDate | CurrentTime | Now)
     }
@@ -807,6 +816,12 @@ impl Function {
     fn is_volatile(self) -> bool {
         use Function::*;
         self.is_random() || matches!(self, CurrentTimestamp | CurrentDate | CurrentTime | Now)
+    }
+
+    /// Whether a call of it may be volatile, whatever it is given: one of the
+    /// functions of dates is when it is given `'now'`, or no time.
+    pub(crate) fn may_be_volatile(self) -> bool {
+        self.is_volatile() || self.time_at().is_some()
     }
 
     /// Where the time that it reads is among its values, if it is one of the
@@ -892,7 +907,7 @@ impl Function {
     }
 
     /// A call of it, if it takes as many values.
-    fn call(self, mut arguments: Vec<Scalar>) -> Result<Scalar, FerrousDBError> {
+    pub(crate) fn call(self, mut arguments: Vec<Scalar>) -> Result<Scalar, FerrousDBError> {
         let (fewest, most) = self.takes();
         let most = most.min(MAX_ARGUMENTS);
         let count = arguments.len();
@@ -1208,13 +1223,12 @@ impl Function {
             _ => {}
         }
         let mut known = Vec::with_capacity(values.len());
-        for value in values {
+        for value in &values {
             match value {
-                Some(value) => known.push(value),
+                Some(value) => known.push(value.as_ref()),
                 None => return Ok(None),
             }
         }
-        let known: Vec<&DataType> = known.iter().map(Cow::as_ref).collect();
         let value = match self {
             JsonType | JsonExtract | JsonArrayLength => self.of_json(&known)?,
             Date | Time | DateTime | StrFTime | JulianDay | UnixEpoch => {
@@ -1717,14 +1731,28 @@ fn random_blob(count: i64) -> Result<DataType, FerrousDBError> {
     };
     check_length("RANDOMBLOB", length)?;
     let mut bytes = vec![0; length];
-    fill_random_bytes(&mut bytes, "RANDOMBLOB")?;
+    // Large scalars may be the only work done by a statement.
+    let chunk = if stop::is_watched() {
+        64 * 1024
+    } else {
+        length
+    };
+    for part in bytes.chunks_mut(chunk) {
+        stop::tick()?;
+        fill_random_bytes(part, "RANDOMBLOB")?;
+    }
     Ok(DataType::Blob(bytes.into()))
 }
 
 /// The bytes as text, two digits each.
 fn hex_of(bytes: &[u8]) -> Result<DataType, FerrousDBError> {
     check_length("HEX", bytes.len().saturating_mul(2))?;
-    Ok(DataType::Text(hex::encode(bytes)))
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for part in stop::parts(bytes) {
+        stop::tick()?;
+        hex::encode_into(part, &mut text);
+    }
+    Ok(DataType::Text(text))
 }
 
 fn length(count: usize) -> DataType {
@@ -2196,7 +2224,10 @@ impl Scalar {
             Scalar::Null => None,
             Scalar::Negative(inner) => match inner.eval(row)? {
                 Some(value) => Some(Cow::Owned(negated(&value).ok_or_else(|| {
-                    FerrousDBError::Evaluation(format!("-({}) has no value", shown(&value)))
+                    FerrousDBError::Evaluation(format!(
+                        "-({}) does not fit an INTEGER",
+                        shown(&value)
+                    ))
                 })?)),
                 None => None,
             },
@@ -2255,7 +2286,7 @@ impl Scalar {
     pub(crate) fn write(&self, text: &mut String, sql_name: &dyn Writer) {
         match self {
             Scalar::Column(column) => text.push_str(&sql_name.column(column)),
-            Scalar::Value(value) => text.push_str(&value.to_sql()),
+            Scalar::Value(value) => value.write_sql(text),
             Scalar::Null => text.push_str("NULL"),
             Scalar::Negative(inner) => {
                 text.push('-');
@@ -2486,7 +2517,16 @@ impl Scalar {
             Scalar::Column(_) | Scalar::Value(_) | Scalar::Null => true,
             Scalar::Unary(_, inner) | Scalar::Collate(inner, _) => inner.never_fails(),
             Scalar::Chain(first, links) => {
-                let operators = links.iter().all(|(operator, _)| operator.never_fails());
+                let operators = links.iter().all(|(operator, operand)| match operand {
+                    // What a whole number is divided by, other than zero, leaves
+                    // one that fits. Only the smallest divided by -1 does not.
+                    Scalar::Value(DataType::Integer(by)) => match operator {
+                        Operator::Divide => !matches!(by, 0 | -1),
+                        Operator::Remainder => *by != 0,
+                        _ => operator.never_fails(),
+                    },
+                    _ => operator.never_fails(),
+                });
                 let operands = links.iter().map(|(_, operand)| operand);
                 operators && first.never_fails() && operands.into_iter().all(Scalar::never_fails)
             }
@@ -2556,7 +2596,16 @@ impl Scalar {
 
     /// Reads it from its text, whether or not it was read before.
     pub(crate) fn read_again(text: &str) -> Result<Scalar, FerrousDBError> {
-        Scalar::read_with(text, &AsWritten { groups: true })
+        let by_the_parser = || Scalar::read_by_the_parser(text, true);
+        let Some(scalar) = quick::scalar(text, true) else {
+            return by_the_parser();
+        };
+        debug_assert_eq!(Some(&scalar), by_the_parser().ok().as_ref(), "{text}");
+        Ok(scalar)
+    }
+
+    pub(crate) fn read_by_the_parser(text: &str, groups: bool) -> Result<Scalar, FerrousDBError> {
+        Scalar::read_with(text, &AsWritten { groups })
     }
 
     /// Reads all of `text` as an expression, with the names that `names` knows.
@@ -2675,7 +2724,7 @@ fn chain_level(links: &[(Operator, Scalar)]) -> u8 {
 }
 
 /// The opposite of `scalar`, which is a value if that one is.
-fn negative(scalar: Scalar) -> Result<Scalar, FerrousDBError> {
+pub(crate) fn negative(scalar: Scalar) -> Result<Scalar, FerrousDBError> {
     let Scalar::Value(value) = scalar else {
         return Ok(Scalar::Negative(scalar.into()));
     };

@@ -34,11 +34,16 @@ with connect("app.ferrous") as conn:  # or ":memory:"
     print(preview["changes"])
 
     # Enforce engine-level guardrails:
-    conn.set_limits(ExecutionLimits(allow_unfiltered_write=False, allow_drop=False))
+    conn.set_limits(
+        ExecutionLimits(allow_unfiltered_write=False, allow_drop=False, timeout_ms=5000)
+    )
 
     cur.execute("SELECT id, name FROM users ORDER BY id")
     print(cur.fetchall())
 ```
+
+`timeout_ms` is the longest that each statement may run. `conn.interrupt()`, called from another
+thread, stops the one that is running. Either way it fails and changes nothing.
 
 ## LangGraph checkpointer
 

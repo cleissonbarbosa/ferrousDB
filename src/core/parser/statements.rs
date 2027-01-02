@@ -528,6 +528,9 @@ fn source_query(with: Option<&With>, source: &Query) -> Result<SourceQuery, Ferr
         query.with = Some(with.clone());
     }
     advanced_sql::validate_query(&query)?;
+    if let Some(select) = advanced_sql::merge::as_one_select(&query) {
+        return Ok(SourceQuery::Select(select));
+    }
     advanced_sql::written::query(&query).map(SourceQuery::Extended)
 }
 

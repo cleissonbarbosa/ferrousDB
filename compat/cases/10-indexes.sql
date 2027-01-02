@@ -19,6 +19,13 @@ CREATE INDEX t_a ON t (b);
 CREATE INDEX t_ab ON t (a, b DESC);
 SELECT id FROM t WHERE a = 10 AND b = 'z';
 
+-- # NULL in a column of an index that is within bounds
+
+INSERT INTO t VALUES (4, 10, NULL);
+CREATE INDEX t_ab ON t (a, b);
+SELECT COUNT(*) FROM t WHERE a = 10 AND b < 'z';
+SELECT id FROM t WHERE a = 10 AND b > 'a';
+
 -- # CREATE UNIQUE INDEX
 
 CREATE UNIQUE INDEX t_b ON t (b);

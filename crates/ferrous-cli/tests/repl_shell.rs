@@ -357,6 +357,9 @@ fn a_select_waits_for_its_from_unless_it_needs_none() {
         ),
         ("SELECT a\nFROM t\nWHERE a > 2\n", &["3\n(1 row)"]),
         ("SELECT COUNT(*)\nFROM t\n", &["3\n(1 row)"]),
+        // One with an aggregate needs none either, but may have one.
+        ("SELECT COUNT(*);\n", &["1\n(1 row)"]),
+        ("SELECT MAX(4)\nSELECT 2\n", &["4\n(1 row)", "2\n(1 row)"]),
         ("SELECT a + 1,\n'x'\nFROM t LIMIT 1\n", &["2 | x\n(1 row)"]),
         ("SELECT *\nFROM t LIMIT 1;\n", &["(1 row)"]),
         (
@@ -373,7 +376,7 @@ fn a_select_waits_for_its_from_unless_it_needs_none() {
         }
     }
     let dir = dir_with_rows();
-    let session = run(&dir, "SELECT a;\nSELECT COUNT(*);\n");
+    let session = run(&dir, "SELECT a;\nSELECT COUNT(a);\n");
     assert_eq!(session.errors(), 2, "{}", session.stdout);
     session.assert_contains("No FROM clause in SELECT statement");
 }
@@ -693,7 +696,7 @@ fn an_unfinished_line_does_not_take_the_next_statement_with_it() {
         // The parser would take the next word for the name of a column, a
         // table or something else.
         "SELECT a",
-        "SELECT 1, COUNT(*)",
+        "SELECT 1, COUNT(b)",
         "SELECT LENGTH(b)",
         "SELECT b,",
         "SELECT * FROM",

@@ -165,6 +165,7 @@ fn connection_limits_enforce_unfiltered_write_drop_schema_and_max_rows() {
         allow_unfiltered_write: false,
         allow_drop: false,
         max_rows_affected: Some(2),
+        timeout_ms: None,
     });
 
     // Unfiltered UPDATE and DELETE are refused

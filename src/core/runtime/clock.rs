@@ -10,12 +10,37 @@ use std::{
 };
 
 thread_local! {
-    /// The moment of the statement this thread is running, if it is running
-    /// one.
-    static MOMENT: Cell<Option<SystemTime>> = const { Cell::new(None) };
+    static MOMENT: Cell<Moment> = const { Cell::new(Moment::None) };
 }
 
-/// A statement being run. Until it is dropped, the time is that of its start.
+/// The moment of the statement this thread is running.
+#[derive(Clone, Copy)]
+enum Moment {
+    /// It is running none.
+    None,
+    /// It was not asked for yet: most statements never do, and asking the
+    /// system takes as long as finding a row.
+    Unasked,
+    At(SystemTime),
+}
+
+impl Moment {
+    /// The one of the statement, which stays the same once it is known.
+    fn known() -> Option<SystemTime> {
+        match MOMENT.get() {
+            Moment::None => None,
+            Moment::Unasked => {
+                let now = system_now();
+                MOMENT.set(Moment::At(now));
+                Some(now)
+            }
+            Moment::At(moment) => Some(moment),
+        }
+    }
+}
+
+/// A statement being run. Until it is dropped, the time is that of when it was
+/// first asked for.
 #[must_use]
 pub(crate) struct Running {
     /// Whether it is not part of another one.
@@ -29,7 +54,64 @@ fn system_now() -> SystemTime {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        UNIX_EPOCH
+        UNIX_EPOCH + std::time::Duration::from_millis(host::now_ms().unwrap_or(0))
+    }
+}
+
+/// What time it is, for what runs WebAssembly to say: there is no clock in it.
+#[cfg(target_arch = "wasm32")]
+mod host {
+    use std::sync::OnceLock;
+
+    static CLOCK: OnceLock<fn() -> f64> = OnceLock::new();
+
+    /// Gives the engine a clock, which says how many milliseconds went by since
+    /// the start of 1970. Without one it is always that moment, and a statement
+    /// with a limit of time is refused. The first one given stays.
+    pub fn set_host_clock(now_ms: fn() -> f64) {
+        let _ = CLOCK.set(now_ms);
+    }
+
+    pub(super) fn now_ms() -> Option<u64> {
+        CLOCK.get().map(|now_ms| now_ms() as u64)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use host::set_host_clock;
+
+/// A moment to count time from.
+#[derive(Clone, Copy)]
+pub(crate) struct Steady {
+    #[cfg(not(target_arch = "wasm32"))]
+    at: std::time::Instant,
+    #[cfg(target_arch = "wasm32")]
+    at: u64,
+}
+
+impl Steady {
+    /// Now, if there is a clock.
+    pub(crate) fn now() -> Option<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let at = std::time::Instant::now();
+            Some(Self { at })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            host::now_ms().map(|at| Self { at })
+        }
+    }
+
+    pub(crate) fn elapsed_ms(self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            u64::try_from(self.at.elapsed().as_millis()).unwrap_or(u64::MAX)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            host::now_ms().map_or(u64::MAX, |now| now.saturating_sub(self.at))
+        }
     }
 }
 
@@ -41,9 +123,9 @@ pub(crate) fn start() -> Running {
 /// As [`start`], for a part that runs in a thread of its own: at the `moment`
 /// of the statement, if one is being run.
 pub(crate) fn start_at(moment: Option<SystemTime>) -> Running {
-    let outermost = MOMENT.get().is_none();
+    let outermost = matches!(MOMENT.get(), Moment::None);
     if outermost {
-        MOMENT.set(Some(moment.unwrap_or_else(system_now)));
+        MOMENT.set(moment.map_or(Moment::Unasked, Moment::At));
     }
     Running { outermost }
 }
@@ -52,13 +134,13 @@ pub(crate) fn start_at(moment: Option<SystemTime>) -> Running {
 /// one, for a part of it that runs in another.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn moment() -> Option<SystemTime> {
-    MOMENT.get()
+    Moment::known()
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         if self.outermost {
-            MOMENT.set(None);
+            MOMENT.set(Moment::None);
         }
     }
 }
@@ -70,7 +152,7 @@ pub(crate) fn now() -> String {
 
 /// The time of the statement, in milliseconds since the start of 1970.
 pub(crate) fn now_millis() -> i64 {
-    let moment = MOMENT.get().unwrap_or_else(system_now);
+    let moment = Moment::known().unwrap_or_else(system_now);
     match moment.duration_since(UNIX_EPOCH) {
         Ok(after) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
         // A part of a millisecond before it is in the millisecond before.
@@ -166,19 +248,22 @@ mod tests {
 
     #[test]
     fn a_statement_has_one_time() {
-        MOMENT.set(Some(UNIX_EPOCH));
+        MOMENT.set(Moment::At(UNIX_EPOCH));
         {
             let _part = start();
             assert_eq!(now(), "1970-01-01 00:00:00");
         }
         // What is inside another statement does not end it.
         assert_eq!(now(), "1970-01-01 00:00:00");
-        MOMENT.set(None);
+        MOMENT.set(Moment::None);
         {
             let _statement = start();
-            assert!(MOMENT.get().is_some());
             assert!(now().as_str() > "2024");
+            let first = moment();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert!(first.is_some());
+            assert_eq!(moment(), first);
         }
-        assert!(MOMENT.get().is_none());
+        assert_eq!(moment(), None);
     }
 }

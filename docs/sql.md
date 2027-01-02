@@ -50,7 +50,7 @@ nothing.
 | Create a trigger | `CREATE TRIGGER [IF NOT EXISTS] name AFTER event ON table [FOR EACH ROW] [WHEN condition] BEGIN statement; ... END` (see [Triggers](#triggers)) |
 | Drop a trigger | `DROP TRIGGER [IF EXISTS] name` |
 | Insert | `INSERT [OR IGNORE \| OR REPLACE] INTO table [(column, ...)] VALUES (...) [ON CONFLICT (...) DO NOTHING \| DO UPDATE SET ...] [RETURNING ...]`, `REPLACE INTO ...`, `INSERT INTO table DEFAULT VALUES [RETURNING ...]`, `[WITH ...] INSERT INTO table [(column, ...)] SELECT ... [RETURNING ...]` |
-| Select | `[WITH [RECURSIVE] ...] SELECT [DISTINCT] item, ... [FROM table-or-view [[AS] alias] [JOIN ...]] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` (plus `UNION` / `INTERSECT` / `EXCEPT` and `VALUES`) |
+| Select | `[WITH [RECURSIVE] ...] SELECT [DISTINCT] item, ... [FROM table-or-view [[AS] alias] [, ...] [JOIN ...]] [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT n] [OFFSET n]` (plus `UNION` / `INTERSECT` / `EXCEPT` and `VALUES`) |
 | Update | `UPDATE table SET column = expression, ... [FROM ...] [WHERE ...] [RETURNING ...]` |
 | Delete | `DELETE FROM table [WHERE ...] [RETURNING ...]` (`DELETE table WHERE ...` is also read) |
 | Explain | `EXPLAIN QUERY PLAN SELECT ...` (see [EXPLAIN QUERY PLAN](#explain-query-plan)) |
@@ -342,6 +342,41 @@ In the library, `parse_sql` returns `SQLCommand::InsertSelect { table, columns, 
 for this form. `SQLCommand::InsertInto { table, columns, rows }` represents `VALUES`
 and `DEFAULT VALUES`. Exhaustive matches on `SQLCommand` need an arm for `InsertSelect`.
 
+### A table made of a query
+
+`CREATE TABLE name AS SELECT ...` makes a table with the columns and the rows of a query.
+It has no constraint, default value or index of the tables that are read.
+
+- A column has the type that the query tells: that of the column it shows, or of the expression.
+  So the table is the same when the query gives no row, and takes the same rows afterwards.
+- Where the query does not tell, as with `NULL AS nothing`, or a value is not of the type that it
+  tells, the values decide. Without any, the column is `TEXT`.
+- `INTEGER` and `REAL` in the two sides of a `UNION` make a `REAL` column.
+
+```sql
+CREATE TABLE t (a INTEGER, r REAL);
+CREATE TABLE c AS SELECT a, r, a * 2 AS twice, NULL AS nothing FROM t;
+SELECT sql FROM sqlite_schema WHERE name = 'c';
+INSERT INTO c VALUES (1, 2.5, 2, 'x');
+CREATE TABLE u AS SELECT a FROM t UNION ALL SELECT r FROM t;
+SELECT sql FROM sqlite_schema WHERE name = 'u';
+```
+
+```text
+Table 't' created successfully
+Table 'c' created with 0 row(s)
+sql
+---------------------------------------------------------------
+CREATE TABLE c (a INTEGER, r REAL, twice INTEGER, nothing TEXT)
+(1 row)
+Data inserted into table 'c' successfully
+Table 'u' created with 0 row(s)
+sql
+-----------------------
+CREATE TABLE u (a REAL)
+(1 row)
+```
+
 ## Parameters
 
 In the library, `execute_with` and `query_with` take values apart from the SQL. The
@@ -401,6 +436,11 @@ let found = by_id.query(&db, params![3])?;
   `GROUP BY`, or in a type length such as `VARCHAR(?)`, may require parsing again with the
   values on each execution.
 - A parameter goes no further than `?4294967295` in `prepare`.
+
+A `Connection` does this by itself for the texts that it is given more than once, and keeps the
+last 32. Texts that differ only in the values that a `WHERE` compares, as `WHERE id = 1` and
+`WHERE id = 2`, or in those of an `INSERT` of one row, are one. A statement gives the same, and
+fails with the same error, whether it was given before or not.
 
 ## NULL and three-valued logic
 
@@ -915,7 +955,8 @@ The third query is not an error: `a` is a `TEXT` column, so `1` is compared as
 ```text
 SELECT [DISTINCT] item [AS alias], ...
 FROM table [[AS] alias]
-[[INNER | LEFT [OUTER]] JOIN table [[AS] alias] ON condition] ...
+[, table [[AS] alias]] ...
+[[INNER | LEFT | RIGHT | FULL [OUTER]] JOIN table [[AS] alias] ON condition] ...
 [CROSS JOIN table [[AS] alias]] ...
 [WHERE condition]
 [GROUP BY key, ...]
@@ -930,8 +971,12 @@ FROM table [[AS] alias]
   optionally with `DISTINCT` inside the brackets. `SUM(price * n) / COUNT(*)` is an item.
 - Without `AS`, a column of the result has its own name, and an expression is called as it is
   written, with the spaces and the parentheses it needs.
-- A `SELECT` without `FROM` has one row: `SELECT 1 + 1`. With a column, `*` or an aggregate it
-  fails with `No FROM clause in SELECT statement: there is no table for column 'a'`.
+- A `SELECT` without `FROM` has one row: `SELECT 1 + 1`. Aggregates are over that row, as in
+  SQLite: `COUNT(*)` is 1 and `MAX(4)` is 4, and with a `WHERE` that is not true, as in
+  `SELECT COUNT(*), MAX(4) WHERE 1 = 2`, 0 and `NULL`. With a column or `*` it fails with
+  `No FROM clause in SELECT statement: there is no table for column 'a'`. In a subquery, an
+  aggregate of a column of the `SELECT` around it, such as `(SELECT MAX(t.n)) FROM t`, fails too:
+  it is over the rows of `t`, and is written in that `SELECT`.
 - `SUM` has the type of what it adds up. Over integers it fails with `SUM(a) does not fit an INTEGER: ...` only when the total does not fit 64 bits; over reals, with `SUM(a) does not fit a REAL`, also when only the total of the rows so far does not. `AVG` is a `REAL`, and fails with its total.
 - `SUM` and `AVG` are of numbers: `SELECT SUM(note) FROM sales` gives `Type mismatch for column 'note'`. `MIN` and `MAX` work on every type; text is compared by code point.
 - `TOTAL` is a sum that is always a `REAL`, and 0.0 of no values, as in SQLite. It fails only if
@@ -944,6 +989,8 @@ FROM table [[AS] alias]
 - `MIN` and `MAX` of two values or more, as `MAX(a, b)`, are no aggregates but
   [functions](#functions) of the values of a row.
 - Without `ORDER BY`, rows come in insertion order, and groups in the order of their first row.
+- Rows equal on every `ORDER BY` key keep their original order, even with `DESC`. For a
+  single table this is insertion order. `OFFSET` and `LIMIT` apply after ties are resolved.
 - `ORDER BY` accepts an expression, an alias from the select list or a position (`ORDER BY 1`).
   An expression may have a collation, as in `ORDER BY name COLLATE NOCASE`, which sorts texts as
   [conditions](#conditions-where-check) compare them.
@@ -1425,7 +1472,14 @@ A `SELECT` can read several tables and views, put together from left to right.
 
 - `JOIN` (or `INNER JOIN`) has the pairs of rows that the condition in `ON` is true for.
   `LEFT JOIN` has those too, and once each row on its left that goes with none, with `NULL`
-  in the columns of the other table. `CROSS JOIN` has every pair.
+  in the columns of the other table. `RIGHT JOIN` keeps the rows of the table it joins in the
+  same way, and `FULL JOIN` those of both sides. `CROSS JOIN` has every pair.
+- A comma is a `CROSS JOIN`: `FROM a, b WHERE b.a = a.id` has the rows of
+  `FROM a JOIN b ON b.a = a.id`, and is as fast. As in SQLite, commas and `JOIN`s are read
+  together from left to right, so an `ON` can name every table written before it, also one
+  before a comma.
+- Brackets are accepted where they change nothing: around the first tables of the `FROM`, and
+  around tables after a comma or `CROSS JOIN`, as in `FROM (a JOIN b ON ...), (c CROSS JOIN d)`.
 - `ON` is any [condition](#conditions-where-check) on the tables on its left and the one it joins.
 - A name that several of the tables have needs the one of its table, or its alias:
   `The name 'id' is ambiguous`. A table that is read twice needs an alias.
@@ -1433,21 +1487,24 @@ A `SELECT` can read several tables and views, put together from left to right.
   called as it is in its table. When two would have the same name, both have the one of
   their table before it, such as `people.name`.
 - Rows come in the order of the first table, and then in that of the next.
-- Columns of one type that have to be equal are looked up: in an index of the joined table,
-  such as the index of its `PRIMARY KEY`, or in a table of its rows that is made for the
-  statement. [`EXPLAIN QUERY PLAN`](#explain-query-plan) tells which. So is an `INTEGER` column of the
-  joined table that has to be equal to what is computed from the tables before it, as in
-  `ON p.id = o.id % 100 + 1`, when no other part of the `ON` can fail. Other conditions are
-  tested for every pair of rows.
+- The tables are put together in the order that costs the least, as far as is known of how
+  many rows they have, and the rows still come in the order above. Columns that have to be
+  equal, in an `ON` or in the `WHERE`, are looked up: in an index, such as that of a
+  `PRIMARY KEY`, or in a table of the rows that is made for the statement.
+  [`EXPLAIN QUERY PLAN`](#explain-query-plan) tells the order and the way. So is a column that
+  has to be equal to what is computed from the tables before it, as in
+  `ON p.id = o.id % 100 + 1`. Other conditions are tested for every pair of rows.
 - What a `WHERE` says of the tables that are already put together is tested before the next
   one is joined, so the rows it leaves out are joined with nothing: in
   `FROM a JOIN b ON ... WHERE a.n = 1 AND b.s = 'x'`, only the rows of `a` with that `n` are
   joined. This is for the parts of a `WHERE`, between its `AND`s, that cannot fail, such as
-  comparisons, `LIKE`, `IN`, `BETWEEN` and `IS NULL` of columns and values. A part that can
-  fail, such as a division, is tested after all the joins, and so is what comes after it.
-  The rows and the errors are the same as if all of it were.
-- Refused, each with its name: `RIGHT JOIN`, `FULL JOIN`, `NATURAL JOIN`, `USING`, `JOIN` without
-  `ON`, a comma in `FROM`, `rowid`, and `JOIN` in `UPDATE` and `DELETE`.
+  comparisons, `LIKE`, `IN`, `BETWEEN` and `IS NULL` of columns and values, and a division by a
+  number that is written and is neither 0 nor -1. A part that can fail, such as `a / b = 1`, is
+  tested for the rows that it is written for: the rows and the errors are the same as if all
+  of the `WHERE` were tested after all the joins.
+- Refused, each with its name: `NATURAL JOIN`, `USING`, `JOIN` without `ON`, `rowid`, `JOIN` in
+  `DELETE`, and brackets that change which rows there are, as in
+  `a LEFT JOIN (b JOIN c ON ...) ON ...`. The error says what to write instead: a subquery.
 
 ```sql
 CREATE TABLE cities (id INT PRIMARY KEY, name TEXT);
@@ -1455,10 +1512,12 @@ CREATE TABLE people (id INT PRIMARY KEY, name TEXT, city INT REFERENCES cities (
 INSERT INTO cities VALUES (1, 'Rio'), (2, 'Porto'), (3, 'Faro');
 INSERT INTO people VALUES (1, 'Ann', 1), (2, 'Bob', 2), (3, 'Cy', NULL), (4, 'Di', 1);
 SELECT p.name, c.name AS city FROM people AS p JOIN cities AS c ON p.city = c.id;
+SELECT p.name, c.name AS city FROM people AS p, cities AS c WHERE p.city = c.id AND c.id = 1;
 SELECT people.name, cities.name FROM people LEFT JOIN cities ON city = cities.id WHERE people.id > 2;
 SELECT c.name, COUNT(p.id) AS people FROM cities c LEFT JOIN people p ON p.city = c.id GROUP BY c.name ORDER BY people DESC, c.name;
 SELECT name FROM people JOIN cities ON city = cities.id;
-SELECT people.id FROM people RIGHT JOIN cities ON true;
+SELECT people.id FROM people NATURAL JOIN cities;
+SELECT j.id FROM (people p JOIN cities c ON c.id = p.city) AS j;
 SELECT people.id FROM people JOIN cities ON people.name = cities.id;
 ```
 
@@ -1473,6 +1532,11 @@ Ann  | Rio
 Bob  | Porto
 Di   | Rio
 (3 rows)
+name | city
+-----+-----
+Ann  | Rio
+Di   | Rio
+(2 rows)
 people.name | cities.name
 ------------+------------
 Cy          | NULL
@@ -1485,7 +1549,8 @@ Porto |      1
 Faro  |      0
 (3 rows)
 Error: Parse error: The name 'name' is ambiguous
-Error: Parse error: SELECT does not support RIGHT JOIN; use LEFT JOIN from the other side
+Error: Parse error: SELECT does not support NATURAL JOIN; use ON
+Error: Parse error: SELECT does not support a name for parentheses in FROM
 Error: Type mismatch for column 'people.name'
 ```
 
@@ -2067,10 +2132,10 @@ id | parent | detail
  2 |      0 | SEARCH customers AS c USING PRIMARY KEY (id = ?)
 (2 rows)
 id | parent | detail
----+--------+----------------------------------------------------------------
+---+--------+--------------------------------------------------------
  1 |      0 | SCAN orders AS o
- 2 |      0 | SEARCH customers AS c USING A HASH TABLE OF ITS ROWS (id = ?)
- 3 |      0 | SEARCH items AS i USING A HASH TABLE OF ITS ROWS (order_id = ?)
+ 2 |      0 | SEARCH customers AS c USING PRIMARY KEY (id = ?)
+ 3 |      0 | SEARCH items AS i USING INDEX items_line (order_id = ?)
 (3 rows)
 id | parent | detail
 ---+--------+--------------
@@ -2091,12 +2156,17 @@ Error: Parse error: EXPLAIN is supported only as EXPLAIN QUERY PLAN, of a SELECT
     several columns, the first ones are each equal to a value and the one after them may be
     within bounds: `(a = ? AND b > ?)`. `USING PRIMARY KEY` and `USING UNIQUE KEY` are the
     indexes of the [keys](#indexes). Values are written `?`.
+  - `SCAN t USING INDEX i`: the index has all that is asked of the table, and is read in its
+    place, as for `SELECT total, COUNT(*) FROM orders GROUP BY total` once there are 256 rows.
   - `, COUNTING ITS ENTRIES`: a `COUNT(*)` whose `WHERE` the index answers whole counts what
     the index has, and reads no row of the table.
   - `STORED ROW COUNT OF t`: a `COUNT(*)` of a whole table reads no row either. The number of
     its rows is kept with the table.
   - `, IN ORDER` and `, IN REVERSE ORDER`: the rows are read in the order of the index for an
-    `ORDER BY`, until there are as many as its `LIMIT` and `OFFSET` need.
+    `ORDER BY`, until there are as many as its `LIMIT` and `OFFSET` need. It can come after a
+    `SEARCH` too: `SELECT * FROM orders WHERE id >= 777 ORDER BY id LIMIT 10` starts at 777.
+    If a limit cuts through a tie on the first column of a composite index, the engine
+    checks all entries with that value to keep the earliest rows in insertion order.
   - `SEARCH t USING A HASH TABLE OF ITS ROWS (a = ?)`: a `JOIN` finds the rows of `t` by its
     columns in a table of all its rows made for the statement, and asks no index.
   - `SEARCH t USING FULLTEXT INDEX i`: a `WHERE` with `FTS_MATCH` reads the rows that the
@@ -2104,15 +2174,20 @@ Error: Parse error: EXPLAIN is supported only as EXPLAIN QUERY PLAN, of a SELECT
     `ORDER BY` of a distance, with a `LIMIT`, reads the rows that the vector index finds.
   - `SORT FOR ORDER BY`: the rows are sorted. `ONE ROW, OF NO TABLE`: a `SELECT` without `FROM`.
 - The steps are those of the plan that runs the `SELECT`, not of another reckoning. The index
-  that a `WHERE` reads, and whether a `JOIN` of two tables asks an index or makes a table of
-  the rows, are told by how many rows the tables have and by what `ANALYZE` counted of them
+  that a `WHERE` reads, the order that tables are joined in, and whether a `JOIN` asks an index
+  or makes a table of the rows, are told by how many rows the tables have and by what `ANALYZE` counted of them
   if it was run, so a plan can change as the rows do. When two indexes of a table start with the same
   column and either would do, which of them is read is not told by the statement.
-- A `SELECT` of one table, and a `JOIN` of two tables by one column of each, are read from the
-  file as their steps say. Any other `SELECT` is run on copies of the tables it reads, which
-  have no index: a `JOIN` of three tables or more, or by more than one column, and one that
-  reads a view. Every row of each of its tables is read once, and the rows of a table that is
-  joined by its columns are looked up in a table of them.
+- A `SELECT` of one table, and a join of up to 64 tables, are read from the file as their steps
+  say, in the order that the steps are listed. Any other `SELECT` is run on copies of the tables
+  it reads, which have no index: one that reads a view or `sqlite_schema`, a join of more
+  tables, and a `LEFT JOIN` whose `ON` can fail. Every row of each of its tables is read once,
+  and the rows of a table that is joined by its columns are looked up in a table of them.
+- A query with `WITH`, a subquery in `FROM` or a recursion has no steps of its own here
+  (`EXPLAIN QUERY PLAN` is of one `SELECT`), and is run in the same ways: what it makes stays in
+  memory, and the tables of the database that are joined with it are read from the file by
+  their indexes. They are copied where an `=` between two tables comes after a part of the
+  `WHERE` that can fail, and where a column of what was made has values of several types.
 - It takes [parameters](#parameters) as a `SELECT` does, and changes nothing. A `SELECT` that
   is wrong, as one that names a column there is not, fails in it the same way.
 - No row is read for it, of a table or of a view, so a view that fails when it is read does
@@ -2317,7 +2392,7 @@ Warning: the transaction was not committed, so it was rolled back
 - Create, alter and drop statements are part of the transaction too: `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE` and `CREATE INDEX` are rolled back by `ROLLBACK`.
 - One transaction at a time: `BEGIN` inside a transaction fails with `Parse error: A transaction is already open`.
 - `COMMIT` or `ROLLBACK` without an open transaction fails with `There is no transaction to COMMIT` (or `ROLLBACK`).
-- If `COMMIT` cannot write the file, it fails (for example `IO error: Permission denied (os error 13)`), and the transaction stays open with its changes. It can be committed again or rolled back.
+- If `COMMIT` cannot write the file, it fails (for example `IO error: Permission denied (os error 13)`), and the transaction ends: its changes are undone, and the next statement is outside of it. When only the last wait for the disk fails, the changes may be there, all of them. In the library, the `FerrousDB` of the desktop app keeps the transaction open instead, and it can be committed again or rolled back.
 - When the REPL ends with a transaction open, the transaction is rolled back and the REPL prints a warning. With `--command` the same is an error and the exit status is 1.
 - A process that is killed while a transaction is open loses the transaction. The file keeps the state from before it opened.
 - Outside a transaction every change is its own transaction and is saved before the statement reports success.
@@ -2326,7 +2401,7 @@ Warning: the transaction was not committed, so it was rolled back
 
 - `SAVEPOINT name` marks the current state of the database. If no transaction is open, it starts one. Names can be quoted and are matched without regard to ASCII case. If a name is used more than once, `ROLLBACK TO` and `RELEASE` act on the most recent match.
 - `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name` restores the state at that savepoint, including schema and rows. The transaction and the named savepoint stay open, and newer savepoints are discarded.
-- `RELEASE [SAVEPOINT] name` removes the named savepoint and any newer ones, keeping their changes in the transaction. Releasing the savepoint that started an implicit transaction commits it. If the write fails, the transaction and all its savepoints stay open so the release can be retried.
+- `RELEASE [SAVEPOINT] name` removes the named savepoint and any newer ones, keeping their changes in the transaction. Releasing the savepoint that started an implicit transaction commits it. If the write fails, the transaction ends as with `COMMIT`.
 - An unknown savepoint name is an error and leaves the transaction as it was. A plain `COMMIT` or `ROLLBACK` ends the whole transaction and clears its savepoints.
 - A `FerrousDB::transaction` closure can create, roll back to and release savepoints. The closure's result still determines whether the transaction commits or rolls back.
 
@@ -2362,6 +2437,8 @@ Each savepoint copies the full database contents in memory, including indexes, v
 | `Evaluation error: ...` | Something in an expression has no value, such as `1 / 0`. `Column 'c' cannot be generated: ...` is the expression of a generated column, and `Index 'i' has no place for a row: ...` that of an index. |
 | `... (in trigger 'g')` | The error is of a statement of that trigger. |
 | `Parse error: ...` | The SQL is not accepted. The rest of the message says why, or quotes the SQL parser. |
+| `Execution limit exceeded: ...` | The connection does not allow the statement, or not for that long ([limits](#engine-enforced-execution-limits)). |
+| `The statement was interrupted` | It was [told to stop](#time-limit-and-interruption) while it ran. It changed nothing. |
 | `IO error: ...` | The file could not be read or written. |
 | `Database '...' is already open in another session` | Another process has the file open. |
 | `'...' is not a valid FerrousDB file: ...` | The file is not a database, or it is damaged: every byte of it is covered by a checksum. |
@@ -2434,8 +2511,45 @@ Connection limits (`ExecutionLimits`) are enforced inside the engine across the 
 - `--require-where` (`allow_unfiltered_write = false`): refuses `UPDATE` and `DELETE` without a `WHERE` clause.
 - `--no-drop` (`allow_drop = false`): refuses `DROP TABLE`, `DROP INDEX`, `DROP VIEW`, and `DROP TRIGGER`.
 - `--max-rows <N>` (`max_rows_affected = Some(N)`): rolls back any statement whose total row changes (including foreign-key cascades and triggers) exceed `N`.
+- `--timeout <MS>` (`timeout_ms = Some(MS)`): stops any statement that runs for longer than `MS` milliseconds.
 
 Any violation fails with `FerrousDBError::LimitExceeded` (`FERROUS_ERR_LIMIT`, code `10`).
+
+### Time limit and interruption
+
+A statement that runs for longer than `--timeout` fails and changes nothing:
+
+```sh
+ferrousdb --timeout 200 app.ferrous -c "SELECT COUNT(*) FROM numbers AS a CROSS JOIN numbers AS b CROSS JOIN numbers AS c"
+```
+
+```text
+Error: Execution limit exceeded: the statement ran for longer than timeout_ms (200)
+Hint: It changed nothing. Read fewer rows with a WHERE, a LIMIT or an index (EXPLAIN QUERY PLAN tells what is read), join tables ON a column, split the work into smaller statements, or allow more time with --timeout / timeout_ms.
+```
+
+A running statement can also be told to stop. It then fails with `The statement was interrupted`
+(`FerrousDBError::Interrupted`, `FERROUS_ERR_INTERRUPT`, code `11`):
+
+| Way in | Time limit | How to interrupt |
+|--------|------------|------------------|
+| Shell | `--timeout MS` | Ctrl-C while a statement runs. It also leaves out the rest of the line, or of the file of `.read`. At the prompt, or a second time, Ctrl-C ends the shell, as it does in a script and with `-c` |
+| MCP server | `--timeout MS` | The notification `notifications/cancelled`, with the `requestId`. The call cancelled is not answered |
+| PostgreSQL server | `--timeout MS`, and `SET statement_timeout` for less than that | The cancel request of the protocol: Ctrl-C in `psql`. Both are SQLSTATE `57014` |
+| Rust | `ExecutionLimits::timeout_ms` | `Connection::interrupt_handle`, and `interrupt` on it from any thread |
+| C | `ferrous_conn_set_timeout_ms` | `ferrous_interrupt_handle` and `ferrous_interrupt` |
+| Python | `ExecutionLimits(timeout_ms=MS)` | `interrupt()` of the connection, from another thread |
+| WebAssembly | `setLimits({ timeoutMs: MS })` | It has one thread, so there is nothing to interrupt it from |
+
+- The time is that of each statement, with its triggers and cascades, and not that of a
+  transaction. A statement that fails leaves the transaction open as it was before it.
+- There is no time limit unless one is given.
+- A statement that had already been written is not stopped, and neither is a `COMMIT`.
+- `interrupt` is about the statement that runs at that moment. With none running it does nothing.
+- The time spent waiting for another connection to write counts.
+- It is a limit of time, and not of memory: a query can fill the memory before its time is up.
+- `FerrousDB`, the engine in memory of the desktop app, has no `ExecutionLimits`, and so no time
+  limit.
 
 ### Preview, restore points and branches
 
@@ -2597,6 +2711,56 @@ Error: Constraint violation: UNIQUE constraint failed: one_email
 Full-text search folds Unicode accents in both documents and queries, including search prefixes
 and exclusions. For example, `acao` matches `ação`. Indexes built before accent folding use
 the original document text for searches. Run `VACUUM` to rebuild their postings for indexed search.
+
+A query is made of what a text has to have, in any order:
+
+| In the query | The text has |
+|--------------|--------------|
+| `big red` | Both words, anywhere |
+| `"big red"` | The phrase: the words one right after the other. What is between them, and the case, do not matter |
+| `dat*`, `"big re"*` | A word that starts with it. In a phrase it is the last one |
+| `-red`, `-"big red"`, `-re*` | None of it. Something else has to be looked for too |
+
+```sql
+CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+INSERT INTO notes VALUES (1, 'A big red dog'), (2, 'Red, big dogs'), (3, 'A big redwood');
+CREATE FULLTEXT INDEX notes_body ON notes (body);
+SELECT id FROM notes WHERE FTS_MATCH(body, 'big red');
+SELECT id FROM notes WHERE FTS_MATCH(body, '"big red"');
+SELECT id FROM notes WHERE FTS_MATCH(body, '"big red"*');
+SELECT id FROM notes WHERE FTS_MATCH(body, 'big -"big red"');
+```
+
+```text
+Table 'notes' created successfully
+3 row(s) inserted into table 'notes'
+Full-text index 'notes_body' created on 'notes(body)'
+id
+--
+ 1
+ 2
+(2 rows)
+id
+--
+ 1
+(1 row)
+id
+--
+ 1
+ 3
+(2 rows)
+id
+--
+ 2
+ 3
+(2 rows)
+```
+
+- A phrase with no `"` to close it goes on to the end of the query.
+- `FTS_MATCH` gives the same with a full-text index and without one. The index finds the rows that
+  have all the words of a phrase, and their text says whether they are in order.
+- `FTS_SCORE` and `Connection::fts_search` score a text that has any of what is looked for, and
+  nothing of what is left out. A phrase counts as one thing.
 
 Full-text BM25 (`FTS_MATCH` / `FTS_SCORE`) and vector similarity (`VEC_COSINE_DISTANCE` / `VEC_L2_DISTANCE`) can be fused in one SQL query using Reciprocal Rank Fusion (`1.0 / (60.0 + rank)`):
 

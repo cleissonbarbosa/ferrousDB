@@ -3,7 +3,7 @@
 FerrousDB is designed to be safe and ergonomic for coding agents (Claude Code, Codex, Cursor, Gemini CLI, and custom tool loops) without relying on prompt discipline alone:
 
 - **Errors teach the next attempt:** Every failure returns a structured `Diagnostic` with a stable error code, source line/column, closest table/column suggestions, and an actionable hint.
-- **Guardrails live in the engine:** Read-only mode, `--require-where`, `--no-drop`, `--no-write`, `--no-schema`, and `--max-rows` are enforced identically by the engine across the CLI, MCP server, PostgreSQL wire server, C-ABI, and WebAssembly.
+- **Guardrails live in the engine:** Read-only mode, `--require-where`, `--no-drop`, `--no-write`, `--no-schema`, `--max-rows`, and `--timeout` are enforced identically by the engine across the CLI, MCP server, PostgreSQL wire server, C-ABI, and WebAssembly.
 - **Changes are reversible:** Every mutation can be dry-run with `.preview`, inspected with `.history`, rolled back with `.undo` / `.restore`, or tested in isolation on a `.branch` and compared with `.diff`.
 
 ---
@@ -31,8 +31,10 @@ ferrousdb --mcp-config all --read-only app.ferrous
 Recommended launch command when granting write access to an agent:
 
 ```sh
-ferrousdb --mcp --require-where --no-drop --max-rows 500 app.ferrous
+ferrousdb --mcp --require-where --no-drop --max-rows 500 --timeout 30000 app.ferrous
 ```
+
+There is no time limit unless `--timeout` gives one. A client can also stop a call that is running with the notification `notifications/cancelled`. Give `--mcp-config` the same limits, and the snippets have them.
 
 ### Exposed MCP Tools
 
@@ -94,6 +96,7 @@ Limits are enforced inside the engine (`Connection::set_limits`), never solely i
 | `--require-where` | `allow_unfiltered_write = false` | Refuses `UPDATE` and `DELETE` without a `WHERE` clause. |
 | `--no-drop` | `allow_drop = false` | Refuses `DROP TABLE`, `DROP INDEX`, `DROP VIEW`, and `DROP TRIGGER`. |
 | `--max-rows N` | `max_rows_affected = Some(N)` | Rolls back any statement touching more than `N` rows (including `ON DELETE CASCADE` and triggers). |
+| `--timeout MS` | `timeout_ms = Some(MS)` | Stops any statement that runs for longer than `MS` milliseconds, which then changes nothing ([time limit and interruption](sql.md#time-limit-and-interruption)). |
 
 Every limit violation returns `FerrousDBError::LimitExceeded` (`FERROUS_ERR_LIMIT`, numeric code `10`) with a hint explaining which limit fired.
 

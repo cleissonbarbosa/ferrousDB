@@ -554,6 +554,7 @@ impl Table {
         match slot {
             Slot::Column(position) => canonical_type(&self.schema.get(position)?.data_type),
             Slot::RowId => Some("INTEGER"),
+            Slot::Given(_) => None,
         }
     }
 

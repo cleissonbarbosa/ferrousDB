@@ -14,6 +14,7 @@ use ferrous_db::{
     MergeStrategy::{self, Fail, Ours, Theirs},
     RowChange,
 };
+use serde_json::Value;
 
 const TABLE: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
 const TWO_ROWS: &str = "INSERT INTO t VALUES (1, 1), (2, 2)";
@@ -1073,6 +1074,130 @@ fn a_branch_takes_what_is_new_in_the_one_it_was_made_from() {
     );
 }
 
+/// What is written beside the database of each branch, as `change` leaves it.
+fn change_metadata(db: &Branches, change: impl Fn(&str, &mut serde_json::Map<String, Value>)) {
+    let mut branches = db.dir.db_file().into_os_string();
+    branches.push(".branches");
+    for entry in std::fs::read_dir(branches).unwrap() {
+        let path = entry.unwrap().path();
+        let file = path.file_name().unwrap().to_str().unwrap();
+        let Some(name) = file.strip_suffix(".meta.json") else {
+            continue;
+        };
+        let mut meta = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        change(name, &mut meta);
+        std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+}
+
+/// Every branch is as if made in the same millisecond, as some are when a
+/// program makes them.
+fn made_at_the_same_time(db: &Branches) {
+    change_metadata(db, |_, meta| {
+        for time in ["created_at_ms", "snapshot_at_ms"] {
+            if let Some(at) = meta.get_mut(time) {
+                *at = 1.into();
+            }
+        }
+    });
+}
+
+/// A merge that no snapshot can tell is refused, and changes nothing.
+#[track_caller]
+fn has_no_snapshot_for(db: &mut Branches, source: &str) {
+    let before = db.contents();
+    for strategy in [Fail, Ours, Theirs] {
+        let merged = db.conn.branch_merge(source, strategy, false);
+        assert_eq!(db.contents(), before, "{merged:?}");
+        let refused = merged.unwrap_err().to_string();
+        assert!(refused.contains("was deleted"), "{refused}");
+    }
+}
+
+#[test]
+fn branches_are_in_the_order_they_were_made_whatever_the_clock_says() {
+    // In the same millisecond, and with a clock that was set back in between.
+    for times in [[1, 1, 1], [3, 2, 1]] {
+        for (target, source) in [("a", "e"), ("e", "a")] {
+            let mut db = Branches::new(&[TABLE], &[], &[]);
+            db.conn.branch_create("a").unwrap();
+            db.run(&["INSERT INTO t VALUES (3, 3)"]);
+            db.conn.branch_create("e").unwrap();
+            change_metadata(&db, |name, meta| {
+                if let Some(at) = ["main", "a", "e"].iter().position(|one| *one == name) {
+                    meta["created_at_ms"] = times[at].into();
+                }
+            });
+            db.conn.branch_switch(target).unwrap();
+            let at = format!("{source} into {target}, made at {times:?}");
+            let merged = db.conn.branch_merge(source, Fail, false);
+            applied_without_conflicts(&merged.unwrap_or_else(|err| panic!("{at}: {err}")));
+            assert_eq!(db.rows("SELECT * FROM t"), ["3 3"], "{at}");
+        }
+    }
+}
+
+#[test]
+fn branches_of_an_earlier_version_are_in_the_order_of_their_times() {
+    // The times of those are all there is, and may be ahead of the clock now.
+    for first in [1, 9_000_000_000_000_u64] {
+        for (target, source) in [("a", "e"), ("e", "a"), ("a", "new"), ("new", "a")] {
+            let mut db = Branches::new(&[TABLE], &[], &[]);
+            db.conn.branch_create("a").unwrap();
+            db.run(&["INSERT INTO t VALUES (3, 3)"]);
+            db.conn.branch_create("e").unwrap();
+            let made = ["main", "b", "a", "e"];
+            change_metadata(&db, |name, meta| {
+                let known = ["name", "parent", "created_at_ms", "git_commit"];
+                meta.retain(|field, _| known.contains(&field.as_str()));
+                let at = made.iter().position(|one| *one == name).unwrap();
+                meta["created_at_ms"] = (first + at as u64).into();
+            });
+            db.conn.branch_create("new").unwrap();
+            db.conn.branch_switch(target).unwrap();
+            let at = format!("{source} into {target}, the first made at {first}");
+            let merged = db.conn.branch_merge(source, Fail, false);
+            applied_without_conflicts(&merged.unwrap_or_else(|err| panic!("{at}: {err}")));
+            assert_eq!(db.rows("SELECT * FROM t"), ["3 3"], "{at}");
+        }
+    }
+}
+
+/// `c` is made from `main`, with row 3. Then `main` is deleted, and another one
+/// of its name made from `b`, which has row 4 and never had row 3.
+fn another_main() -> Branches {
+    let mut db = Branches::new(
+        &[TABLE],
+        &["INSERT INTO t VALUES (4, 4)"],
+        &["INSERT INTO t VALUES (3, 3)"],
+    );
+    db.conn.branch_create("c").unwrap();
+    db.conn.branch_switch("b").unwrap();
+    db.conn.branch_delete("main").unwrap();
+    db.conn.branch_create("main").unwrap();
+    db.conn.branch_switch("c").unwrap();
+    made_at_the_same_time(&db);
+    db
+}
+
+#[test]
+fn a_branch_is_not_of_another_that_took_the_name_of_its_parent() {
+    let mut db = another_main();
+    has_no_snapshot_for(&mut db, "main");
+
+    // Nor is one that was left the snapshot of `c`, made before this `main`.
+    db.conn.branch_create("d").unwrap();
+    db.conn.branch_switch("d").unwrap();
+    db.conn.branch_delete("c").unwrap();
+    has_no_snapshot_for(&mut db, "main");
+
+    // And this `main` does not leave its own, which has row 4, to `d`. What `d`
+    // and `b` come from is the first `main`, as it was when `b` was made.
+    db.conn.branch_delete("main").unwrap();
+    applied_without_conflicts(&db.merge(Fail));
+    assert_eq!(db.rows("SELECT * FROM t ORDER BY id"), ["3 3", "4 4"]);
+}
+
 /// A branch `c` made from `b`, with a row of its own as `b` has.
 fn branch_of_a_branch() -> Branches {
     let theirs = ["INSERT INTO t VALUES (3, 3)", "DELETE FROM t WHERE id = 1"];
@@ -1108,13 +1233,13 @@ fn a_branch_of_a_branch_brings_what_both_did() {
 #[test]
 fn a_snapshot_that_was_passed_on_is_as_old_as_it_was() {
     let mut db = Branches::new(&[TABLE, TWO_ROWS], &[], &[]);
-    std::thread::sleep(std::time::Duration::from_millis(2));
     db.run(&["INSERT INTO t VALUES (3, 3)"]);
     db.conn.branch_create("later").unwrap();
     // `c` is the last to be made, but has of `main` only what `b` had.
     db.conn.branch_switch("b").unwrap();
     db.conn.branch_create("c").unwrap();
     db.conn.branch_switch("c").unwrap();
+    made_at_the_same_time(&db);
     db.conn.branch_delete("b").unwrap();
     let report = db.conn.branch_merge("later", Fail, false).unwrap();
     applied_without_conflicts(&report);
@@ -1172,6 +1297,10 @@ fn random_branches_of_branches_lose_no_row() {
                 db.conn.branch_create(name).unwrap();
                 rows.insert(name, rows[current].clone());
                 done.push(format!("{name} from {current}"));
+                // The clock tells nothing of the order in which they were made.
+                if round % 2 == 0 {
+                    made_at_the_same_time(&db);
+                }
             } else if name == current {
                 continue;
             } else if what < 6 {
@@ -1182,8 +1311,6 @@ fn random_branches_of_branches_lose_no_row() {
                 rows.remove(name);
                 done.push(format!("{name} deleted"));
                 lost_main |= name == "main";
-                // Two of the same name are told apart by when they were made.
-                std::thread::sleep(std::time::Duration::from_millis(2));
             } else {
                 done.push(format!("{name} into {current}"));
                 let at = format!("seed {seed}, round {round}: {done:#?}");
@@ -1205,7 +1332,8 @@ fn random_branches_of_branches_lose_no_row() {
             }
         }
     }
-    assert!(merged > 10 * refused, "{merged} merged, {refused} refused");
+    // Where a seed deletes `main` early, one is refused for every seven merged.
+    assert!(merged > 5 * refused, "{merged} merged, {refused} refused");
 }
 
 #[test]
@@ -1215,8 +1343,8 @@ fn a_snapshot_of_another_branch_of_the_same_name_is_not_taken() {
     db.conn.branch_create("c").unwrap();
     db.conn.branch_switch("main").unwrap();
     db.conn.branch_delete("b").unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(5));
     db.conn.branch_create("b").unwrap();
+    made_at_the_same_time(&db);
     db.conn.branch_switch("c").unwrap();
     // This `b` did not add row 1 to what `c` was made from: it had it already.
     let report = db.merge(Fail);

@@ -2,9 +2,9 @@
 
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { FerrousWasmRuntime as Runtime } from "./runtime.mjs";
+import { FerrousWasmRuntime as Runtime, wasmImports } from "./runtime.mjs";
 
-export { FerrousDatabase, FerrousError } from "./runtime.mjs";
+export { FerrousDatabase, FerrousError, wasmImports } from "./runtime.mjs";
 
 export class FerrousWasmRuntime extends Runtime {
   static async load(wasmSource) {
@@ -19,7 +19,7 @@ export class FerrousWasmRuntime extends Runtime {
       );
       bytes = await readFile(defaultPath);
     }
-    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const { instance } = await WebAssembly.instantiate(bytes, wasmImports);
     return new FerrousWasmRuntime(instance);
   }
 }

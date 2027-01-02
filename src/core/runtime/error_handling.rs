@@ -64,6 +64,11 @@ pub enum FerrousDBError {
     #[error("Execution limit exceeded: {0}")]
     LimitExceeded(String),
 
+    /// An [`InterruptHandle`](crate::InterruptHandle) asked the statement to
+    /// stop. It changed nothing.
+    #[error("The statement was interrupted")]
+    Interrupted,
+
     /// The file is encrypted, and the key given does not open it: it is not
     /// the key the file was written with, or the file was changed after. The
     /// two cannot be told apart.
@@ -105,6 +110,7 @@ impl FerrousDBError {
             StorageError::Busy => FerrousDBError::Busy,
             StorageError::Conflict(msg) => FerrousDBError::Conflict(msg),
             StorageError::ReadOnly => FerrousDBError::ReadOnly,
+            StorageError::Interrupted => crate::core::stop::why(),
             StorageError::SavepointNotFound(name) => {
                 FerrousDBError::ParseError(format!("No savepoint named '{name}'"))
             }
