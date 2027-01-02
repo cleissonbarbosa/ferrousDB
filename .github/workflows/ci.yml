@@ -27,7 +27,8 @@ jobs:
   core:
     name: Library and REPL (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # On macOS the suite can reach the storage tests just as 20 minutes expire.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 35 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -201,10 +202,24 @@ jobs:
             ~/.cargo/.crates2.json
           key: cargo-audit-${{ runner.os }}-${{ env.CARGO_AUDIT_VERSION }}
       - run: cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
-      - run: cargo audit
-      - run: cargo audit --file gui/Cargo.lock
-      - run: cargo audit --file compat/Cargo.lock
-      - run: cargo audit --file fuzz/Cargo.lock
+      - name: Audit dependencies in all four workspaces
+        run: |
+          log="$RUNNER_TEMP/cargo-audit.log"
+          for lock in Cargo.lock gui/Cargo.lock compat/Cargo.lock fuzz/Cargo.lock; do
+            echo "Auditing $lock"
+            for attempt in 1 2 3; do
+              if cargo audit --file "$lock" 2>&1 | tee "$log"; then
+                break
+              fi
+              # Retry only transport errors fetching RustSec. Findings fail immediately.
+              if [[ $attempt == 3 ]] || ! grep -Fq "couldn't fetch advisory database" "$log" ||
+                 ! grep -Eiq 'IO error|error sending request|timed out' "$log"; then
+                exit 1
+              fi
+              echo "::warning::RustSec download failed for $lock (attempt $attempt). Retrying."
+              sleep "$((attempt * 10))"
+            done
+          done
 
   fmt:
     name: Formatting, versions & licenses
